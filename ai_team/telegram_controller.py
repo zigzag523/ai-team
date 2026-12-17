@@ -888,8 +888,14 @@ class Controller:
             self.api.edit(chat_id, message_id, text, main_keyboard())
 
     def _show_status(self, chat_id: int, message_id: int | None = None) -> None:
-        items = list_tasks(self.root)
+        task_store = TaskStore(self.root)
+        items = task_store.list()
         text = "📊 Состояние AI Team\n\n" + _task_counts(items)
+        if task_store.last_list_errors:
+            text += (
+                f"\n\n⚠️ Повреждённые записи задач: "
+                f"{len(task_store.last_list_errors)}. Они не изменены и требуют ручной проверки."
+            )
         text += "\n\n" + "\n".join(_read_router_guards(self.root))
         text += "\n\nАгенты:\n" + "\n".join(
             f"• {item['label']}: {'пауза' if item['paused'] else 'активен'}"
@@ -899,7 +905,14 @@ class Controller:
         self._reply(chat_id, message_id, text, main_keyboard())
 
     def _show_tasks(self, chat_id: int, message_id: int | None = None) -> None:
-        text, keyboard = _render_tasks(list_tasks(self.root))
+        task_store = TaskStore(self.root)
+        text, keyboard = _render_tasks(task_store.list())
+        if task_store.last_list_errors:
+            count = len(task_store.last_list_errors)
+            text += (
+                f"\n\n⚠️ Обнаружены повреждённые записи: {count}. "
+                "Они скрыты из списка, не удалены и требуют ручной проверки."
+            )
         self._reply(chat_id, message_id, text, keyboard)
 
     def _show_task(self, chat_id: int, message_id: int | None, task_id: str) -> None:

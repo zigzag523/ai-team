@@ -1313,14 +1313,32 @@ def review_task(args: argparse.Namespace) -> int:
         raise
 
 
+def task_store_warning_lines(store: TaskStore) -> list[str]:
+    errors = getattr(store, "last_list_errors", [])
+    if not errors:
+        return []
+    lines = [
+        f"⚠️ Обнаружены некорректные записи задач: {len(errors)}. "
+        "Они не изменялись и исключены из списка."
+    ]
+    for filename, reason in errors[:3]:
+        lines.append(f"• {str(filename)[:100]}: {str(reason)[:140]}")
+    if len(errors) > 3:
+        lines.append(f"• Ещё записей: {len(errors) - 3}")
+    lines.append("Проверь локальные файлы состояния AI Team; автоматически удалять записи нельзя.")
+    return lines
+
+
 def list_tasks(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
-    items = TaskStore(root).list()
+    store = TaskStore(root)
+    items = store.list()
     if not items:
         print("Задач пока нет.")
-        return 0
     for item in items:
         print(f"{item['id']}  [{item.get('status', '?')}]  {item.get('title', '')}")
+    for line in task_store_warning_lines(store):
+        print(line)
     return 0
 
 
@@ -1612,7 +1630,8 @@ def watch_task(args: argparse.Namespace) -> int:
 
 def task_status(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
-    items = TaskStore(root).list()
+    store = TaskStore(root)
+    items = store.list()
     print("=== Задачи AI Team ===")
     if not items:
         print("Задач пока нет.")
@@ -1621,6 +1640,9 @@ def task_status(args: argparse.Namespace) -> int:
         print(f"{item['id']}  [{item.get('status', '?')}]  {item.get('title', '')}")
         if extra:
             print(f"  {extra[:240]}")
+
+    for line in task_store_warning_lines(store):
+        print(line)
 
     print("\n=== Codex quota ===")
     try:

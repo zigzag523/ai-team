@@ -293,6 +293,31 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         with self.assertRaises(MODULE.TaskStoreError):
             MODULE.save_task(self.root, stale)
 
+    def test_task_list_surfaces_corrupt_records_without_deleting_them(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        store = MODULE.TaskStore(self.root)
+        bad = store.directory / ("b" * 10 + ".json")
+        bad.write_text("{broken", encoding="utf-8")
+        os.chmod(bad, 0o600)
+
+        controller._show_tasks(12345)
+
+        message = controller.api.messages[-1][1]
+        self.assertIn("повреждённые записи", message.lower())
+        self.assertIn("не удалены", message.lower())
+        self.assertTrue(bad.exists())
+
+    def test_status_surfaces_corrupt_task_count(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        store = MODULE.TaskStore(self.root)
+        bad = store.directory / ("c" * 10 + ".json")
+        bad.write_text("{broken", encoding="utf-8")
+        os.chmod(bad, 0o600)
+
+        controller._show_status(12345)
+
+        self.assertIn("Повреждённые записи задач: 1", controller.api.messages[-1][1])
+
     def test_config_requires_owner_id_and_valid_token(self):
         path = MODULE.config_path()
         path.parent.mkdir(parents=True, exist_ok=True)

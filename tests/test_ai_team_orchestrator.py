@@ -497,5 +497,24 @@ class OrchestratorTests(unittest.TestCase):
             self.assertIn("не повторяет платные запросы автоматически", reason)
 
 
+    def test_list_tasks_warns_when_task_records_are_corrupt(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            store = team.TaskStore(root)
+            bad = store.directory / ("a" * 10 + ".json")
+            bad.write_text("{broken", encoding="utf-8")
+            bad.chmod(0o600)
+            args = SimpleNamespace(root=str(root))
+            with patch.object(team, "project_root", return_value=root), \
+                 patch.object(team, "TaskStore", return_value=store), \
+                 patch("sys.stdout", new_callable=__import__("io").StringIO) as output:
+                self.assertEqual(team.list_tasks(args), 0)
+            self.assertIn("Задач пока нет", output.getvalue())
+            self.assertIn("некорректные записи", output.getvalue().lower())
+            self.assertIn(bad.name, output.getvalue())
+
 if __name__ == "__main__":
     unittest.main()
