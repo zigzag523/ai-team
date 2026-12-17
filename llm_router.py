@@ -641,6 +641,7 @@ def render_diagnostics(config: dict | None = None, keys: dict[str, str] | None =
         except Exception as exc:  # noqa: BLE001
             policy_error = type(exc).__name__
     approved_by_role = (policy or {}).get("router_free_routes", {}) if isinstance(policy, dict) else {}
+    paid_by_role = (policy or {}).get("router_paid_routes", {}) if isinstance(policy, dict) else {}
     lines = ["🧭 Локальная диагностика Router", ""]
     if policy_error:
         lines.append(f"AI Team policy: недоступна ({policy_error}); безопасная проверка маршрутов остановлена.")
@@ -679,6 +680,21 @@ def render_diagnostics(config: dict | None = None, keys: dict[str, str] | None =
                 lines.append(f"  ⚠️ {provider}/{model} — маршрут разрешён, но ключ не найден ({key_name})")
             else:
                 lines.append(f"  ✅ {provider}/{model} — policy, router.json и наличие ключа совпадают")
+    lines.extend(["", "Платные Tooken Club маршруты (отдельная policy):"])
+    for role in ("planner", "reviewer"):
+        entries = paid_by_role.get(role, []) if isinstance(paid_by_role, dict) else []
+        if not entries:
+            lines.append(f"  {role}: ⛔ не разрешён")
+            continue
+        for entry in entries:
+            provider, model = entry.get("provider"), entry.get("model")
+            key_name = PROVIDERS.get(provider, {}).get("key")
+            if not key_name:
+                lines.append(f"  {role}: ⛔ неизвестный провайдер")
+            elif key_name not in configured_keys:
+                lines.append(f"  {role}: ⚠️ {provider}/{model} разрешён, но ключ не найден ({key_name})")
+            else:
+                lines.append(f"  {role}: ✅ {provider}/{model}; вызов только по явному --*-router")
     lines.extend([
         "",
         "Проверка локальная: сетевые запросы к Gemini/OpenRouter и другим API не выполнялись.",
