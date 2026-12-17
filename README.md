@@ -68,11 +68,14 @@ cd /путь/к/целевому-проекту
 Доступные команды:
 
 ```bash
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py inspect
 python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py doctor
 python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py plan --help
 python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py run --help
 python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py status
 ```
+
+Команда `inspect` строит безопасную карту целевого репозитория: языки, manifests и зависимости, точки входа, тестовые каталоги, Python-символы и локальные связи импортов. Команды `plan` и `run` обновляют этот профиль автоматически перед планированием. Профиль хранится отдельно в локальном `XDG_STATE_HOME/ai-team/projects`; исходники, `.env`, ключи, базы и логи в него не копируются, а код проекта не исполняется.
 
 Перед `execute`, `resume`, `watch` или применением подготовленного diff внимательно проверяй план и список разрешённых файлов. Автоматические тесты не заменяют ревью изменений.
 

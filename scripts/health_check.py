@@ -18,6 +18,7 @@ REQUIRED = [
     ".codex/agents/test_engineer.toml",
     "ai_team/__init__.py",
     "ai_team/codex_usage.py",
+    "ai_team/project_intelligence.py",
     "ai_team/router_patch.py",
     "llm_router.py",
     "tests",

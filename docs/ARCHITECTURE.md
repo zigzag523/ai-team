@@ -2,13 +2,14 @@
 
 ## Слои
 
-1. `.codex/tools/ai_team_orchestrator.py` — CLI и конечный автомат задач: `plan`, `execute`, `review`, `resume`, `watch`, `status`, `doctor`.
-2. `llm_router.py` — текстовые вызовы провайдеров. Это не клиент с tool-calling и не замена Codex CLI.
-3. `ai_team/router_policy.py` — локальный allow-list разрешённых пар provider/model.
-4. `ai_team/router_budget.py`, `router_cooldowns.py`, `codex_usage.py` — локальные ограничения, backoff и снимок квоты Codex.
-5. `ai_team/router_patch.py` — проверка подготовленных unified diff до применения.
-6. `ai_team/agent_registry.py`, `stats.py` — состояния агентов и статистика.
-7. `ai_team/telegram_controller.py` — необязательная внешняя панель управления, запускаемая только вручную.
+1. `.codex/tools/ai_team_orchestrator.py` — CLI и конечный автомат задач: `plan`, `execute`, `review`, `resume`, `watch`, `status`, `inspect`, `doctor`.
+2. `ai_team/project_intelligence.py` — read-only статический анализ целевого проекта, профиль архитектуры, зависимостей, точек входа, тестов и Python import graph.
+3. `llm_router.py` — текстовые вызовы провайдеров. Это не клиент с tool-calling и не замена Codex CLI.
+4. `ai_team/router_policy.py` — локальный allow-list разрешённых пар provider/model.
+5. `ai_team/router_budget.py`, `router_cooldowns.py`, `codex_usage.py` — локальные ограничения, backoff и снимок квоты Codex.
+6. `ai_team/router_patch.py` — проверка подготовленных unified diff до применения.
+7. `ai_team/agent_registry.py`, `stats.py` — состояния агентов и статистика.
+8. `ai_team/telegram_controller.py` — необязательная внешняя панель управления, запускаемая только вручную.
 
 ## Потоки
 
@@ -48,3 +49,10 @@ Router принимает только обычный текст и не пре�
 ## Диагностика повреждённых записей
 
 TaskStore не удаляет повреждённые task JSON и не включает их как валидные задачи. CLI-команды `list` и `status`, а также разделы Telegram «Задачи» и «Сводка» показывают предупреждение и количество. Восстановление или удаление выполняется только после ручной проверки локального файла.
+
+
+## Project Intelligence
+
+`ai_team/project_intelligence.py` строит детерминированный профиль целевого репозитория без исполнения его кода. Он ограничивает число и размер файлов, не следует по symlink и пропускает секретные файлы, базы, логи, окружения и каталоги сборки. Профиль содержит только метаданные: пути, размеры, языки, manifests/названия зависимостей, эвристические точки входа, тестовые пути, имена верхнеуровневых Python-функций/классов и локальные import edges; текст исходников не сохраняется.
+
+`inspect` создаёт/обновляет профиль вручную. `plan` и `run` обновляют его автоматически перед планированием и добавляют ограниченное представление в контекст Router/Codex. Локальный JSON находится в приватном `XDG_STATE_HOME/ai-team/projects/<digest>/project-profile.json`, не внутри целевого репозитория. Вывод является статической эвристикой: он не подтверждает runtime-поведение, динамические импорты, реальные API-вызовы или полноту при достижении лимита сканирования.
