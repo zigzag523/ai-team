@@ -1,0 +1,71 @@
+name: Bootstrap AI TEAM source
+
+on:
+  push:
+    paths:
+      - "AI_TEAM_FULL_SOURCE.zip"
+
+permissions:
+  contents: write
+
+jobs:
+  expand-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout bootstrap commit
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Safely expand source archive
+        run: |
+          python - <<'PY'
+          from pathlib import Path, PurePosixPath
+          import shutil
+          import stat
+          import tempfile
+          import zipfile
+
+          archive = Path("AI_TEAM_FULL_SOURCE.zip")
+          expected_root = "AI_TEAM_FULL_SOURCE"
+          with zipfile.ZipFile(archive) as bundle:
+              members = bundle.infolist()
+              for item in members:
+                  path = PurePosixPath(item.filename)
+                  if not path.parts or path.parts[0] != expected_root or ".." in path.parts:
+                      raise SystemExit(f"Unexpected archive path: {item.filename}")
+                  mode = item.external_attr >> 16
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"Symlink is not allowed: {item.filename}")
+              with tempfile.TemporaryDirectory() as tmp:
+                  temp_root = Path(tmp)
+                  bundle.extractall(temp_root)
+                  source = temp_root / expected_root
+                  if not (source / "README.md").is_file() or not (source / "VERSION").is_file():
+                      raise SystemExit("Archive does not look like an AI TEAM source release.")
+                  for item in source.rglob("*"):
+                      relative = item.relative_to(source)
+                      destination = Path.cwd() / relative
+                      if item.is_dir():
+                          destination.mkdir(parents=True, exist_ok=True)
+                      else:
+                          destination.parent.mkdir(parents=True, exist_ok=True)
+                          shutil.copy2(item, destination)
+          archive.unlink()
+          Path(".github/workflows/bootstrap-bundle.yml").unlink(missing_ok=True)
+          PY
+      - name: Install test dependency
+        run: python -m pip install -r requirements-dev.txt
+      - name: Offline health check
+        run: python scripts/health_check.py
+      - name: Unit tests
+        run: python -m pytest -q
+      - name: Commit expanded source tree
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --check
+          git commit -m "chore: publish standalone AI TEAM source"
+          git push origin HEAD:main
