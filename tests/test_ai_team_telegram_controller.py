@@ -132,6 +132,89 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         self.assertTrue(all(len(part) <= 3900 for part in parts))
         self.assertEqual("".join(parts), "я" * 9000)
 
+
+    def test_chunks_measure_telegram_utf16_limit_for_emoji(self):
+        value = "😀" * 3000
+        parts = MODULE.chunks(value, limit=3900)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(MODULE._utf16_units(part) <= 3900 for part in parts))
+        self.assertEqual("".join(parts), value)
+
+    def test_chunks_keep_newlines_and_do_not_split_supplementary_characters(self):
+        value = ("Строка\n" + "🚀" * 2500) * 2
+        parts = MODULE.chunks(value, limit=3900)
+        self.assertEqual("".join(parts), value)
+        self.assertTrue(all(MODULE._utf16_units(part) <= 3900 for part in parts))
+
+    def test_corrupt_offset_fails_closed_instead_of_resetting_to_zero(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller.offset_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(controller.offset_path.parent, 0o700)
+        controller.offset_path.write_text("{broken", encoding="utf-8")
+        os.chmod(controller.offset_path, 0o600)
+        with self.assertRaisesRegex(RuntimeError, "повреждён"):
+            MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+
+    def test_offset_requires_private_permissions_and_round_trips(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller._save_offset(42)
+        self.assertEqual(controller.offset_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(controller.offset_path.parent.stat().st_mode & 0o777, 0o700)
+        restored = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        self.assertEqual(restored.offset, 42)
+
+    def test_cancel_command_matches_exact_command_name(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller.pending_new_task = True
+        controller.handle_message({"text": "/cancelled"}, 12345)
+        self.assertTrue(controller.pending_new_task)
+        controller.handle_message({"text": "/cancel@ai_team_bot"}, 12345)
+        self.assertFalse(controller.pending_new_task)
+
+    def test_telegram_retry_after_is_exposed_without_response_body(self):
+        payload = json.dumps({
+            "ok": False, "error_code": 429,
+            "description": "Too Many Requests",
+            "parameters": {"retry_after": 17},
+        }).encode("utf-8")
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return False
+            def read(self, _limit):
+                return payload
+
+        from unittest.mock import patch
+        api = MODULE.TelegramAPI("123456:TEST_TOKEN_SHOULD_NOT_BE_LOGGED")
+        with patch.object(MODULE.urllib.request, "urlopen", return_value=FakeResponse()):
+            with self.assertRaises(MODULE.TelegramAPIError) as caught:
+                api.call("getUpdates")
+        self.assertEqual(caught.exception.error_code, 429)
+        self.assertEqual(caught.exception.retry_after, 17)
+        self.assertNotIn("TEST_TOKEN", str(caught.exception))
+
+    def test_polling_retry_delay_honors_retry_after_and_caps_backoff(self):
+        rate_limit = MODULE.TelegramAPIError("rate limited", error_code=429, retry_after=17)
+        self.assertEqual(MODULE.polling_retry_delay(1, rate_limit), 17)
+        self.assertEqual(MODULE.polling_retry_delay(1, RuntimeError("offline")), 1)
+        self.assertEqual(MODULE.polling_retry_delay(3, RuntimeError("offline")), 4)
+        self.assertEqual(MODULE.polling_retry_delay(99, RuntimeError("offline")), 30)
+
+    def test_only_one_controller_process_can_hold_polling_lock(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        first = controller._acquire_instance_lock()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "уже запущен"):
+                controller._acquire_instance_lock()
+        finally:
+            MODULE.fcntl.flock(first.fileno(), MODULE.fcntl.LOCK_UN)
+            first.close()
+        second = controller._acquire_instance_lock()
+        MODULE.fcntl.flock(second.fileno(), MODULE.fcntl.LOCK_UN)
+        second.close()
+
     def test_config_requires_owner_id_and_valid_token(self):
         path = MODULE.config_path()
         path.parent.mkdir(parents=True, exist_ok=True)

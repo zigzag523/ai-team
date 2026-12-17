@@ -165,17 +165,36 @@ def save_task(root: Path, item: dict[str, Any]) -> None:
             os.unlink(temporary)
 
 
+def _utf16_units(value: str) -> int:
+    """Telegram counts message length in UTF-16 code units, not Python characters."""
+    return sum(2 if ord(char) > 0xFFFF else 1 for char in value)
+
+
 def chunks(text: str, limit: int = MAX_TELEGRAM_TEXT) -> list[str]:
     value = str(text or "").strip() or "(пустой ответ)"
+    if limit < 2:
+        raise ValueError("Лимит Telegram-сообщения должен быть не меньше 2 UTF-16 единиц.")
     result: list[str] = []
-    while len(value) > limit:
-        cut = value.rfind("\n", 0, limit)
-        if cut < limit // 2:
-            cut = limit
-        result.append(value[:cut].strip())
-        value = value[cut:].strip()
-    if value:
-        result.append(value)
+    start = 0
+    while start < len(value):
+        end = start
+        units = 0
+        while end < len(value):
+            char_units = 2 if ord(value[end]) > 0xFFFF else 1
+            if units + char_units > limit:
+                break
+            units += char_units
+            end += 1
+        if end < len(value):
+            preferred = value.rfind("\n", start + max(1, limit // 3), end)
+            if preferred >= start:
+                end = preferred + 1
+        if end == start:
+            # A supplementary character needs two UTF-16 units; the minimum
+            # limit check above guarantees it always fits.
+            end += 1
+        result.append(value[start:end])
+        start = end
     return result
 
 
@@ -272,9 +291,51 @@ def task_summary(item: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+MAX_TELEGRAM_RESPONSE_BYTES = 1_048_576
+
+
+def _retry_after_from_payload(payload: Any) -> float | None:
+    if not isinstance(payload, dict):
+        return None
+    parameters = payload.get("parameters")
+    value = parameters.get("retry_after") if isinstance(parameters, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value <= 0:
+        return None
+    return min(float(value), 3600.0)
+
+
+class TelegramAPIError(RuntimeError):
+    def __init__(self, message: str, error_code: int | None = None,
+                 retry_after: float | None = None):
+        super().__init__(message)
+        self.error_code = error_code
+        self.retry_after = retry_after
+
+
+def polling_retry_delay(failure_count: int, error: BaseException) -> float:
+    """Bounded reconnect delay; prefer Telegram's explicit flood-control value."""
+    if isinstance(error, TelegramAPIError) and error.retry_after is not None:
+        return min(max(error.retry_after, 1.0), 60.0)
+    exponent = min(max(int(failure_count) - 1, 0), 5)
+    return float(min(2 ** exponent, 30))
+
+
 class TelegramAPI:
     def __init__(self, token: str):
         self._base = f"https://api.telegram.org/bot{token}/"
+
+    @staticmethod
+    def _decode_error(raw: bytes, fallback_code: int | None = None) -> tuple[int | None, float | None]:
+        try:
+            payload = json.loads(raw[:16_384].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            payload = None
+        code = payload.get("error_code") if isinstance(payload, dict) else None
+        if isinstance(code, bool) or not isinstance(code, int):
+            code = fallback_code
+        return code, _retry_after_from_payload(payload)
 
     def call(self, method: str, payload: dict[str, Any] | None = None, timeout: int = 45) -> Any:
         body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
@@ -284,14 +345,39 @@ class TelegramAPI:
         )
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
-                result = json.loads(response.read().decode("utf-8"))
+                raw = response.read(MAX_TELEGRAM_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"Telegram API вернул HTTP {exc.code} для {method}.") from None
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            try:
+                error_body = exc.read(16_384)
+            except Exception:
+                error_body = b""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            code, retry_after = self._decode_error(error_body, exc.code)
+            raise TelegramAPIError(
+                f"Telegram API вернул HTTP {exc.code} для {method}.",
+                error_code=code, retry_after=retry_after,
+            ) from None
+        except (urllib.error.URLError, TimeoutError, OSError):
             raise RuntimeError(f"Не удалось связаться с Telegram API ({method}).") from None
+        if len(raw) > MAX_TELEGRAM_RESPONSE_BYTES:
+            raise RuntimeError(f"Ответ Telegram API ({method}) превышает допустимый размер.")
+        try:
+            result = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise RuntimeError(f"Telegram API вернул некорректный JSON ({method}).") from None
         if not isinstance(result, dict) or not result.get("ok"):
-            code = result.get("error_code", "unknown") if isinstance(result, dict) else "unknown"
-            raise RuntimeError(f"Telegram API отклонил {method} (код {code}).")
+            code, retry_after = self._decode_error(raw)
+            if code is None:
+                code = "unknown"
+            raise TelegramAPIError(
+                f"Telegram API отклонил {method} (код {code}).",
+                error_code=code if isinstance(code, int) else None,
+                retry_after=retry_after,
+            )
         return result.get("result")
 
     def send(self, chat_id: int, text: str, keyboard: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -693,20 +779,34 @@ class Controller:
 
     def _load_offset(self) -> int:
         path = self.offset_path
-        if path.is_symlink() or not path.is_file():
+        if path.is_symlink() or path.parent.is_symlink():
+            raise RuntimeError("Файл или каталог offset Telegram не должен быть symlink.")
+        if not path.exists():
             return 0
+        if not path.is_file() or path.stat().st_size > 8_192:
+            raise RuntimeError("Файл offset Telegram недоступен или слишком большой.")
+        if os.name == "posix":
+            if path.stat().st_mode & 0o077:
+                raise RuntimeError("Небезопасные права offset Telegram; требуются права 600.")
+            if path.parent.stat().st_mode & 0o077:
+                raise RuntimeError("Небезопасные права каталога offset Telegram; требуются права 700.")
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            value = data.get("next_offset", 0) if isinstance(data, dict) else 0
-            return value if isinstance(value, int) and value >= 0 else 0
-        except (OSError, json.JSONDecodeError):
-            return 0
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            raise RuntimeError("Файл offset Telegram повреждён; автоматический сброс запрещён во избежание повторов.") from None
+        value = data.get("next_offset") if isinstance(data, dict) else None
+        if type(value) is not int or value < 0:
+            raise RuntimeError("Файл offset Telegram содержит некорректное смещение; автоматический сброс запрещён.")
+        return value
 
     def _save_offset(self, value: int) -> None:
+        if type(value) is not int or value < 0:
+            raise ValueError("Telegram update offset должен быть неотрицательным целым числом.")
         path = self.offset_path
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if path.parent.is_symlink() or path.is_symlink():
             raise RuntimeError("Небезопасный каталог состояния Telegram.")
+        os.chmod(path.parent, 0o700)
         fd, temp_name = tempfile.mkstemp(prefix=".offset-", dir=path.parent)
         try:
             os.fchmod(fd, 0o600)
@@ -715,10 +815,39 @@ class Controller:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temp_name, path)
+            try:
+                directory_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError:
+                # Android filesystems may not support directory fsync.
+                pass
         finally:
             if os.path.exists(temp_name):
                 os.unlink(temp_name)
         self.offset = value
+
+    def _acquire_instance_lock(self):
+        path = self.offset_path.with_name("controller.lock")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if path.parent.is_symlink() or path.is_symlink():
+            raise RuntimeError("Небезопасный путь блокировки Telegram controller.")
+        os.chmod(path.parent, 0o700)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags, 0o600)
+        os.fchmod(descriptor, 0o600)
+        stream = os.fdopen(descriptor, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            stream.close()
+            raise RuntimeError("Telegram controller уже запущен в другом процессе.") from None
+        except Exception:
+            stream.close()
+            raise
+        return stream
 
     def authorized(self, update: dict[str, Any]) -> tuple[bool, int | None]:
         message = update.get("message") or update.get("callback_query") or {}
@@ -817,7 +946,7 @@ class Controller:
 
     def _reply(self, chat_id: int, message_id: int | None, text: str,
                keyboard: dict[str, Any] | None) -> None:
-        if message_id is None or len(text) > MAX_TELEGRAM_TEXT:
+        if message_id is None or len(chunks(text)) > 1:
             self.api.send(chat_id, text, keyboard)
         else:
             self.api.edit(chat_id, message_id, text, keyboard)
@@ -915,13 +1044,12 @@ class Controller:
         text = str(message.get("text") or "").strip()
         if not text:
             return
-        if text.startswith("/cancel"):
-            self.pending_new_task = False
-            self.api.send(chat_id, "Ввод задачи отменён.", main_keyboard())
-            return
         if text.startswith("/"):
             command = text.split()[0].split("@", 1)[0].lower()
-            if command in {"/start", "/menu", "/help"}:
+            if command == "/cancel":
+                self.pending_new_task = False
+                self.api.send(chat_id, "Ввод задачи отменён.", main_keyboard())
+            elif command in {"/start", "/menu", "/help"}:
                 self.pending_new_task = False
                 self._home(chat_id)
             elif command == "/status":
@@ -1177,6 +1305,16 @@ class Controller:
             self.handle_callback(update["callback_query"], chat_id)
 
     def run(self) -> None:
+        instance_lock = self._acquire_instance_lock()
+        try:
+            self._run_locked()
+        finally:
+            try:
+                fcntl.flock(instance_lock.fileno(), fcntl.LOCK_UN)
+            finally:
+                instance_lock.close()
+
+    def _run_locked(self) -> None:
         self.api.call("setMyCommands", {"commands": [
             {"command": "start", "description": "Открыть панель управления"},
             {"command": "status", "description": "Сводка AI Team"},
@@ -1193,6 +1331,7 @@ class Controller:
         ]})
         print("AI Team Telegram controller запущен. Разрешён только настроенный owner ID.")
         self._notify_recovered_jobs()
+        failure_count = 0
         while True:
             try:
                 updates = self.api.call("getUpdates", {
@@ -1200,6 +1339,7 @@ class Controller:
                     "timeout": 25,
                     "allowed_updates": ["message", "callback_query"],
                 }, timeout=40) or []
+                failure_count = 0
                 for update in updates:
                     next_offset = int(update.get("update_id", self.offset)) + 1
                     # Persist before processing: at-most-once delivery is safer than
@@ -1210,8 +1350,13 @@ class Controller:
                 print("AI Team Telegram controller остановлен.")
                 return
             except Exception as exc:  # noqa: BLE001
-                print(f"Ошибка Telegram controller: {type(exc).__name__}: {str(exc)[:240]}")
-                time.sleep(3)
+                failure_count += 1
+                delay = polling_retry_delay(failure_count, exc)
+                print(
+                    f"Ошибка Telegram controller: {type(exc).__name__}: {str(exc)[:240]}. "
+                    f"Повтор через {delay:g} с."
+                )
+                time.sleep(delay)
 
 
 def main(argv: list[str] | None = None) -> int:
