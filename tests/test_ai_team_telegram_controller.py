@@ -85,6 +85,53 @@ class TestTelegramControllerHelpers(unittest.TestCase):
             )
         select.assert_called_once_with(12345, 7, "a1b2c3d4")
 
+    def test_model_picker_lists_only_allowlisted_models_with_available_keys(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        from types import SimpleNamespace
+        router = SimpleNamespace(
+            ROLES=("planner",),
+            PROVIDERS={
+                "gemini": {"key": "GEMINI_API_KEY", "label": "Gemini"},
+                "tookenclub": {"key": "TOOKENCLUB_API_KEY", "label": "Tooken Club"},
+            },
+        )
+        config = {"roles": {"planner": []}}
+        policy = {"router_free_routes": {"planner": [
+            {"provider": "gemini", "model": "flash-free"},
+            {"provider": "tookenclub", "model": "not-available-without-key"},
+        ]}}
+        with unittest.mock.patch.object(
+            controller, "_load_model_context",
+            return_value=(router, config, policy, {"GEMINI_API_KEY": "dummy"}),
+        ):
+            controller._show_model_choices(12345, None, "planner")
+        keyboard = controller.api.messages[-1][2]["inline_keyboard"]
+        callbacks = [row[0]["callback_data"] for row in keyboard if row[0]["callback_data"].startswith("models:select:")]
+        self.assertEqual(len(callbacks), 1)
+        self.assertEqual(
+            controller._model_choices[callbacks[0].split(":")[-1]],
+            {"role": "planner", "provider": "gemini", "model": "flash-free"},
+        )
+        self.assertNotIn("dummy", controller.api.messages[-1][1])
+
+    def test_model_selection_rechecks_policy_before_writing_router_config(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        from types import SimpleNamespace
+        router = SimpleNamespace(
+            PROVIDERS={"gemini": {"key": "GEMINI_API_KEY", "label": "Gemini"}},
+        )
+        controller._model_choices["a1b2c3d4"] = {
+            "role": "planner", "provider": "gemini", "model": "removed-from-policy"
+        }
+        with unittest.mock.patch.object(
+            controller, "_load_model_context",
+            return_value=(router, {"roles": {"planner": []}},
+                          {"router_free_routes": {"planner": []}},
+                          {"GEMINI_API_KEY": "dummy"}),
+        ), unittest.mock.patch.object(MODULE.subprocess, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "бесплатной policy"):
+                controller._select_model_route(12345, None, "a1b2c3d4")
+        run.assert_not_called()
     def test_codex_and_apply_actions_require_second_confirmation(self):
         task = {"id": "0123456789", "status": "planned"}
         actions = [button["callback_data"] for row in MODULE.task_keyboard(task)["inline_keyboard"] for button in row]
