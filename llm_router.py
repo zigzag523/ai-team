@@ -194,7 +194,8 @@ class BudgetLedger:
             day["events"] = [e for e in day["events"] if e.get("status") == "reserved"] + [e for e in day["events"] if e.get("status") != "reserved"][-1000:]
         return reservation
 
-    def settle(self, reservation: str, actual_tokens: int | None, status: str) -> None:
+    def settle(self, reservation: str, actual_tokens: int | None, status: str,
+               finish_reason: str | None = None) -> None:
         with self._locked() as data:
             event = None
             day = None
@@ -204,13 +205,22 @@ class BudgetLedger:
                 if match:
                     day, event = candidate, match
                     break
-            if event and day is not None:
-                reserved = int(event.get("reserved_tokens", 0))
-                day["reserved_tokens"] = max(0, day["reserved_tokens"] - reserved)
-                event["status"] = status
-                event["tokens"] = actual_tokens
-                if actual_tokens is not None:
-                    day["used_tokens"] += max(0, int(actual_tokens))
+            # A reservation may be settled only once. Unknown usage keeps its
+            # estimate charged conservatively instead of silently releasing it.
+            if not event or day is None or event.get("status") != "reserved":
+                return
+            event["status"] = status
+            event["tokens"] = None if actual_tokens is None else max(0, int(actual_tokens))
+            reason = _safe_finish_reason(finish_reason)
+            if reason:
+                event["finish_reason"] = reason
+            if actual_tokens is None:
+                event["reservation_retained"] = True
+                return
+            reserved = int(event.get("reserved_tokens", 0))
+            day["reserved_tokens"] = max(0, day["reserved_tokens"] - reserved)
+            day["used_tokens"] += max(0, int(actual_tokens))
+            event["reservation_retained"] = False
 
     def summary(self) -> dict:
         with self._locked() as data:
@@ -262,9 +272,15 @@ class ProviderError(Exception):
     status: int | None = None
     retry_after: float | None = None
     category: str = "provider_error"
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    finish_reason: str | None = None
     def __str__(self):
         status = f" HTTP {self.status}" if self.status else ""
-        return f"{self.provider}{status} [{self.category}]: {self.message}"
+        reason = _safe_finish_reason(self.finish_reason)
+        finish = f" (finish_reason={reason})" if reason else ""
+        return f"{self.provider}{status} [{self.category}]: {self.message}{finish}"
 
 
 def _http_error_category(status: int, body: bytes | str = b"") -> tuple[str, str]:
@@ -353,6 +369,30 @@ def _content_to_text(value) -> str:
     return ""
 
 
+def _usage_count(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _reported_usage_total(input_tokens, output_tokens, total_tokens) -> int | None:
+    total = _usage_count(total_tokens)
+    if total is not None:
+        return total
+    prompt = _usage_count(input_tokens)
+    completion = _usage_count(output_tokens)
+    if prompt is not None and completion is not None:
+        return prompt + completion
+    return None
+
+
+def _safe_finish_reason(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    value = re.sub(r"[^A-Za-z0-9_.:-]+", "_", value.strip())[:80]
+    return value or None
+
+
 class ModelRouter:
     def __init__(self, config: dict | None = None, keys: dict[str, str] | None = None,
                  opener: Callable = urllib.request.urlopen, ledger: BudgetLedger | None = None):
@@ -428,10 +468,12 @@ class ModelRouter:
             if not isinstance(candidates, list):
                 candidates = []
 
-            usage = data.get("usageMetadata") or {}
-            inp = usage.get("promptTokenCount")
-            out = usage.get("candidatesTokenCount")
-            total = usage.get("totalTokenCount")
+            usage = data.get("usageMetadata")
+            if not isinstance(usage, dict):
+                usage = {}
+            inp = _usage_count(usage.get("promptTokenCount"))
+            out = _usage_count(usage.get("candidatesTokenCount"))
+            total = _usage_count(usage.get("totalTokenCount"))
 
             for candidate in candidates:
                 if not isinstance(candidate, dict):
@@ -444,9 +486,10 @@ class ModelRouter:
                     return candidate_text, inp, out, total
 
             reasons = [
-                str(c.get("finishReason"))
-                for c in candidates
-                if isinstance(c, dict) and c.get("finishReason")
+                reason
+                for candidate in candidates
+                if isinstance(candidate, dict)
+                if (reason := _safe_finish_reason(candidate.get("finishReason")))
             ]
             feedback = data.get("promptFeedback") or {}
             block_reason = feedback.get("blockReason") if isinstance(feedback, dict) else None
@@ -459,7 +502,11 @@ class ModelRouter:
 
             raise ProviderError(
                 meta["label"],
-                "модель не вернула текст (" + "; ".join(details) + ")"
+                "модель не вернула текст (" + "; ".join(details) + ")",
+                input_tokens=inp,
+                output_tokens=out,
+                total_tokens=total,
+                finish_reason=",".join(reasons)[:80] if reasons else None,
             )
         messages = []
         if system:
@@ -472,13 +519,33 @@ class ModelRouter:
             headers["HTTP-Referer"] = "https://localhost/ai-team"
             headers["X-Title"] = "AI Team"
         data = self._post_json(url, headers, body, timeout, meta["label"])
-        choices = data.get("choices") or []
-        if not choices:
-            raise ProviderError(meta["label"], "ответ не содержит choices")
-        message = choices[0].get("message") or {}
+        usage = data.get("usage")
+        if not isinstance(usage, dict):
+            usage = {}
+        inp = _usage_count(usage.get("prompt_tokens"))
+        out = _usage_count(usage.get("completion_tokens"))
+        total = _usage_count(usage.get("total_tokens"))
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise ProviderError(
+                meta["label"], "ответ не содержит choices",
+                input_tokens=inp, output_tokens=out, total_tokens=total,
+            )
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            message = {}
         text = _content_to_text(message.get("content"))
-        usage = data.get("usage") or {}
-        return text, usage.get("prompt_tokens"), usage.get("completion_tokens"), usage.get("total_tokens")
+        finish_reason = _safe_finish_reason(
+            choice.get("finish_reason") or choice.get("native_finish_reason")
+        )
+        if not text.strip():
+            raise ProviderError(
+                meta["label"], "пустой ответ модели",
+                input_tokens=inp, output_tokens=out, total_tokens=total,
+                finish_reason=finish_reason,
+            )
+        return text, inp, out, total
 
     def generate(self, role: str, prompt: str, system: str = "", max_output_tokens: int | None = None) -> Result:
         if role not in ROLES:
@@ -511,12 +578,28 @@ class ModelRouter:
                 try:
                     text, inp, out, total = self._call(provider, model, prompt, system, max_output, timeout)
                     if not text.strip():
-                        raise ProviderError(PROVIDERS[provider]["label"], "пустой ответ модели")
-                    actual = total if isinstance(total, int) else (inp if isinstance(inp, int) else prompt_estimate) + (out if isinstance(out, int) else max(1, len(text) // 4))
+                        raise ProviderError(
+                            PROVIDERS[provider]["label"], "пустой ответ модели",
+                            input_tokens=inp, output_tokens=out, total_tokens=total,
+                        )
+                    actual = _reported_usage_total(inp, out, total)
+                    if actual is None:
+                        estimated_input = _usage_count(inp)
+                        estimated_output = _usage_count(out)
+                        actual = (
+                            estimated_input if estimated_input is not None else prompt_estimate
+                        ) + (
+                            estimated_output if estimated_output is not None else max(1, len(text) // 4)
+                        )
                     self.ledger.settle(reservation, actual, "success")
                     return Result(text, provider, model, inp, out, total, attempts)
                 except ProviderError as exc:
-                    self.ledger.settle(reservation, None, "failed")
+                    actual = _reported_usage_total(
+                        exc.input_tokens, exc.output_tokens, exc.total_tokens
+                    )
+                    self.ledger.settle(
+                        reservation, actual, "failed", finish_reason=exc.finish_reason
+                    )
                     failures.append(str(exc))
                     if exc.status in (401, 403):
                         raise RuntimeError(str(exc) + "; исправь ключ или права доступа") from None
