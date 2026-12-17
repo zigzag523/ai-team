@@ -681,12 +681,19 @@ def build_repository_outline(root: Path, max_files: int = 450) -> str:
 
 
 def router_plan(root: Path, item: dict, paid: bool = False) -> str:
-    outline = build_repository_outline(root)
+    if paid and len(item.get("request", "")) > 5000:
+        raise RouterPausedError(
+            "Задача слишком велика для ограниченного платного контекста Tooken Club (максимум 5 000 символов). "
+            "Сузь задачу или используй бесплатный маршрут/Codex."
+        )
+    outline = build_repository_outline(root, max_files=120 if paid else 450)
+    if paid:
+        outline = outline[:5000]
     agents_doc = ""
     agents_path = root / "AGENTS.md"
     if agents_path.is_file() and not agents_path.is_symlink() and not is_protected_path("AGENTS.md"):
         try:
-            agents_doc = agents_path.read_text(encoding="utf-8")[:12_000]
+            agents_doc = agents_path.read_text(encoding="utf-8")[:(2000 if paid else 12_000)]
         except (OSError, UnicodeDecodeError):
             agents_doc = "[AGENTS.md недоступен для чтения]"
     prompt = f"""Составь план разработки для задачи ниже. Ты работаешь как planner универсальной AI Team.
@@ -929,11 +936,19 @@ def apply_saved_router_patch(args: argparse.Namespace) -> int:
 
 
 def router_review(root: Path, item: dict, current_paths: list[str], paid: bool = False) -> str:
+    if paid and len(item.get("request", "")) > 4000:
+        raise RouterPausedError(
+            "Задача слишком велика для ограниченного платного ревью Tooken Club (максимум 4 000 символов)."
+        )
     evidence = collect_router_review_evidence(root, item)
+    if paid:
+        evidence = evidence[:4000]
+    plan_limit = 3000 if paid else 8000
+    report_limit = 2000 if paid else 5000
     prompt = f"""Проведи независимое read-only ревью изменения.
 Задача: {item['request']}
-Утверждённый план: {item.get('plan', '')[:8000]}
-Отчёт исполнителя: {item.get('execution_report', '')[:5000]}
+Утверждённый план: {item.get('plan', '')[:plan_limit]}
+Отчёт исполнителя: {item.get('execution_report', '')[:report_limit]}
 Разрешённые пути: {', '.join(item.get('allowed_paths', [])[:100])}
 Новые пути: {', '.join(item.get('new_or_changed_paths', [])[:100])}
 Пути вне плана: {', '.join(item.get('unexpected_paths', [])[:100])}
