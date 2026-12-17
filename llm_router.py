@@ -26,12 +26,13 @@ from typing import Callable
 # API credentials are deliberately environment-only in the standalone release.
 # No helper module is imported from the target project or another application.
 KEY_NAMES = (
-    "OPENROUTER_API_KEY", "TOKENCLUB_API_KEY", "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY", "TOKENCLUB_API_KEY", "TOOKENCLUB_API_KEY", "GEMINI_API_KEY",
     "GROQ_API_KEY", "CEREBRAS_API_KEY", "MISTRAL_API_KEY",
 )
 PROVIDERS = {
     "openrouter": {"key": "OPENROUTER_API_KEY", "kind": "openai", "base": "https://openrouter.ai/api/v1", "label": "OpenRouter"},
-    "tokenclub": {"key": "TOKENCLUB_API_KEY", "kind": "openai", "base": "https://api.tokenclub.hk/v1", "label": "TokenClub"},
+    "tokenclub": {"key": "TOKENCLUB_API_KEY", "kind": "openai", "base": "https://api.tokenclub.hk/v1", "label": "TokenClub (tokenclub.hk)"},
+    "tookenclub": {"key": "TOOKENCLUB_API_KEY", "kind": "openai", "base": "https://tooken.club/v1", "label": "Tooken Club"},
     "gemini": {"key": "GEMINI_API_KEY", "kind": "gemini", "base": "https://generativelanguage.googleapis.com/v1beta", "label": "Gemini"},
     "groq": {"key": "GROQ_API_KEY", "kind": "openai", "base": "https://api.groq.com/openai/v1", "label": "Groq"},
     "cerebras": {"key": "CEREBRAS_API_KEY", "kind": "openai", "base": "https://api.cerebras.ai/v1", "label": "Cerebras"},
