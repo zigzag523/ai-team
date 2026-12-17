@@ -59,7 +59,31 @@ class TestTelegramControllerHelpers(unittest.TestCase):
     def test_main_keyboard_has_queue_and_required_control_areas(self):
         keyboard = MODULE.main_keyboard()["inline_keyboard"]
         labels = {button["text"] for row in keyboard for button in row}
-        self.assertTrue({"📊 Сводка", "📋 Задачи", "🧠 Маршруты", "🧭 Проверка Router", "🩺 Диагностика", "📉 Квоты Codex", "➕ Новая задача", "📥 Очередь операций"} <= labels)
+        self.assertTrue({"📊 Сводка", "📋 Задачи", "🧠 Маршруты", "🧭 Проверка Router", "🎛 Модели", "🩺 Диагностика", "📉 Квоты Codex", "➕ Новая задача", "📥 Очередь операций"} <= labels)
+
+    def test_list_is_an_alias_for_tasks_and_help_has_real_instructions(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        from unittest.mock import patch
+        with patch.object(controller, "_show_tasks") as show_tasks:
+            controller.handle_message({"text": "/list"}, 12345)
+        show_tasks.assert_called_once_with(12345)
+        controller.handle_message({"text": "/help"}, 12345)
+        self.assertIn("/models", controller.api.messages[-1][1])
+        self.assertIn("/tasks или /list", controller.api.messages[-1][1])
+
+    def test_model_selection_callback_dispatches_using_an_opaque_choice_id(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller._model_choices["a1b2c3d4"] = {
+            "role": "planner", "provider": "gemini", "model": "flash-test"
+        }
+        from unittest.mock import patch
+        with patch.object(controller, "_select_model_route") as select:
+            controller.handle_callback(
+                {"id": "callback", "data": "models:select:a1b2c3d4",
+                 "message": {"message_id": 7}},
+                12345,
+            )
+        select.assert_called_once_with(12345, 7, "a1b2c3d4")
 
     def test_codex_and_apply_actions_require_second_confirmation(self):
         task = {"id": "0123456789", "status": "planned"}

@@ -26,12 +26,11 @@ from typing import Callable
 # API credentials are deliberately environment-only in the standalone release.
 # No helper module is imported from the target project or another application.
 KEY_NAMES = (
-    "OPENROUTER_API_KEY", "TOKENCLUB_API_KEY", "TOOKENCLUB_API_KEY", "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY", "TOOKENCLUB_API_KEY", "GEMINI_API_KEY",
     "GROQ_API_KEY", "CEREBRAS_API_KEY", "MISTRAL_API_KEY",
 )
 PROVIDERS = {
     "openrouter": {"key": "OPENROUTER_API_KEY", "kind": "openai", "base": "https://openrouter.ai/api/v1", "label": "OpenRouter"},
-    "tokenclub": {"key": "TOKENCLUB_API_KEY", "kind": "openai", "base": "https://api.tokenclub.hk/v1", "label": "TokenClub (tokenclub.hk)"},
     "tookenclub": {"key": "TOOKENCLUB_API_KEY", "kind": "openai", "base": "https://tooken.club/v1", "label": "Tooken Club"},
     "gemini": {"key": "GEMINI_API_KEY", "kind": "gemini", "base": "https://generativelanguage.googleapis.com/v1beta", "label": "Gemini"},
     "groq": {"key": "GROQ_API_KEY", "kind": "openai", "base": "https://api.groq.com/openai/v1", "label": "Groq"},
@@ -638,6 +637,24 @@ def add_route(role: str, provider: str, model: str, path: Path | None = None) ->
     save_config(cfg, path)
 
 
+def set_primary_route(role: str, provider: str, model: str,
+                      path: Path | None = None) -> None:
+    """Make an explicitly selected route primary while preserving fallbacks."""
+    if role not in ROLES:
+        raise RuntimeError(f"Роль должна быть одной из: {', '.join(ROLES)}")
+    if provider not in PROVIDERS:
+        raise RuntimeError(f"Провайдер должен быть одним из: {', '.join(PROVIDERS)}")
+    model = model.strip()
+    if provider == "gemini" and model.startswith("models/"):
+        model = model[len("models/"):]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}", model):
+        raise RuntimeError("Недопустимый ID модели")
+    cfg = load_config(path)
+    route = {"provider": provider, "model": model}
+    cfg["roles"][role] = [route] + [item for item in cfg["roles"][role] if item != route]
+    save_config(cfg, path)
+
+
 def discover_models(opener: Callable | None = None) -> int:
     """Discover model IDs with provider GET endpoints; credentials stay in headers."""
     keys = available_keys()
@@ -831,6 +848,10 @@ def main() -> int:
     add.add_argument("--role", required=True, choices=ROLES)
     add.add_argument("--provider", required=True, choices=tuple(PROVIDERS))
     add.add_argument("--model", required=True)
+    primary = sub.add_parser("set-primary", help="назначить основную модель роли, сохранив fallback")
+    primary.add_argument("--role", required=True, choices=ROLES)
+    primary.add_argument("--provider", required=True, choices=tuple(PROVIDERS))
+    primary.add_argument("--model", required=True)
     sub.add_parser("show-routes", help="показать назначения ролей и fallback-порядок")
     sub.add_parser("diagnose", help="локально проверить policy, маршруты и наличие ключей без API-запросов")
     remove = sub.add_parser("remove-route", help="удалить маршрут по номеру из show-routes")
@@ -857,6 +878,10 @@ def main() -> int:
     if args.cmd == "set-route":
         add_route(args.role, args.provider, args.model)
         print(f"Добавлен маршрут для {args.role}: {args.provider}/{args.model}")
+        return 0
+    if args.cmd == "set-primary":
+        set_primary_route(args.role, args.provider, args.model)
+        print(f"Основной маршрут {args.role}: {args.provider}/{args.model}; fallback сохранены")
         return 0
     if args.cmd == "show-routes": return show_routes()
     if args.cmd == "diagnose": return diagnose()

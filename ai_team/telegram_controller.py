@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -32,6 +33,7 @@ from ai_team.agent_registry import (
 )
 from ai_team.stats import format_task_stats
 from ai_team.task_store import TaskStore, TaskStoreError
+from ai_team.router_policy import load_policy
 
 TEAM_ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "AI Team Control"
@@ -163,6 +165,7 @@ def main_keyboard() -> dict[str, Any]:
          {"text": "📋 Задачи", "callback_data": "home:tasks"}],
         [{"text": "🧠 Маршруты", "callback_data": "home:routes"},
          {"text": "🧭 Проверка Router", "callback_data": "home:router-check"}],
+        [{"text": "🎛 Модели", "callback_data": "home:models"}],
         [{"text": "🩺 Диагностика", "callback_data": "home:doctor"},
          {"text": "📉 Квоты Codex", "callback_data": "home:quota"}],
         [{"text": "➕ Новая задача", "callback_data": "home:new"}],
@@ -447,6 +450,7 @@ class Controller:
         self.api = api
         self.owner_id = owner_id
         self.pending_new_task = False
+        self._model_choices: dict[str, dict[str, str]] = {}
         self.offset_path = state_base() / "ai-team" / "telegram-controller" / "offset.json"
         self.offset = self._load_offset()
         self.queue_path = job_queue_path(root)
@@ -825,6 +829,144 @@ class Controller:
         if is_agent_paused(role):
             raise RuntimeError(f"Агент {AGENT_LABELS[role]} приостановлен. Возобнови его в разделе «🤖 Агенты».")
 
+    def _load_model_context(self):
+        """Load the installed Router and owner-approved route policy without network calls."""
+        router_path = TEAM_ROOT / "llm_router.py"
+        spec = importlib.util.spec_from_file_location("_ai_team_managed_llm_router", router_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("Не удалось загрузить LLM Router из установки AI Team.")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module, module.load_config(), load_policy(), module.available_keys()
+
+    def _show_models(self, chat_id: int, message_id: int | None = None) -> None:
+        try:
+            router, config, policy, keys = self._load_model_context()
+        except Exception as exc:  # noqa: BLE001
+            self._reply(chat_id, message_id,
+                        f"⚠️ Не удалось прочитать настройки моделей ({type(exc).__name__}).",
+                        main_keyboard())
+            return
+        labels = {
+            "general": "General", "planner": "Planner", "coder": "Coder",
+            "reviewer": "Reviewer", "tester": "Tester",
+        }
+        lines = [
+            "🎛 МОДЕЛИ AI TEAM", "",
+            "Основная модель выбирается только среди вариантов, заранее разрешённых владельцем в бесплатной policy.",
+            "Fallback-маршруты сохраняются. Платные маршруты не меняются и не запускаются из этого меню.",
+            "", "Основные модели по ролям:",
+        ]
+        rows: list[list[dict[str, str]]] = []
+        for role in router.ROLES:
+            routes = config["roles"].get(role, [])
+            approved = {
+                (item.get("provider"), item.get("model"))
+                for item in policy.get("router_free_routes", {}).get(role, [])
+                if isinstance(item, dict)
+            }
+            if routes:
+                first = routes[0]
+                marker = "✅" if (first.get("provider"), first.get("model")) in approved else "⚠️ не в allow-list"
+                lines.append(f"• {labels[role]}: {first['provider']}/{first['model']} — {marker}")
+                if len(routes) > 1:
+                    lines.append(f"  Fallback-маршрутов: {len(routes) - 1}")
+            else:
+                lines.append(f"• {labels[role]}: не настроена")
+            rows.append([{"text": f"Настроить {labels[role]}", "callback_data": f"models:role:{role}"}])
+        lines.extend(["", "Провайдеры с найденными ключами:"])
+        available = [meta["label"] for meta in router.PROVIDERS.values() if keys.get(meta["key"])]
+        lines.append(", ".join(available) if available else "Ключи не найдены в окружении процесса.")
+        paid = policy.get("router_paid_routes", {})
+        paid_lines = []
+        for role in ("planner", "reviewer"):
+            entries = paid.get(role, [])
+            if entries:
+                paid_lines.append(f"{labels[role]}: Tooken Club / {entries[0].get('model', 'неизвестная модель')} (только явный платный режим)")
+            else:
+                paid_lines.append(f"{labels[role]}: не разрешён")
+        lines.extend(["", "Платный Tooken Club:", *[f"• {item}" for item in paid_lines]])
+        lines.extend(["", "Меню не меняет policy, не проверяет тарифы и не отправляет API-запросы."])
+        rows.append([{"text": "🔄 Обновить", "callback_data": "home:models"},
+                     {"text": "🏠 Главное меню", "callback_data": "home:menu"}])
+        self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": rows})
+
+    def _show_model_choices(self, chat_id: int, message_id: int | None, role: str) -> None:
+        router, config, policy, keys = self._load_model_context()
+        if role not in router.ROLES:
+            raise RuntimeError("Неизвестная роль модели.")
+        labels = {
+            "general": "General", "planner": "Planner", "coder": "Coder",
+            "reviewer": "Reviewer", "tester": "Tester",
+        }
+        entries = policy.get("router_free_routes", {}).get(role, [])
+        current = config["roles"].get(role, [])
+        current_primary = current[0] if current else None
+        rows: list[list[dict[str, str]]] = []
+        self._model_choices.clear()
+        visible = 0
+        skipped_no_key = 0
+        lines = [f"🎛 Выбор основной модели · {labels[role]}", "",
+                 "Доступны только пары provider/model из бесплатного allow-list."]
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            provider, model = entry.get("provider"), entry.get("model")
+            if provider not in router.PROVIDERS or not isinstance(model, str):
+                continue
+            meta = router.PROVIDERS[provider]
+            if not keys.get(meta["key"]):
+                skipped_no_key += 1
+                continue
+            token = secrets.token_hex(4)
+            self._model_choices[token] = {"role": role, "provider": provider, "model": model}
+            selected = current_primary == {"provider": provider, "model": model}
+            caption = f"{'✅ ' if selected else ''}{meta['label']} · {model}"
+            rows.append([{"text": caption[:60], "callback_data": f"models:select:{token}"}])
+            visible += 1
+            if visible >= 20:
+                break
+        if not visible:
+            lines.extend(["", "Нет вариантов одновременно с настроенным ключом и разрешением policy."])
+        if skipped_no_key:
+            lines.append(f"Пропущено вариантов без ключа провайдера: {skipped_no_key}.")
+        lines.extend(["", "Нажатие назначит модель основной, сохранив остальные маршруты как fallback."])
+        rows.append([{"text": "⬅️ К моделям", "callback_data": "home:models"}])
+        self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": rows})
+
+    def _select_model_route(self, chat_id: int, message_id: int | None, token: str) -> None:
+        choice = self._model_choices.pop(token, None)
+        if choice is None:
+            self._reply(chat_id, message_id,
+                        "Эта кнопка устарела. Открой раздел «Модели» и выбери вариант заново.",
+                        main_keyboard())
+            return
+        role, provider, model = choice["role"], choice["provider"], choice["model"]
+        router, _config, policy, keys = self._load_model_context()
+        approved = policy.get("router_free_routes", {}).get(role, [])
+        if not any(isinstance(item, dict) and item.get("provider") == provider and item.get("model") == model
+                   for item in approved):
+            raise RuntimeError("Эта модель больше не разрешена в бесплатной policy. Маршрут не изменён.")
+        meta = router.PROVIDERS.get(provider)
+        if not meta or not keys.get(meta["key"]):
+            raise RuntimeError("Ключ выбранного провайдера не найден. Маршрут не изменён.")
+        command = [
+            sys.executable, str(TEAM_ROOT / "llm_router.py"), "set-primary",
+            "--role", role, "--provider", provider, "--model", model,
+        ]
+        try:
+            proc = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=30, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"Не удалось сохранить выбранную модель ({type(exc).__name__}).") from None
+        output = _redact_secrets("\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part))[:1200]
+        if proc.returncode != 0:
+            raise RuntimeError(output or f"Router завершился с кодом {proc.returncode}.")
+        self._safe_reply(chat_id, message_id,
+                         "✅ Основная модель обновлена. Fallback-маршруты сохранены.\n\n" +
+                         (output or f"{role}: {provider}/{model}"), main_keyboard())
+        self._show_models(chat_id)
+
     def _show_agents(self, chat_id: int, message_id: int | None = None) -> None:
         items = list_tasks(self.root)
         summaries = list_agent_summaries()
@@ -1031,6 +1173,26 @@ class Controller:
             except OSError:
                 pass
 
+    def _show_help(self, chat_id: int, message_id: int | None = None) -> None:
+        text = (
+            "ℹ️ СПРАВКА AI TEAM\n\n"
+            "/start — открыть панель\n"
+            "/status — состояние и активность\n"
+            "/tasks или /list — список задач\n"
+            "/new — создать задачу через бесплатный Router\n"
+            "/models — просмотр и выбор разрешённых моделей\n"
+            "/routes — текущие маршруты Router\n"
+            "/routercheck — локальная проверка ключей, policy и маршрутов\n"
+            "/agents — управление агентами\n"
+            "/stats — статистика\n"
+            "/queue — очередь операций\n"
+            "/quota — квота Codex\n"
+            "/doctor — диагностика установки\n"
+            "/cancel — отменить ввод новой задачи\n\n"
+            "Выбор в /models не добавляет модель в allow-list и не запускает платные запросы."
+        )
+        self._reply(chat_id, message_id, text, main_keyboard())
+
     def handle_message(self, message: dict[str, Any], chat_id: int) -> None:
         text = str(message.get("text") or "").strip()
         if not text:
@@ -1040,13 +1202,17 @@ class Controller:
             if command == "/cancel":
                 self.pending_new_task = False
                 self.api.send(chat_id, "Ввод задачи отменён.", main_keyboard())
-            elif command in {"/start", "/menu", "/help"}:
+            elif command in {"/start", "/menu"}:
                 self.pending_new_task = False
                 self._home(chat_id)
             elif command == "/status":
                 self._show_status(chat_id)
-            elif command == "/tasks":
+            elif command in {"/tasks", "/list"}:
                 self._show_tasks(chat_id)
+            elif command == "/models":
+                self._show_models(chat_id)
+            elif command == "/help":
+                self._show_help(chat_id)
             elif command == "/agents":
                 self._show_agents(chat_id)
             elif command == "/stats":
@@ -1064,7 +1230,7 @@ class Controller:
             elif command == "/new":
                 self._new_task(chat_id)
             else:
-                self.api.send(chat_id, "Команды: /start, /status, /tasks, /agents, /stats, /queue, /routes, /routercheck, /quota, /doctor, /new, /cancel")
+                self.api.send(chat_id, "Неизвестная команда. Отправь /help, чтобы посмотреть доступные команды.", main_keyboard())
             return
         if self.pending_new_task:
             self.pending_new_task = False
@@ -1132,6 +1298,12 @@ class Controller:
                 self.show_routes(chat_id, message_id)
             elif data == "home:router-check":
                 self.show_router_diagnostics(chat_id, message_id)
+            elif data == "home:models":
+                self._show_models(chat_id, message_id)
+            elif len(parts) == 3 and parts[0] == "models" and parts[1] == "role":
+                self._show_model_choices(chat_id, message_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "models" and parts[1] == "select":
+                self._select_model_route(chat_id, message_id, parts[2])
             elif data == "home:doctor":
                 self._perform(chat_id, message_id, "Проверяю установку", "doctor", timeout=60)
             elif data == "home:quota":
@@ -1311,6 +1483,9 @@ class Controller:
             {"command": "start", "description": "Открыть панель управления"},
             {"command": "status", "description": "Сводка AI Team"},
             {"command": "tasks", "description": "Список задач"},
+            {"command": "list", "description": "Список задач (алиас)"},
+            {"command": "models", "description": "Просмотр и выбор моделей Router"},
+            {"command": "help", "description": "Справка по командам"},
             {"command": "agents", "description": "Состояние и управление агентами"},
             {"command": "stats", "description": "Статистика AI Team"},
             {"command": "queue", "description": "Очередь операций"},

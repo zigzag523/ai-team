@@ -31,12 +31,28 @@ class _Response:
 
 
 class TestTookenClubProvider(unittest.TestCase):
-    def test_tooken_club_is_distinct_from_tokenclub_hk(self):
+    def test_tooken_club_is_the_only_tokenclub_provider(self):
         self.assertEqual(MODULE.PROVIDERS["tookenclub"]["base"], "https://tooken.club/v1")
         self.assertEqual(MODULE.PROVIDERS["tookenclub"]["key"], "TOOKENCLUB_API_KEY")
         self.assertEqual(MODULE.PROVIDERS["tookenclub"]["kind"], "openai")
-        self.assertEqual(MODULE.PROVIDERS["tokenclub"]["base"], "https://api.tokenclub.hk/v1")
+        self.assertNotIn("tokenclub", MODULE.PROVIDERS)
         self.assertIn("TOOKENCLUB_API_KEY", MODULE.KEY_NAMES)
+        self.assertNotIn("TOKENCLUB_API_KEY", MODULE.KEY_NAMES)
+
+    def test_set_primary_moves_selected_route_to_front_and_preserves_fallbacks(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "router.json"
+            cfg = MODULE.default_config()
+            cfg["roles"]["planner"] = [
+                {"provider": "gemini", "model": "flash-a"},
+                {"provider": "openrouter", "model": "openrouter/free"},
+            ]
+            MODULE.save_config(cfg, path)
+            MODULE.set_primary_route("planner", "openrouter", "openrouter/free", path)
+            routes = MODULE.load_config(path)["roles"]["planner"]
+        self.assertEqual(routes[0], {"provider": "openrouter", "model": "openrouter/free"})
+        self.assertEqual(routes[1], {"provider": "gemini", "model": "flash-a"})
 
     def test_discover_uses_tooken_club_models_endpoint_and_bearer_key(self):
         captured = {}

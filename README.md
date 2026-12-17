@@ -7,7 +7,7 @@ AI TEAM объединяет оркестратор задач, LLM Router, пр
 ## Возможности
 
 - **Оркестратор**: планирование, выполнение, независимое ревью, повторное продолжение и восстановление задач.
-- **LLM Router**: текстовые запросы к OpenRouter, TokenClub (tokenclub.hk), Tooken Club (tooken.club), Gemini, Groq, Cerebras и Mistral с fallback-маршрутами.
+- **LLM Router**: текстовые запросы к OpenRouter, Tooken Club (tooken.club), Gemini, Groq, Cerebras и Mistral с fallback-маршрутами.
 - **Политика маршрутов**: fail-closed allow-list для моделей, которые владелец отдельно проверил на бесплатный тариф.
 - **Защитные механизмы**: явное подтверждение выполнения, проверка защищённых путей, фиксация исходного Git-состояния, безопасная обработка diff.
 - **Учёт**: локальный дневной бюджет, cooldown после временных ошибок, учёт использования Codex.
@@ -103,7 +103,6 @@ python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py memory remove I
 Ключи берутся из переменных окружения. Поддерживаемые имена:
 
 - `OPENROUTER_API_KEY`
-- `TOKENCLUB_API_KEY` — TokenClub на `api.tokenclub.hk` (отдельный сервис)
 - `TOOKENCLUB_API_KEY` — Tooken Club на `tooken.club`
 - `GEMINI_API_KEY`
 - `GROQ_API_KEY`
@@ -129,8 +128,11 @@ python /путь/к/ai-team/llm_router.py providers
 python /путь/к/ai-team/llm_router.py discover
 python /путь/к/ai-team/llm_router.py diagnose
 python /путь/к/ai-team/llm_router.py set-route --role planner --provider gemini --model ИМЯ_МОДЕЛИ
+python /путь/к/ai-team/llm_router.py set-primary --role planner --provider gemini --model ИМЯ_МОДЕЛИ
 python /путь/к/ai-team/llm_router.py show-routes
 ```
+
+В Telegram открой «🎛 Модели» или отправь `/models`: можно назначить основную модель из уже подтверждённого бесплатного allow-list. Остальные маршруты сохраняются как fallback. Меню не изменяет policy, не выполняет сетевых проверок и не включает платный режим. Команда `set-primary` делает то же самое из CLI.
 
 Router не делает предположений о бесплатности модели. Разрешённые бесплатные маршруты задаются отдельно в локальной policy; не добавляй туда модель, тариф которой не проверен самостоятельно.
 
@@ -144,16 +146,16 @@ Router не делает предположений о бесплатности 
   "router_free_routes": {},
   "router_paid_routes": {
     "planner": [
-      {"provider": "tookenclub", "model": "gpt-5.5"}
+      {"provider": "tookenclub", "model": "ТОЧНЫЙ_ID_МОДЕЛИ_ИЗ_DISCOVER"}
     ],
     "reviewer": [
-      {"provider": "tookenclub", "model": "gpt-5.5"}
+      {"provider": "tookenclub", "model": "ТОЧНЫЙ_ID_МОДЕЛИ_ИЗ_DISCOVER"}
     ]
   }
 }
 ```
 
-Укажи точный ID модели, найденный командой `discover`. Сейчас платный режим ограничен ролями `planner` и `reviewer`, одной моделью на роль и провайдером Tooken Club. Автоматические повторы и платный fallback отключены. Автоматический `watch` не повторяет платные запросы; повтор после проверки запускается вручную командой `resume`.
+Укажи точный ID модели Tooken Club, найденный командой `discover`. AI TEAM не выбирает GPT-5.5 автоматически: сравни доступные модели и их фактические тарифы в кабинете провайдера. Название модели само по себе не доказывает выгодность или доступность. Сейчас платный режим ограничен ролями `planner` и `reviewer`, одной моделью на роль и провайдером Tooken Club. Автоматические повторы и платный fallback отключены. Автоматический `watch` не повторяет платные запросы; повтор после проверки запускается вручную командой `resume`.
 
 Явный вызов платного планировщика:
 
