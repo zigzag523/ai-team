@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from ai_team.router_policy import (
-    RouterPolicyError, approved_routes, load_policy, restrict_router_config,
+    RouterPolicyError, approved_paid_route, approved_routes, load_policy, restrict_router_config,
 )
 
 
@@ -13,8 +13,11 @@ class RouterPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "missing.json"
             self.assertEqual(load_policy(path)["router_free_routes"], {})
+            self.assertEqual(load_policy(path)["router_paid_routes"], {})
             with self.assertRaises(RouterPolicyError):
                 approved_routes("planner", path)
+            with self.assertRaises(RouterPolicyError):
+                approved_paid_route("planner", path)
 
     def test_loads_and_deduplicates_explicit_pairs(self):
         with tempfile.TemporaryDirectory() as td:
@@ -52,6 +55,63 @@ class RouterPolicyTests(unittest.TestCase):
         self.assertEqual(len(config["roles"]["reviewer"]), 2)
         with self.assertRaises(RouterPolicyError):
             restrict_router_config(config, "reviewer", [{"provider": "gemini", "model": "other"}])
+
+
+    def test_paid_route_is_separate_and_only_tooken_club_is_allowed(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "policy.json"
+            path.write_text(json.dumps({
+                "schema_version": 1,
+                "router_free_routes": {"planner": [
+                    {"provider": "gemini", "model": "flash-free"},
+                ]},
+                "router_paid_routes": {"planner": [
+                    {"provider": "tookenclub", "model": "gpt-5.5"},
+                ]},
+            }), encoding="utf-8")
+            self.assertEqual(
+                approved_routes("planner", path),
+                [{"provider": "gemini", "model": "flash-free"}],
+            )
+            self.assertEqual(
+                approved_paid_route("planner", path),
+                {"provider": "tookenclub", "model": "gpt-5.5"},
+            )
+
+    def test_paid_route_rejects_other_providers_and_multiple_models(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "policy.json"
+            path.write_text(json.dumps({
+                "schema_version": 1,
+                "router_paid_routes": {"planner": [
+                    {"provider": "openrouter", "model": "some-paid-model"},
+                ]},
+            }), encoding="utf-8")
+            with self.assertRaises(RouterPolicyError):
+                approved_paid_route("planner", path)
+
+            path.write_text(json.dumps({
+                "schema_version": 1,
+                "router_paid_routes": {"planner": [
+                    {"provider": "tookenclub", "model": "gpt-5.5"},
+                    {"provider": "tookenclub", "model": "claude-opus"},
+                ]},
+            }), encoding="utf-8")
+            with self.assertRaises(RouterPolicyError):
+                approved_paid_route("planner", path)
+
+    def test_paid_route_is_rejected_for_coder_role(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "policy.json"
+            path.write_text(json.dumps({
+                "schema_version": 1,
+                "router_paid_routes": {"coder": [
+                    {"provider": "tookenclub", "model": "gpt-5.5"},
+                ]},
+            }), encoding="utf-8")
+            with self.assertRaises(RouterPolicyError):
+                load_policy(path)
+
 
 
 if __name__ == "__main__":
