@@ -955,6 +955,22 @@ class Controller:
         else:
             self.api.edit(chat_id, message_id, text, keyboard)
 
+    def _safe_send(self, chat_id: int, text: str,
+                   keyboard: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """A Telegram delivery failure must not abort an already queued local operation."""
+        try:
+            return self.api.send(chat_id, text, keyboard)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Не удалось отправить уведомление Telegram: {type(exc).__name__}.")
+            return None
+
+    def _safe_reply(self, chat_id: int, message_id: int | None, text: str,
+                    keyboard: dict[str, Any] | None) -> None:
+        try:
+            self._reply(chat_id, message_id, text, keyboard)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Не удалось доставить результат операции в Telegram: {type(exc).__name__}.")
+
     def _perform(self, chat_id: int, message_id: int | None, label: str,
                  *args: str, timeout: int = 1800, task_id: str | None = None,
                  agent_role: str | None = None) -> None:
@@ -967,7 +983,7 @@ class Controller:
     def _perform_sync(self, chat_id: int, message_id: int | None, label: str,
                       *args: str, timeout: int = 1800, task_id: str | None = None,
                       agent_role: str | None = None) -> int:
-        self._reply(chat_id, message_id, f"⏳ {label}. Оркестратор выполняет операцию на устройстве…", None)
+        self._safe_reply(chat_id, message_id, f"⏳ {label}. Оркестратор выполняет операцию на устройстве…", None)
         code, output = _run_cli(self.root, *args, timeout=timeout)
         if agent_role:
             record_agent_result(agent_role, code == 0, "" if code == 0 else output[:500])
@@ -976,11 +992,11 @@ class Controller:
             try:
                 item = load_task(self.root, task_id)
                 combined = result + "\n\n" + task_summary(item)[:1700]
-                self._reply(chat_id, message_id, combined, task_keyboard(item))
+                self._safe_reply(chat_id, message_id, combined, task_keyboard(item))
                 return code
             except Exception:
                 pass
-        self._reply(chat_id, message_id, result, main_keyboard())
+        self._safe_reply(chat_id, message_id, result, main_keyboard())
         return code
 
     def _new_task(self, chat_id: int) -> None:
@@ -1022,7 +1038,7 @@ class Controller:
                 stream.flush()
                 os.fsync(stream.fileno())
             before = {item["id"] for item in list_tasks(self.root)}
-            progress = self.api.send(chat_id, "⏳ Создаю план через Router. Codex не используется, файлы проекта не изменяются…")
+            progress = self._safe_send(chat_id, "⏳ Создаю план через Router. Codex не используется, файлы проекта не изменяются…")
             progress_id = progress.get("message_id") if isinstance(progress, dict) else None
             code, output = _run_cli(
                 self.root, "plan", "--title", title, "--task-file", str(task_file),
@@ -1034,9 +1050,9 @@ class Controller:
             result = ("✅ Планирование завершено" if code == 0 else f"⚠️ Планирование остановлено (код {code})")
             if created:
                 final_text = result + "\n\n" + output[:1300] + "\n\n" + task_summary(created)[:1900]
-                self._reply(chat_id, progress_id, final_text, task_keyboard(created))
+                self._safe_reply(chat_id, progress_id, final_text, task_keyboard(created))
             else:
-                self._reply(chat_id, progress_id, result + "\n\n" + output[:3500], main_keyboard())
+                self._safe_reply(chat_id, progress_id, result + "\n\n" + output[:3500], main_keyboard())
             return code
         finally:
             try:
@@ -1100,7 +1116,7 @@ class Controller:
             output = "\n".join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x)
         except (OSError, subprocess.TimeoutExpired) as exc:
             code, output = 1, f"Не удалось прочитать маршруты: {type(exc).__name__}."
-        self._reply(chat_id, message_id, ("🧠 Маршруты Router\n\n" if code == 0 else "⚠️ Ошибка чтения маршрутов\n\n") + (output or "Нет вывода."), main_keyboard())
+        self._safe_reply(chat_id, message_id, ("🧠 Маршруты Router\n\n" if code == 0 else "⚠️ Ошибка чтения маршрутов\n\n") + (output or "Нет вывода."), main_keyboard())
         return code
 
     def show_router_diagnostics(self, chat_id: int, message_id: int | None = None) -> None:
@@ -1117,7 +1133,7 @@ class Controller:
             code, output = 1, f"Не удалось выполнить локальную диагностику Router: {type(exc).__name__}."
         output = _redact_secrets(output)
         title = "🧭 Диагностика Router (без API-запросов)\n\n" if code == 0 else "⚠️ Диагностика Router не завершена\n\n"
-        self._reply(chat_id, message_id, title + (output or "Нет вывода."), main_keyboard())
+        self._safe_reply(chat_id, message_id, title + (output or "Нет вывода."), main_keyboard())
         return code
 
 

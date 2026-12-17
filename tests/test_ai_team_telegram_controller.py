@@ -237,6 +237,38 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         self.assertEqual(stored["status"], "running")
         self.assertEqual(second._jobs[0]["status"], "running")
 
+
+    def test_telegram_notification_failure_does_not_cancel_local_cli_operation(self):
+        class OfflineAPI(FakeAPI):
+            def send(self, *_args, **_kwargs):
+                raise RuntimeError("Telegram offline")
+            def edit(self, *_args, **_kwargs):
+                raise RuntimeError("Telegram offline")
+
+        self.controller.api = OfflineAPI()
+        from unittest.mock import patch
+        with patch.object(MODULE, "_run_cli", return_value=(0, "local operation succeeded")) as run:
+            code = self.controller._perform_sync(
+                12345, None, "Проверка", "doctor", timeout=10
+            )
+        self.assertEqual(code, 0)
+        run.assert_called_once()
+
+    def test_plan_is_executed_even_when_telegram_progress_message_fails(self):
+        class OfflineAPI(FakeAPI):
+            def send(self, *_args, **_kwargs):
+                raise RuntimeError("Telegram offline")
+            def edit(self, *_args, **_kwargs):
+                raise RuntimeError("Telegram offline")
+
+        self.controller.api = OfflineAPI()
+        from unittest.mock import patch
+        with patch.object(MODULE, "_run_cli", return_value=(1, "router unavailable")) as run, \
+             patch.object(MODULE, "list_tasks", return_value=[]):
+            code = self.controller._create_plan_sync(12345, "Проверить тест")
+        self.assertEqual(code, 1)
+        run.assert_called_once()
+
     def test_config_requires_owner_id_and_valid_token(self):
         path = MODULE.config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
