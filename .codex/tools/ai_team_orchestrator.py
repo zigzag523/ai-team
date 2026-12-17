@@ -559,6 +559,91 @@ def _router_generate(root: Path, role: str, prompt: str, system: str, max_output
         raise RuntimeError(f"Router не выполнил запрос роли {role} ({exc.__class__.__name__}).") from None
 
 
+
+def _router_generate_paid(root: Path, role: str, prompt: str, system: str,
+                          max_output_tokens: int) -> tuple[str, str]:
+    """Use one explicitly approved Tooken Club model with a separate hard daily budget."""
+    if role not in {"planner", "reviewer"}:
+        raise RouterPausedError("Платный Tooken Club Router разрешён только для planner/reviewer.")
+    if contains_secret_like_text(prompt + "\n" + system):
+        raise RouterPausedError("В контексте платного Router найден текст, похожий на секрет; запрос не отправлен.")
+
+    try:
+        from ai_team.router_policy import approved_paid_route
+        from ai_team.router_budget import reserve_router_budget, settle_router_budget
+        team_root_text = str(_SCRIPT_ROOT)
+        if team_root_text in sys.path:
+            sys.path.remove(team_root_text)
+        sys.path.insert(0, team_root_text)
+        from llm_router import BudgetLedger, ModelRouter, load_config  # type: ignore
+
+        # These are hard local caps, not a promise about the provider's monetary pricing.
+        daily_request_limit = 2
+        daily_token_limit = 8000
+        output_cap = 768 if role == "planner" else 512
+        max_output = min(max(1, int(max_output_tokens)), output_cap)
+        prompt_estimate = max(1, (len(prompt) + len(system) + 1) // 2)
+        if prompt_estimate + max_output > daily_token_limit:
+            raise RouterPausedError(
+                f"Платный запрос слишком велик для дневного лимита Tooken Club: "
+                f"оценка {prompt_estimate + max_output} токенов при лимите {daily_token_limit}. "
+                "Сократи входной контекст; запрос не отправлен."
+            )
+
+        route = approved_paid_route(role)
+        config = load_config()
+        config["roles"] = dict(config.get("roles", {}))
+        config["roles"][role] = [route]
+        limits = dict(config.get("limits", {}))
+        limits.update({
+            "max_output_tokens": max_output,
+            "timeout_seconds": min(int(limits.get("timeout_seconds", 60)), 60),
+            "retry_attempts": 0,
+            "max_fallbacks": 0,
+            "daily_request_limit": daily_request_limit,
+            "daily_token_limit": daily_token_limit,
+        })
+        config["limits"] = limits
+
+        state_root = Path(
+            os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")
+        ).expanduser()
+        paid_ledger = BudgetLedger(path=state_root / "ai-team" / "router-paid-usage.json")
+
+        # The general AI Team guard is also charged; the paid ledger is isolated
+        # so free traffic cannot silently consume or bypass the paid allowance.
+        ticket = reserve_router_budget(
+            max(1, len(prompt) + len(system)), max_output, 1
+        )
+        result = ModelRouter(config=config, ledger=paid_ledger).generate(
+            role, prompt, system=system, max_output_tokens=max_output
+        )
+        settle_router_budget(
+            ticket,
+            result.total_tokens if isinstance(result.total_tokens, int) else None,
+            max(1, int(result.attempts or 1)),
+        )
+        if not isinstance(result.text, str) or not result.text.strip():
+            raise RouterPausedError("Платный Tooken Club Router вернул пустой ответ.")
+        if contains_secret_like_text(result.text):
+            raise RouterPausedError("Ответ платного Router похож на секрет; результат не сохранён.")
+        identity = (
+            f"{result.provider}/{result.model}; платный маршрут; "
+            f"попыток={result.attempts}; токены="
+            f"{result.total_tokens if result.total_tokens is not None else 'n/a'}"
+        )
+        return result.text.strip(), identity
+    except RouterPausedError:
+        raise
+    except Exception as exc:
+        safe_detail = str(exc).strip()
+        if not safe_detail or len(safe_detail) > 600:
+            safe_detail = exc.__class__.__name__
+        raise RouterPausedError(
+            "Платный маршрут Tooken Club остановлен без повтора/fallback: " + safe_detail
+        ) from None
+
+
 def build_repository_outline(root: Path, max_files: int = 450) -> str:
     """Build a bounded local index; never reads protected paths or file contents beyond AST names."""
     skip_dirs = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", "secret_store", "logs", "private_logs", "cookies", "sessions"}
@@ -595,7 +680,7 @@ def build_repository_outline(root: Path, max_files: int = 450) -> str:
     return "\n".join(lines)[:30_000]
 
 
-def router_plan(root: Path, item: dict) -> str:
+def router_plan(root: Path, item: dict, paid: bool = False) -> str:
     outline = build_repository_outline(root)
     agents_doc = ""
     agents_path = root / "AGENTS.md"
@@ -629,7 +714,8 @@ def router_plan(root: Path, item: dict) -> str:
 
 Не выдумывай отсутствующие файлы и функции. Не разрешай изменения защищённых путей. Не запускай сеть, production-системы, внешние интеграции, commit, push или deploy.
 """
-    text, identity = _router_generate(
+    generator = _router_generate_paid if paid else _router_generate
+    text, identity = generator(
         root, "planner", prompt,
         "Ты экономный архитектор разработки. Анализируй только переданный индекс; если доказательств мало, обозначай неопределённость. Никогда не придумывай файлы или функции.",
         1400,
@@ -842,7 +928,7 @@ def apply_saved_router_patch(args: argparse.Namespace) -> int:
     return 0
 
 
-def router_review(root: Path, item: dict, current_paths: list[str]) -> str:
+def router_review(root: Path, item: dict, current_paths: list[str], paid: bool = False) -> str:
     evidence = collect_router_review_evidence(root, item)
     prompt = f"""Проведи независимое read-only ревью изменения.
 Задача: {item['request']}
@@ -858,7 +944,8 @@ DIFF / КОНТЕКСТ ИЗМЕНЕНИЙ:
 
 Верни: блокирующие замечания с доказательствами, неблокирующие замечания, ограничения анализа и вердикт APPROVE / CHANGES_REQUIRED / INCOMPLETE. Не выдумывай запуск тестов и не выполняй никаких действий.
 """
-    text, identity = _router_generate(
+    generator = _router_generate_paid if paid else _router_generate
+    text, identity = generator(
         root, "reviewer", prompt,
         "Ты строгий независимый code reviewer. Ищи реальные дефекты, утечки данных, нарушения scope и регрессии. Отличай доказанное от предположений.",
         900,
@@ -1013,7 +1100,12 @@ def build_review_prompt(item: dict, current_paths: list[str]) -> str:
 
 
 def generate_plan_for_item(root: Path, item: dict, planner_mode: str, codex_bin: str, timeout: int) -> tuple[str, str]:
-    if use_router_mode(planner_mode, "planner"):
+    if planner_mode == "paid-router":
+        # This mode is an explicit owner opt-in; it has its own Tooken Club allowlist and budget.
+        plan = router_plan(root, item, paid=True)
+        validate_execution_scope({**item, "plan": plan}, root)
+        source = "tookenclub-paid"
+    elif use_router_mode(planner_mode, "planner"):
         # Auto is deliberately Router-only: if free routes are down, pause and resume later.
         plan = router_plan(root, item)
         validate_execution_scope({**item, "plan": plan}, root)
@@ -1027,6 +1119,8 @@ def generate_plan_for_item(root: Path, item: dict, planner_mode: str, codex_bin:
 
 
 def generate_review_for_item(root: Path, item: dict, current: list[str], reviewer_mode: str, codex_bin: str, timeout: int) -> tuple[str, str]:
+    if reviewer_mode == "paid-router":
+        return router_review(root, item, current, paid=True), "tookenclub-paid"
     if use_router_mode(reviewer_mode, "reviewer"):
         return router_review(root, item, current), "router"
     return run_codex(build_review_prompt(item, current), root, "read-only", codex_bin, timeout=timeout), "codex-explicit"
@@ -1468,6 +1562,15 @@ def resume_task(args: argparse.Namespace) -> int:
 def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, timeout: int) -> tuple[float | None, str]:
     """Return a safe wait for a paused task; None means configuration needs owner action."""
     status = item.get("status")
+    stage = item.get("pause_stage") or item.get("interrupted_stage")
+    if (
+        (stage == "plan" and item.get("planner_mode") == "paid-router")
+        or (stage == "review" and item.get("reviewer_mode") == "paid-router")
+    ):
+        return None, (
+            "Этап использует платный Tooken Club. Watcher не повторяет платные запросы автоматически; "
+            "после проверки бюджета и доступа продолжи вручную командой resume."
+        )
     if status == "quota_paused":
         try:
             usage = read_codex_usage(codex_bin, timeout=15.0)
@@ -1677,8 +1780,8 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="полный цикл: план -> реализация Codex -> ревью -> до двух циклов исправления")
     run.add_argument("request", help="задача обычным языком в кавычках")
     run.add_argument("--title", help="короткое название задачи")
-    run.add_argument("--planner", choices=("auto", "codex", "router"), default="auto")
-    run.add_argument("--reviewer", choices=("auto", "codex", "router"), default="auto")
+    run.add_argument("--planner", choices=("auto", "codex", "router", "paid-router"), default="auto")
+    run.add_argument("--reviewer", choices=("auto", "codex", "router", "paid-router"), default="auto")
     run.add_argument("--codex-bin", default="codex")
     run.add_argument("--timeout", type=int, default=3600)
     run.set_defaults(func=run_full_task)
@@ -1686,8 +1789,8 @@ def build_parser() -> argparse.ArgumentParser:
     plan = sub.add_parser("plan", help="исследовать проект и подготовить план без изменений")
     plan.add_argument("--title", required=True)
     plan.add_argument("--task-file", required=True)
-    plan.add_argument("--planner", choices=("auto", "codex", "router"), default="auto", help="auto/router: только явный allow-list Router; codex: явно использовать Codex")
-    plan.add_argument("--reviewer", choices=("auto", "codex", "router"), default="auto", help="auto/router: Router без Codex fallback; codex: явно использовать Codex для ревью")
+    plan.add_argument("--planner", choices=("auto", "codex", "router", "paid-router"), default="auto", help="paid-router: явный платный Tooken Club без fallback; auto/router: только бесплатный allow-list; codex: Codex CLI")
+    plan.add_argument("--reviewer", choices=("auto", "codex", "router", "paid-router"), default="auto", help="paid-router: явный платный Tooken Club; auto/router: бесплатный allow-list; codex: Codex CLI")
     plan.add_argument("--allow-router", action="store_true", help=argparse.SUPPRESS)  # backward-compatible alias
     plan.add_argument("--codex-bin", default="codex")
     plan.add_argument("--timeout", type=int, default=1800)
@@ -1711,7 +1814,7 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("id")
     review.add_argument("--codex-bin", default="codex")
     review.add_argument("--timeout", type=int, default=1800)
-    review.add_argument("--reviewer", choices=("auto", "codex", "router"), help="переопределить источник ревью")
+    review.add_argument("--reviewer", choices=("auto", "codex", "router", "paid-router"), help="переопределить источник ревью; paid-router явно вызывает платный Tooken Club")
     review.set_defaults(func=review_task)
 
     quota = sub.add_parser("quota", help="прочитать лимиты Codex без запуска модельной генерации")
