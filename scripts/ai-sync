@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Stage, commit and push only explicitly selected paths from the AI TEAM repo.
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)"
+EXPECTED_HTTPS="https://github.com/zigzag523/ai-team.git"
+EXPECTED_SSH="git@github.com:zigzag523/ai-team.git"
+
+fail() { printf 'ai-sync: ОШИБКА: %s\n' "$*" >&2; exit 1; }
+usage() {
+  cat <<'EOF'
+Использование: ai-sync <путь-к-файлу-или-папке> [ещё-пути ...]
+
+Добавляет только явно указанные пути из отдельного репозитория AI TEAM,
+показывает staged-файлы и после подтверждения выполняет commit и push в main.
+Зависимости автоматически не угадываются — добавляй их явными аргументами.
+
+Примеры:
+  ai-sync llm_router.py tests/test_llm_router_diagnostics.py
+  ai-sync ai_team/router_policy.py tests/test_router_policy.py
+  ai-sync docs/ARCHITECTURE.md
+EOF
+}
+
+[[ $# -gt 0 ]] || { usage; exit 2; }
+command -v git >/dev/null 2>&1 || fail "не найден git. Установи git."
+command -v gh >/dev/null 2>&1 || fail "не найден GitHub CLI gh. Установи gh и авторизуйся."
+git -C "$REPO_ROOT" rev-parse --show-toplevel >/dev/null 2>&1 || fail "каталог скрипта не является Git-репозиторием. Запускай ai-sync из клонированного zigzag523/ai-team."
+TOP="$(git -C "$REPO_ROOT" rev-parse --show-toplevel)"
+[[ "$(cd "$TOP" && pwd -P)" == "$REPO_ROOT" ]] || fail "Git-корень не совпадает с каталогом установки AI TEAM."
+REMOTE="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || true)"
+[[ "$REMOTE" == "$EXPECTED_HTTPS" || "$REMOTE" == "$EXPECTED_SSH" ]] || fail "origin не совпадает с $EXPECTED_HTTPS; ничего не изменено."
+BRANCH="$(git -C "$REPO_ROOT" branch --show-current)"
+[[ "$BRANCH" == "main" ]] || fail "текущая ветка '$BRANCH', ожидалась main. Переключи ветку вручную."
+git -C "$REPO_ROOT" diff --cached --quiet || fail "уже есть staged-изменения. Сначала проверь и очисти staging area вручную."
+gh auth status >/dev/null 2>&1 || fail "GitHub CLI не авторизован. Выполни gh auth login."
+
+is_forbidden() {
+  local path="$1" part base
+  base="${path##*/}"
+  case "$base" in
+    .env|.env.*|*.db|*.sqlite|*.sqlite3|*.pem|*.key|*.p12|*.pfx|*.pyc|*.log|*token*|*secret*) return 0 ;;
+  esac
+  case "/$path/" in
+    */.git/*|*/.venv/*|*/venv/*|*/__pycache__/*|*/node_modules/*|*/.pytest_cache/*|*/.mypy_cache/*|*/.ruff_cache/*|*/state/*|*/.runtime/*) return 0 ;;
+  esac
+  return 1
+}
+
+for input in "$@"; do
+  [[ -n "$input" ]] || fail "пустой путь."
+  [[ "$input" != "." && "$input" != "./" && "$input" != "/" ]] || fail "запрещено добавлять весь репозиторий; укажи конкретные пути."
+  [[ "$input" != /* ]] || fail "используй относительный путь внутри AI TEAM: $input"
+  [[ "$input" != .. && "$input" != ../* && "$input" != */../* && "$input" != */.. ]] || fail "путь выходит за пределы AI TEAM: $input"
+  candidate="$REPO_ROOT/$input"
+  [[ -e "$candidate" ]] || fail "путь не найден: $input"
+  [[ ! -L "$candidate" ]] || fail "символические ссылки запрещены: $input"
+  resolved="$(cd "$(dirname "$candidate")" && pwd -P)/$(basename "$candidate")"
+  [[ "$resolved" == "$REPO_ROOT/"* ]] || fail "путь выходит за пределы AI TEAM: $input"
+  if [[ -d "$candidate" ]]; then
+    while IFS= read -r -d '' found; do
+      rel="${found#"$REPO_ROOT"/}"
+      is_forbidden "$rel" && fail "каталог содержит запрещённый файл: $rel"
+      [[ ! -L "$found" ]] || fail "в каталоге есть символическая ссылка: $rel"
+    done < <(find "$candidate" -mindepth 1 -print0)
+  else
+    is_forbidden "$input" && fail "путь похож на секрет или runtime-файл: $input"
+  fi
+done
+
+# Stage exact paths only; no cwd-relative staging and no automatic broad add.
+cd "$REPO_ROOT"
+git add -- "$@"
+STAGED="$(git diff --cached --name-only)"
+[[ -n "$STAGED" ]] || fail "выбранные пути не содержат новых изменений."
+while IFS= read -r path; do
+  is_forbidden "$path" && fail "в staging обнаружен запрещённый файл: $path"
+done <<< "$STAGED"
+git diff --cached --check || fail "в staged diff найдены ошибки форматирования."
+
+printf '\nБудут отправлены только эти файлы:\n%s\n' "$STAGED"
+printf '\nНапиши yes для commit и push в zigzag523/ai-team: '
+IFS= read -r answer
+[[ "$answer" == "yes" ]] || { git reset -q -- "$@"; printf 'Отменено. Рабочие файлы не изменены; указанные пути сняты со staging.\n'; exit 0; }
+
+printf 'Сообщение коммита: '
+IFS= read -r message
+[[ -n "$message" ]] || fail "сообщение коммита не может быть пустым."
+git commit -m "$message"
+git push origin main
+printf '\nГотово: изменения отправлены в %s.\n' "$EXPECTED_HTTPS"

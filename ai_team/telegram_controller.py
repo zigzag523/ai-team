@@ -1,0 +1,1234 @@
+#!/usr/bin/env python3
+"""Private Telegram control panel for AI Team Orchestrator v2.3.
+
+Uses only the Python standard library and the existing AI Team CLI.  The bot is
+intentionally a separate Telegram bot/token, isolated from other bot sessions.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from ai_team.agent_registry import (
+    AGENT_ROLES, AGENT_LABELS, AGENT_DESCRIPTIONS, AGENT_STAGE_MAP,
+    set_agent_paused, list_agent_summaries, agent_summary,
+    record_agent_result, is_agent_paused, active_task_for_role,
+)
+from ai_team.stats import format_task_stats
+
+TEAM_ROOT = Path(__file__).resolve().parents[1]
+APP_NAME = "AI Team Control"
+SCHEMA_VERSION = 1
+MAX_TELEGRAM_TEXT = 3900
+TASK_ID_RE = re.compile(r"^[a-f0-9]{10}$")
+JOB_ID_RE = re.compile(r"^[a-f0-9]{16}$")
+JOB_SCHEMA_VERSION = 1
+MAX_QUEUE_RECORDS = 100
+MAX_PENDING_JOBS = 50
+MAX_QUEUED_PLAN_CHARS = 50_000
+BOT_TOKEN_RE = re.compile(r"^\d{6,}:[A-Za-z0-9_-]{20,}$")
+
+
+def config_path() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).expanduser()
+    return base / "ai-team" / "telegram-controller.json"
+
+
+def state_base() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")).expanduser()
+
+
+def project_root(value: str | None = None) -> Path:
+    """Return the target Git workspace; AI Team code is loaded from this install."""
+    root = Path(value).expanduser().resolve() if value else Path(__file__).resolve().parents[1]
+    if not root.is_dir():
+        raise RuntimeError("Каталог целевого проекта недоступен.")
+    team_root = TEAM_ROOT
+    required = (
+        team_root / ".codex" / "tools" / "ai_team_orchestrator.py",
+        team_root / "llm_router.py",
+        team_root / "ai_team" / "router_patch.py",
+    )
+    if not all(path.is_file() for path in required):
+        raise RuntimeError("Установка AI Team неполная: проверь исходники в каталоге AI TEAM.")
+    return root
+
+
+def load_config(path: Path | None = None) -> tuple[str, int]:
+    source = path or config_path()
+    if source.is_symlink() or source.parent.is_symlink():
+        raise RuntimeError("Путь к настройкам Telegram содержит symlink; запуск остановлен.")
+    if not source.is_file():
+        raise RuntimeError(f"Не найден файл настроек {source}. Сначала запусти scripts/configure_telegram.py.")
+    if source.stat().st_size > 16_384:
+        raise RuntimeError("Файл настроек Telegram слишком большой.")
+    if os.name == "posix" and source.stat().st_mode & 0o077:
+        raise RuntimeError("Небезопасные права файла настроек. Выполни chmod 600 для telegram-controller.json.")
+    try:
+        data = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        raise RuntimeError("Не удалось прочитать настройки Telegram.") from None
+    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+        raise RuntimeError("Неизвестная схема настроек Telegram.")
+    token = data.get("bot_token")
+    owner_id = data.get("owner_telegram_id")
+    if not isinstance(token, str) or not BOT_TOKEN_RE.fullmatch(token):
+        raise RuntimeError("В настройках указан некорректный Telegram Bot API token.")
+    if isinstance(owner_id, bool) or not isinstance(owner_id, int) or owner_id <= 0:
+        raise RuntimeError("В настройках некорректный owner_telegram_id.")
+    return token, owner_id
+
+
+def task_state_dir(root: Path) -> Path:
+    digest = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:20]
+    path = state_base() / "ai-team" / "orchestrator" / digest
+    if path.is_symlink():
+        raise RuntimeError("Каталог задач AI Team не должен быть symlink.")
+    return path
+
+
+def job_queue_path(root: Path) -> Path:
+    digest = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:20]
+    return state_base() / "ai-team" / "telegram-controller" / digest / "jobs.json"
+
+
+def list_tasks(root: Path) -> list[dict[str, Any]]:
+    directory = task_state_dir(root)
+    if not directory.exists():
+        return []
+    if not directory.is_dir():
+        raise RuntimeError("Каталог состояния задач недоступен.")
+    result: list[dict[str, Any]] = []
+    for file in directory.glob("*.json"):
+        if file.is_symlink() or not file.is_file() or file.stat().st_size > 2 * 1024 * 1024:
+            continue
+        try:
+            item = json.loads(file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if (isinstance(item, dict) and item.get("schema_version") == 1
+                and isinstance(item.get("id"), str) and TASK_ID_RE.fullmatch(item["id"])):
+            result.append(item)
+    return sorted(result, key=lambda x: str(x.get("created_at", "")), reverse=True)
+
+
+def load_task(root: Path, task_id: str) -> dict[str, Any]:
+    if not TASK_ID_RE.fullmatch(task_id):
+        raise RuntimeError("Некорректный ID задачи.")
+    path = task_state_dir(root) / f"{task_id}.json"
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+        raise RuntimeError("Задача не найдена или её файл недоступен.")
+    try:
+        item = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        raise RuntimeError("Файл задачи повреждён или недоступен.") from None
+    if not isinstance(item, dict) or item.get("schema_version") != 1 or item.get("id") != task_id:
+        raise RuntimeError("Неизвестная схема файла задачи.")
+    return item
+
+
+def save_task(root: Path, item: dict[str, Any]) -> None:
+    task_id = str(item.get("id", ""))
+    if not TASK_ID_RE.fullmatch(task_id):
+        raise RuntimeError("Некорректный ID задачи.")
+    directory = task_state_dir(root)
+    path = directory / f"{task_id}.json"
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("Файл задачи недоступен для безопасного обновления.")
+    fd, temporary = tempfile.mkstemp(prefix=f".{task_id}-", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        item["updated_at"] = datetime.now(timezone.utc).isoformat()
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(item, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def chunks(text: str, limit: int = MAX_TELEGRAM_TEXT) -> list[str]:
+    value = str(text or "").strip() or "(пустой ответ)"
+    result: list[str] = []
+    while len(value) > limit:
+        cut = value.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        result.append(value[:cut].strip())
+        value = value[cut:].strip()
+    if value:
+        result.append(value)
+    return result
+
+
+def main_keyboard() -> dict[str, Any]:
+    return {"inline_keyboard": [
+        [{"text": "📊 Сводка", "callback_data": "home:status"},
+         {"text": "📋 Задачи", "callback_data": "home:tasks"}],
+        [{"text": "🧠 Маршруты", "callback_data": "home:routes"},
+         {"text": "🧭 Проверка Router", "callback_data": "home:router-check"}],
+        [{"text": "🩺 Диагностика", "callback_data": "home:doctor"},
+         {"text": "📉 Квоты Codex", "callback_data": "home:quota"}],
+        [{"text": "➕ Новая задача", "callback_data": "home:new"}],
+        [{"text": "🤖 Агенты", "callback_data": "home:agents"},
+         {"text": "📈 Статистика", "callback_data": "home:stats"}],
+        [{"text": "📥 Очередь операций", "callback_data": "home:queue"}],
+    ]}
+
+
+def task_keyboard(item: dict[str, Any]) -> dict[str, Any]:
+    task_id = str(item.get("id", ""))
+    status = str(item.get("status", ""))
+    rows: list[list[dict[str, str]]] = []
+    if status == "planned":
+        rows.append([{"text": "🧩 Получить diff через бесплатный Router", "callback_data": f"do:patch:{task_id}"}])
+        rows.append([{"text": "⚠️ Подготовить запуск Codex", "callback_data": f"ask:exec:{task_id}"}])
+    elif status == "patch_ready":
+        rows.append([{"text": "👀 Показать diff", "callback_data": f"view:diff:{task_id}"}])
+        rows.append([{"text": "⚠️ Подготовить применение diff", "callback_data": f"ask:apply:{task_id}"}])
+    elif status == "executed":
+        rows.append([{"text": "🔎 Ревью бесплатным Router", "callback_data": f"do:review:{task_id}"}])
+    if status in {"interrupted", "quota_paused", "router_paused"}:
+        rows.append([{"text": "▶️ Продолжить задачу", "callback_data": f"resume:{task_id}"}])
+    elif status == "plan_failed":
+        rows.append([{"text": "🔁 Повторить планирование", "callback_data": f"retry:{task_id}"}])
+    if status not in {"created", "planning", "executing", "reviewing"}:
+        rows.append([{"text": "🗑 Удалить задачу", "callback_data": f"ask:delete:{task_id}"}])
+    rows.append([{"text": "🔄 Обновить задачу", "callback_data": f"task:{task_id}"}])
+    rows.append([{"text": "⬅️ К списку задач", "callback_data": "home:tasks"},
+                 {"text": "🏠 Главное меню", "callback_data": "home:menu"}])
+    return {"inline_keyboard": rows}
+
+
+def agent_list_keyboard(summaries: list[dict[str, Any]]) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = []
+    for item in summaries:
+        role = item["role"]
+        label = str(item["label"])
+        state = "⏸" if item["paused"] else "🟢"
+        rows.append([{"text": f"{state} {label}", "callback_data": f"agent:view:{role}"}])
+    rows.append([{"text": "🏠 Главное меню", "callback_data": "home:menu"}])
+    return {"inline_keyboard": rows}
+
+
+def agent_detail_keyboard(role: str, paused: bool) -> dict[str, Any]:
+    action = "resume" if paused else "pause"
+    label = "▶️ Возобновить агента" if paused else "⏸ Приостановить агента"
+    return {"inline_keyboard": [
+        [{"text": label, "callback_data": f"agent:{action}:{role}"}],
+        [{"text": "⬅️ К агентам", "callback_data": "home:agents"}],
+        [{"text": "🏠 Главное меню", "callback_data": "home:menu"}],
+    ]}
+
+
+def confirm_keyboard(action: str, task_id: str) -> dict[str, Any]:
+    labels = {
+        "exec": "Да, запустить Codex",
+        "apply": "Да, применить проверенный diff",
+        "delete": "Да, удалить задачу",
+    }
+    return {"inline_keyboard": [
+        [{"text": labels[action], "callback_data": f"yes:{action}:{task_id}"}],
+        [{"text": "Отмена", "callback_data": f"task:{task_id}"}],
+    ]}
+
+
+def task_summary(item: dict[str, Any]) -> str:
+    title = str(item.get("title") or "Без названия")[:180]
+    lines = [f"📌 {title}", f"ID: {item.get('id')}", f"Статус: {item.get('status', '?')}"]
+    source = item.get("plan_source") or item.get("execution_source") or item.get("router_patch_source")
+    if source:
+        lines.append(f"Источник: {str(source)[:100]}")
+    if item.get("active_stage"):
+        lines.append(f"Этап: {str(item['active_stage'])[:80]}")
+    if item.get("router_patch_paths"):
+        lines.append("Файлы diff: " + ", ".join(str(x) for x in item["router_patch_paths"][:20]))
+    if item.get("error"):
+        lines.extend(["", "⚠️ Последняя ошибка:", str(item["error"])[:900]])
+    if item.get("plan"):
+        lines.extend(["", "План:", str(item["plan"])[:1500]])
+    if item.get("execution_report"):
+        lines.extend(["", "Отчёт:", str(item["execution_report"])[:1000]])
+    if item.get("review_report"):
+        lines.extend(["", "Ревью:", str(item["review_report"])[:1000]])
+    return "\n".join(lines)
+
+
+class TelegramAPI:
+    def __init__(self, token: str):
+        self._base = f"https://api.telegram.org/bot{token}/"
+
+    def call(self, method: str, payload: dict[str, Any] | None = None, timeout: int = 45) -> Any:
+        body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            self._base + method, data=body,
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"Telegram API вернул HTTP {exc.code} для {method}.") from None
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            raise RuntimeError(f"Не удалось связаться с Telegram API ({method}).") from None
+        if not isinstance(result, dict) or not result.get("ok"):
+            code = result.get("error_code", "unknown") if isinstance(result, dict) else "unknown"
+            raise RuntimeError(f"Telegram API отклонил {method} (код {code}).")
+        return result.get("result")
+
+    def send(self, chat_id: int, text: str, keyboard: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        parts = chunks(text)
+        last = None
+        for index, part in enumerate(parts):
+            payload: dict[str, Any] = {"chat_id": chat_id, "text": part, "disable_web_page_preview": True}
+            if keyboard and index == len(parts) - 1:
+                payload["reply_markup"] = keyboard
+            last = self.call("sendMessage", payload)
+        return last if isinstance(last, dict) else None
+
+    def edit(self, chat_id: int, message_id: int, text: str, keyboard: dict[str, Any] | None = None) -> None:
+        part = chunks(text)[0]
+        payload: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id, "text": part,
+                                   "disable_web_page_preview": True}
+        if keyboard:
+            payload["reply_markup"] = keyboard
+        try:
+            self.call("editMessageText", payload)
+        except RuntimeError as exc:
+            # It is safe to fall back to a new message when Telegram rejects an unchanged/old message.
+            if "код 400" in str(exc) or "HTTP 400" in str(exc):
+                self.send(chat_id, text, keyboard)
+            else:
+                raise
+
+    def answer_callback(self, callback_id: str, text: str = "") -> None:
+        payload: dict[str, Any] = {"callback_query_id": callback_id}
+        if text:
+            payload["text"] = text[:180]
+        try:
+            self.call("answerCallbackQuery", payload)
+        except RuntimeError:
+            pass
+
+
+def _task_counts(items: list[dict[str, Any]]) -> str:
+    if not items:
+        return "Задач пока нет."
+    counts: dict[str, int] = {}
+    for item in items:
+        status = str(item.get("status", "unknown"))
+        counts[status] = counts.get(status, 0) + 1
+    labels = [f"{name}: {count}" for name, count in sorted(counts.items())]
+    return "\n".join(labels)
+
+
+def _read_router_guards(root: Path) -> list[str]:
+    lines: list[str] = []
+    try:
+        sys.path.insert(0, str(TEAM_ROOT))
+        from ai_team.router_budget import router_budget_status  # type: ignore
+        lines.append(str(router_budget_status()))
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"Внутренний бюджет: недоступен ({type(exc).__name__}).")
+    try:
+        from ai_team.router_cooldowns import cooldown_status  # type: ignore
+        lines.append(str(cooldown_status()))
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"Cooldown: недоступен ({type(exc).__name__}).")
+    return lines
+
+
+def _run_cli(root: Path, *args: str, timeout: int = 1800) -> tuple[int, str]:
+    script = TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py"
+    command = [sys.executable, str(script), "--root", str(root), *args]
+    try:
+        proc = subprocess.run(command, cwd=root, capture_output=True, text=True,
+                              timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return 124, "Операция превысила установленный лимит времени. Состояние задачи сохранено оркестратором; проверь её в списке."
+    except OSError as exc:
+        return 127, f"Не удалось запустить локальный оркестратор: {type(exc).__name__}."
+    output = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part)
+    output = _redact_secrets(output)
+    return proc.returncode, output or "Команда завершилась без текстового вывода."
+
+
+def _redact_secrets(value: str) -> str:
+    """Hide common API-key and Telegram-token formats before Telegram output."""
+    value = re.sub(r"\bAIza[0-9A-Za-z_-]{20,}\b", "[секрет скрыт]", value)
+    value = re.sub(r"\bsk-[A-Za-z0-9_-]{16,}\b", "[секрет скрыт]", value)
+    value = re.sub(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b", "[секрет скрыт]", value)
+    return value
+
+
+def _render_tasks(items: list[dict[str, Any]]) -> tuple[str, dict[str, Any] | None]:
+    if not items:
+        return "📋 Задачи AI Team\n\nЗадач пока нет. Нажми «Новая задача», чтобы отправить запрос планировщику.", main_keyboard()
+    lines = ["📋 Задачи AI Team", ""]
+    rows: list[list[dict[str, str]]] = []
+    for item in items[:20]:
+        task_id = str(item["id"])
+        title = str(item.get("title") or "Без названия")[:48]
+        status = str(item.get("status", "?"))[:28]
+        lines.append(f"• {title}\n  {task_id} · {status}")
+        rows.append([{"text": f"{title[:30]} · {status[:16]}", "callback_data": f"task:{task_id}"}])
+    rows.append([{"text": "➕ Новая задача", "callback_data": "home:new"},
+                 {"text": "🏠 Главное меню", "callback_data": "home:menu"}])
+    return "\n".join(lines), {"inline_keyboard": rows}
+
+
+class Controller:
+    def __init__(self, root: Path, api: TelegramAPI, owner_id: int):
+        self.root = root
+        self.api = api
+        self.owner_id = owner_id
+        self.pending_new_task = False
+        self.offset_path = state_base() / "ai-team" / "telegram-controller" / "offset.json"
+        self.offset = self._load_offset()
+        self.queue_path = job_queue_path(root)
+        self._queue_lock = threading.RLock()
+        self._worker_thread: threading.Thread | None = None
+        self._jobs = self._load_job_queue()
+        self._recovered_jobs = self._recover_interrupted_jobs()
+
+    def _load_job_queue(self) -> list[dict[str, Any]]:
+        path = self.queue_path
+        if path.is_symlink() or path.parent.is_symlink():
+            raise RuntimeError("Файл или каталог очереди Telegram не должен быть symlink.")
+        if not path.exists():
+            return []
+        if not path.is_file() or path.stat().st_size > 512 * 1024:
+            raise RuntimeError("Файл очереди Telegram недоступен или слишком большой.")
+        if os.name == "posix" and path.stat().st_mode & 0o077:
+            raise RuntimeError("Небезопасные права файла очереди Telegram. Требуются права 600.")
+        if os.name == "posix" and path.parent.stat().st_mode & 0o077:
+            raise RuntimeError("Небезопасные права каталога очереди Telegram. Требуются права 700.")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raise RuntimeError("Файл очереди Telegram повреждён; автоматический запуск остановлен.") from None
+        if not isinstance(data, dict) or data.get("schema_version") != JOB_SCHEMA_VERSION:
+            raise RuntimeError("Неизвестная схема файла очереди Telegram.")
+        jobs = data.get("jobs")
+        if not isinstance(jobs, list) or len(jobs) > MAX_QUEUE_RECORDS:
+            raise RuntimeError("Некорректный список операций в очереди Telegram.")
+        allowed_kinds = {"cli", "plan", "routes", "router-diagnose"}
+        allowed_statuses = {"queued", "running", "completed", "failed", "interrupted"}
+        validated: list[dict[str, Any]] = []
+        for item in jobs:
+            if not isinstance(item, dict):
+                raise RuntimeError("Обнаружена некорректная запись очереди Telegram.")
+            job_id = item.get("id")
+            kind = item.get("kind")
+            status = item.get("status")
+            chat_id = item.get("chat_id")
+            label = item.get("label")
+            payload = item.get("payload")
+            if (not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id)
+                    or not isinstance(kind, str) or kind not in allowed_kinds
+                    or not isinstance(status, str) or status not in allowed_statuses
+                    or isinstance(chat_id, bool) or not isinstance(chat_id, int) or chat_id <= 0
+                    or not isinstance(label, str) or len(label) > 160
+                    or not isinstance(payload, dict)):
+                raise RuntimeError("Запись очереди Telegram не прошла проверку структуры.")
+            message_id = item.get("message_id")
+            if message_id is not None and (isinstance(message_id, bool) or not isinstance(message_id, int) or message_id <= 0):
+                raise RuntimeError("Некорректный message_id в очереди Telegram.")
+            if kind == "cli":
+                args = payload.get("args")
+                timeout = payload.get("timeout")
+                task_id = payload.get("task_id")
+                if (not isinstance(args, list) or len(args) > 12
+                        or any(not isinstance(arg, str) or len(arg) > 500 for arg in args)
+                        or isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 3600
+                        or (task_id is not None and (not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id)))
+                        or (payload.get("agent_role") is not None and payload.get("agent_role") not in AGENT_ROLES)):
+                    raise RuntimeError("Некорректная CLI-команда в очереди Telegram.")
+            elif kind == "plan":
+                request = payload.get("request")
+                if not isinstance(request, str) or not request.strip() or len(request) > MAX_QUEUED_PLAN_CHARS:
+                    raise RuntimeError("Некорректный текст задачи в очереди Telegram.")
+            elif kind in {"routes", "router-diagnose"} and payload:
+                raise RuntimeError("Некорректная запись локальной проверки Router в очереди Telegram.")
+            validated.append(dict(item))
+        return validated
+
+    def _save_job_queue_locked(self) -> None:
+        path = self.queue_path
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if path.parent.is_symlink() or path.is_symlink():
+            raise RuntimeError("Небезопасный путь к очереди Telegram.")
+        os.chmod(path.parent, 0o700)
+        fd, temp_name = tempfile.mkstemp(prefix=".jobs-", dir=path.parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump({"schema_version": JOB_SCHEMA_VERSION, "jobs": self._jobs}, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_name, path)
+            try:
+                directory_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError:
+                # The file itself is fsynced; some Android filesystems reject directory fsync.
+                pass
+        finally:
+            if os.path.exists(temp_name):
+                os.unlink(temp_name)
+
+    def _recover_interrupted_jobs(self) -> list[dict[str, Any]]:
+        recovered: list[dict[str, Any]] = []
+        changed = False
+        now = datetime.now(timezone.utc).isoformat()
+        with self._queue_lock:
+            for job in self._jobs:
+                if job.get("status") in {"queued", "running"}:
+                    job["status"] = "interrupted"
+                    job["updated_at"] = now
+                    job["error"] = "Контроллер перезапустился. Автоматический повтор запрещён во избежание дублирования действий."
+                    recovered.append(dict(job))
+                    changed = True
+            if changed:
+                self._save_job_queue_locked()
+        return recovered
+
+    def _enqueue_job(self, kind: str, chat_id: int, message_id: int | None, label: str,
+                     payload: dict[str, Any]) -> str:
+        with self._queue_lock:
+            duplicate = next((item for item in self._jobs
+                              if item.get("status") in {"queued", "running"}
+                              and item.get("kind") == kind
+                              and item.get("chat_id") == chat_id
+                              and item.get("payload") == payload), None)
+            if duplicate is not None:
+                raise RuntimeError(
+                    "Такая операция уже ожидает или выполняется. "
+                    f"Проверь /queue (ID {duplicate['id'][:8]})."
+                )
+            pending = sum(job.get("status") in {"queued", "running"} for job in self._jobs)
+            if pending >= MAX_PENDING_JOBS:
+                raise RuntimeError("Очередь заполнена. Дождись завершения текущих операций.")
+            while len(self._jobs) >= MAX_QUEUE_RECORDS:
+                removable = next((index for index, job in enumerate(self._jobs)
+                                  if job.get("status") in {"completed", "failed", "interrupted"}), None)
+                if removable is None:
+                    raise RuntimeError("История очереди заполнена; новые операции временно заблокированы.")
+                self._jobs.pop(removable)
+            job = {
+                "id": secrets.token_hex(8),
+                "kind": kind,
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "label": label[:160],
+                "payload": payload,
+                "status": "queued",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            self._jobs.append(job)
+            try:
+                self._save_job_queue_locked()
+            except Exception:
+                self._jobs.pop()
+                raise
+        notifier = threading.Thread(
+            target=self._send_queue_notice,
+            args=(chat_id, job["id"], pending + 1),
+            name="ai-team-telegram-queue-notice",
+            daemon=True,
+        )
+        try:
+            notifier.start()
+        except RuntimeError as exc:
+            print(f"Не удалось запустить уведомление очереди: {type(exc).__name__}.")
+        with self._queue_lock:
+            try:
+                self._ensure_queue_worker_locked()
+            except Exception:
+                stored = next((item for item in self._jobs if item.get("id") == job["id"]), None)
+                if stored is not None:
+                    stored["status"] = "failed"
+                    stored["error"] = "Не удалось запустить фоновый обработчик очереди."
+                    stored["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    self._save_job_queue_locked()
+                raise
+        return job["id"]
+
+    def _send_queue_notice(self, chat_id: int, job_id: str, position: int) -> None:
+        try:
+            self.api.send(
+                chat_id,
+                f"📥 Операция добавлена в очередь.\nID: {job_id[:8]}\nПозиция: {position}\nПосмотреть: /queue",
+                main_keyboard(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"Не удалось отправить уведомление очереди: {type(exc).__name__}.")
+
+    def _ensure_queue_worker_locked(self) -> None:
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            return
+        worker = threading.Thread(target=self._queue_worker, name="ai-team-telegram-queue", daemon=True)
+        self._worker_thread = worker
+        worker.start()
+
+    def _queue_worker(self) -> None:
+        while True:
+            with self._queue_lock:
+                job = next((item for item in self._jobs if item.get("status") == "queued"), None)
+                if job is None:
+                    self._worker_thread = None
+                    return
+                job["status"] = "running"
+                job["started_at"] = datetime.now(timezone.utc).isoformat()
+                job["updated_at"] = job["started_at"]
+                try:
+                    self._save_job_queue_locked()
+                except Exception as exc:
+                    job["status"] = "queued"
+                    job["error"] = f"Не удалось сохранить состояние перед запуском: {type(exc).__name__}."
+                    self._worker_thread = None
+                    return
+                current = dict(job)
+            try:
+                code = self._execute_job(current)
+                status = "completed" if code == 0 else "failed"
+                error = None if code == 0 else f"Команда завершилась с кодом {code}."
+            except Exception as exc:  # noqa: BLE001
+                status = "failed"
+                error = f"{type(exc).__name__}: {_redact_secrets(str(exc))[:300]}"
+                try:
+                    self._reply(current["chat_id"], current.get("message_id"),
+                                f"⚠️ Операция «{current['label']}» завершилась ошибкой: {error}", main_keyboard())
+                except Exception:
+                    pass
+            with self._queue_lock:
+                stored = next((item for item in self._jobs if item.get("id") == current["id"]), None)
+                if stored is not None:
+                    stored["status"] = status
+                    stored["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    stored["finished_at"] = stored["updated_at"]
+                    if error:
+                        stored["error"] = error
+                    try:
+                        self._save_job_queue_locked()
+                    except Exception as exc:
+                        # On-disk "running" is intentionally recovered as interrupted after restart.
+                        print(f"Не удалось записать результат очереди: {type(exc).__name__}.")
+
+    def _execute_job(self, job: dict[str, Any]) -> int:
+        kind = job["kind"]
+        chat_id = job["chat_id"]
+        message_id = job.get("message_id")
+        label = job["label"]
+        payload = job["payload"]
+        if kind == "cli":
+            role = payload.get("agent_role")
+            if role:
+                self._require_agent(role)
+            return self._perform_sync(chat_id, message_id, label, *payload["args"],
+                                      timeout=payload["timeout"], task_id=payload.get("task_id"),
+                                      agent_role=role)
+        if kind == "plan":
+            self._require_agent("planner")
+            return self._create_plan_sync(chat_id, payload["request"])
+        if kind == "routes":
+            return self._show_routes_sync(chat_id, message_id)
+        if kind == "router-diagnose":
+            return self._show_router_diagnostics_sync(chat_id, message_id)
+        raise RuntimeError("Неизвестный тип операции в очереди.")
+
+    def _show_queue(self, chat_id: int, message_id: int | None = None) -> None:
+        with self._queue_lock:
+            jobs = [dict(item) for item in self._jobs[-8:]]
+        if not jobs:
+            text = "📥 Очередь операций пуста."
+        else:
+            labels = {"queued": "🕒 В очереди", "running": "⚙️ Выполняется",
+                      "completed": "✅ Завершено", "failed": "⚠️ Ошибка",
+                      "interrupted": "⛔ Прервано после перезапуска"}
+            lines = ["📥 Очередь операций AI Team", ""]
+            for item in reversed(jobs):
+                lines.append(f"{labels[item['status']]} · {item['id'][:8]}\n{item['label'][:100]}")
+                if item.get("error"):
+                    lines.append(str(item["error"])[:180])
+                lines.append("")
+            text = "\n".join(lines).strip()
+        keyboard = {"inline_keyboard": [[{"text": "🔄 Обновить очередь", "callback_data": "home:queue"}],
+                                         [{"text": "🏠 Главное меню", "callback_data": "home:menu"}]]}
+        self._reply(chat_id, message_id, text, keyboard)
+
+    def _notify_recovered_jobs(self) -> None:
+        if not self._recovered_jobs:
+            return
+        lines = ["⚠️ После перезапуска обнаружены незавершённые операции:"]
+        for job in self._recovered_jobs[:8]:
+            lines.append(f"• {job['label'][:90]} — не повторялась автоматически (ID {job['id'][:8]}).")
+        lines.append("Проверь /queue и /tasks перед повторным запуском.")
+        try:
+            self.api.send(self.owner_id, "\n".join(lines), main_keyboard())
+        except Exception as exc:  # noqa: BLE001
+            print(f"Не удалось отправить уведомление о восстановлении очереди: {type(exc).__name__}.")
+
+    def _load_offset(self) -> int:
+        path = self.offset_path
+        if path.is_symlink() or not path.is_file():
+            return 0
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            value = data.get("next_offset", 0) if isinstance(data, dict) else 0
+            return value if isinstance(value, int) and value >= 0 else 0
+        except (OSError, json.JSONDecodeError):
+            return 0
+
+    def _save_offset(self, value: int) -> None:
+        path = self.offset_path
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if path.parent.is_symlink() or path.is_symlink():
+            raise RuntimeError("Небезопасный каталог состояния Telegram.")
+        fd, temp_name = tempfile.mkstemp(prefix=".offset-", dir=path.parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump({"next_offset": value}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_name, path)
+        finally:
+            if os.path.exists(temp_name):
+                os.unlink(temp_name)
+        self.offset = value
+
+    def authorized(self, update: dict[str, Any]) -> tuple[bool, int | None]:
+        message = update.get("message") or update.get("callback_query") or {}
+        user = message.get("from") or {}
+        chat = message.get("chat") or (message.get("message") or {}).get("chat") or {}
+        user_id = user.get("id")
+        chat_id = chat.get("id")
+        return user_id == self.owner_id and chat.get("type") == "private" and isinstance(chat_id, int), chat_id
+
+    def _require_agent(self, role: str) -> None:
+        if role not in AGENT_ROLES:
+            raise RuntimeError("Неизвестная роль агента.")
+        if is_agent_paused(role):
+            raise RuntimeError(f"Агент {AGENT_LABELS[role]} приостановлен. Возобнови его в разделе «🤖 Агенты».")
+
+    def _show_agents(self, chat_id: int, message_id: int | None = None) -> None:
+        items = list_tasks(self.root)
+        summaries = list_agent_summaries()
+        lines = ["🤖 Агенты AI Team", ""]
+        for summary in summaries:
+            role = summary["role"]
+            status = "⏸ ПАУЗА" if summary["paused"] else "🟢 Активен"
+            lines.append(f"{status} · {summary['label']}")
+            active = active_task_for_role(items, role)
+            if active:
+                lines.append(f"  Задача: {str(active.get('title') or active.get('id'))[:90]} ({active.get('status')})")
+            lines.append(f"  Успехи: {summary['successes']} · Ошибки: {summary['failures']}")
+        self._reply(chat_id, message_id, "\n".join(lines), agent_list_keyboard(summaries))
+
+    def _show_agent_detail(self, chat_id: int, message_id: int | None, role: str) -> None:
+        summary = agent_summary(role)
+        active = active_task_for_role(list_tasks(self.root), role)
+        status = "⏸ Приостановлен" if summary["paused"] else "🟢 Активен"
+        lines = [f"🤖 {summary['label']}", status, "", summary["description"], "",
+                 f"Успешно: {summary['successes']}", f"С ошибкой: {summary['failures']}"]
+        if summary.get("paused_at"):
+            lines.append(f"На паузе с: {summary['paused_at']}")
+        if summary.get("last_result_at"):
+            lines.append(f"Последний результат: {summary['last_result_at']}")
+        if summary.get("last_error"):
+            lines.extend(["", "Последняя ошибка:", summary['last_error'][:400]])
+        if active:
+            lines.extend(["", "Связанная задача:", task_summary(active)[:1000]])
+        self._reply(chat_id, message_id, "\n".join(lines), agent_detail_keyboard(role, summary["paused"]))
+
+    def _pause_agent(self, chat_id: int, message_id: int | None, role: str) -> None:
+        set_agent_paused(role, True, "Приостановлен владельцем через Telegram")
+        self._reply(chat_id, message_id,
+                    f"⏸ Агент {AGENT_LABELS[role]} приостановлен. Новые операции этой роли не начнутся.",
+                    agent_detail_keyboard(role, True))
+
+    def _resume_agent(self, chat_id: int, message_id: int | None, role: str) -> None:
+        set_agent_paused(role, False)
+        self._reply(chat_id, message_id,
+                    f"▶️ Агент {AGENT_LABELS[role]} возобновлён.",
+                    agent_detail_keyboard(role, False))
+
+    def _show_stats(self, chat_id: int, message_id: int | None = None) -> None:
+        items = list_tasks(self.root)
+        lines = ["📈 Статистика AI Team", "", format_task_stats(items), "", "По агентам:"]
+        for summary in list_agent_summaries():
+            state = "⏸ пауза" if summary["paused"] else "активен"
+            lines.append(f"• {summary['label']}: {state}; успехи {summary['successes']}; ошибки {summary['failures']}")
+        self._reply(chat_id, message_id, "\n".join(lines), main_keyboard())
+
+    def _home(self, chat_id: int, message_id: int | None = None) -> None:
+        text = (
+            "🤖 AI TEAM · ПАНЕЛЬ УПРАВЛЕНИЯ\n\n"
+            "Здесь можно смотреть задачи и квоты, проверять маршруты, создавать планы через бесплатный Router "
+            "и отдельно подтверждать действия, которые меняют проект или расходуют Codex-квоту.\n\n"
+            "Выбери раздел:"
+        )
+        if message_id is None:
+            self.api.send(chat_id, text, main_keyboard())
+        else:
+            self.api.edit(chat_id, message_id, text, main_keyboard())
+
+    def _show_status(self, chat_id: int, message_id: int | None = None) -> None:
+        items = list_tasks(self.root)
+        text = "📊 Состояние AI Team\n\n" + _task_counts(items)
+        text += "\n\n" + "\n".join(_read_router_guards(self.root))
+        text += "\n\nАгенты:\n" + "\n".join(
+            f"• {item['label']}: {'пауза' if item['paused'] else 'активен'}"
+            for item in list_agent_summaries()
+        )
+        text += "\n\nCodex не запускался при просмотре этой сводки."
+        self._reply(chat_id, message_id, text, main_keyboard())
+
+    def _show_tasks(self, chat_id: int, message_id: int | None = None) -> None:
+        text, keyboard = _render_tasks(list_tasks(self.root))
+        self._reply(chat_id, message_id, text, keyboard)
+
+    def _show_task(self, chat_id: int, message_id: int | None, task_id: str) -> None:
+        item = load_task(self.root, task_id)
+        self._reply(chat_id, message_id, task_summary(item), task_keyboard(item))
+
+    def _reply(self, chat_id: int, message_id: int | None, text: str,
+               keyboard: dict[str, Any] | None) -> None:
+        if message_id is None or len(text) > MAX_TELEGRAM_TEXT:
+            self.api.send(chat_id, text, keyboard)
+        else:
+            self.api.edit(chat_id, message_id, text, keyboard)
+
+    def _perform(self, chat_id: int, message_id: int | None, label: str,
+                 *args: str, timeout: int = 1800, task_id: str | None = None,
+                 agent_role: str | None = None) -> None:
+        if agent_role:
+            self._require_agent(agent_role)
+        self._enqueue_job("cli", chat_id, message_id, label,
+                          {"args": list(args), "timeout": timeout, "task_id": task_id,
+                           "agent_role": agent_role})
+
+    def _perform_sync(self, chat_id: int, message_id: int | None, label: str,
+                      *args: str, timeout: int = 1800, task_id: str | None = None,
+                      agent_role: str | None = None) -> int:
+        self._reply(chat_id, message_id, f"⏳ {label}. Оркестратор выполняет операцию на устройстве…", None)
+        code, output = _run_cli(self.root, *args, timeout=timeout)
+        if agent_role:
+            record_agent_result(agent_role, code == 0, "" if code == 0 else output[:500])
+        result = ("✅ Готово" if code == 0 else f"⚠️ Операция завершилась с кодом {code}") + "\n\n" + output[:1700]
+        if task_id:
+            try:
+                item = load_task(self.root, task_id)
+                combined = result + "\n\n" + task_summary(item)[:1700]
+                self._reply(chat_id, message_id, combined, task_keyboard(item))
+                return code
+            except Exception:
+                pass
+        self._reply(chat_id, message_id, result, main_keyboard())
+        return code
+
+    def _new_task(self, chat_id: int) -> None:
+        if is_agent_paused("planner"):
+            self.api.send(chat_id, "⏸ Planner приостановлен. Возобнови агента в разделе «🤖 Агенты».", main_keyboard())
+            return
+        self.pending_new_task = True
+        self.api.send(
+            chat_id,
+            "➕ Новая задача\n\n"
+            "Одним сообщением опиши, что нужно сделать в проекте.\n"
+            "Сначала будет создан только план через разрешённый бесплатный Router. Codex не запускается, файлы проекта не меняются.\n\n"
+            "Отправь /cancel, чтобы отменить ввод. Не вставляй API-ключи, пароли и токены.",
+        )
+
+    def _create_plan(self, chat_id: int, request: str, *, from_user: bool = True) -> str | None:
+        self._require_agent("planner")
+        maximum = 4000 if from_user else MAX_QUEUED_PLAN_CHARS
+        if not request.strip() or len(request) > maximum:
+            if from_user:
+                self.api.send(chat_id, "Текст задачи должен содержать от 1 до 4000 символов. Попробуй ещё раз или /cancel.")
+                return None
+            raise RuntimeError(f"Текст повторной задачи должен содержать от 1 до {maximum} символов.")
+        return self._enqueue_job("plan", chat_id, None, "Создание плана", {"request": request})
+
+    def _create_plan_sync(self, chat_id: int, request: str) -> int:
+        self._require_agent("planner")
+        directory = task_state_dir(self.root) / "telegram-inbox"
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if directory.is_symlink():
+            raise RuntimeError("Каталог входящих задач не должен быть symlink.")
+        title = next((line.strip() for line in request.splitlines() if line.strip()), "Задача из Telegram")[:180]
+        fd, filename = tempfile.mkstemp(prefix="telegram-task-", suffix=".txt", dir=directory)
+        task_file = Path(filename)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(request)
+                stream.flush()
+                os.fsync(stream.fileno())
+            before = {item["id"] for item in list_tasks(self.root)}
+            progress = self.api.send(chat_id, "⏳ Создаю план через Router. Codex не используется, файлы проекта не изменяются…")
+            progress_id = progress.get("message_id") if isinstance(progress, dict) else None
+            code, output = _run_cli(
+                self.root, "plan", "--title", title, "--task-file", str(task_file),
+                "--planner", "router", "--reviewer", "router", timeout=1800,
+            )
+            record_agent_result("planner", code == 0, "" if code == 0 else output[:500])
+            current = list_tasks(self.root)
+            created = next((item for item in current if item["id"] not in before), None)
+            result = ("✅ Планирование завершено" if code == 0 else f"⚠️ Планирование остановлено (код {code})")
+            if created:
+                final_text = result + "\n\n" + output[:1300] + "\n\n" + task_summary(created)[:1900]
+                self._reply(chat_id, progress_id, final_text, task_keyboard(created))
+            else:
+                self._reply(chat_id, progress_id, result + "\n\n" + output[:3500], main_keyboard())
+            return code
+        finally:
+            try:
+                task_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def handle_message(self, message: dict[str, Any], chat_id: int) -> None:
+        text = str(message.get("text") or "").strip()
+        if not text:
+            return
+        if text.startswith("/cancel"):
+            self.pending_new_task = False
+            self.api.send(chat_id, "Ввод задачи отменён.", main_keyboard())
+            return
+        if text.startswith("/"):
+            command = text.split()[0].split("@", 1)[0].lower()
+            if command in {"/start", "/menu", "/help"}:
+                self.pending_new_task = False
+                self._home(chat_id)
+            elif command == "/status":
+                self._show_status(chat_id)
+            elif command == "/tasks":
+                self._show_tasks(chat_id)
+            elif command == "/agents":
+                self._show_agents(chat_id)
+            elif command == "/stats":
+                self._show_stats(chat_id)
+            elif command == "/queue":
+                self._show_queue(chat_id)
+            elif command == "/routes":
+                self.show_routes(chat_id)
+            elif command == "/routercheck":
+                self.show_router_diagnostics(chat_id)
+            elif command == "/quota":
+                self._perform(chat_id, None, "Читаю квоту Codex", "quota", timeout=30)
+            elif command == "/doctor":
+                self._perform(chat_id, None, "Проверяю локальную установку", "doctor", timeout=60)
+            elif command == "/new":
+                self._new_task(chat_id)
+            else:
+                self.api.send(chat_id, "Команды: /start, /status, /tasks, /agents, /stats, /queue, /routes, /routercheck, /quota, /doctor, /new, /cancel")
+            return
+        if self.pending_new_task:
+            self.pending_new_task = False
+            try:
+                self._create_plan(chat_id, text)
+            except Exception as exc:  # noqa: BLE001
+                self.api.send(chat_id, f"Не удалось создать задачу: {type(exc).__name__}: {str(exc)[:300]}", main_keyboard())
+        else:
+            self.api.send(chat_id, "Нажми «Новая задача» или отправь /start, чтобы открыть панель.", main_keyboard())
+
+    def show_routes(self, chat_id: int, message_id: int | None = None) -> None:
+        self._enqueue_job("routes", chat_id, message_id, "Чтение маршрутов", {})
+
+    def _show_routes_sync(self, chat_id: int, message_id: int | None = None) -> int:
+        script = TEAM_ROOT / "llm_router.py"
+        try:
+            proc = subprocess.run([sys.executable, str(script), "show-routes"], cwd=self.root,
+                                  capture_output=True, text=True, timeout=30, check=False)
+            code = proc.returncode
+            output = "\n".join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            code, output = 1, f"Не удалось прочитать маршруты: {type(exc).__name__}."
+        self._reply(chat_id, message_id, ("🧠 Маршруты Router\n\n" if code == 0 else "⚠️ Ошибка чтения маршрутов\n\n") + (output or "Нет вывода."), main_keyboard())
+        return code
+
+    def show_router_diagnostics(self, chat_id: int, message_id: int | None = None) -> None:
+        self._enqueue_job("router-diagnose", chat_id, message_id, "Локальная диагностика Router", {})
+
+    def _show_router_diagnostics_sync(self, chat_id: int, message_id: int | None = None) -> int:
+        script = TEAM_ROOT / "llm_router.py"
+        try:
+            proc = subprocess.run([sys.executable, str(script), "diagnose"], cwd=self.root,
+                                  capture_output=True, text=True, timeout=30, check=False)
+            code = proc.returncode
+            output = "\n".join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            code, output = 1, f"Не удалось выполнить локальную диагностику Router: {type(exc).__name__}."
+        output = _redact_secrets(output)
+        title = "🧭 Диагностика Router (без API-запросов)\n\n" if code == 0 else "⚠️ Диагностика Router не завершена\n\n"
+        self._reply(chat_id, message_id, title + (output or "Нет вывода."), main_keyboard())
+        return code
+
+
+    def handle_callback(self, callback: dict[str, Any], chat_id: int) -> None:
+        callback_id = str(callback.get("id", ""))
+        data = str(callback.get("data", ""))
+        message = callback.get("message") or {}
+        message_id = message.get("message_id")
+        self.api.answer_callback(callback_id)
+        parts = data.split(":")
+        try:
+            if data == "home:menu":
+                self._home(chat_id, message_id)
+            elif data == "home:status":
+                self._show_status(chat_id, message_id)
+            elif data == "home:tasks":
+                self._show_tasks(chat_id, message_id)
+            elif data == "home:queue":
+                self._show_queue(chat_id, message_id)
+            elif data == "home:agents":
+                self._show_agents(chat_id, message_id)
+            elif data == "home:stats":
+                self._show_stats(chat_id, message_id)
+            elif data == "home:routes":
+                self.show_routes(chat_id, message_id)
+            elif data == "home:router-check":
+                self.show_router_diagnostics(chat_id, message_id)
+            elif data == "home:doctor":
+                self._perform(chat_id, message_id, "Проверяю установку", "doctor", timeout=60)
+            elif data == "home:quota":
+                self._perform(chat_id, message_id, "Читаю квоту Codex", "quota", timeout=30)
+            elif data == "home:new":
+                self._new_task(chat_id)
+            elif len(parts) == 3 and parts[0] == "agent" and parts[1] == "view":
+                self._show_agent_detail(chat_id, message_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "agent" and parts[1] == "pause":
+                self._pause_agent(chat_id, message_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "agent" and parts[1] == "resume":
+                self._resume_agent(chat_id, message_id, parts[2])
+            elif len(parts) == 2 and parts[0] == "task":
+                self._show_task(chat_id, message_id, parts[1])
+            elif len(parts) == 2 and parts[0] == "resume":
+                self._resume_task(chat_id, message_id, parts[1])
+            elif len(parts) == 2 and parts[0] == "retry":
+                self._retry_task(chat_id, message_id, parts[1])
+            elif len(parts) == 3 and parts[0] == "ask" and parts[1] == "delete":
+                item = load_task(self.root, parts[2])
+                if item.get("status") in {"created", "planning", "executing", "reviewing"}:
+                    raise RuntimeError("Нельзя удалить задачу в активном состоянии.")
+                self.api.edit(chat_id, message_id,
+                              f"⚠️ Удаление задачи {parts[2]}.\n\nФайл задачи будет удалён безвозвратно. Изменения в проекте не откатываются.",
+                              confirm_keyboard("delete", parts[2]))
+            elif len(parts) == 3 and parts[0] == "yes" and parts[1] == "delete":
+                self._delete_task(chat_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "view" and parts[1] == "diff":
+                item = load_task(self.root, parts[2])
+                if item.get("status") != "patch_ready" or not item.get("router_patch"):
+                    raise RuntimeError("Готовый diff для этой задачи отсутствует.")
+                self.api.send(chat_id, "👀 Проверенный Router diff (ещё не применён):\n\n" + str(item["router_patch"])[:12000], task_keyboard(item))
+            elif len(parts) == 3 and parts[0] == "do" and parts[1] == "patch":
+                self._require_agent("coder")
+                item = load_task(self.root, parts[2])
+                if item.get("status") != "planned":
+                    raise RuntimeError("Получить diff можно только для задачи со статусом planned.")
+                self._perform(chat_id, message_id, "Запрашиваю diff у бесплатного Router; проект не изменяется",
+                              "router-patch", parts[2], timeout=600, task_id=parts[2], agent_role="coder")
+            elif len(parts) == 3 and parts[0] == "do" and parts[1] == "review":
+                self._require_agent("reviewer")
+                item = load_task(self.root, parts[2])
+                if item.get("status") != "executed":
+                    raise RuntimeError("Ревью доступно только после статуса executed.")
+                self._perform(chat_id, message_id, "Провожу ревью через Router без Codex",
+                              "review", parts[2], "--reviewer", "router", timeout=900,
+                              task_id=parts[2], agent_role="reviewer")
+            elif len(parts) == 3 and parts[0] == "ask" and parts[1] in {"exec", "apply"}:
+                self._require_agent("coder")
+                item = load_task(self.root, parts[2])
+                action = parts[1]
+                expected = "planned" if action == "exec" else "patch_ready"
+                if item.get("status") != expected:
+                    raise RuntimeError("Статус задачи изменился; открой её заново.")
+                if action == "exec":
+                    warning = ("⚠️ Подтверждение запуска Codex\n\n"
+                               "Codex начнёт вносить изменения в файлы по утверждённому плану. Это расходует квоту Codex.\n"
+                               "Запуск не будет заменён бесплатным Router.")
+                else:
+                    warning = ("⚠️ Подтверждение применения diff\n\n"
+                               "Оркестратор повторно проверит хэши и применит подготовленный diff локально к файлам проекта.\n"
+                               "Провайдеру новый запрос не отправляется.")
+                self.api.edit(chat_id, message_id, warning, confirm_keyboard(action, parts[2]))
+            elif len(parts) == 3 and parts[0] == "yes" and parts[1] in {"exec", "apply"}:
+                self._require_agent("coder")
+                item = load_task(self.root, parts[2])
+                action = parts[1]
+                expected = "planned" if action == "exec" else "patch_ready"
+                if item.get("status") != expected:
+                    raise RuntimeError("Статус задачи изменился; действие заблокировано.")
+                if action == "exec":
+                    self._perform(chat_id, message_id, "Запускаю Codex по утверждённому плану",
+                                  "execute", parts[2], timeout=3600, task_id=parts[2], agent_role="coder")
+                else:
+                    self._perform(chat_id, message_id, "Применяю локально проверенный diff",
+                                  "apply-router-patch", parts[2], timeout=300, task_id=parts[2], agent_role="coder")
+            else:
+                raise RuntimeError("Кнопка устарела. Открой /start заново.")
+        except Exception as exc:  # noqa: BLE001
+            self.api.send(chat_id, f"⚠️ {type(exc).__name__}: {str(exc)[:500]}", main_keyboard())
+
+    def _resume_task(self, chat_id: int, message_id: int | None, task_id: str) -> None:
+        item = load_task(self.root, task_id)
+        if item.get("status") not in {"interrupted", "quota_paused", "router_paused"}:
+            raise RuntimeError("Продолжить можно только задачу со статусом interrupted, quota_paused или router_paused.")
+        stage = item.get("pause_stage") or item.get("interrupted_stage")
+        role = AGENT_STAGE_MAP.get(str(stage))
+        if role is None:
+            raise RuntimeError("Не удалось определить роль агента для продолжения этапа.")
+        self._require_agent(role)
+        self._perform(chat_id, message_id, f"Продолжаю этап {stage} через оркестратор",
+                      "resume", task_id, timeout=3600, task_id=task_id, agent_role=role)
+
+    def _retry_task(self, chat_id: int, message_id: int | None, task_id: str) -> None:
+        # Check pause before touching the task record: a paused planner must not
+        # cause a failed task to be relabelled as cancelled.
+        self._require_agent("planner")
+        item = load_task(self.root, task_id)
+        if item.get("status") != "plan_failed":
+            raise RuntimeError("Повторное планирование доступно только для задачи со статусом plan_failed.")
+        request = str(item.get("request") or "").strip()
+        job_id = self._create_plan(chat_id, request, from_user=False)
+        if job_id:
+            item["status"] = "cancelled"
+            item["error"] = "Повторное планирование создано как новая задача из Telegram."
+            save_task(self.root, item)
+            self.api.send(chat_id, f"🔁 Повторное планирование добавлено в очередь (ID {job_id[:8]}). Исходная запись помечена cancelled.", main_keyboard())
+
+    def _delete_task(self, chat_id: int, task_id: str) -> None:
+        if not TASK_ID_RE.fullmatch(task_id):
+            raise RuntimeError("Некорректный ID задачи.")
+        directory = task_state_dir(self.root)
+        lock_path = directory / f"task-{task_id}.lock"
+        task_path = directory / f"{task_id}.json"
+        lock_stream = None
+        # Keep the in-process queue lock until deletion is complete so a new
+        # operation for this task cannot be enqueued concurrently.
+        with self._queue_lock:
+            pending = any(
+                job.get("status") in {"queued", "running"}
+                and job.get("payload", {}).get("task_id") == task_id
+                for job in self._jobs
+            )
+            if pending:
+                raise RuntimeError("Для этой задачи ещё есть операция в очереди или в работе.")
+            if lock_path.is_symlink() or task_path.is_symlink():
+                raise RuntimeError("Файл задачи или блокировки не должен быть symlink.")
+            try:
+                flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                descriptor = os.open(lock_path, flags, 0o600)
+                os.fchmod(descriptor, 0o600)
+                lock_stream = os.fdopen(descriptor, "a+", encoding="utf-8")
+                try:
+                    fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise RuntimeError("Задача сейчас выполняется другим процессом; удаление запрещено.") from None
+                # Re-read only after acquiring the same OS lock used by the orchestrator.
+                item = load_task(self.root, task_id)
+                if item.get("status") in {"created", "planning", "executing", "reviewing"}:
+                    raise RuntimeError("Нельзя удалить задачу в активном состоянии.")
+                if not task_path.is_file() or task_path.is_symlink():
+                    raise RuntimeError("Файл задачи недоступен для удаления.")
+                task_path.unlink()
+                lock_path.unlink(missing_ok=True)
+                self.api.send(chat_id, f"🗑 Задача {task_id} удалена. Изменения в файлах проекта не откатывались.", main_keyboard())
+            except OSError as exc:
+                raise RuntimeError(f"Не удалось безопасно удалить задачу ({type(exc).__name__}).") from None
+            finally:
+                if lock_stream is not None:
+                    try:
+                        fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        lock_stream.close()
+
+    def process_update(self, update: dict[str, Any]) -> None:
+        ok, chat_id = self.authorized(update)
+        if not ok or chat_id is None:
+            return
+        if "message" in update:
+            self.handle_message(update["message"], chat_id)
+        elif "callback_query" in update:
+            self.handle_callback(update["callback_query"], chat_id)
+
+    def run(self) -> None:
+        self.api.call("setMyCommands", {"commands": [
+            {"command": "start", "description": "Открыть панель управления"},
+            {"command": "status", "description": "Сводка AI Team"},
+            {"command": "tasks", "description": "Список задач"},
+            {"command": "agents", "description": "Состояние и управление агентами"},
+            {"command": "stats", "description": "Статистика AI Team"},
+            {"command": "queue", "description": "Очередь операций"},
+            {"command": "routes", "description": "Маршруты Router"},
+            {"command": "routercheck", "description": "Локальная диагностика Router"},
+            {"command": "quota", "description": "Квота Codex"},
+            {"command": "doctor", "description": "Диагностика установки"},
+            {"command": "new", "description": "Создать задачу через Router"},
+            {"command": "cancel", "description": "Отменить ввод задачи"},
+        ]})
+        print("AI Team Telegram controller запущен. Разрешён только настроенный owner ID.")
+        self._notify_recovered_jobs()
+        while True:
+            try:
+                updates = self.api.call("getUpdates", {
+                    "offset": self.offset,
+                    "timeout": 25,
+                    "allowed_updates": ["message", "callback_query"],
+                }, timeout=40) or []
+                for update in updates:
+                    next_offset = int(update.get("update_id", self.offset)) + 1
+                    # Persist before processing: at-most-once delivery is safer than
+                    # accidentally repeating a Codex execution after a restart.
+                    self._save_offset(next_offset)
+                    self.process_update(update)
+            except KeyboardInterrupt:
+                print("AI Team Telegram controller остановлен.")
+                return
+            except Exception as exc:  # noqa: BLE001
+                print(f"Ошибка Telegram controller: {type(exc).__name__}: {str(exc)[:240]}")
+                time.sleep(3)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Личный Telegram-пульт AI Team Orchestrator")
+    parser.add_argument("--root", help="Корень самостоятельного проекта AI Team")
+    args = parser.parse_args(argv)
+    try:
+        root = project_root(args.root)
+        token, owner_id = load_config()
+        Controller(root, TelegramAPI(token), owner_id).run()
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        print(f"Ошибка запуска AI Team Telegram: {type(exc).__name__}: {str(exc)[:400]}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

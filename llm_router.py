@@ -1,0 +1,784 @@
+#!/usr/bin/env python3
+"""Small multi-provider text router for AI Team integrations; stdlib only.
+
+This router is for application/API calls. It is not a replacement for Codex's
+Responses API client and does not provide tool-calling or streaming.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Callable
+
+# API credentials are deliberately environment-only in the standalone release.
+# No helper module is imported from the target project or another application.
+KEY_NAMES = (
+    "OPENROUTER_API_KEY", "TOKENCLUB_API_KEY", "GEMINI_API_KEY",
+    "GROQ_API_KEY", "CEREBRAS_API_KEY", "MISTRAL_API_KEY",
+)
+PROVIDERS = {
+    "openrouter": {"key": "OPENROUTER_API_KEY", "kind": "openai", "base": "https://openrouter.ai/api/v1", "label": "OpenRouter"},
+    "tokenclub": {"key": "TOKENCLUB_API_KEY", "kind": "openai", "base": "https://api.tokenclub.hk/v1", "label": "TokenClub"},
+    "gemini": {"key": "GEMINI_API_KEY", "kind": "gemini", "base": "https://generativelanguage.googleapis.com/v1beta", "label": "Gemini"},
+    "groq": {"key": "GROQ_API_KEY", "kind": "openai", "base": "https://api.groq.com/openai/v1", "label": "Groq"},
+    "cerebras": {"key": "CEREBRAS_API_KEY", "kind": "openai", "base": "https://api.cerebras.ai/v1", "label": "Cerebras"},
+    "mistral": {"key": "MISTRAL_API_KEY", "kind": "openai", "base": "https://api.mistral.ai/v1", "label": "Mistral"},
+}
+ROLES = ("general", "planner", "coder", "reviewer", "tester")
+TRANSIENT_HTTP = {408, 409, 425, 429, 500, 502, 503, 504}
+
+
+def config_path() -> Path:
+    root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).expanduser()
+    return root / "ai-team" / "router.json"
+
+
+def usage_path() -> Path:
+    root = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")).expanduser()
+    return root / "ai-team" / "router-usage.json"
+
+
+def default_config() -> dict:
+    return {
+        "schema_version": 1,
+        "roles": {role: [] for role in ROLES},
+        "limits": {
+            "max_output_tokens": 1200,
+            "timeout_seconds": 60,
+            "retry_attempts": 1,
+            "max_fallbacks": 3,
+            "daily_request_limit": 0,
+            "daily_token_limit": 0,
+        },
+    }
+
+
+def _atomic_json(path: Path, obj: dict, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(obj, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, path)
+        path.chmod(mode)
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+
+
+def load_config(path: Path | None = None) -> dict:
+    path = path or config_path()
+    if path.is_symlink():
+        raise RuntimeError("Файл маршрутизации не должен быть символьной ссылкой")
+    if not path.exists():
+        return default_config()
+    if path.stat().st_size > 512 * 1024:
+        raise RuntimeError("Файл маршрутизации слишком большой")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Не удалось прочитать настройки маршрутизации: {exc.__class__.__name__}") from exc
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        raise RuntimeError("Неподдерживаемая версия настроек маршрутизации")
+    cfg = default_config()
+    raw_roles = data.get("roles", {})
+    raw_limits = data.get("limits", {})
+    if not isinstance(raw_roles, dict) or not isinstance(raw_limits, dict):
+        raise RuntimeError("Неверная структура настроек маршрутизации")
+    for role in ROLES:
+        routes = raw_roles.get(role, [])
+        if not isinstance(routes, list):
+            raise RuntimeError(f"Список маршрутов роли {role} должен быть массивом")
+        clean = []
+        seen = set()
+        for item in routes:
+            if not isinstance(item, dict):
+                continue
+            provider, model = item.get("provider"), item.get("model")
+            if provider not in PROVIDERS or not isinstance(model, str) or not model.strip() or len(model) > 180:
+                continue
+            ident = (provider, model.strip())
+            if ident not in seen:
+                clean.append({"provider": provider, "model": model.strip()})
+                seen.add(ident)
+        cfg["roles"][role] = clean
+    for key, default in cfg["limits"].items():
+        value = raw_limits.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise RuntimeError(f"Лимит {key} должен быть целым числом >= 0")
+        cfg["limits"][key] = value
+    if cfg["limits"]["max_output_tokens"] < 1:
+        raise RuntimeError("max_output_tokens должен быть не меньше 1")
+    if cfg["limits"]["timeout_seconds"] < 1:
+        raise RuntimeError("timeout_seconds должен быть не меньше 1")
+    return cfg
+
+
+def save_config(cfg: dict, path: Path | None = None) -> Path:
+    path = path or config_path()
+    # Validate through the same parser before writing.
+    normalized = {
+        "schema_version": 1,
+        "roles": cfg.get("roles", {}),
+        "limits": cfg.get("limits", {}),
+    }
+    tmp = path.with_name(path.name + ".validate-tmp")
+    try:
+        _atomic_json(tmp, normalized)
+        load_config(tmp)
+        os.replace(tmp, path)
+        path.chmod(0o600)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+    return path
+
+
+def available_keys() -> dict[str, str]:
+    """Read only explicitly exported provider keys; never import external key stores."""
+    return {
+        name: value.strip()
+        for name in KEY_NAMES
+        if isinstance((value := os.environ.get(name)), str) and value.strip()
+    }
+
+
+def today_key() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+class BudgetLedger:
+    """Atomic per-UTC-day request/token reservations; prompts are never logged."""
+    def __init__(self, path: Path | None = None):
+        self.path = path or usage_path()
+        self.lock_path = self.path.with_suffix(".lock")
+
+    def _locked(self):
+        return _LedgerLock(self.path, self.lock_path)
+
+    def reserve(self, estimate_tokens: int, limits: dict) -> str:
+        reservation = f"{os.getpid()}-{time.time_ns()}"
+        with self._locked() as data:
+            day = data.setdefault(today_key(), {"requests": 0, "used_tokens": 0, "reserved_tokens": 0, "events": []})
+            req_limit, token_limit = limits["daily_request_limit"], limits["daily_token_limit"]
+            if req_limit and day["requests"] >= req_limit:
+                raise RuntimeError(f"Достигнут дневной лимит запросов: {req_limit}")
+            if token_limit and day["used_tokens"] + day["reserved_tokens"] + estimate_tokens > token_limit:
+                raise RuntimeError(f"Запрос превысит дневной лимит токенов: {token_limit}")
+            day["requests"] += 1
+            day["reserved_tokens"] += estimate_tokens
+            day["events"].append({"id": reservation, "status": "reserved", "reserved_tokens": estimate_tokens, "day": today_key(), "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+            day["events"] = [e for e in day["events"] if e.get("status") == "reserved"] + [e for e in day["events"] if e.get("status") != "reserved"][-1000:]
+        return reservation
+
+    def settle(self, reservation: str, actual_tokens: int | None, status: str) -> None:
+        with self._locked() as data:
+            event = None
+            day = None
+            for day_name, candidate in data.items():
+                events = candidate.get("events", []) if isinstance(candidate, dict) else []
+                match = next((e for e in reversed(events) if e.get("id") == reservation), None)
+                if match:
+                    day, event = candidate, match
+                    break
+            if event and day is not None:
+                reserved = int(event.get("reserved_tokens", 0))
+                day["reserved_tokens"] = max(0, day["reserved_tokens"] - reserved)
+                event["status"] = status
+                event["tokens"] = actual_tokens
+                if actual_tokens is not None:
+                    day["used_tokens"] += max(0, int(actual_tokens))
+
+    def summary(self) -> dict:
+        with self._locked() as data:
+            day = dict(data.get(today_key(), {}))
+        return day or {"requests": 0, "used_tokens": 0, "reserved_tokens": 0, "events": []}
+
+
+class _LedgerLock:
+    def __init__(self, path: Path, lock_path: Path):
+        self.path, self.lock_path, self.data, self.stream = path, lock_path, {}, None
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.chmod(0o700)
+        if self.path.is_symlink() or self.lock_path.is_symlink():
+            raise RuntimeError("Файл статистики не должен быть символьной ссылкой")
+        self.stream = self.lock_path.open("a+", encoding="utf-8")
+        os.chmod(self.lock_path, 0o600)
+        fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX)
+        try:
+            if self.path.exists():
+                if self.path.stat().st_size > 2 * 1024 * 1024:
+                    raise RuntimeError("Файл статистики слишком большой")
+                self.data = json.loads(self.path.read_text(encoding="utf-8"))
+                if not isinstance(self.data, dict):
+                    raise RuntimeError("Неверный формат файла статистики")
+        except (OSError, json.JSONDecodeError, RuntimeError) as exc:
+            fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
+            self.stream.close()
+            if isinstance(exc, RuntimeError):
+                raise
+            raise RuntimeError(f"Не удалось прочитать статистику ({exc.__class__.__name__})") from None
+        return self.data
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                _atomic_json(self.path, self.data)
+        finally:
+            if self.stream:
+                fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
+                self.stream.close()
+        return False
+
+
+@dataclass
+class ProviderError(Exception):
+    provider: str
+    message: str
+    transient: bool = False
+    status: int | None = None
+    retry_after: float | None = None
+    category: str = "provider_error"
+    def __str__(self):
+        status = f" HTTP {self.status}" if self.status else ""
+        return f"{self.provider}{status} [{self.category}]: {self.message}"
+
+
+def _http_error_category(status: int, body: bytes | str = b"") -> tuple[str, str]:
+    """Map provider HTTP errors to safe, fixed diagnostics; never return response text."""
+    if isinstance(body, bytes):
+        text = body[:16_384].decode("utf-8", errors="replace")
+    else:
+        text = str(body)[:16_384]
+    hints: list[str] = []
+    try:
+        parsed = json.loads(text)
+        def collect(value, depth=0):
+            if depth > 4 or len(hints) >= 20:
+                return
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if key in {"message", "status", "reason", "code", "type"} and isinstance(item, str):
+                        hints.append(item[:300])
+                    elif isinstance(item, (dict, list)):
+                        collect(item, depth + 1)
+            elif isinstance(value, list):
+                for item in value[:10]:
+                    collect(item, depth + 1)
+        collect(parsed)
+    except (TypeError, ValueError):
+        # Keep only a bounded internal hint for classification; never show it to the user.
+        hints.append(text[:2_000])
+    hint = " ".join(hints).lower()
+    quota_words = ("quota", "billing", "insufficient_quota", "spend_limit", "resource exhausted", "credits")
+    rate_words = ("rate limit", "rate_limit", "too many requests", "requests per minute", "rpm", "tpm")
+    model_words = ("model not found", "unknown model", "model does not exist", "no such model", "unsupported model")
+    key_words = ("invalid api key", "api key not valid", "unauthenticated", "invalid token", "incorrect api key")
+    permission_words = ("permission denied", "access denied", "not authorized", "not have access")
+
+    if status == 401 or any(word in hint for word in key_words):
+        return "invalid_key", "ключ недействителен или не принят провайдером"
+    if status == 402:
+        return "billing_required", "провайдер требует оплату или доступный баланс"
+    if status == 403:
+        if any(word in hint for word in quota_words):
+            return "quota_or_billing", "провайдер сообщил об ограничении квоты или оплаты"
+        return "permission_denied", "доступ к API или выбранной модели запрещён"
+    if status == 404:
+        return "model_or_endpoint_not_found", "модель или API endpoint не найдены; проверь точный ID модели"
+    if status == 400:
+        if any(word in hint for word in model_words):
+            return "model_not_supported", "модель не найдена или не поддерживает этот метод"
+        return "invalid_request", "провайдер отклонил формат запроса или параметры модели"
+    if status == 413:
+        return "request_too_large", "запрос или контекст превышает допустимый размер"
+    if status == 429:
+        if any(word in hint for word in quota_words):
+            return "quota_exhausted", "провайдер сообщил об исчерпании квоты или баланса"
+        if any(word in hint for word in rate_words):
+            return "rate_limited", "провайдер временно ограничил частоту запросов"
+        return "rate_limited_or_quota", "достигнут лимит запросов или квоты провайдера"
+    if status in (408, 425):
+        return "provider_busy", "провайдер временно не может обработать запрос"
+    if status in (409,):
+        return "provider_conflict", "провайдер сообщил о конфликте состояния запроса"
+    if status >= 500:
+        return "provider_unavailable", "временная ошибка на стороне провайдера"
+    return "provider_error", "провайдер отклонил запрос; проверь ID модели и настройки доступа"
+
+
+@dataclass
+class Result:
+    text: str
+    provider: str
+    model: str
+    input_tokens: int | None
+    output_tokens: int | None
+    total_tokens: int | None
+    attempts: int
+
+
+def _content_to_text(value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    return ""
+
+
+class ModelRouter:
+    def __init__(self, config: dict | None = None, keys: dict[str, str] | None = None,
+                 opener: Callable = urllib.request.urlopen, ledger: BudgetLedger | None = None):
+        self.config = config or load_config()
+        self.keys = keys if keys is not None else available_keys()
+        self.opener = opener
+        self.ledger = ledger or BudgetLedger()
+
+    def _post_json(self, url: str, headers: dict, payload: dict, timeout: int, provider: str) -> dict:
+        request = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+        try:
+            with self.opener(request, timeout=timeout) as response:
+                raw = response.read(8 * 1024 * 1024 + 1)
+                if len(raw) > 8 * 1024 * 1024:
+                    raise ProviderError(provider, "ответ больше 8 МБ")
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ProviderError(provider, "неожиданный формат JSON")
+            return data
+        except urllib.error.HTTPError as exc:
+            transient = exc.code in TRANSIENT_HTTP
+            retry_after = None
+            if transient:
+                header = exc.headers.get("Retry-After") if exc.headers else None
+                if header:
+                    try:
+                        retry_after = max(0.0, float(header.strip()))
+                    except (TypeError, ValueError):
+                        try:
+                            retry_date = parsedate_to_datetime(header)
+                            if retry_date.tzinfo is None:
+                                retry_date = retry_date.replace(tzinfo=timezone.utc)
+                            retry_after = max(0.0, (retry_date - datetime.now(timezone.utc)).total_seconds())
+                        except (TypeError, ValueError, OverflowError):
+                            retry_after = None
+            try:
+                error_body = exc.read(16_384)
+            except Exception:
+                error_body = b""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            category, message = _http_error_category(exc.code, error_body)
+            raise ProviderError(
+                provider, message, transient, exc.code, retry_after, category
+            ) from None
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", None)
+            reason_name = reason.__class__.__name__ if reason is not None else "NetworkError"
+            raise ProviderError(provider, f"сетевая ошибка ({reason_name})", True) from None
+        except (TimeoutError, OSError):
+            raise ProviderError(provider, "тайм-аут или ошибка сети", True) from None
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ProviderError(provider, "провайдер вернул невалидный JSON") from None
+
+    def _call(self, provider: str, model: str, prompt: str, system: str, max_output: int, timeout: int) -> tuple[str, int | None, int | None, int | None]:
+        meta = PROVIDERS[provider]
+        key = self.keys.get(meta["key"])
+        if not key:
+            raise ProviderError(provider, "API-ключ не настроен")
+        if meta["kind"] == "gemini":
+            contents = [{"role": "user", "parts": [{"text": prompt}]}]
+            body = {"contents": contents, "generationConfig": {"maxOutputTokens": max_output}}
+            if system:
+                body["systemInstruction"] = {"parts": [{"text": system}]}
+            if model.startswith("models/"):
+                model = model[len("models/"):]
+            url = f"{meta['base']}/models/{urllib.parse.quote(model, safe='')}:generateContent"
+            data = self._post_json(url, {"Content-Type": "application/json", "Accept": "application/json", "x-goog-api-key": key}, body, timeout, meta["label"])
+            candidates = data.get("candidates")
+            if not isinstance(candidates, list):
+                candidates = []
+
+            usage = data.get("usageMetadata") or {}
+            inp = usage.get("promptTokenCount")
+            out = usage.get("candidatesTokenCount")
+            total = usage.get("totalTokenCount")
+
+            for candidate in candidates:
+                if not isinstance(candidate, dict):
+                    continue
+                candidate_content = candidate.get("content") or {}
+                if not isinstance(candidate_content, dict):
+                    continue
+                candidate_text = _content_to_text(candidate_content.get("parts", []))
+                if candidate_text.strip():
+                    return candidate_text, inp, out, total
+
+            reasons = [
+                str(c.get("finishReason"))
+                for c in candidates
+                if isinstance(c, dict) and c.get("finishReason")
+            ]
+            feedback = data.get("promptFeedback") or {}
+            block_reason = feedback.get("blockReason") if isinstance(feedback, dict) else None
+
+            details = [f"candidates={len(candidates)}"]
+            if reasons:
+                details.append("finishReason=" + ",".join(reasons))
+            if block_reason:
+                details.append(f"blockReason={block_reason}")
+
+            raise ProviderError(
+                meta["label"],
+                "модель не вернула текст (" + "; ".join(details) + ")"
+            )
+        messages = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+        body = {"model": model, "messages": messages, "max_tokens": max_output, "stream": False}
+        url = f"{meta['base']}/chat/completions"
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "Accept": "application/json"}
+        if provider == "openrouter":
+            headers["HTTP-Referer"] = "https://localhost/ai-team"
+            headers["X-Title"] = "AI Team"
+        data = self._post_json(url, headers, body, timeout, meta["label"])
+        choices = data.get("choices") or []
+        if not choices:
+            raise ProviderError(meta["label"], "ответ не содержит choices")
+        message = choices[0].get("message") or {}
+        text = _content_to_text(message.get("content"))
+        usage = data.get("usage") or {}
+        return text, usage.get("prompt_tokens"), usage.get("completion_tokens"), usage.get("total_tokens")
+
+    def generate(self, role: str, prompt: str, system: str = "", max_output_tokens: int | None = None) -> Result:
+        if role not in ROLES:
+            raise ValueError(f"Неизвестная роль {role}; выбери: {', '.join(ROLES)}")
+        if not prompt or not prompt.strip():
+            raise ValueError("prompt не должен быть пустым")
+        routes = self.config["roles"].get(role, [])
+        if not routes:
+            raise RuntimeError(f"Для роли {role} не настроены модели. Сначала выполни llm_router.py set-route.")
+        limits = self.config["limits"]
+        max_output = max_output_tokens if max_output_tokens is not None else limits["max_output_tokens"]
+        if not 1 <= max_output <= 32768:
+            raise ValueError("max_output_tokens должен быть от 1 до 32768")
+        timeout = limits["timeout_seconds"]
+        retry_attempts = limits["retry_attempts"]
+        max_fallbacks = limits["max_fallbacks"]
+        failures, attempts = [], 0
+        prompt_estimate = max(1, (len(prompt) + len(system) + 1) // 2)
+        selected_routes = routes[:max_fallbacks + 1]
+        for route_index, route in enumerate(selected_routes):
+            provider, model = route["provider"], route["model"]
+            provider_key = PROVIDERS[provider]["key"]
+            if not self.keys.get(provider_key):
+                failures.append(f"{provider}: ключ не настроен")
+                continue
+            final_retries = retry_attempts + 1
+            for retry_index in range(final_retries):
+                reservation = self.ledger.reserve(prompt_estimate + max_output, limits)
+                attempts += 1
+                try:
+                    text, inp, out, total = self._call(provider, model, prompt, system, max_output, timeout)
+                    if not text.strip():
+                        raise ProviderError(PROVIDERS[provider]["label"], "пустой ответ модели")
+                    actual = total if isinstance(total, int) else (inp if isinstance(inp, int) else prompt_estimate) + (out if isinstance(out, int) else max(1, len(text) // 4))
+                    self.ledger.settle(reservation, actual, "success")
+                    return Result(text, provider, model, inp, out, total, attempts)
+                except ProviderError as exc:
+                    self.ledger.settle(reservation, None, "failed")
+                    failures.append(str(exc))
+                    if exc.status in (401, 403):
+                        raise RuntimeError(str(exc) + "; исправь ключ или права доступа") from None
+                    if exc.transient and retry_index < retry_attempts:
+                        # Respect Retry-After when provided, but cap the wait so retries stay bounded.
+                        delay = exc.retry_after if exc.retry_after is not None else min(2 ** retry_index, 4)
+                        time.sleep(min(max(delay, 0.0), 5.0))
+                        continue
+                    break
+                except RuntimeError:
+                    self.ledger.settle(reservation, None, "failed")
+                    raise
+                except Exception:
+                    self.ledger.settle(reservation, None, "internal_error")
+                    raise
+            if route_index >= max_fallbacks:
+                break
+        detail = "; ".join(failures[-6:]) or "нет доступных настроенных провайдеров"
+        raise RuntimeError("Все маршруты исчерпаны: " + detail)
+
+
+def add_route(role: str, provider: str, model: str, path: Path | None = None) -> None:
+    if role not in ROLES:
+        raise RuntimeError(f"Роль должна быть одной из: {', '.join(ROLES)}")
+    if provider not in PROVIDERS:
+        raise RuntimeError(f"Провайдер должен быть одним из: {', '.join(PROVIDERS)}")
+    model = model.strip()
+    if provider == "gemini" and model.startswith("models/"):
+        model = model[len("models/"):]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}", model):
+        raise RuntimeError("Недопустимый ID модели")
+    cfg = load_config(path)
+    route = {"provider": provider, "model": model}
+    if route not in cfg["roles"][role]:
+        cfg["roles"][role].append(route)
+    save_config(cfg, path)
+
+
+def discover_models(opener: Callable | None = None) -> int:
+    """Discover model IDs with provider GET endpoints; credentials stay in headers."""
+    keys = available_keys()
+    if not keys:
+        print("Ключи не найдены. Экспортируй нужные переменные окружения; см. .env.example.")
+        return 2
+    request_opener = opener or urllib.request.urlopen
+    failed = 0
+    for slug, meta in PROVIDERS.items():
+        key = keys.get(meta["key"])
+        if not key:
+            continue
+        headers = {"Accept": "application/json"}
+        if meta["kind"] == "gemini":
+            headers["x-goog-api-key"] = key
+        else:
+            headers["Authorization"] = f"Bearer {key}"
+        request = urllib.request.Request(f"{meta['base']}/models", headers=headers, method="GET")
+        try:
+            with request_opener(request, timeout=15) as response:
+                raw = response.read(2 * 1024 * 1024 + 1)
+            if len(raw) > 2 * 1024 * 1024:
+                raise ValueError("response_too_large")
+            payload = json.loads(raw.decode("utf-8"))
+            if slug == "gemini":
+                entries = payload.get("models", []) if isinstance(payload, dict) else []
+                model_ids = [
+                    item.get("name", "").removeprefix("models/")
+                    for item in entries if isinstance(item, dict)
+                    and isinstance(item.get("name"), str)
+                    and "generateContent" in item.get("supportedGenerationMethods", [])
+                ]
+            else:
+                entries = payload.get("data", []) if isinstance(payload, dict) else []
+                model_ids = [item["id"] for item in entries if isinstance(item, dict)
+                             and isinstance(item.get("id"), str) and item["id"].strip()]
+            print(f"\n{meta['label']}: моделей найдено {len(model_ids)}")
+            for model_id in sorted(set(model_ids)):
+                print(f"  {model_id}")
+        except urllib.error.HTTPError as exc:
+            print(f"\n{meta['label']}: HTTP {exc.code}; проверь ключ и доступ провайдера.")
+            failed += 1
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            reason = "ответ слишком большой" if str(exc) == "response_too_large" else type(exc).__name__
+            print(f"\n{meta['label']}: не удалось получить список моделей ({reason}).")
+            failed += 1
+    return 1 if failed else 0
+
+
+def remove_route(role: str, index: int, path: Path | None = None) -> None:
+    if role not in ROLES:
+        raise RuntimeError(f"Роль должна быть одной из: {', '.join(ROLES)}")
+    cfg = load_config(path)
+    routes = cfg["roles"][role]
+    if index < 1 or index > len(routes):
+        raise RuntimeError(f"Нет маршрута с номером {index} для роли {role}")
+    removed = routes.pop(index - 1)
+    save_config(cfg, path)
+    print(f"Удалён маршрут {role}: {removed['provider']}/{removed['model']}")
+
+
+def set_limit(name: str, value: int, path: Path | None = None) -> None:
+    cfg = load_config(path)
+    if name not in cfg["limits"]:
+        raise RuntimeError("Неизвестный лимит")
+    if value < 0 or (name in ("max_output_tokens", "timeout_seconds") and value == 0):
+        raise RuntimeError("Значение лимита недопустимо")
+    cfg["limits"][name] = value
+    save_config(cfg, path)
+    print(f"Установлен лимит {name} = {value}")
+
+
+def render_diagnostics(config: dict | None = None, keys: dict[str, str] | None = None,
+                        policy: dict | None = None, policy_error: str | None = None) -> str:
+    """Render local-only route readiness; never sends requests to providers."""
+    cfg = config if config is not None else load_config()
+    key_map = keys if keys is not None else available_keys()
+    policy_missing = False
+    if policy is None and policy_error is None:
+        try:
+            from ai_team.router_policy import load_policy, policy_path
+            policy_missing = not policy_path().is_file()
+            policy = load_policy()
+        except Exception as exc:  # noqa: BLE001
+            policy_error = type(exc).__name__
+    approved_by_role = (policy or {}).get("router_free_routes", {}) if isinstance(policy, dict) else {}
+    lines = ["🧭 Локальная диагностика Router", ""]
+    if policy_error:
+        lines.append(f"AI Team policy: недоступна ({policy_error}); безопасная проверка маршрутов остановлена.")
+    elif policy_missing:
+        lines.append("AI Team policy: файл не найден; fail-closed блокирует все Router-маршруты до настройки allowlist.")
+    else:
+        lines.append("AI Team policy: прочитана.")
+    configured_keys = {name for name, value in key_map.items() if isinstance(value, str) and value.strip()}
+    lines.append("Источник API-ключей: только переменные окружения; сторонние хранилища не импортируются.")
+    lines.append(f"Наличие API-ключей: {len(configured_keys)}; значения ключей не показываются.")
+    lines.append("")
+    for role in ROLES:
+        configured = cfg.get("roles", {}).get(role, [])
+        approved_entries = approved_by_role.get(role, []) if isinstance(approved_by_role, dict) else []
+        approved = {
+            (entry.get("provider"), entry.get("model"))
+            for entry in approved_entries if isinstance(entry, dict)
+        }
+        matching = [route for route in configured
+                    if (route.get("provider"), route.get("model")) in approved]
+        unapproved_count = max(0, len(configured) - len(matching))
+        lines.append(f"{role}:")
+        if unapproved_count:
+            lines.append(f"  ⚠️ пропущено маршрутов вне allowlist: {unapproved_count}")
+        if not approved:
+            lines.append("  ⛔ нет разрешённых пар provider/model в AI Team policy")
+            continue
+        if not matching:
+            lines.append("  ⛔ router.json не содержит совпадающих разрешённых маршрутов")
+            continue
+        for route in matching:
+            provider = route["provider"]
+            model = route["model"]
+            key_name = PROVIDERS[provider]["key"]
+            if key_name not in configured_keys:
+                lines.append(f"  ⚠️ {provider}/{model} — маршрут разрешён, но ключ не найден ({key_name})")
+            else:
+                lines.append(f"  ✅ {provider}/{model} — policy, router.json и наличие ключа совпадают")
+    lines.extend([
+        "",
+        "Проверка локальная: сетевые запросы к Gemini/OpenRouter и другим API не выполнялись.",
+        "Наличие ключа не подтверждает его действительность, баланс, квоту или доступность модели.",
+    ])
+    return "\n".join(lines)
+
+
+def diagnose() -> int:
+    try:
+        output = render_diagnostics()
+    except Exception as exc:  # noqa: BLE001
+        print(f"Локальная диагностика Router не завершена: {type(exc).__name__}.")
+        print("Сетевые запросы не выполнялись.")
+        return 2
+    print(output)
+    return 0
+
+
+def show_routes() -> int:
+    cfg = load_config()
+    for role in ROLES:
+        print(f"\n{role}:")
+        routes = cfg["roles"][role]
+        if not routes:
+            print("  (не настроено)")
+        for index, route in enumerate(routes, 1):
+            print(f"  {index}. {route['provider']} / {route['model']}")
+    print("\nЛимиты:")
+    for key, value in cfg["limits"].items():
+        print(f"  {key}: {value}")
+    return 0
+
+
+def show_usage() -> int:
+    usage = BudgetLedger().summary()
+    print(f"UTC day: {today_key()}")
+    print(f"API attempts: {usage.get('requests', 0)}")
+    print(f"Tokens used: {usage.get('used_tokens', 0)}")
+    print(f"Tokens reserved now: {usage.get('reserved_tokens', 0)}")
+    print("Prompts and API keys are not stored in the usage log.")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Маршрутизатор LLM-провайдеров для AI Team и Python-интеграций")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("providers", help="список поддерживаемых провайдеров")
+    sub.add_parser("discover", help="получить список моделей по сохранённым ключам (GET)")
+    add = sub.add_parser("set-route", help="добавить приоритетный маршрут для роли")
+    add.add_argument("--role", required=True, choices=ROLES)
+    add.add_argument("--provider", required=True, choices=tuple(PROVIDERS))
+    add.add_argument("--model", required=True)
+    sub.add_parser("show-routes", help="показать назначения ролей и fallback-порядок")
+    sub.add_parser("diagnose", help="локально проверить policy, маршруты и наличие ключей без API-запросов")
+    remove = sub.add_parser("remove-route", help="удалить маршрут по номеру из show-routes")
+    remove.add_argument("--role", required=True, choices=ROLES)
+    remove.add_argument("--index", required=True, type=int)
+    limit = sub.add_parser("set-limit", help="изменить безопасный лимит маршрутизатора")
+    limit.add_argument("--name", required=True, choices=("max_output_tokens", "timeout_seconds", "retry_attempts", "max_fallbacks", "daily_request_limit", "daily_token_limit"))
+    limit.add_argument("--value", required=True, type=int)
+    sub.add_parser("usage", help="показать счётчик запросов и токенов за UTC-сутки")
+    ask = sub.add_parser("ask", help="выполнить один текстовый запрос с fallback")
+    ask.add_argument("--role", choices=ROLES, default="general")
+    src = ask.add_mutually_exclusive_group(required=True)
+    src.add_argument("--prompt")
+    src.add_argument("--prompt-file")
+    ask.add_argument("--system", default="")
+    ask.add_argument("--max-output-tokens", type=int)
+    args = parser.parse_args()
+    if args.cmd == "providers":
+        for slug, item in PROVIDERS.items():
+            print(f"{slug}: {item['label']} ({item['key']}) — {item['kind']}")
+        print("Все маршруты предназначены для текстовых Chat/GenerateContent запросов; инструменты Codex через этот клиент не передаются.")
+        return 0
+    if args.cmd == "discover": return discover_models()
+    if args.cmd == "set-route":
+        add_route(args.role, args.provider, args.model)
+        print(f"Добавлен маршрут для {args.role}: {args.provider}/{args.model}")
+        return 0
+    if args.cmd == "show-routes": return show_routes()
+    if args.cmd == "diagnose": return diagnose()
+    if args.cmd == "remove-route":
+        remove_route(args.role, args.index)
+        return 0
+    if args.cmd == "set-limit":
+        set_limit(args.name, args.value)
+        return 0
+    if args.cmd == "usage": return show_usage()
+    if args.cmd == "ask":
+        prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else args.prompt
+        result = ModelRouter().generate(args.role, prompt, args.system, args.max_output_tokens)
+        print(result.text)
+        print(f"\n[route={result.provider}/{result.model}; attempts={result.attempts}; tokens={result.total_tokens if result.total_tokens is not None else 'n/a'}]", file=sys.stderr)
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (RuntimeError, OSError, ValueError) as exc:
+        print(f"Ошибка: {exc}", file=sys.stderr)
+        raise SystemExit(2)

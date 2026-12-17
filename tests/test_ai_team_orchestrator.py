@@ -1,0 +1,395 @@
+import importlib.util
+import json
+import os
+import sys
+import types
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+MODULE = Path(__file__).resolve().parents[1] / ".codex/tools/ai_team_orchestrator.py"
+spec = importlib.util.spec_from_file_location("ai_team_orchestrator", MODULE)
+team = importlib.util.module_from_spec(spec)
+assert spec and spec.loader
+spec.loader.exec_module(team)
+
+
+class OrchestratorTests(unittest.TestCase):
+    def test_secret_detector_flags_common_tokens(self):
+        self.assertTrue(team.contains_secret_like_text("Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345"))
+        self.assertTrue(team.contains_secret_like_text("OPENAI_API_KEY=sk-12345678901234567890"))
+        self.assertFalse(team.contains_secret_like_text("Fix user-facing copy"))
+
+    def test_store_persists_task_with_private_permissions(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            store = team.TaskStore(root)
+            item = store.create("Review bug", "Fix the testimonial display", [".codex/config.toml"])
+            loaded = store.load(item["id"])
+            self.assertEqual(loaded["request"], "Fix the testimonial display")
+            self.assertEqual(store.list()[0]["id"], item["id"])
+            self.assertEqual(store.task_path(item["id"]).stat().st_mode & 0o777, 0o600)
+            self.assertEqual(store.directory.stat().st_mode & 0o777, 0o700)
+
+    def test_store_rejects_secret_like_request(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            store = team.TaskStore(root)
+            with self.assertRaises(RuntimeError):
+                store.create("Unsafe", "Use API_KEY=sk-12345678901234567890", [])
+
+    def test_plan_prompt_is_read_only_and_protects_existing_changes(self):
+        prompt = team.build_plan_prompt({
+            "request": "Fix the reviews screen",
+            "planner_advice": "Check data mapping",
+            "baseline_paths": ["secret_store/example.secret", "bot/handlers/menu.py"],
+        })
+        self.assertIn("Только чтение", prompt)
+        self.assertIn("secret_store/example.secret", prompt)
+        self.assertIn("НЕ изменяй файлы", prompt)
+        self.assertIn("реальные запросы или мутации внешних сервисов", prompt)
+
+    def test_execution_prompt_prohibits_existing_dirty_paths_and_external_actions(self):
+        prompt = team.build_execution_prompt({
+            "request": "Fix a local bug",
+            "plan": "Разрешённые к изменению файлы: bot/service.py",
+            "baseline_paths": ["bot/service.py", "secret_store/a.secret"],
+        })
+        self.assertIn("bot/service.py", prompt)
+        self.assertIn("secret_store/a.secret", prompt)
+        self.assertIn("Не выполняй commit, push, deploy", prompt)
+
+    def test_codex_command_uses_sandbox_ephemeral_and_no_yolo(self):
+        cmd = team.codex_command("/usr/bin/codex", "workspace-write", Path("/repo"))
+        self.assertEqual(cmd[:5], ["/usr/bin/codex", "exec", "--sandbox", "workspace-write", "--cd"])
+        self.assertIn("--ephemeral", cmd)
+        self.assertNotIn("--yolo", cmd)
+        self.assertEqual(cmd[-1], "-")
+
+    def test_run_codex_captures_stdout_and_passes_prompt_on_stdin(self):
+        seen = {}
+        def fake_runner(cmd, **kwargs):
+            seen["cmd"] = cmd
+            seen.update(kwargs)
+            return SimpleNamespace(returncode=0, stdout="Done", stderr="not persisted")
+        usage = __import__("ai_team.codex_usage", fromlist=["CodexUsage", "UsageWindow"])
+        safe_usage = usage.CodexUsage(True, (usage.UsageWindow("codex", "codex primary", 10.0, None),), True, "", "chatgpt")
+        with patch.object(team, "read_codex_usage", return_value=safe_usage):
+            result = team.run_codex("hello", Path("/repo"), "read-only", binary=os.sys.executable, runner=fake_runner)
+        self.assertEqual(result, "Done")
+        self.assertEqual(seen["input"], "hello")
+        self.assertTrue(seen["capture_output"])
+        self.assertIn("read-only", seen["cmd"])
+
+    def test_run_codex_does_not_return_stderr_on_failure(self):
+        def fake_runner(cmd, **kwargs):
+            return SimpleNamespace(returncode=7, stdout="", stderr="private diagnostic")
+        usage = __import__("ai_team.codex_usage", fromlist=["CodexUsage", "UsageWindow"])
+        safe_usage = usage.CodexUsage(True, (usage.UsageWindow("codex", "codex primary", 10.0, None),), True, "", "chatgpt")
+        with patch.object(team, "read_codex_usage", return_value=safe_usage):
+            with self.assertRaisesRegex(RuntimeError, "кодом 7") as ctx:
+                team.run_codex("hello", Path("/repo"), "read-only", binary=os.sys.executable, runner=fake_runner)
+        self.assertNotIn("private diagnostic", str(ctx.exception))
+
+    def test_run_codex_marks_mid_execution_429_as_quota_pause(self):
+        def fake_runner(cmd, **kwargs):
+            return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 429 rate limit exceeded")
+        usage = __import__("ai_team.codex_usage", fromlist=["CodexUsage", "UsageWindow"])
+        safe_usage = usage.CodexUsage(True, (usage.UsageWindow("codex", "primary", 10.0, None),), True, "", "chatgpt")
+        with patch.object(team, "read_codex_usage", return_value=safe_usage):
+            with self.assertRaises(team.CodexQuotaBlocked):
+                team.run_codex("hello", Path("/repo"), "read-only", binary=os.sys.executable, runner=fake_runner)
+
+    def test_auto_pipeline_requires_explicit_approve_verdict(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            store = team.TaskStore(root)
+            item = store.create("No verdict", "Review an example", [])
+            item["status"] = "reviewed"
+            item["review_report"] = "The diff is incomplete; no clear verdict was provided."
+            store.save(item)
+            result = team.continue_auto_pipeline(root, item["id"], "codex", 10)
+            self.assertEqual(result, 1)
+            self.assertEqual(store.load(item["id"])["status"], "review_incomplete")
+
+    def test_plan_timeout_is_saved_as_resumable_interruption(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            task_file = Path(td) / "request.txt"
+            task_file.write_text("Inspect and plan a safe local change.", encoding="utf-8")
+            args = SimpleNamespace(
+                root=str(root), task_file=str(task_file), title="Timeout plan", planner="codex",
+                reviewer="auto", allow_router=False, codex_bin="codex", timeout=1,
+            )
+            with patch.object(team, "generate_plan_for_item", side_effect=subprocess.TimeoutExpired("codex", 1)):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    team.create_plan(args)
+            items = team.TaskStore(root).list()
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["status"], "interrupted")
+            self.assertEqual(items[0]["interrupted_stage"], "plan")
+            self.assertIn("recovery_hashes", items[0])
+
+    def test_watch_recovers_stale_active_stage_after_restart(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Interrupted task", "Continue safe work", [])
+            item["status"] = "executing"
+            item["active_stage"] = "execute"
+            store.save(item)
+            args = SimpleNamespace(
+                root=str(root), id=item["id"], poll_seconds=15, max_wait_hours=1,
+                codex_bin="codex", timeout=30,
+            )
+            def fake_resume(resume_args):
+                current = store.load(item["id"])
+                self.assertEqual(current["status"], "interrupted")
+                self.assertEqual(current["interrupted_stage"], "execute")
+                current["status"] = "reviewed"
+                store.save(current)
+                return 0
+            with patch.object(team, "resume_task", side_effect=fake_resume):
+                self.assertEqual(team.watch_task(args), 0)
+            self.assertEqual(store.load(item["id"])["status"], "reviewed")
+
+    def test_watch_does_not_retry_router_without_owner_allowlist(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_CONFIG_HOME": td}):
+            delay, reason = team._watch_delay(
+                Path(td), {"status": "router_paused", "pause_stage": "plan", "error": "router paused"}, 60, "codex", 10
+            )
+            self.assertIsNone(delay)
+            self.assertIn("policy", reason.lower())
+
+    def test_execution_scope_rejects_missing_or_protected_paths(self):
+        with self.assertRaises(RuntimeError):
+            team.validate_execution_scope({"plan": "1. Task\n2. Research\n3. Разрешённые к изменению файлы\n- нет\n4. Steps", "baseline_paths": []}, Path("/repo"))
+        with self.assertRaises(RuntimeError):
+            team.validate_execution_scope({"plan": "1. Task\n2. Research\n3. Разрешённые к изменению файлы\n- `secret_store/a.secret`\n4. Steps", "baseline_paths": []}, Path("/repo"))
+
+    def test_execution_scope_rejects_preexisting_dirty_file(self):
+        plan = "1. Task\n2. Research\n3. Разрешённые к изменению файлы\n- `bot/service.py`\n4. Steps"
+        with self.assertRaisesRegex(RuntimeError, "уже изменённый"):
+            team.validate_execution_scope({"plan": plan, "baseline_paths": ["bot/service.py"]}, Path("/repo"))
+
+    def test_allowed_paths_parse_markdown_headings(self):
+        plan = (
+            "## 2. Найденная архитектура\n\nТекст.\n\n"
+            "## 3. Разрешённые к изменению файлы\n\n"
+            "- `calc.py` — изменить\n- `tests/test_calc.py` — новый\n\n"
+            "## 4. Этапы реализации\n\n- `other.py` не должен попасть\n"
+        )
+        self.assertEqual(team.allowed_plan_paths(plan), ["calc.py", "tests/test_calc.py"])
+        bold = "**3. Разрешённые к изменению файлы**\n- `a.py`\n**4. Этапы**\n- `b.py`\n"
+        self.assertEqual(team.allowed_plan_paths(bold), ["a.py"])
+
+    def test_hash_dirty_paths_skips_secret_store(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "secret_store").mkdir()
+            (root / "secret_store" / "x.secret").write_text("do-not-read", encoding="utf-8")
+            (root / "safe.py").write_text("print('ok')", encoding="utf-8")
+            hashes = team.hash_dirty_paths(root, ["secret_store/x.secret", "safe.py"])
+            self.assertEqual(list(hashes), ["safe.py"])
+
+    def test_execute_and_review_flow_in_isolated_git_repo(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "AGENTS.md").write_text("Do not access secrets. Local-only test.", encoding="utf-8")
+            store = team.TaskStore(root)
+            item = store.create("Add harmless module", "Create a local module with a constant.", team.git_status_paths(root))
+            item["status"] = "planned"
+            item["reviewer_mode"] = "codex"  # explicit opt-in to the extra Codex review call
+            item["plan"] = (
+                "1. Понимание задачи\\n2. Архитектура\\n"
+                "3. Разрешённые к изменению файлы\\n- `new_feature.py`\\n"
+                "4. Этапы\\n5. Проверки"
+            ).replace("\\n", "\n")
+            store.save(item)
+
+            fake = Path(td) / "fake-codex"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "args=sys.argv\n"
+                "root=pathlib.Path(args[args.index('--cd')+1])\n"
+                "prompt=sys.stdin.read()\n"
+                "if 'Ты исполнитель главной универсальной AI Team' in prompt:\n"
+                " (root/'new_feature.py').write_text('VALUE = 1\\n', encoding='utf-8')\n"
+                " print('Implemented and checked the isolated change.')\n"
+                "elif 'независимое read-only ревью' in prompt:\n"
+                " print('Блокирующих замечаний нет. Вердикт: APPROVE')\n"
+                "else:\n"
+                " print('Unexpected stage')\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o700)
+            execute_args = SimpleNamespace(root=str(root), id=item["id"], codex_bin=str(fake), timeout=20)
+            usage = __import__("ai_team.codex_usage", fromlist=["CodexUsage", "UsageWindow"])
+            safe_usage = usage.CodexUsage(True, (usage.UsageWindow("codex", "codex primary", 10.0, None),), True, "", "chatgpt")
+            with patch.object(team, "read_codex_usage", return_value=safe_usage):
+                self.assertEqual(team.execute_task(execute_args), 0)
+            after_execute = store.load(item["id"])
+            self.assertEqual(after_execute["status"], "executed")
+            self.assertIn("new_feature.py", after_execute["new_or_changed_paths"])
+            self.assertEqual((root / "new_feature.py").read_text(encoding="utf-8"), "VALUE = 1\n")
+
+            review_args = SimpleNamespace(root=str(root), id=item["id"], codex_bin=str(fake), timeout=20)
+            with patch.object(team, "read_codex_usage", return_value=safe_usage):
+                self.assertEqual(team.review_task(review_args), 0)
+            final = store.load(item["id"])
+            self.assertEqual(final["status"], "reviewed")
+            self.assertIn("APPROVE", final["review_report"])
+
+    def test_protected_paths_cover_env_databases_cookies_and_private_logs(self):
+        for path in (
+            ".env", "config/.env.production", "backup/database.env",
+            "data/assistant.db", "state/cache.sqlite3", "state/cache.sqlite-wal",
+            "cookies/session.json", "private_logs/router.log", "logs/app.log",
+            "secrets/access_token.json",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(team.is_protected_path(path))
+        self.assertFalse(team.is_protected_path("src/service.py"))
+
+    def test_router_auto_requires_explicit_allowlist(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_CONFIG_HOME": td}):
+            with self.assertRaises(team.RouterPausedError):
+                team.use_router_mode("auto", "planner")
+            with self.assertRaises(team.RouterPausedError):
+                team.use_router_mode("router", "planner")
+            self.assertFalse(team.use_router_mode("codex", "planner"))
+
+    def test_auto_planner_does_not_fallback_to_codex_without_free_allowlist(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_CONFIG_HOME": td}):
+            with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not be called automatically")):
+                with self.assertRaises(team.RouterPausedError):
+                    team.generate_plan_for_item(Path(td), {"request": "Analyze", "baseline_paths": []}, "auto", "codex", 10)
+
+    def test_router_policy_exact_allowlist_filter(self):
+        from ai_team.router_policy import restrict_router_config, RouterPolicyError
+        config = {"roles": {"planner": [
+            {"provider": "gemini", "model": "model-free"},
+            {"provider": "openrouter", "model": "paid-model"},
+        ]}, "limits": {"max_output_tokens": 1200}}
+        safe = restrict_router_config(config, "planner", [{"provider": "gemini", "model": "model-free"}])
+        self.assertEqual(safe["roles"]["planner"], [{"provider": "gemini", "model": "model-free"}])
+        with self.assertRaises(RouterPolicyError):
+            restrict_router_config(config, "planner", [{"provider": "gemini", "model": "not-configured"}])
+
+    def test_repository_outline_skips_protected_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "safe.py").write_text("def visible():\n    pass\n", encoding="utf-8")
+            (root / ".env").write_text("TOP_SECRET=never-read", encoding="utf-8")
+            (root / "private_logs").mkdir()
+            (root / "private_logs" / "debug.log").write_text("private", encoding="utf-8")
+            (root / "assistant.db").write_bytes(b"not-a-db")
+            outline = team.build_repository_outline(root)
+            self.assertIn("safe.py", outline)
+            self.assertIn("visible@1", outline)
+            self.assertNotIn(".env", outline)
+            self.assertNotIn("debug.log", outline)
+            self.assertNotIn("assistant.db", outline)
+            self.assertNotIn("TOP_SECRET", outline)
+
+    def test_router_review_evidence_only_reads_new_allowed_safe_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "review.py").write_text("VALUE = 2\n", encoding="utf-8")
+            (root / "secret.env").write_text("API_KEY=sk-12345678901234567890", encoding="utf-8")
+            item = {"baseline_paths": ["old.py"], "new_or_changed_paths": ["review.py", "secret.env"]}
+            evidence = team.collect_router_review_evidence(root, item)
+            self.assertIn("VALUE = 2", evidence)
+            self.assertNotIn("secret.env", evidence)
+
+
+    def test_router_generate_cools_down_429_route_and_uses_next_allowlisted_route(self):
+        with tempfile.TemporaryDirectory() as td:
+            config_home = Path(td) / "config"
+            state_home = Path(td) / "state"
+            policy_dir = config_home / "ai-team"
+            policy_dir.mkdir(parents=True)
+            policy = {
+                "schema_version": 1,
+                "router_free_routes": {"planner": [
+                    {"provider": "gemini", "model": "flash-a"},
+                    {"provider": "cerebras", "model": "flash-b"},
+                ]},
+            }
+            (policy_dir / "ai-team-policy.json").write_text(json.dumps(policy), encoding="utf-8")
+            cfg = {
+                "roles": {"planner": [
+                    {"provider": "gemini", "model": "flash-a"},
+                    {"provider": "cerebras", "model": "flash-b"},
+                    {"provider": "openrouter", "model": "unapproved"},
+                ]},
+                "limits": {"max_output_tokens": 1200, "timeout_seconds": 60},
+            }
+            class FakeRouter:
+                def __init__(self, config):
+                    self.config = config
+                def generate(self, role, prompt, system=None, max_output_tokens=None):
+                    route = self.config["roles"][role][0]
+                    if route["model"] == "flash-a":
+                        raise RuntimeError("Gemini HTTP 429: rate limit")
+                    return SimpleNamespace(
+                        text="1. Понимание задачи", provider=route["provider"],
+                        model=route["model"], attempts=1, total_tokens=18,
+                    )
+            fake_router_module = types.ModuleType("llm_router")
+            fake_router_module.ModelRouter = FakeRouter
+            fake_router_module.load_config = lambda: cfg
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config_home), "XDG_STATE_HOME": str(state_home)}), \
+                 patch.dict(sys.modules, {"llm_router": fake_router_module}):
+                text, identity = team._router_generate(Path(td), "planner", "Plan this", "System", 100)
+                self.assertEqual(text, "1. Понимание задачи")
+                self.assertIn("cerebras/flash-b", identity)
+                from ai_team.router_cooldowns import route_retry_at
+                self.assertIsNotNone(route_retry_at("gemini", "flash-a"))
+
+    def test_doctor_checks_ai_team_installation_separately_from_target_workspace(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "target"
+            target.mkdir()
+            subprocess.run(["git", "init", "-q", str(target)], check=True)
+            args = SimpleNamespace(root=str(target), codex_bin=sys.executable)
+            with patch("sys.stdout", new_callable=__import__("io").StringIO) as output:
+                result = team.doctor(args)
+            self.assertEqual(result, 0, output.getvalue())
+            self.assertIn("Каталог AI TEAM", output.getvalue())
+            self.assertIn("Целевой Git-проект", output.getvalue())
+            self.assertNotIn("[MISSING]", output.getvalue())
+
+    def test_router_resolution_is_pinned_to_ai_team_install_root(self):
+        self.assertEqual(team._SCRIPT_ROOT, MODULE.parents[2])
+        self.assertEqual(sys.path[0], str(team._SCRIPT_ROOT))
+
+    def test_lock_contention_has_distinct_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "lock"
+            first = team.FileLock(path, "busy")
+            first.__enter__()
+            try:
+                with self.assertRaises(team.LockBusyError):
+                    with team.FileLock(path, "busy"):
+                        pass
+            finally:
+                first.__exit__(None, None, None)
+
+
+if __name__ == "__main__":
+    unittest.main()

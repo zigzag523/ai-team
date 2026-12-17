@@ -1,0 +1,36 @@
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Build outputs
+build/
+dist/
+*.egg-info/
+
+# Local AI TEAM runtime state
+state/
+.runtime/
+*.lock
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# Local editor / OS files
+.DS_Store
+.idea/
+.vscode/

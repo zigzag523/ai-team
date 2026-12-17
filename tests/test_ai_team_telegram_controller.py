@@ -1,0 +1,348 @@
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+SOURCE = Path(__file__).resolve().parents[1] / "ai_team" / "telegram_controller.py"
+SPEC = importlib.util.spec_from_file_location("ai_team_telegram_controller", SOURCE)
+MODULE = importlib.util.module_from_spec(SPEC)
+assert SPEC and SPEC.loader
+SPEC.loader.exec_module(MODULE)
+
+
+class FakeAPI:
+    def __init__(self):
+        self.messages = []
+        self.lock = threading.Lock()
+
+    def send(self, chat_id, text, keyboard=None):
+        with self.lock:
+            self.messages.append((chat_id, text, keyboard))
+            return {"message_id": len(self.messages)}
+
+    def edit(self, chat_id, message_id, text, keyboard=None):
+        with self.lock:
+            self.messages.append((chat_id, text, keyboard))
+
+    def answer_callback(self, callback_id, text=""):
+        pass
+
+
+class TestTelegramControllerHelpers(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        self.old_config = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.temp.name) / "config")
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir()
+
+    def tearDown(self):
+        if self.old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state
+        if self.old_config is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self.old_config
+        self.temp.cleanup()
+
+    def test_main_keyboard_has_queue_and_required_control_areas(self):
+        keyboard = MODULE.main_keyboard()["inline_keyboard"]
+        labels = {button["text"] for row in keyboard for button in row}
+        self.assertTrue({"📊 Сводка", "📋 Задачи", "🧠 Маршруты", "🧭 Проверка Router", "🩺 Диагностика", "📉 Квоты Codex", "➕ Новая задача", "📥 Очередь операций"} <= labels)
+
+    def test_codex_and_apply_actions_require_second_confirmation(self):
+        task = {"id": "0123456789", "status": "planned"}
+        actions = [button["callback_data"] for row in MODULE.task_keyboard(task)["inline_keyboard"] for button in row]
+        self.assertIn("ask:exec:0123456789", actions)
+        self.assertNotIn("yes:exec:0123456789", actions)
+        self.assertNotIn("execute:0123456789", actions)
+
+    def test_patch_ready_state_shows_review_and_apply_confirmation_path(self):
+        task = {"id": "0123456789", "status": "patch_ready", "router_patch": "diff"}
+        actions = [button["callback_data"] for row in MODULE.task_keyboard(task)["inline_keyboard"] for button in row]
+        self.assertIn("view:diff:0123456789", actions)
+        self.assertIn("ask:apply:0123456789", actions)
+        self.assertNotIn("yes:apply:0123456789", actions)
+
+    def test_project_root_accepts_a_separate_workspace_without_ai_team_files(self):
+        target = Path(self.temp.name) / "separate-workspace"
+        target.mkdir()
+        self.assertEqual(MODULE.project_root(str(target)), target.resolve())
+        self.assertFalse((target / ".codex" / "tools" / "ai_team_orchestrator.py").exists())
+
+    def test_cli_is_launched_from_ai_team_install_not_workspace(self):
+        captured = {}
+        def fake_run(command, **kwargs):
+            captured["command"] = command
+            captured.update(kwargs)
+            from types import SimpleNamespace
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+        with unittest.mock.patch.object(MODULE.subprocess, "run", side_effect=fake_run):
+            code, output = MODULE._run_cli(self.root, "doctor", timeout=10)
+        self.assertEqual(code, 0)
+        self.assertEqual(output, "ok")
+        self.assertEqual(Path(captured["command"][1]), MODULE.TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py")
+        self.assertEqual(captured["cwd"], self.root)
+        self.assertIn("--root", captured["command"])
+
+    def test_task_storage_uses_same_project_digest_as_orchestrator(self):
+        expected = hashlib.sha256(str(self.root.resolve()).encode("utf-8")).hexdigest()[:20]
+        self.assertTrue(str(MODULE.task_state_dir(self.root)).endswith(expected))
+
+    def test_job_queue_is_separate_per_project(self):
+        expected = hashlib.sha256(str(self.root.resolve()).encode("utf-8")).hexdigest()[:20]
+        self.assertTrue(str(MODULE.job_queue_path(self.root)).endswith(expected + "/jobs.json"))
+
+    def test_owner_private_chat_is_authorized_but_group_and_other_user_are_not(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        owner_dm = {"message": {"from": {"id": 12345}, "chat": {"id": 12345, "type": "private"}}}
+        other_dm = {"message": {"from": {"id": 54321}, "chat": {"id": 54321, "type": "private"}}}
+        owner_group = {"message": {"from": {"id": 12345}, "chat": {"id": -100, "type": "group"}}}
+        self.assertTrue(controller.authorized(owner_dm)[0])
+        self.assertFalse(controller.authorized(other_dm)[0])
+        self.assertFalse(controller.authorized(owner_group)[0])
+
+    def test_load_task_rejects_invalid_id(self):
+        with self.assertRaises(RuntimeError):
+            MODULE.load_task(self.root, "../secrets")
+
+    def test_load_task_reads_only_valid_schema(self):
+        directory = MODULE.task_state_dir(self.root)
+        directory.mkdir(parents=True, exist_ok=True)
+        task_id = "0123456789"
+        (directory / f"{task_id}.json").write_text(json.dumps({
+            "schema_version": 1, "id": task_id, "status": "planned", "title": "Test"
+        }), encoding="utf-8")
+        self.assertEqual(MODULE.load_task(self.root, task_id)["title"], "Test")
+
+    def test_chunks_respect_telegram_message_limit(self):
+        parts = MODULE.chunks("я" * 9000, limit=3900)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(len(part) <= 3900 for part in parts))
+        self.assertEqual("".join(parts), "я" * 9000)
+
+    def test_config_requires_owner_id_and_valid_token(self):
+        path = MODULE.config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "schema_version": 1,
+            "bot_token": "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ_1234567890",
+            "owner_telegram_id": 123456789,
+        }), encoding="utf-8")
+        os.chmod(path, 0o600)
+        token, owner = MODULE.load_config(path)
+        self.assertTrue(token.startswith("123456:"))
+        self.assertEqual(owner, 123456789)
+
+
+class TestPersistentTelegramQueue(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir()
+        self.api = FakeAPI()
+        self.controller = MODULE.Controller(self.root, self.api, owner_id=12345)
+
+    def tearDown(self):
+        if self.old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state
+        self.temp.cleanup()
+
+    def _wait_idle(self, controller=None, timeout=3):
+        controller = controller or self.controller
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with controller._queue_lock:
+                thread = controller._worker_thread
+                pending = any(j.get("status") in {"queued", "running"} for j in controller._jobs)
+            if thread is None and not pending:
+                return True
+            time.sleep(0.01)
+        return False
+
+    def test_enqueue_does_not_wait_for_telegram_notification(self):
+        send_entered = threading.Event()
+        release_send = threading.Event()
+        original_send = self.api.send
+        original_execute = self.controller._execute_job
+
+        def slow_send(chat_id, text, keyboard=None):
+            send_entered.set()
+            release_send.wait(2)
+            return original_send(chat_id, text, keyboard)
+
+        def blocked_execute(job):
+            return 0
+
+        self.api.send = slow_send
+        self.controller._execute_job = blocked_execute
+        try:
+            before = time.monotonic()
+            self.controller._enqueue_job("routes", 12345, None, "Сетевая проверка", {})
+            self.assertLess(time.monotonic() - before, 0.2)
+            self.assertTrue(send_entered.wait(1))
+        finally:
+            release_send.set()
+            self.api.send = original_send
+            self.controller._execute_job = original_execute
+        self.assertTrue(self._wait_idle())
+
+    def test_jobs_are_persisted_with_private_file_permissions(self):
+        entered = threading.Event()
+        release = threading.Event()
+        original = self.controller._execute_job
+
+        def blocked(job):
+            entered.set()
+            release.wait(2)
+            return 0
+
+        self.controller._execute_job = blocked
+        try:
+            job_id = self.controller._enqueue_job("routes", 12345, None, "Первая операция", {})
+            self.assertTrue(entered.wait(1))
+            path = self.controller.queue_path
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["jobs"][0]["id"], job_id)
+            self.assertEqual(data["jobs"][0]["status"], "running")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        finally:
+            release.set()
+            self.controller._execute_job = original
+        self.assertTrue(self._wait_idle())
+
+    def test_jobs_execute_fifo_without_parallel_workers(self):
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        calls = []
+
+        def execute(job):
+            calls.append(job["label"])
+            if job["label"] == "one":
+                first_entered.set()
+                release_first.wait(2)
+            return 0
+
+        self.controller._execute_job = execute
+        self.controller._enqueue_job("cli", 12345, None, "one", {"args": ["doctor"], "timeout": 60, "task_id": None})
+        self.assertTrue(first_entered.wait(1))
+        before = time.monotonic()
+        self.controller.handle_message({"text": "/start"}, 12345)
+        self.assertLess(time.monotonic() - before, 0.2)
+        self.assertTrue(any("AI TEAM" in message[1] for message in self.api.messages))
+        self.controller._enqueue_job("cli", 12345, None, "two", {"args": ["quota"], "timeout": 30, "task_id": None})
+        self.controller._enqueue_job("cli", 12345, None, "three", {"args": ["doctor", "--verbose"], "timeout": 60, "task_id": None})
+        with self.controller._queue_lock:
+            self.assertEqual(sum(j["status"] == "queued" for j in self.controller._jobs), 2)
+        release_first.set()
+        self.assertTrue(self._wait_idle())
+        self.assertEqual(calls, ["one", "two", "three"])
+        self.assertTrue(all(j["status"] == "completed" for j in self.controller._jobs))
+
+    def test_duplicate_pending_operation_is_rejected(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocked(job):
+            entered.set()
+            release.wait(2)
+            return 0
+
+        self.controller._execute_job = blocked
+        payload = {"args": ["execute", "0123456789"], "timeout": 3600, "task_id": "0123456789"}
+        try:
+            self.controller._enqueue_job("cli", 12345, None, "Codex", payload)
+            self.assertTrue(entered.wait(1))
+            with self.assertRaisesRegex(RuntimeError, "уже ожидает или выполняется"):
+                self.controller._enqueue_job("cli", 12345, None, "Codex повторно", payload)
+        finally:
+            release.set()
+        self.assertTrue(self._wait_idle())
+
+    def test_restart_marks_running_and_queued_jobs_interrupted_without_replay(self):
+        path = self.controller.queue_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(path.parent, 0o700)
+        common = {
+            "kind": "routes", "chat_id": 12345, "message_id": None,
+            "payload": {}, "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+        }
+        jobs = [
+            dict(common, id="a" * 16, label="Была запущена", status="running"),
+            dict(common, id="b" * 16, label="Ожидала запуска", status="queued"),
+        ]
+        path.write_text(json.dumps({"schema_version": 1, "jobs": jobs}), encoding="utf-8")
+        os.chmod(path, 0o600)
+        second_api = FakeAPI()
+        second = MODULE.Controller(self.root, second_api, owner_id=12345)
+        self.assertEqual([j["status"] for j in second._jobs], ["interrupted", "interrupted"])
+        self.assertEqual(len(second._recovered_jobs), 2)
+        self.assertIsNone(second._worker_thread)
+        self.assertTrue(all("Автоматический повтор запрещён" in j["error"] for j in second._jobs))
+        third = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        self.assertEqual(third._recovered_jobs, [])
+        second._notify_recovered_jobs()
+        self.assertTrue(any("не повторялась автоматически" in msg[1] for msg in second_api.messages))
+
+    def test_router_check_command_uses_persistent_queue(self):
+        captured = []
+        self.controller._enqueue_job = lambda *args: captured.append(args) or "d" * 16
+        self.controller.handle_message({"text": "/routercheck"}, 12345)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0][0], "router-diagnose")
+        self.assertEqual(captured[0][3], "Локальная диагностика Router")
+        self.assertEqual(captured[0][4], {})
+
+    def test_router_diagnostic_queue_kind_is_validated(self):
+        path = self.controller.queue_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(path.parent, 0o700)
+        job = {
+            "id": "d" * 16, "kind": "router-diagnose", "chat_id": 12345,
+            "message_id": None, "label": "Локальная диагностика Router", "payload": {},
+            "status": "completed", "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+        }
+        path.write_text(json.dumps({"schema_version": 1, "jobs": [job]}), encoding="utf-8")
+        os.chmod(path, 0o600)
+        restored = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        self.assertEqual(restored._jobs[0]["kind"], "router-diagnose")
+
+    def test_corrupted_queue_fails_closed(self):
+        path = self.controller.queue_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{broken", encoding="utf-8")
+        os.chmod(path, 0o600)
+        os.chmod(path.parent, 0o700)
+        with self.assertRaisesRegex(RuntimeError, "повреждён"):
+            MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+
+    def test_queue_command_displays_states(self):
+        self.controller._jobs.append({
+            "id": "c" * 16, "kind": "routes", "chat_id": 12345,
+            "message_id": None, "label": "Тестовая операция", "payload": {},
+            "status": "interrupted", "error": "Не повторять автоматически.",
+        })
+        self.controller._show_queue(12345)
+        self.assertTrue(any("Прервано после перезапуска" in msg[1] for msg in self.api.messages))
+
+
+if __name__ == "__main__":
+    unittest.main()
