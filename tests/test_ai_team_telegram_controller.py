@@ -245,10 +245,10 @@ class TestTelegramControllerHelpers(unittest.TestCase):
             def edit(self, *_args, **_kwargs):
                 raise RuntimeError("Telegram offline")
 
-        self.controller.api = OfflineAPI()
+        controller = MODULE.Controller(self.root, OfflineAPI(), owner_id=12345)
         from unittest.mock import patch
         with patch.object(MODULE, "_run_cli", return_value=(0, "local operation succeeded")) as run:
-            code = self.controller._perform_sync(
+            code = controller._perform_sync(
                 12345, None, "Проверка", "doctor", timeout=10
             )
         self.assertEqual(code, 0)
@@ -261,11 +261,11 @@ class TestTelegramControllerHelpers(unittest.TestCase):
             def edit(self, *_args, **_kwargs):
                 raise RuntimeError("Telegram offline")
 
-        self.controller.api = OfflineAPI()
+        controller = MODULE.Controller(self.root, OfflineAPI(), owner_id=12345)
         from unittest.mock import patch
         with patch.object(MODULE, "_run_cli", return_value=(1, "router unavailable")) as run, \
              patch.object(MODULE, "list_tasks", return_value=[]):
-            code = self.controller._create_plan_sync(12345, "Проверить тест")
+            code = controller._create_plan_sync(12345, "Проверить тест")
         self.assertEqual(code, 1)
         run.assert_called_once()
 
