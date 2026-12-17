@@ -215,6 +215,28 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         MODULE.fcntl.flock(second.fileno(), MODULE.fcntl.LOCK_UN)
         second.close()
 
+    def test_non_finite_telegram_retry_after_is_ignored(self):
+        payload = {"parameters": {"retry_after": float("nan")}}
+        self.assertIsNone(MODULE._retry_after_from_payload(payload))
+
+    def test_controller_constructor_does_not_mutate_active_queue(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        path = controller.queue_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(path.parent, 0o700)
+        job = {
+            "id": "e" * 16, "kind": "routes", "chat_id": 12345,
+            "message_id": None, "label": "Already running", "payload": {},
+            "status": "running", "created_at": "2026-12-17T00:00:00+00:00",
+            "updated_at": "2026-12-17T00:00:00+00:00",
+        }
+        path.write_text(json.dumps({"schema_version": 1, "jobs": [job]}), encoding="utf-8")
+        os.chmod(path, 0o600)
+        second = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        stored = json.loads(path.read_text(encoding="utf-8"))["jobs"][0]
+        self.assertEqual(stored["status"], "running")
+        self.assertEqual(second._jobs[0]["status"], "running")
+
     def test_config_requires_owner_id_and_valid_token(self):
         path = MODULE.config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -375,6 +397,10 @@ class TestPersistentTelegramQueue(unittest.TestCase):
         os.chmod(path, 0o600)
         second_api = FakeAPI()
         second = MODULE.Controller(self.root, second_api, owner_id=12345)
+        # Construction is read-only: interrupted-job recovery runs only in the
+        # polling loop after its process-wide lock has been acquired.
+        self.assertEqual([j["status"] for j in second._jobs], ["running", "queued"])
+        second._recovered_jobs = second._recover_interrupted_jobs()
         self.assertEqual([j["status"] for j in second._jobs], ["interrupted", "interrupted"])
         self.assertEqual(len(second._recovered_jobs), 2)
         self.assertIsNone(second._worker_thread)

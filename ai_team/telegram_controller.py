@@ -10,6 +10,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -301,9 +302,10 @@ def _retry_after_from_payload(payload: Any) -> float | None:
     value = parameters.get("retry_after") if isinstance(parameters, dict) else None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if value <= 0:
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0:
         return None
-    return min(float(value), 3600.0)
+    return min(numeric, 3600.0)
 
 
 class TelegramAPIError(RuntimeError):
@@ -493,7 +495,9 @@ class Controller:
         self._queue_lock = threading.RLock()
         self._worker_thread: threading.Thread | None = None
         self._jobs = self._load_job_queue()
-        self._recovered_jobs = self._recover_interrupted_jobs()
+        # Queue recovery mutates persistent state and therefore runs only after
+        # run() has acquired the process-wide Telegram polling lock.
+        self._recovered_jobs: list[dict[str, Any]] = []
 
     def _load_job_queue(self) -> list[dict[str, Any]]:
         path = self.queue_path
@@ -1315,6 +1319,7 @@ class Controller:
                 instance_lock.close()
 
     def _run_locked(self) -> None:
+        self._recovered_jobs = self._recover_interrupted_jobs()
         self.api.call("setMyCommands", {"commands": [
             {"command": "start", "description": "Открыть панель управления"},
             {"command": "status", "description": "Сводка AI Team"},
