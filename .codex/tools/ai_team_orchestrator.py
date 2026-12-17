@@ -39,6 +39,7 @@ from ai_team.codex_usage import (
 from ai_team.router_patch import (
     RouterPatchError, apply_router_patch, target_hashes, validate_and_stage_patch,
 )
+from ai_team.task_store import TaskStore, TaskConflictError
 
 SCHEMA_VERSION = 1
 CODEX_MIN_REMAINING_PERCENT = 20.0
@@ -217,30 +218,6 @@ def state_dir(root: Path) -> Path:
     return path
 
 
-def atomic_write(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if path.is_symlink():
-        raise RuntimeError(f"Отказ от записи в symlink: {path.name}")
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp, path)
-        os.chmod(path, 0o600)
-    finally:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
-
-
-def atomic_json(path: Path, obj: dict) -> None:
-    atomic_write(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
-
-
 class LockBusyError(RuntimeError):
     """Raised only when another live process currently owns a lock."""
 
@@ -300,82 +277,6 @@ class CodexQuotaBlocked(RuntimeError):
 
 class RouterPausedError(RuntimeError):
     """Router cannot safely continue; task stays resumable without Codex fallback."""
-
-
-class TaskStore:
-    def __init__(self, root: Path):
-        self.root = root
-        self.directory = state_dir(root)
-
-    def task_path(self, task_id: str) -> Path:
-        if not re.fullmatch(r"[a-f0-9]{10}", task_id):
-            raise RuntimeError("Некорректный ID задачи.")
-        return self.directory / f"{task_id}.json"
-
-    def load(self, task_id: str) -> dict:
-        path = self.task_path(task_id)
-        if path.is_symlink() or not path.is_file():
-            raise RuntimeError("Задача не найдена или её файл недоступен.")
-        if path.stat().st_size > 2 * 1024 * 1024:
-            raise RuntimeError("Файл задачи превышает допустимый размер.")
-        try:
-            item = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raise RuntimeError("Файл задачи повреждён или недоступен.") from None
-        if not isinstance(item, dict) or item.get("schema_version") != SCHEMA_VERSION:
-            raise RuntimeError("Неизвестная схема файла задачи; файл не изменён.")
-        return item
-
-    def save(self, item: dict) -> None:
-        item["updated_at"] = utc_now()
-        atomic_json(self.task_path(item["id"]), item)
-
-    def create(self, title: str, request: str, baseline_paths: list[str]) -> dict:
-        title, request = title.strip(), request.strip()
-        if not title or len(title) > 200:
-            raise RuntimeError("Название должно содержать от 1 до 200 символов.")
-        if not request or len(request) > MAX_TASK_CHARS:
-            raise RuntimeError(f"Задача должна содержать от 1 до {MAX_TASK_CHARS} символов.")
-        if contains_secret_like_text(title + "\n" + request):
-            raise RuntimeError("В задаче обнаружен текст, похожий на секрет. Удали ключи/токены и повтори.")
-        task_id = uuid.uuid4().hex[:10]
-        stamp = utc_now()
-        item = {
-            "schema_version": SCHEMA_VERSION,
-            "id": task_id,
-            "title": title,
-            "request": request,
-            "status": "created",
-            "created_at": stamp,
-            "updated_at": stamp,
-            "project_root": str(self.root),
-            "project_name": self.root.name,
-            "baseline_paths": baseline_paths,
-            "baseline_hashes": hash_dirty_paths(self.root, baseline_paths),
-            "planner_advice": "",
-            "plan": "",
-            "execution_report": "",
-            "review_report": "",
-            "after_hashes": {},
-            "allowed_paths": [],
-            "unexpected_paths": [],
-            "error": "",
-        }
-        self.save(item)
-        return item
-
-    def list(self) -> list[dict]:
-        items = []
-        for path in sorted(self.directory.glob("*.json")):
-            if path.is_symlink() or not path.is_file():
-                continue
-            try:
-                item = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(item, dict) and item.get("schema_version") == SCHEMA_VERSION:
-                    items.append(item)
-            except (OSError, json.JSONDecodeError):
-                continue
-        return sorted(items, key=lambda x: x.get("created_at", ""), reverse=True)
 
 
 def codex_command(binary: str, sandbox: str, root: Path) -> list[str]:
@@ -1187,7 +1088,9 @@ def run_full_task(args: argparse.Namespace) -> int:
     request = args.request.strip()
     first_line = next((line.strip() for line in request.splitlines() if line.strip()), "AI Team task")
     title = (args.title or first_line[:180] or "AI Team task").strip()
-    item = store.create(title, request, git_status_paths(root))
+    baseline_paths = git_status_paths(root)
+    item = store.create(title, request, baseline_paths,
+                        baseline_hashes=hash_dirty_paths(root, baseline_paths))
     item["planner_mode"] = args.planner
     item["reviewer_mode"] = args.reviewer
     item["auto_pipeline"] = True
@@ -1240,7 +1143,9 @@ def create_plan(args: argparse.Namespace) -> int:
     if request_path.stat().st_size > MAX_TASK_CHARS * 4:
         raise RuntimeError("Файл задачи слишком большой; максимум 50 000 символов.")
     request = request_path.read_text(encoding="utf-8")
-    item = store.create(args.title, request, git_status_paths(root))
+    baseline_paths = git_status_paths(root)
+    item = store.create(args.title, request, baseline_paths,
+                        baseline_hashes=hash_dirty_paths(root, baseline_paths))
     planner_mode = "router" if args.allow_router else args.planner
     item["planner_mode"] = planner_mode
     item["reviewer_mode"] = args.reviewer

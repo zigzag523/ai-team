@@ -31,6 +31,7 @@ from ai_team.agent_registry import (
     record_agent_result, is_agent_paused, active_task_for_role,
 )
 from ai_team.stats import format_task_stats
+from ai_team.task_store import TaskStore, TaskStoreError
 
 TEAM_ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "AI Team Control"
@@ -109,61 +110,18 @@ def job_queue_path(root: Path) -> Path:
 
 
 def list_tasks(root: Path) -> list[dict[str, Any]]:
-    directory = task_state_dir(root)
-    if not directory.exists():
-        return []
-    if not directory.is_dir():
-        raise RuntimeError("Каталог состояния задач недоступен.")
-    result: list[dict[str, Any]] = []
-    for file in directory.glob("*.json"):
-        if file.is_symlink() or not file.is_file() or file.stat().st_size > 2 * 1024 * 1024:
-            continue
-        try:
-            item = json.loads(file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if (isinstance(item, dict) and item.get("schema_version") == 1
-                and isinstance(item.get("id"), str) and TASK_ID_RE.fullmatch(item["id"])):
-            result.append(item)
-    return sorted(result, key=lambda x: str(x.get("created_at", "")), reverse=True)
+    return TaskStore(root).list()
 
 
 def load_task(root: Path, task_id: str) -> dict[str, Any]:
-    if not TASK_ID_RE.fullmatch(task_id):
-        raise RuntimeError("Некорректный ID задачи.")
-    path = task_state_dir(root) / f"{task_id}.json"
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
-        raise RuntimeError("Задача не найдена или её файл недоступен.")
-    try:
-        item = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        raise RuntimeError("Файл задачи повреждён или недоступен.") from None
-    if not isinstance(item, dict) or item.get("schema_version") != 1 or item.get("id") != task_id:
-        raise RuntimeError("Неизвестная схема файла задачи.")
-    return item
+    return TaskStore(root).load(task_id)
 
 
 def save_task(root: Path, item: dict[str, Any]) -> None:
-    task_id = str(item.get("id", ""))
-    if not TASK_ID_RE.fullmatch(task_id):
-        raise RuntimeError("Некорректный ID задачи.")
-    directory = task_state_dir(root)
-    path = directory / f"{task_id}.json"
-    if path.is_symlink() or not path.is_file():
+    store = TaskStore(root)
+    if not store.task_path(str(item.get("id", ""))).is_file():
         raise RuntimeError("Файл задачи недоступен для безопасного обновления.")
-    fd, temporary = tempfile.mkstemp(prefix=f".{task_id}-", dir=directory)
-    try:
-        os.fchmod(fd, 0o600)
-        item["updated_at"] = datetime.now(timezone.utc).isoformat()
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(item, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    store.save(item)
 
 
 def _utf16_units(value: str) -> int:

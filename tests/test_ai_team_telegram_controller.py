@@ -269,6 +269,29 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         self.assertEqual(code, 1)
         run.assert_called_once()
 
+
+    def test_telegram_and_cli_share_revisioned_task_store(self):
+        item = MODULE.TaskStore(self.root).create("Shared", "One task shared by both interfaces", [])
+        loaded = MODULE.load_task(self.root, item["id"])
+        self.assertEqual(loaded["revision"], 1)
+        loaded["status"] = "cancelled"
+        MODULE.save_task(self.root, loaded)
+        saved = MODULE.TaskStore(self.root).load(item["id"])
+        self.assertEqual(saved["revision"], 2)
+        self.assertEqual(saved["status"], "cancelled")
+        self.assertEqual(saved["history"][-1]["from"], "created")
+        self.assertEqual(saved["history"][-1]["to"], "cancelled")
+
+    def test_telegram_stale_task_save_is_rejected(self):
+        item = MODULE.TaskStore(self.root).create("Shared", "One task shared by both interfaces", [])
+        stale = MODULE.load_task(self.root, item["id"])
+        current = MODULE.TaskStore(self.root).load(item["id"])
+        current["status"] = "planned"
+        MODULE.TaskStore(self.root).save(current)
+        stale["status"] = "cancelled"
+        with self.assertRaises(MODULE.TaskStoreError):
+            MODULE.save_task(self.root, stale)
+
     def test_config_requires_owner_id_and_valid_token(self):
         path = MODULE.config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
