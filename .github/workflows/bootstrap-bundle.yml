@@ -3,7 +3,7 @@ name: Bootstrap AI TEAM source
 on:
   push:
     paths:
-      - "AI_TEAM_FULL_SOURCE.zip"
+      - ".bootstrap/READY"
 
 permissions:
   contents: write
@@ -18,20 +18,32 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Safely expand source archive
+      - name: Reconstruct and safely expand the source archive
         run: |
           python - <<'PY'
           from pathlib import Path, PurePosixPath
+          import base64
+          import hashlib
           import shutil
           import stat
           import tempfile
           import zipfile
 
+          staging = Path(".bootstrap")
+          ready = (staging / "READY").read_text(encoding="ascii").strip()
+          parts = sorted(staging.glob("part-*.b64"))
+          if not parts:
+              raise SystemExit("No archive parts were uploaded.")
+          encoded = "".join(part.read_text(encoding="ascii").strip() for part in parts)
+          payload = base64.b64decode(encoded, validate=True)
+          if hashlib.sha256(payload).hexdigest() != ready:
+              raise SystemExit("Bootstrap archive checksum mismatch.")
           archive = Path("AI_TEAM_FULL_SOURCE.zip")
+          archive.write_bytes(payload)
+
           expected_root = "AI_TEAM_FULL_SOURCE"
           with zipfile.ZipFile(archive) as bundle:
-              members = bundle.infolist()
-              for item in members:
+              for item in bundle.infolist():
                   path = PurePosixPath(item.filename)
                   if not path.parts or path.parts[0] != expected_root or ".." in path.parts:
                       raise SystemExit(f"Unexpected archive path: {item.filename}")
@@ -52,7 +64,9 @@ jobs:
                       else:
                           destination.parent.mkdir(parents=True, exist_ok=True)
                           shutil.copy2(item, destination)
+
           archive.unlink()
+          shutil.rmtree(staging)
           Path(".github/workflows/bootstrap-bundle.yml").unlink(missing_ok=True)
           PY
       - name: Install test dependency
