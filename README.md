@@ -7,7 +7,7 @@ AI TEAM объединяет оркестратор задач, LLM Router, пр
 ## Возможности
 
 - **Оркестратор**: планирование, выполнение, независимое ревью, повторное продолжение и восстановление задач.
-- **LLM Router**: текстовые запросы к OpenRouter, TokenClub, Gemini, Groq, Cerebras и Mistral с fallback-маршрутами.
+- **LLM Router**: текстовые запросы к OpenRouter, TokenClub (tokenclub.hk), Tooken Club (tooken.club), Gemini, Groq, Cerebras и Mistral с fallback-маршрутами.
 - **Политика маршрутов**: fail-closed allow-list для моделей, которые владелец отдельно проверил на бесплатный тариф.
 - **Защитные механизмы**: явное подтверждение выполнения, проверка защищённых путей, фиксация исходного Git-состояния, безопасная обработка diff.
 - **Учёт**: локальный дневной бюджет, cooldown после временных ошибок, учёт использования Codex.
@@ -81,7 +81,8 @@ python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py status
 Ключи берутся из переменных окружения. Поддерживаемые имена:
 
 - `OPENROUTER_API_KEY`
-- `TOKENCLUB_API_KEY`
+- `TOKENCLUB_API_KEY` — TokenClub на `api.tokenclub.hk` (отдельный сервис)
+- `TOOKENCLUB_API_KEY` — Tooken Club на `tooken.club`
 - `GEMINI_API_KEY`
 - `GROQ_API_KEY`
 - `CEREBRAS_API_KEY`
@@ -103,6 +104,7 @@ set +a
 
 ```bash
 python /путь/к/ai-team/llm_router.py providers
+python /путь/к/ai-team/llm_router.py discover
 python /путь/к/ai-team/llm_router.py diagnose
 python /путь/к/ai-team/llm_router.py set-route --role planner --provider gemini --model ИМЯ_МОДЕЛИ
 python /путь/к/ai-team/llm_router.py show-routes
