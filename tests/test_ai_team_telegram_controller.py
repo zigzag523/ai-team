@@ -122,7 +122,8 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         directory.mkdir(parents=True, exist_ok=True)
         task_id = "0123456789"
         (directory / f"{task_id}.json").write_text(json.dumps({
-            "schema_version": 1, "id": task_id, "status": "planned", "title": "Test"
+            "schema_version": 1, "id": task_id, "status": "planned",
+            "title": "Test", "request": "Valid legacy task fixture"
         }), encoding="utf-8")
         self.assertEqual(MODULE.load_task(self.root, task_id)["title"], "Test")
 

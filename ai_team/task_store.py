@@ -198,9 +198,8 @@ class TaskStore:
         if not _valid_id(task_id):
             raise TaskStoreError("Некорректный ID задачи.")
         path = self.task_path(task_id)
-        expected = item.get("revision", 0)
-        if type(expected) is not int or expected < 0:
-            raise TaskStoreError("Некорректная ожидаемая ревизия задачи.")
+        validated_input = self._validate(item, task_id)
+        expected = validated_input["revision"]
         with self._write_lock(task_id):
             existing = self._read_path(path, task_id) if path.exists() else None
             actual = existing["revision"] if existing else 0
@@ -210,7 +209,7 @@ class TaskStore:
                     f"(ожидалась ревизия {expected}, текущая {actual}). "
                     "Перечитай задачу и повтори действие после проверки."
                 )
-            payload = dict(item)
+            payload = dict(validated_input)
             previous = existing.get("status") if existing else None
             current = payload.get("status")
             next_revision = actual + 1
