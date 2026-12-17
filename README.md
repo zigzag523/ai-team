@@ -12,6 +12,7 @@ AI TEAM объединяет оркестратор задач, LLM Router, пр
 - **Защитные механизмы**: явное подтверждение выполнения, проверка защищённых путей, фиксация исходного Git-состояния, безопасная обработка diff.
 - **Учёт**: локальный дневной бюджет, cooldown после временных ошибок, учёт использования Codex.
 - **Профили агентов**: General, Planner, Coder, Reviewer, Tester.
+- **Project Memory**: долговременные заметки отдельно для каждого проекта; только подтверждённые владельцем факты попадают в контекст, предложения ревьюера требуют ручного одобрения.
 - **Telegram-пульт (необязательно)**: отдельный бот с allow-list владельца, паузой агентов и очередью команд. Он не запускается автоматически.
 
 ## Требования
@@ -73,9 +74,27 @@ python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py doctor
 python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py plan --help
 python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py run --help
 python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py status
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py memory show
 ```
 
-Команда `inspect` строит безопасную карту целевого репозитория: языки, manifests и зависимости, точки входа, тестовые каталоги, Python-символы и локальные связи импортов. Команды `plan` и `run` обновляют этот профиль автоматически перед планированием. Профиль хранится отдельно в локальном `XDG_STATE_HOME/ai-team/projects`; исходники, `.env`, ключи, базы и логи в него не копируются, а код проекта не исполняется.
+Управление долговременной памятью:
+
+```bash
+# Добавить проверенный факт владельца — сразу доступен следующим задачам
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py memory add --category architecture --text "Playerok API-клиент находится в playerok/client.py" --evidence "playerok/client.py:PlayerokClient"
+
+# Просмотреть заметки и предложения ИИ
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py memory show
+
+# Одобрить / отклонить предложение ревьюера по его ID
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py memory approve ID_ЗАПИСИ
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py memory reject ID_ЗАПИСИ
+
+# Удалить устаревшую запись
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py memory remove ID_ЗАПИСИ
+```
+
+Команда `inspect` строит безопасную карту целевого репозитория: языки, manifests и зависимости, точки входа, тестовые каталоги, Python-символы и локальные связи импортов. Команды `plan` и `run` обновляют этот профиль автоматически перед планированием. Профиль хранится отдельно в локальном `XDG_STATE_HOME/ai-team/projects`; исходники, `.env`, ключи, базы и логи в него не копируются, а код проекта не исполняется. Project Memory хранится рядом в отдельном файле `project-memory.json`, изолированном хешем корня проекта и защищённом правами `0700/0600`. Автоматические предложения ревьюера всегда имеют статус `pending`; они не влияют на ответы, пока владелец явно не выполнит `memory approve`. Записи можно просматривать, отклонять и удалять. Память не синхронизируется между проектами и не добавляет секреты в контекст.
 
 Перед `execute`, `resume`, `watch` или применением подготовленного diff внимательно проверяй план и список разрешённых файлов. Автоматические тесты не заменяют ревью изменений.
 
