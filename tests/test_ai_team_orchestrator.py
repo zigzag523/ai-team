@@ -391,5 +391,111 @@ class OrchestratorTests(unittest.TestCase):
                 first.__exit__(None, None, None)
 
 
+    def test_paid_router_uses_one_tooken_model_and_separate_daily_ledger(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            config_home = root / "config"
+            state_home = root / "state"
+            policy_dir = config_home / "ai-team"
+            policy_dir.mkdir(parents=True)
+            (policy_dir / "ai-team-policy.json").write_text(json.dumps({
+                "schema_version": 1,
+                "router_free_routes": {},
+                "router_paid_routes": {
+                    "planner": [{"provider": "tookenclub", "model": "gpt-5.5"}],
+                },
+            }), encoding="utf-8")
+
+            captured = {}
+            class FakeLedger:
+                def __init__(self, path):
+                    captured["ledger_path"] = Path(path)
+
+            class FakeRouter:
+                def __init__(self, config, ledger):
+                    captured["config"] = config
+                    captured["ledger"] = ledger
+
+                def generate(self, role, prompt, system="", max_output_tokens=None):
+                    captured["call"] = (role, prompt, system, max_output_tokens)
+                    return SimpleNamespace(
+                        text="1. Понимание задачи",
+                        provider="tookenclub",
+                        model="gpt-5.5",
+                        attempts=1,
+                        total_tokens=100,
+                    )
+
+            fake_module = types.ModuleType("llm_router")
+            fake_module.BudgetLedger = FakeLedger
+            fake_module.ModelRouter = FakeRouter
+            fake_module.load_config = lambda: {
+                "roles": {},
+                "limits": {"max_output_tokens": 1200, "timeout_seconds": 90,
+                           "retry_attempts": 1, "max_fallbacks": 3,
+                           "daily_request_limit": 0, "daily_token_limit": 0},
+            }
+            with patch.dict(os.environ, {
+                "XDG_CONFIG_HOME": str(config_home),
+                "XDG_STATE_HOME": str(state_home),
+            }), patch.dict(sys.modules, {"llm_router": fake_module}), \
+                 patch("ai_team.router_budget.reserve_router_budget", return_value={"ticket": 1}) as reserve, \
+                 patch("ai_team.router_budget.settle_router_budget") as settle:
+                text, identity = team._router_generate_paid(
+                    root, "planner", "Plan this", "System", 100
+                )
+
+            self.assertEqual(text, "1. Понимание задачи")
+            self.assertIn("платный маршрут", identity)
+            self.assertEqual(captured["ledger_path"], state_home / "ai-team" / "router-paid-usage.json")
+            self.assertEqual(
+                captured["config"]["roles"]["planner"],
+                [{"provider": "tookenclub", "model": "gpt-5.5"}],
+            )
+            self.assertEqual(captured["config"]["limits"]["retry_attempts"], 0)
+            self.assertEqual(captured["config"]["limits"]["max_fallbacks"], 0)
+            self.assertEqual(captured["config"]["limits"]["daily_request_limit"], 2)
+            self.assertEqual(captured["config"]["limits"]["daily_token_limit"], 8000)
+            self.assertEqual(captured["call"], ("planner", "Plan this", "System", 100))
+            reserve.assert_called_once_with(15, 100, 1)
+            settle.assert_called_once()
+
+    def test_paid_router_rejects_oversized_prompt_before_provider_call(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {
+            "XDG_CONFIG_HOME": td,
+            "XDG_STATE_HOME": str(Path(td) / "state"),
+        }):
+            with self.assertRaisesRegex(team.RouterPausedError, "слишком велик"):
+                team._router_generate_paid(
+                    Path(td), "planner", "x" * 16000, "system", 768
+                )
+
+    def test_paid_router_modes_are_explicit_cli_choices(self):
+        plan_args = team.build_parser().parse_args([
+            "plan", "--title", "Paid plan", "--task-file", "TASK.md",
+            "--planner", "paid-router", "--reviewer", "paid-router",
+        ])
+        self.assertEqual(plan_args.planner, "paid-router")
+        self.assertEqual(plan_args.reviewer, "paid-router")
+        review_args = team.build_parser().parse_args([
+            "review", "0123456789", "--reviewer", "paid-router",
+        ])
+        self.assertEqual(review_args.reviewer, "paid-router")
+
+    def test_watch_never_automatically_retries_paid_router_stage(self):
+        with tempfile.TemporaryDirectory() as td:
+            delay, reason = team._watch_delay(
+                Path(td),
+                {
+                    "status": "interrupted",
+                    "interrupted_stage": "plan",
+                    "planner_mode": "paid-router",
+                },
+                60, "codex", 10,
+            )
+            self.assertIsNone(delay)
+            self.assertIn("не повторяет платные запросы автоматически", reason)
+
+
 if __name__ == "__main__":
     unittest.main()
