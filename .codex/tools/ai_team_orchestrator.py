@@ -1386,14 +1386,16 @@ def run_full_task(args: argparse.Namespace) -> int:
     first_line = next((line.strip() for line in request.splitlines() if line.strip()), "AI Team task")
     title = (args.title or first_line[:180] or "AI Team task").strip()
     baseline_paths = git_status_paths(root)
-    item = store.create(title, request, baseline_paths,
-                        baseline_hashes=hash_dirty_paths(root, baseline_paths))
-    item["planner_mode"] = args.planner
-    item["reviewer_mode"] = args.reviewer
-    item["isolate"] = bool(getattr(args, "isolate", False))
-    item["auto_pipeline"] = True
-    item["repair_cycles"] = 0
-    store.save(item)
+    item = store.create(
+        title,
+        request,
+        baseline_paths,
+        baseline_hashes=hash_dirty_paths(root, baseline_paths),
+        auto_pipeline=True,
+        planner_mode=args.planner,
+        reviewer_mode=args.reviewer,
+        isolate=bool(getattr(args, "isolate", True)),
+    )
     print(f"Создана задача AI Team: {item['id']}")
     try:
         with task_lock(root, item["id"]):
@@ -1443,14 +1445,17 @@ def create_plan(args: argparse.Namespace) -> int:
         raise RuntimeError("Файл задачи слишком большой; максимум 50 000 символов.")
     request = request_path.read_text(encoding="utf-8")
     baseline_paths = git_status_paths(root)
-    item = store.create(args.title, request, baseline_paths,
-                        baseline_hashes=hash_dirty_paths(root, baseline_paths))
     planner_mode = "router" if args.allow_router else args.planner
-    item["planner_mode"] = planner_mode
-    item["reviewer_mode"] = args.reviewer
-    # --isolate records an execution preference; planning itself stays read-only.
-    item["isolate"] = bool(getattr(args, "isolate", False))
-    store.save(item)
+    # Planning stays read-only, but all new plans default to isolated execution.
+    item = store.create(
+        args.title,
+        request,
+        baseline_paths,
+        baseline_hashes=hash_dirty_paths(root, baseline_paths),
+        planner_mode=planner_mode,
+        reviewer_mode=args.reviewer,
+        isolate=bool(getattr(args, "isolate", True)),
+    )
     try:
         with task_lock(root, item["id"]):
             item["status"] = "planning"
@@ -2056,7 +2061,7 @@ def watch_task(args: argparse.Namespace) -> int:
 def watch_all_candidates(items: list[dict]) -> list[dict]:
     """Return only persisted end-to-end tasks approved for automatic continuation."""
     eligible_statuses = {
-        "planning", "executing", "reviewing", "planned", "executed", "reviewed",
+        "created", "planning", "executing", "reviewing", "planned", "executed", "reviewed",
         "interrupted", "quota_paused", "router_paused",
     }
     candidates = [
@@ -2082,6 +2087,17 @@ def _dispatch_watch_all_candidate(
             if item.get("isolate") is not True:
                 return "needs_isolation", "для watch-all требуется явный --isolate"
             status = item.get("status")
+            if status == "created":
+                # run_full_task persists auto_pipeline/isolation in the create()
+                # transaction. Recover a crash before planning through the normal
+                # resumable plan stage instead of leaving the task orphaned forever.
+                item["status"] = "interrupted"
+                item["interrupted_stage"] = "plan"
+                item["recovery_paths"] = git_status_paths(root)
+                item["recovery_hashes"] = hash_dirty_paths(root, item["recovery_paths"])
+                item["error"] = "Процесс завершился после создания задачи, до сохранения плана; dispatcher восстановит этап plan."
+                store.save(item)
+                status = "interrupted"
             if status in {"planning", "executing", "reviewing"}:
                 stage = item.get("active_stage") or {
                     "planning": "plan", "executing": "execute", "reviewing": "review",
@@ -2337,7 +2353,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--title", help="короткое название задачи")
     run.add_argument("--planner", choices=("auto", "codex", "router", "paid-router"), default="auto")
     run.add_argument("--reviewer", choices=("auto", "codex", "router", "paid-router"), default="auto")
-    run.add_argument("--isolate", action="store_true", help="выполнять задачу в отдельном Git worktree")
+    run_isolation = run.add_mutually_exclusive_group()
+    run_isolation.add_argument("--isolate", dest="isolate", action="store_true", help="выполнять задачу в отдельном Git worktree (по умолчанию)")
+    run_isolation.add_argument("--no-isolate", dest="isolate", action="store_false", help="использовать исходный checkout (только осознанно)")
+    run.set_defaults(isolate=True)
     run.add_argument("--codex-bin", default="codex")
     run.add_argument("--timeout", type=int, default=3600)
     run.set_defaults(func=run_full_task)
@@ -2347,7 +2366,10 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--task-file", required=True)
     plan.add_argument("--planner", choices=("auto", "codex", "router", "paid-router"), default="auto", help="paid-router: явный платный Tooken Club без fallback; auto/router: только бесплатный allow-list; codex: Codex CLI")
     plan.add_argument("--reviewer", choices=("auto", "codex", "router", "paid-router"), default="auto", help="paid-router: явный платный Tooken Club; auto/router: бесплатный allow-list; codex: Codex CLI")
-    plan.add_argument("--isolate", action="store_true", help="сохранить предпочтение отдельного worktree для execute")
+    plan_isolation = plan.add_mutually_exclusive_group()
+    plan_isolation.add_argument("--isolate", dest="isolate", action="store_true", help="выполнять будущую реализацию в отдельном worktree (по умолчанию)")
+    plan_isolation.add_argument("--no-isolate", dest="isolate", action="store_false", help="использовать исходный checkout при execute")
+    plan.set_defaults(isolate=True)
     plan.add_argument("--allow-router", action="store_true", help=argparse.SUPPRESS)  # backward-compatible alias
     plan.add_argument("--codex-bin", default="codex")
     plan.add_argument("--timeout", type=int, default=1800)
