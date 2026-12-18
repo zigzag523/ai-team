@@ -1,4 +1,6 @@
 import importlib.util
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import json
 import os
 import sys
@@ -725,11 +727,111 @@ class OrchestratorTests(unittest.TestCase):
             {"id": "cccccccccc", "status": "planned", "auto_pipeline": False, "created_at": "2026-12-18T00:00:00Z"},
             {"id": "dddddddddd", "status": "reviewed", "auto_pipeline": True, "created_at": "2026-12-18T00:30:00Z"},
             {"id": "eeeeeeeeee", "status": "execution_failed", "auto_pipeline": True, "created_at": "2026-12-18T00:15:00Z"},
+            {"id": "ffffffff01", "status": "created", "auto_pipeline": True, "isolate": True, "created_at": "2026-12-18T00:20:00Z"},
             {"id": "9999999999", "status": "reviewed", "auto_pipeline": True, "auto_pipeline_complete": True, "created_at": "2026-12-18T00:10:00Z"},
         ]
         selected = team.watch_all_candidates(items)
-        self.assertEqual([item["id"] for item in selected], ["dddddddddd", "aaaaaaaaaa", "bbbbbbbbbb"])
+        self.assertEqual(
+            [item["id"] for item in selected],
+            ["ffffffff01", "dddddddddd", "aaaaaaaaaa", "bbbbbbbbbb"],
+        )
  
+    def test_watch_all_recovers_created_task_before_plan_generation(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "README.md").write_text("base\\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+
+            store = team.TaskStore(root)
+            item = store.create(
+                "Crash before plan",
+                "Analyze and implement a small change",
+                [],
+                auto_pipeline=True,
+                planner_mode="router",
+                reviewer_mode="router",
+                isolate=True,
+            )
+            self.assertEqual(item["status"], "created")
+            args = SimpleNamespace(poll_seconds=15, codex_bin="codex", timeout=10)
+
+            with patch.object(team, "_watch_delay", return_value=(0.0, "retry allowed")):
+                with patch.object(team, "resume_task", return_value=0) as resume:
+                    outcome, detail = team._dispatch_watch_all_candidate(root, store, item["id"], args)
+
+            self.assertEqual(outcome, "processed")
+            self.assertEqual(detail, "")
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "interrupted")
+            self.assertEqual(saved["interrupted_stage"], "plan")
+            self.assertIn("до сохранения плана", saved["error"])
+            resume.assert_called_once()
+            self.assertEqual(resume.call_args.args[0].id, item["id"])
+
+    def test_parallel_dispatcher_runs_independent_isolated_tasks_concurrently(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "README.md").write_text("base\\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+
+            store = team.TaskStore(root)
+            items = []
+            for index in range(2):
+                item = store.create(
+                    f"Parallel task {index}",
+                    f"Implement independent change {index}",
+                    [],
+                    auto_pipeline=True,
+                    planner_mode="router",
+                    reviewer_mode="router",
+                    isolate=True,
+                )
+                item["status"] = "planned"
+                item["plan"] = (
+                    "1. Understanding\\n2. Design\\n"
+                    "3. Разрешённые к изменению файлы\\n"
+                    f"- feature_{index}.py\\n"
+                    "4. Steps\\n"
+                )
+                store.save(item)
+                item = team.prepare_task_worktree(root, store, item)
+                items.append(item)
+
+            barrier = threading.Barrier(2)
+            args = SimpleNamespace(poll_seconds=15, codex_bin="codex", timeout=10)
+
+            def concurrent_pipeline(_root, _task_id, _codex_bin, _timeout):
+                barrier.wait(timeout=5)
+                return 0
+
+            with patch.object(team, "continue_auto_pipeline", side_effect=concurrent_pipeline):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    futures = [
+                        pool.submit(team._dispatch_watch_all_candidate, root, store, item["id"], args)
+                        for item in items
+                    ]
+                    outcomes = [future.result(timeout=8) for future in futures]
+
+            self.assertEqual([outcome for outcome, _detail in outcomes], ["processed", "processed"])
+            paths = [Path(store.load(item["id"])["worktree"]["path"]) for item in items]
+            self.assertNotEqual(paths[0], paths[1])
+            self.assertTrue(all(path.is_dir() for path in paths))
+            self.assertEqual(team.git_status_paths(root), [])
+
     def test_watch_all_cli_is_available(self):
         parsed = team.build_parser().parse_args(["watch-all"])
         self.assertEqual(parsed.command, "watch-all")
@@ -812,12 +914,20 @@ class OrchestratorTests(unittest.TestCase):
 
 
     def test_cli_exposes_isolation_and_parallel_worker_limits(self):
+        run_default_args = team.build_parser().parse_args(["run", "change module"])
+        self.assertTrue(run_default_args.isolate)
+        run_legacy_args = team.build_parser().parse_args(["run", "change module", "--no-isolate"])
+        self.assertFalse(run_legacy_args.isolate)
         run_args = team.build_parser().parse_args(["run", "change module", "--isolate"])
         self.assertTrue(run_args.isolate)
         plan_args = team.build_parser().parse_args([
             "plan", "--title", "change module", "--task-file", "TASK.md", "--isolate",
         ])
         self.assertTrue(plan_args.isolate)
+        plan_default_args = team.build_parser().parse_args(["plan", "--title", "read", "--task-file", "TASK.md"])
+        self.assertTrue(plan_default_args.isolate)
+        plan_legacy_args = team.build_parser().parse_args(["plan", "--title", "read", "--task-file", "TASK.md", "--no-isolate"])
+        self.assertFalse(plan_legacy_args.isolate)
         execute_args = team.build_parser().parse_args(["execute", "0123456789", "--isolate"])
         self.assertTrue(execute_args.isolate)
         watch_args = team.build_parser().parse_args(["watch-all", "--workers", "3"])
