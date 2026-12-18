@@ -207,7 +207,7 @@ class WorktreeManagerTests(unittest.TestCase):
             text=True, capture_output=True, check=False,
         )
         self.assertEqual(check.returncode, 0, "fixture must be ignored by baseline .gitignore")
-        with self.assertRaisesRegex(WorktreeError, "изменения без потери данных запрещено"):
+        with self.assertRaisesRegex(WorktreeError, "без потери данных запрещено"):
             self.manager.remove("0123456789", expected_commit=self.commit)
         self.assertTrue(tree.is_dir())
         self.assertEqual(ignored_file.read_text(encoding="utf-8"), "keep me\n")
