@@ -405,10 +405,14 @@ except BaseException as exc:
                 root=str(root), poll_seconds=15, max_wait_hours=1,
                 codex_bin="codex", timeout=30,
             )
+            class StopWatcherForTest(Exception):
+                pass
+
             with patch.object(team, "codex_lock_is_free", return_value=False), patch.object(
-                team.time, "sleep", side_effect=KeyboardInterrupt
+                team, "_watch_sleep", side_effect=StopWatcherForTest
             ):
-                self.assertEqual(team.watch_all_task(args), 130)
+                with self.assertRaises(StopWatcherForTest):
+                    team.watch_all_task(args)
             saved = store.load(item["id"])
             self.assertEqual(saved["status"], "interrupted")
             self.assertEqual(saved["recovery_paths"], ["change.py"])
@@ -441,6 +445,117 @@ except BaseException as exc:
             self.assertNotIn("recovery_paths", saved)
             self.assertNotIn("recovery_hashes", saved)
             self.assertEqual(saved["worktree"]["state"], "needs_review")
+
+    def test_task_store_round_trips_isolation_preference(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item["isolate"] = True
+            store.save(item)
+            self.assertIs(store.load(item["id"])["isolate"], True)
+            loaded = store.load(item["id"])
+            loaded["isolate"] = False
+            store.save(loaded)
+            self.assertIs(store.load(item["id"])["isolate"], False)
+
+    def test_plan_cli_isolate_persists_and_execute_uses_saved_preference(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "tracked.py").write_text("VALUE = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "tracked.py"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+            task_file = Path(td) / "request.txt"
+            task_file.write_text("Add an isolated feature.", encoding="utf-8")
+            plan_text = (
+                "1. Понимание задачи\n2. Архитектура\n"
+                "3. Разрешённые к изменению файлы\n- `change.py`\n"
+                "4. Этапы реализации"
+            )
+            plan_args = team.build_parser().parse_args([
+                "--root", str(root), "plan", "--title", "Isolated plan",
+                "--task-file", str(task_file), "--planner", "router",
+                "--reviewer", "router", "--isolate",
+            ])
+            self.assertTrue(plan_args.isolate)
+            with patch.object(team, "generate_plan_for_item", return_value=(plan_text, "mock-plan")):
+                self.assertEqual(team.create_plan(plan_args), 0)
+            items = team.TaskStore(root).list()
+            item = next(value for value in items if value["title"] == "Isolated plan")
+            self.assertIs(team.TaskStore(root).load(item["id"])["isolate"], True)
+
+            execute_args = team.build_parser().parse_args([
+                "--root", str(root), "execute", item["id"],
+            ])
+            self.assertFalse(execute_args.isolate)
+            used_workspaces = []
+            def fake_codex(_prompt, workspace, _sandbox, _binary, **_kwargs):
+                used_workspaces.append(Path(workspace))
+                (Path(workspace) / "change.py").write_text("VALUE = 2\n", encoding="utf-8")
+                return "mocked execution report"
+            with patch.object(team, "run_codex", side_effect=fake_codex):
+                self.assertEqual(team.execute_task(execute_args), 0)
+            saved = team.TaskStore(root).load(item["id"])
+            self.assertIs(saved["isolate"], True)
+            self.assertEqual(saved["status"], "executed")
+            self.assertEqual(len(used_workspaces), 1)
+            self.assertNotEqual(used_workspaces[0], root)
+            self.assertEqual(used_workspaces[0], Path(saved["worktree"]["path"]))
+
+    def test_run_cli_isolate_uses_task_worktree_in_automatic_pipeline(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "tracked.py").write_text("VALUE = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "tracked.py"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+            plan_text = (
+                "1. Понимание задачи\n2. Архитектура\n"
+                "3. Разрешённые к изменению файлы\n- `new_feature.py`\n"
+                "4. Этапы реализации"
+            )
+            args = team.build_parser().parse_args([
+                "--root", str(root), "run", "Add a harmless feature",
+                "--title", "Run isolated", "--planner", "router",
+                "--reviewer", "router", "--isolate",
+            ])
+            self.assertTrue(args.isolate)
+            used_workspaces = []
+            def fake_codex(_prompt, workspace, sandbox, _binary, **_kwargs):
+                used_workspaces.append(Path(workspace))
+                self.assertEqual(sandbox, "workspace-write")
+                (Path(workspace) / "new_feature.py").write_text("VALUE = 7\n", encoding="utf-8")
+                return "mocked execution report"
+            with patch.object(team, "generate_plan_for_item", return_value=(plan_text, "mock-plan")), \
+                 patch.object(team, "run_codex", side_effect=fake_codex), \
+                 patch.object(
+                     team, "generate_review_for_item",
+                     return_value=("No blockers.\nVerdict: APPROVE", "mock-review"),
+                 ):
+                self.assertEqual(team.run_full_task(args), 0)
+            saved = next(
+                value for value in team.TaskStore(root).list()
+                if value["title"] == "Run isolated"
+            )
+            self.assertIs(saved["isolate"], True)
+            self.assertEqual(saved["status"], "reviewed")
+            self.assertTrue(saved["auto_pipeline_complete"])
+            self.assertEqual(len(used_workspaces), 1)
+            self.assertEqual(used_workspaces[0], Path(saved["worktree"]["path"]))
+            self.assertNotEqual(used_workspaces[0], root)
+            self.assertFalse((root / "new_feature.py").exists())
 
     def test_execute_cli_isolate_flag_prepares_and_uses_task_worktree(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(
@@ -646,7 +761,7 @@ except BaseException as exc:
                 "root=pathlib.Path(args[args.index('--cd')+1])\n"
                 "prompt=sys.stdin.read()\n"
                 "if 'Ты исполнитель главной универсальной AI Team' in prompt:\n"
-                " (root/'new_feature.py').write_text('VALUE = 1\n', encoding='utf-8')\n"
+                " (root/'new_feature.py').write_text('VALUE = 1\\n', encoding='utf-8')\n"
                 " print('Implemented and checked the isolated change.')\n"
                 "elif 'независимое read-only ревью' in prompt:\n"
                 " print('Блокирующих замечаний нет. Вердикт: APPROVE')\n"

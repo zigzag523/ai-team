@@ -1293,6 +1293,7 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
         args = SimpleNamespace(
             root=str(root), id=item_id, codex_bin=codex_bin, timeout=timeout,
             reviewer=item.get("reviewer_mode", "auto"),
+            isolate=bool(item.get("isolate", False)),
         )
         if item.get("status") == "planned":
             execute_task(args)
@@ -1341,6 +1342,7 @@ def run_full_task(args: argparse.Namespace) -> int:
                         baseline_hashes=hash_dirty_paths(root, baseline_paths))
     item["planner_mode"] = args.planner
     item["reviewer_mode"] = args.reviewer
+    item["isolate"] = bool(getattr(args, "isolate", False))
     item["auto_pipeline"] = True
     item["repair_cycles"] = 0
     store.save(item)
@@ -1397,6 +1399,8 @@ def create_plan(args: argparse.Namespace) -> int:
     planner_mode = "router" if args.allow_router else args.planner
     item["planner_mode"] = planner_mode
     item["reviewer_mode"] = args.reviewer
+    # --isolate records an execution preference; planning itself stays read-only.
+    item["isolate"] = bool(getattr(args, "isolate", False))
     store.save(item)
     try:
         with task_lock(root, item["id"]):
@@ -1412,7 +1416,11 @@ def create_plan(args: argparse.Namespace) -> int:
             print(f"План готов. ID задачи: {item['id']} (источник: {source})")
             print("Репозиторий не изменялся на этапе планирования.")
             print("\n" + plan)
-            print(f"\nПосле проверки плана: python3 .codex/tools/ai_team_orchestrator.py execute {item['id']}")
+            isolate_arg = " --isolate" if item.get("isolate") else ""
+            print(
+                "\nПосле проверки плана: python3 .codex/tools/ai_team_orchestrator.py "
+                f"execute {item['id']}{isolate_arg}"
+            )
             return 0
     except Exception as exc:
         item = store.load(item["id"])
@@ -1446,6 +1454,9 @@ def execute_task(args: argparse.Namespace) -> int:
     validate_plan_baseline(item, root)
     isolate_requested = bool(getattr(args, "isolate", False) or item.get("isolate", False))
     if isolate_requested:
+        if item.get("isolate") is not True:
+            item["isolate"] = True
+            store.save(item)
         item = prepare_task_worktree(root, store, item)
     workspace_root, item = resolve_task_workspace(root, store, item)
     validate_plan_baseline(item, root)
@@ -1861,6 +1872,11 @@ def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, time
     return None, "Статус задачи не требует автоматического ожидания."
 
 
+def _watch_sleep(seconds: float) -> None:
+    """Sleep between watcher polls; a local seam keeps loop tests deterministic."""
+    time.sleep(seconds)
+
+
 def watch_task(args: argparse.Namespace) -> int:
     """Wait for quota/cooldown recovery and resume one saved task without Codex fallback."""
     root = project_root(Path(args.root) if args.root else None)
@@ -1912,7 +1928,7 @@ def watch_task(args: argparse.Namespace) -> int:
                     return 2
                 if delay > 0:
                     print(f"Задача {args.id}: {reason} Ожидание {int(delay)} сек.")
-                    time.sleep(delay)
+                    _watch_sleep(delay)
                     continue
 
             try:
@@ -1931,7 +1947,7 @@ def watch_task(args: argparse.Namespace) -> int:
                 if latest.get("status") not in {"quota_paused", "router_paused"}:
                     print("Автоматические повторы остановлены: требуется ручная проверка причины.")
                     return 2
-                time.sleep(poll_seconds)
+                _watch_sleep(poll_seconds)
     except KeyboardInterrupt:
         print(f"Watcher остановлен пользователем. Задача {args.id} сохранена; повтори watch {args.id} для продолжения.")
         return 130
@@ -2048,7 +2064,7 @@ def watch_all_task(args: argparse.Namespace) -> int:
                         f"({exc.__class__.__name__}); статус {state}. "
                         "Другие задачи остаются в очереди."
                     )
-            time.sleep(poll_seconds)
+            _watch_sleep(poll_seconds)
     except KeyboardInterrupt:
         print("AI TEAM dispatcher остановлен пользователем; состояние задач сохранено.")
         return 130
@@ -2208,6 +2224,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--title", help="короткое название задачи")
     run.add_argument("--planner", choices=("auto", "codex", "router", "paid-router"), default="auto")
     run.add_argument("--reviewer", choices=("auto", "codex", "router", "paid-router"), default="auto")
+    run.add_argument(
+        "--isolate", action="store_true",
+        help="сохранить задачу и выполнить её в отдельном Git worktree",
+    )
     run.add_argument("--codex-bin", default="codex")
     run.add_argument("--timeout", type=int, default=3600)
     run.set_defaults(func=run_full_task)
@@ -2217,6 +2237,10 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--task-file", required=True)
     plan.add_argument("--planner", choices=("auto", "codex", "router", "paid-router"), default="auto", help="paid-router: явный платный Tooken Club без fallback; auto/router: только бесплатный allow-list; codex: Codex CLI")
     plan.add_argument("--reviewer", choices=("auto", "codex", "router", "paid-router"), default="auto", help="paid-router: явный платный Tooken Club; auto/router: бесплатный allow-list; codex: Codex CLI")
+    plan.add_argument(
+        "--isolate", action="store_true",
+        help="сохранить предпочтение отдельного Git worktree для последующего execute",
+    )
     plan.add_argument("--allow-router", action="store_true", help=argparse.SUPPRESS)  # backward-compatible alias
     plan.add_argument("--codex-bin", default="codex")
     plan.add_argument("--timeout", type=int, default=1800)
