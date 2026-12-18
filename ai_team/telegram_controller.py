@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +35,8 @@ from ai_team.agent_registry import (
 from ai_team.stats import format_task_stats
 from ai_team.task_store import TaskStore, TaskStoreError
 from ai_team.router_policy import PAID_PROVIDERS, load_policy
+from ai_team.project_paths import resolve_project_root
+from ai_team.secret_scan import contains_secret_like_text
 
 TEAM_ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "AI Team Control"
@@ -45,6 +48,8 @@ JOB_SCHEMA_VERSION = 1
 MAX_QUEUE_RECORDS = 100
 MAX_PENDING_JOBS = 50
 MAX_QUEUED_PLAN_CHARS = 50_000
+MAX_TELEGRAM_REQUEST_CHARS = 4_000
+MAX_JOB_PAYLOAD_CHARS = 60_000
 BOT_TOKEN_RE = re.compile(r"^\d{6,}:[A-Za-z0-9_-]{20,}$")
 MODEL_ROLE_LABELS = {
     "general": "General", "planner": "Planner", "coder": "Coder",
@@ -62,10 +67,8 @@ def state_base() -> Path:
 
 
 def project_root(value: str | None = None) -> Path:
-    """Return the target Git workspace; AI Team code is loaded from this install."""
-    root = Path(value).expanduser().resolve() if value else Path(__file__).resolve().parents[1]
-    if not root.is_dir():
-        raise RuntimeError("Каталог целевого проекта недоступен.")
+    """Return the target workspace using the same resolver as the CLI."""
+    root = resolve_project_root(value, require_git=False, fallback=TEAM_ROOT)
     team_root = TEAM_ROOT
     required = (
         team_root / ".codex" / "tools" / "ai_team_orchestrator.py",
@@ -273,6 +276,49 @@ def _retry_after_from_payload(payload: Any) -> float | None:
     return min(numeric, 3600.0)
 
 
+def validate_telegram_request(request: str, *, maximum: int = MAX_TELEGRAM_REQUEST_CHARS) -> str:
+    """Validate owner text before it is queued or written to a task file."""
+    if not isinstance(request, str):
+        raise RuntimeError("Текст задачи должен быть строкой.")
+    normalized = request.strip()
+    if not normalized or len(normalized) > maximum:
+        raise RuntimeError(f"Текст задачи должен содержать от 1 до {maximum} символов.")
+    if any(ord(char) < 32 and char not in "\n\t" for char in normalized):
+        raise RuntimeError("В тексте задачи обнаружены управляющие символы.")
+    if contains_secret_like_text(normalized):
+        raise RuntimeError("В тексте задачи обнаружен текст, похожий на секрет; запрос не поставлен в очередь.")
+    return normalized
+
+
+def validate_job_payload(kind: str, payload: Any) -> dict[str, Any]:
+    """Check a job payload before enqueue; never queue secrets or unknown actions."""
+    if not isinstance(payload, dict):
+        raise RuntimeError("Некорректные параметры операции Telegram.")
+    try:
+        serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        raise RuntimeError("Параметры операции Telegram не сериализуются.") from None
+    if len(serialized) > MAX_JOB_PAYLOAD_CHARS or contains_secret_like_text(serialized):
+        raise RuntimeError("Параметры операции слишком большие или содержат секрет; операция не поставлена в очередь.")
+    if kind == "plan":
+        request = payload.get("request")
+        if not isinstance(request, str) or not request.strip() or len(request) > MAX_QUEUED_PLAN_CHARS:
+            raise RuntimeError("Некорректный текст задачи в очереди Telegram.")
+        validate_telegram_request(request, maximum=MAX_QUEUED_PLAN_CHARS)
+    return dict(payload)
+
+
+def _same_origin(left: str, right: str) -> bool:
+    a = urllib.parse.urlsplit(left)
+    b = urllib.parse.urlsplit(right)
+    return (
+        a.scheme.lower() == b.scheme.lower()
+        and (a.hostname or "").lower() == (b.hostname or "").lower()
+        and (a.port or (443 if a.scheme.lower() == "https" else 80))
+        == (b.port or (443 if b.scheme.lower() == "https" else 80))
+    )
+
+
 class TelegramAPIError(RuntimeError):
     def __init__(self, message: str, error_code: int | None = None,
                  retry_after: float | None = None):
@@ -312,6 +358,11 @@ class TelegramAPI:
         )
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
+                final_url = response.geturl() if hasattr(response, "geturl") else None
+                if final_url and not _same_origin(request.full_url, final_url):
+                    raise TelegramAPIError(
+                        f"Telegram API выполнил redirect на другой origin для {method}; запрос отклонён."
+                    )
                 raw = response.read(MAX_TELEGRAM_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
             try:
@@ -509,6 +560,7 @@ class Controller:
             message_id = item.get("message_id")
             if message_id is not None and (isinstance(message_id, bool) or not isinstance(message_id, int) or message_id <= 0):
                 raise RuntimeError("Некорректный message_id в очереди Telegram.")
+            payload = validate_job_payload(kind, payload)
             if kind == "cli":
                 args = payload.get("args")
                 timeout = payload.get("timeout")
@@ -517,6 +569,12 @@ class Controller:
                         or any(not isinstance(arg, str) or len(arg) > 500 for arg in args)
                         or isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 3600
                         or (task_id is not None and (not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id)))
+                        or (payload.get("task_action") is not None and (
+                            not isinstance(payload["task_action"], str) or len(payload["task_action"]) > 40))
+                        or (payload.get("task_revision") is not None and (
+                            isinstance(payload["task_revision"], bool)
+                            or not isinstance(payload["task_revision"], int)
+                            or payload["task_revision"] < 0))
                         or (payload.get("agent_role") is not None and payload.get("agent_role") not in AGENT_ROLES)):
                     raise RuntimeError("Некорректная CLI-команда в очереди Telegram.")
             elif kind == "plan":
@@ -573,12 +631,25 @@ class Controller:
 
     def _enqueue_job(self, kind: str, chat_id: int, message_id: int | None, label: str,
                      payload: dict[str, Any]) -> str:
+        payload = validate_job_payload(kind, payload)
+        task_binding = None
+        if isinstance(payload.get("task_id"), str):
+            task_binding = (payload["task_id"], str(payload.get("task_action", "")))
         with self._queue_lock:
             duplicate = next((item for item in self._jobs
                               if item.get("status") in {"queued", "running"}
                               and item.get("kind") == kind
                               and item.get("chat_id") == chat_id
                               and item.get("payload") == payload), None)
+            if task_binding is not None:
+                duplicate = duplicate or next(
+                    (item for item in self._jobs
+                     if item.get("status") in {"queued", "running"}
+                     and isinstance(item.get("payload"), dict)
+                     and item["payload"].get("task_id") == task_binding[0]
+                     and str(item["payload"].get("task_action", "")) == task_binding[1]),
+                    None,
+                )
             if duplicate is not None:
                 raise RuntimeError(
                     "Такая операция уже ожидает или выполняется. "
@@ -700,6 +771,14 @@ class Controller:
         message_id = job.get("message_id")
         label = job["label"]
         payload = job["payload"]
+        task_id = payload.get("task_id")
+        expected_revision = payload.get("task_revision")
+        if task_id and expected_revision is not None:
+            current = load_task(self.root, str(task_id))
+            if current.get("revision") != expected_revision:
+                raise RuntimeError(
+                    "Задача изменилась с момента команды Telegram; повтори действие после проверки."
+                )
         if kind == "cli":
             role = payload.get("agent_role")
             if role:
@@ -1343,12 +1422,21 @@ class Controller:
 
     def _perform(self, chat_id: int, message_id: int | None, label: str,
                  *args: str, timeout: int = 1800, task_id: str | None = None,
-                 agent_role: str | None = None) -> None:
+                 agent_role: str | None = None,
+                 task_action: str | None = None) -> None:
         if agent_role:
             self._require_agent(agent_role)
-        self._enqueue_job("cli", chat_id, message_id, label,
-                          {"args": list(args), "timeout": timeout, "task_id": task_id,
-                           "agent_role": agent_role})
+        payload: dict[str, Any] = {
+            "args": list(args), "timeout": timeout, "task_id": task_id,
+            "agent_role": agent_role,
+            "task_action": task_action or (args[0] if args else ""),
+        }
+        if task_id:
+            if not TASK_ID_RE.fullmatch(task_id):
+                raise RuntimeError("Некорректный ID задачи.")
+            item = load_task(self.root, task_id)
+            payload["task_revision"] = item.get("revision")
+        self._enqueue_job("cli", chat_id, message_id, label, payload)
 
     def _perform_sync(self, chat_id: int, message_id: int | None, label: str,
                       *args: str, timeout: int = 1800, task_id: str | None = None,
@@ -1384,13 +1472,15 @@ class Controller:
 
     def _create_plan(self, chat_id: int, request: str, *, from_user: bool = True) -> str | None:
         self._require_agent("planner")
-        maximum = 4000 if from_user else MAX_QUEUED_PLAN_CHARS
-        if not request.strip() or len(request) > maximum:
+        maximum = MAX_TELEGRAM_REQUEST_CHARS if from_user else MAX_QUEUED_PLAN_CHARS
+        try:
+            clean_request = validate_telegram_request(request, maximum=maximum)
+        except RuntimeError as exc:
             if from_user:
-                self.api.send(chat_id, "Текст задачи должен содержать от 1 до 4000 символов. Попробуй ещё раз или /cancel.")
+                self.api.send(chat_id, f"⚠️ {exc} Попробуй ещё раз или /cancel.")
                 return None
-            raise RuntimeError(f"Текст повторной задачи должен содержать от 1 до {maximum} символов.")
-        return self._enqueue_job("plan", chat_id, None, "Создание плана", {"request": request})
+            raise
+        return self._enqueue_job("plan", chat_id, None, "Создание плана", {"request": clean_request})
 
     def _create_plan_sync(self, chat_id: int, request: str) -> int:
         self._require_agent("planner")

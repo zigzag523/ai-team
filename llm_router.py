@@ -23,6 +23,11 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable
 
+from ai_team.router_errors import RouterConfigError
+from ai_team.router_limits import cap_output_tokens
+from ai_team.router_routes import free_route_decision
+from ai_team.secret_scan import contains_secret_in_payload, contains_secret_like_text
+
 # API credentials are deliberately environment-only in the standalone release.
 # No helper module is imported from the target project or another application.
 KEY_NAMES = (
@@ -166,6 +171,72 @@ def save_config(cfg: dict, path: Path | None = None) -> Path:
     return path
 
 
+def _restore_config_bytes(path: Path, original: bytes | None) -> None:
+    if original is None:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(original)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        path.chmod(0o600)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def _locked_config_update(path: Path | None, mutate: Callable[[dict], dict],
+                          audit: Callable[[], None] | None = None) -> dict:
+    """Validate, write and—if any post-write step fails—restore Router config."""
+    target = path or config_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name(target.name + ".lock")
+    if target.is_symlink() or lock_path.is_symlink():
+        raise RouterConfigError("Файл Router config и его блокировка не должны быть symlink.")
+    with lock_path.open("a+", encoding="utf-8") as stream:
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        try:
+            original = target.read_bytes() if target.exists() else None
+            config = load_config(target)
+            candidate = mutate(config)
+            if not isinstance(candidate, dict):
+                raise RouterConfigError("Мутация Router config вернула некорректное значение.")
+            normalized = {
+                "schema_version": 1,
+                "roles": candidate.get("roles", {}),
+                "limits": candidate.get("limits", {}),
+            }
+            validation = target.with_name(target.name + ".validate-tmp")
+            try:
+                _atomic_json(validation, normalized)
+                load_config(validation)
+            finally:
+                try:
+                    validation.unlink()
+                except FileNotFoundError:
+                    pass
+            _atomic_json(target, normalized)
+            try:
+                if audit is not None:
+                    audit()
+            except Exception:
+                _restore_config_bytes(target, original)
+                raise RouterConfigError("Изменение Router config откачено после ошибки аудита.") from None
+            return normalized
+        finally:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
 def available_keys() -> dict[str, str]:
     """Read only explicitly exported provider keys; never import external key stores."""
     return {
@@ -230,6 +301,25 @@ class BudgetLedger:
             day["reserved_tokens"] = max(0, day["reserved_tokens"] - reserved)
             day["used_tokens"] += max(0, int(actual_tokens))
             event["reservation_retained"] = False
+
+    def release(self, reservation: str, reason: str = "not_sent") -> None:
+        """Return an unused reservation when no provider request was made."""
+        with self._locked() as data:
+            event = None
+            day = None
+            for day_name, candidate in data.items():
+                events = candidate.get("events", []) if isinstance(candidate, dict) else []
+                match = next((e for e in reversed(events) if e.get("id") == reservation), None)
+                if match:
+                    day, event = candidate, match
+                    break
+            if not event or day is None or event.get("status") != "reserved":
+                return
+            reserved = int(event.get("reserved_tokens", 0))
+            event["status"] = "released"
+            event["release_reason"] = str(reason or "not_sent")[:80]
+            day["reserved_tokens"] = max(0, int(day.get("reserved_tokens", 0)) - reserved)
+            day["requests"] = max(0, int(day.get("requests", 0)) - 1)
 
     def summary(self) -> dict:
         with self._locked() as data:
@@ -355,6 +445,50 @@ def _http_error_category(status: int, body: bytes | str = b"") -> tuple[str, str
     return "provider_error", "провайдер отклонил запрос; проверь ID модели и настройки доступа"
 
 
+SENSITIVE_HEADERS = frozenset({
+    "authorization", "proxy-authorization", "cookie", "set-cookie",
+    "x-goog-api-key", "x-api-key", "api-key",
+})
+
+
+def _same_origin(left: str, right: str) -> bool:
+    a, b = urllib.parse.urlsplit(left), urllib.parse.urlsplit(right)
+    return (
+        a.scheme.lower() == b.scheme.lower()
+        and (a.hostname or "").lower() == (b.hostname or "").lower()
+        and (a.port or (443 if a.scheme.lower() == "https" else 80))
+        == (b.port or (443 if b.scheme.lower() == "https" else 80))
+    )
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Drop Authorization/API-key headers when a redirect changes origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None or _same_origin(req.full_url, newurl):
+            return redirected
+        for store in (redirected.headers, redirected.unredirected_hdrs):
+            for header in list(store):
+                if header.lower() in SENSITIVE_HEADERS:
+                    store.pop(header, None)
+        return redirected
+
+
+class _SafeOpener:
+    """Callable with urlopen-compatible signature using the guarded opener."""
+
+    def __init__(self, opener: urllib.request.OpenerDirector):
+        self.opener = opener
+
+    def __call__(self, request, timeout):
+        return self.opener.open(request, timeout=timeout)
+
+
+def _safe_opener() -> _SafeOpener:
+    return _SafeOpener(urllib.request.build_opener(SafeRedirectHandler()))
+
+
 @dataclass
 class Result:
     text: str
@@ -407,10 +541,14 @@ class ModelRouter:
                  opener: Callable = urllib.request.urlopen, ledger: BudgetLedger | None = None):
         self.config = config or load_config()
         self.keys = keys if keys is not None else available_keys()
-        self.opener = opener
+        self.opener = opener if opener is not None else _safe_opener()
         self.ledger = ledger or BudgetLedger()
 
     def _post_json(self, url: str, headers: dict, payload: dict, timeout: int, provider: str) -> dict:
+        if contains_secret_in_payload(payload):
+            raise ProviderError(
+                provider, "сериализуемый payload содержит текст, похожий на секрет; запрос не отправлен"
+            )
         request = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
         try:
             with self.opener(request, timeout=timeout) as response:
@@ -561,13 +699,16 @@ class ModelRouter:
             raise ValueError(f"Неизвестная роль {role}; выбери: {', '.join(ROLES)}")
         if not prompt or not prompt.strip():
             raise ValueError("prompt не должен быть пустым")
+        if contains_secret_like_text(prompt + "\n" + system):
+            raise ValueError("В финальном prompt обнаружен текст, похожий на секрет; запрос не отправлен")
         routes = self.config["roles"].get(role, [])
         if not routes:
             raise RuntimeError(f"Для роли {role} не настроены модели. Сначала выполни llm_router.py set-route.")
         limits = self.config["limits"]
-        max_output = max_output_tokens if max_output_tokens is not None else limits["max_output_tokens"]
-        if not 1 <= max_output <= 32768:
-            raise ValueError("max_output_tokens должен быть от 1 до 32768")
+        requested = max_output_tokens if max_output_tokens is not None else limits["max_output_tokens"]
+        max_output = cap_output_tokens(
+            role, requested, configured=limits.get("max_output_tokens")
+        )
         timeout = limits["timeout_seconds"]
         retry_attempts = limits["retry_attempts"]
         max_fallbacks = limits["max_fallbacks"]
@@ -719,28 +860,51 @@ def _normalize_route(role: str, provider: str, model: str) -> dict[str, str]:
 
 def add_route(role: str, provider: str, model: str, path: Path | None = None) -> None:
     route = _normalize_route(role, provider, model)
-    cfg = load_config(path)
-    if route not in cfg["roles"][role]:
-        cfg["roles"][role].append(route)
-        save_config(cfg, path)
-        _record_route_audit("add-route", role, route["provider"], route["model"],
-                            index=len(cfg["roles"][role]))
+    audit: dict[str, int] = {}
+
+    def mutate(cfg: dict) -> dict:
+        candidate = dict(cfg)
+        candidate["roles"] = dict(cfg.get("roles", {}))
+        routes = list(candidate["roles"].get(role, []))
+        if route not in routes:
+            routes.append(route)
+        candidate["roles"][role] = routes
+        audit["index"] = len(routes)
+        return candidate
+
+    _locked_config_update(
+        path, mutate,
+        lambda: _record_route_audit(
+            "add-route", role, route["provider"], route["model"], index=audit["index"]
+        ),
+    )
 
 
 def set_primary_route(role: str, provider: str, model: str,
                       path: Path | None = None) -> None:
     """Make an explicitly selected free route primary while preserving fallbacks."""
     route = _normalize_route(role, provider, model)
-    cfg = load_config(path)
-    previous = cfg["roles"][role]
-    previous_index = next((position for position, item in enumerate(previous, 1)
-                           if item.get("provider") == route["provider"]
-                           and item.get("model") == route["model"]), None)
-    cfg["roles"][role] = [route] + [item for item in previous if item != route]
-    save_config(cfg, path)
-    _record_route_audit("set-primary", role, route["provider"], route["model"],
-                        previous_index=previous_index if previous_index is not None else 0,
-                        new_index=1)
+    audit: dict[str, int] = {}
+
+    def mutate(cfg: dict) -> dict:
+        candidate = dict(cfg)
+        candidate["roles"] = dict(cfg.get("roles", {}))
+        previous = list(candidate["roles"].get(role, []))
+        audit["previous_index"] = next(
+            (position for position, item in enumerate(previous, 1)
+             if item.get("provider") == route["provider"] and item.get("model") == route["model"]),
+            0,
+        )
+        candidate["roles"][role] = [route] + [item for item in previous if item != route]
+        return candidate
+
+    _locked_config_update(
+        path, mutate,
+        lambda: _record_route_audit(
+            "set-primary", role, route["provider"], route["model"],
+            previous_index=audit["previous_index"], new_index=1,
+        ),
+    )
 
 
 def discover_models(opener: Callable | None = None) -> int:
@@ -749,7 +913,7 @@ def discover_models(opener: Callable | None = None) -> int:
     if not keys:
         print("Ключи не найдены. Экспортируй нужные переменные окружения; см. .env.example.")
         return 2
-    request_opener = opener or urllib.request.urlopen
+    request_opener = opener or _safe_opener()
     failed = 0
     for slug, meta in PROVIDERS.items():
         key = keys.get(meta["key"])
@@ -799,43 +963,72 @@ def move_route(role: str, index: int, direction: str,
         raise RuntimeError(f"Роль должна быть одной из: {', '.join(ROLES)}")
     if direction not in {"up", "down"}:
         raise RuntimeError("Направление должно быть up или down")
-    cfg = load_config(path)
-    routes = cfg["roles"][role]
-    if index < 1 or index > len(routes):
-        raise RuntimeError(f"Нет маршрута с номером {index} для роли {role}")
-    target = index - 2 if direction == "up" else index
-    if target < 0 or target >= len(routes):
-        raise RuntimeError("Маршрут уже находится на границе списка")
-    routes[index - 1], routes[target] = routes[target], routes[index - 1]
-    save_config(cfg, path)
-    moved = routes[target]
-    _record_route_audit("move-route", role, moved["provider"], moved["model"],
-                        index=index, direction=direction, new_index=target + 1)
+    moved: dict[str, str] = {}
+    target = -1
+
+    def mutate(cfg: dict) -> dict:
+        nonlocal moved, target
+        candidate = dict(cfg)
+        candidate["roles"] = dict(cfg.get("roles", {}))
+        routes = list(candidate["roles"].get(role, []))
+        if index < 1 or index > len(routes):
+            raise RuntimeError(f"Нет маршрута с номером {index} для роли {role}")
+        target = index - 2 if direction == "up" else index
+        if target < 0 or target >= len(routes):
+            raise RuntimeError("Маршрут уже находится на границе списка")
+        routes[index - 1], routes[target] = routes[target], routes[index - 1]
+        candidate["roles"][role] = routes
+        moved = dict(routes[target])
+        return candidate
+
+    _locked_config_update(
+        path, mutate,
+        lambda: _record_route_audit(
+            "move-route", role, moved["provider"], moved["model"],
+            index=index, direction=direction, new_index=target + 1,
+        ),
+    )
     return moved
 
 
 def remove_route(role: str, index: int, path: Path | None = None) -> None:
     if role not in ROLES:
         raise RuntimeError(f"Роль должна быть одной из: {', '.join(ROLES)}")
-    cfg = load_config(path)
-    routes = cfg["roles"][role]
-    if index < 1 or index > len(routes):
-        raise RuntimeError(f"Нет маршрута с номером {index} для роли {role}")
-    removed = routes.pop(index - 1)
-    save_config(cfg, path)
-    _record_route_audit("remove-route", role, removed["provider"], removed["model"],
-                        index=index)
+    removed: dict[str, str] = {}
+
+    def mutate(cfg: dict) -> dict:
+        nonlocal removed
+        candidate = dict(cfg)
+        candidate["roles"] = dict(cfg.get("roles", {}))
+        routes = list(candidate["roles"].get(role, []))
+        if index < 1 or index > len(routes):
+            raise RuntimeError(f"Нет маршрута с номером {index} для роли {role}")
+        removed = dict(routes.pop(index - 1))
+        candidate["roles"][role] = routes
+        return candidate
+
+    _locked_config_update(
+        path, mutate,
+        lambda: _record_route_audit(
+            "remove-route", role, removed["provider"], removed["model"], index=index
+        ),
+    )
     print(f"Удалён маршрут {role}: {removed['provider']}/{removed['model']}")
 
 
 def set_limit(name: str, value: int, path: Path | None = None) -> None:
-    cfg = load_config(path)
-    if name not in cfg["limits"]:
-        raise RuntimeError("Неизвестный лимит")
-    if value < 0 or (name in ("max_output_tokens", "timeout_seconds") and value == 0):
-        raise RuntimeError("Значение лимита недопустимо")
-    cfg["limits"][name] = value
-    save_config(cfg, path)
+    def mutate(cfg: dict) -> dict:
+        candidate = dict(cfg)
+        limits = dict(cfg.get("limits", {}))
+        if name not in limits:
+            raise RuntimeError("Неизвестный лимит")
+        if value < 0 or (name in ("max_output_tokens", "timeout_seconds") and value == 0):
+            raise RuntimeError("Значение лимита недопустимо")
+        limits[name] = value
+        candidate["limits"] = limits
+        return candidate
+
+    _locked_config_update(path, mutate)
     print(f"Установлен лимит {name} = {value}")
 
 
@@ -854,7 +1047,11 @@ def render_diagnostics(config: dict | None = None, keys: dict[str, str] | None =
             policy_error = type(exc).__name__
     approved_by_role = (policy or {}).get("router_free_routes", {}) if isinstance(policy, dict) else {}
     paid_by_role = (policy or {}).get("router_paid_routes", {}) if isinstance(policy, dict) else {}
-    lines = ["🧭 Локальная диагностика Router", ""]
+    lines = [
+        "🧭 Локальная диагностика Router", "",
+        "Единое решение маршрутов: diagnose/watch — только локальная проверка; сетевые и платные вызовы не выполняются.",
+        "",
+    ]
     if policy_error:
         lines.append(f"AI Team policy: недоступна ({policy_error}); безопасная проверка маршрутов остановлена.")
     elif policy_missing:
@@ -1029,10 +1226,13 @@ def main() -> int:
         return 0
     if args.cmd == "usage": return show_usage()
     if args.cmd == "ask":
-        from ai_team.router_policy import approved_routes, restrict_router_config
+        from ai_team.router_policy import load_policy
         prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else args.prompt
-        allowed = approved_routes(args.role)
-        safe_config = restrict_router_config(load_config(), args.role, allowed)
+        config = load_config()
+        decision = free_route_decision(
+            args.role, "ask", config=config, policy=load_policy()
+        )
+        safe_config = decision["config"]
         result = ModelRouter(config=safe_config).generate(
             args.role, prompt, args.system, args.max_output_tokens
         )

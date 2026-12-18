@@ -13,6 +13,7 @@ from typing import Any
 
 INITIAL_BACKOFF_SECONDS = 60
 MAX_BACKOFF_SECONDS = 6 * 60 * 60
+MAX_COOLDOWN_ENTRIES = 256
 
 
 class RouterCooldownError(RuntimeError):
@@ -92,7 +93,8 @@ def route_retry_at(provider: str, model: str, now: float | None = None) -> float
         stream.close()
 
 
-def mark_route_failed(provider: str, model: str, status: int) -> float:
+def mark_route_failed(provider: str, model: str, status: int,
+                      retry_after: float | None = None) -> float:
     if status not in {408, 409, 425, 429, 500, 502, 503, 504}:
         raise ValueError("Для cooldown допустима только временная HTTP-ошибка.")
     stream, path, data = _read_locked()
@@ -101,7 +103,23 @@ def mark_route_failed(provider: str, model: str, status: int) -> float:
         old = data["routes"].get(key, {})
         failures = min(int(old.get("failures", 0)) + 1, 16) if isinstance(old, dict) else 1
         delay = min(INITIAL_BACKOFF_SECONDS * (2 ** (failures - 1)), MAX_BACKOFF_SECONDS)
+        if retry_after is not None:
+            if isinstance(retry_after, bool) or not isinstance(retry_after, (int, float)):
+                raise ValueError("retry_after должно быть числом секунд.")
+            delay = min(max(delay, float(retry_after)), MAX_BACKOFF_SECONDS)
         retry_at = time.time() + delay
+        # Keep a bounded registry; expired entries are the first to go.
+        if len(data["routes"]) >= MAX_COOLDOWN_ENTRIES:
+            now = time.time()
+            expired = [
+                name for name, entry in data["routes"].items()
+                if isinstance(entry, dict)
+                and (not isinstance(entry.get("retry_at"), (int, float)) or entry["retry_at"] <= now)
+            ]
+            for name in expired[:len(data["routes"]) - MAX_COOLDOWN_ENTRIES + 1]:
+                data["routes"].pop(name, None)
+            while len(data["routes"]) >= MAX_COOLDOWN_ENTRIES:
+                data["routes"].pop(next(iter(data["routes"])))
         data["routes"][key] = {
             "failures": failures,
             "status": status,
