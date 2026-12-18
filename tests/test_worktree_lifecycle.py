@@ -24,7 +24,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self._git("config", "user.email", "tests@example.invalid")
         self._git("config", "user.name", "AI Team Tests")
         (self.root / "README.md").write_text("baseline\n", encoding="utf-8")
-        self._git("add", "README.md")
+        (self.root / ".gitignore").write_text(".env\n", encoding="utf-8")
+        self._git("add", "README.md", ".gitignore")
         self._git("commit", "-qm", "baseline")
         self.base_commit = self._git("rev-parse", "HEAD")
         self.store = TaskStore(self.root)
@@ -108,6 +109,26 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(recovered["state"], "needs_review")
         self.assertEqual(recovered["issue"], "unexpected_changes")
         self.assertEqual((tree / "owner-note.txt").read_text(encoding="utf-8"), "do not overwrite\n")
+
+    def test_ignored_file_during_pending_recovery_requires_review(self):
+        original_inspect = self.manager.inspect
+
+        def fail_after_create(_task_id):
+            raise WorktreeError("simulated interruption")
+
+        self.manager.inspect = fail_after_create
+        with self.assertRaises(WorktreeLifecycleError):
+            self.lifecycle.prepare(self.task["id"], self.base_commit)
+        self.manager.inspect = original_inspect
+        tree = self.manager.worktrees_directory / self.task["id"]
+        (tree / ".env").write_text("LOCAL_SECRET=do-not-touch\n", encoding="utf-8")
+
+        # Git's ordinary inspect status reports clean because .env is ignored.
+        self.assertFalse(self.manager.inspect(self.task["id"])["dirty"])
+        recovered = self.lifecycle.reconcile(self.task["id"])
+        self.assertEqual(recovered["state"], "needs_review")
+        self.assertEqual(recovered["issue"], "unexpected_changes")
+        self.assertEqual((tree / ".env").read_text(encoding="utf-8"), "LOCAL_SECRET=do-not-touch\n")
 
     def test_prepare_refuses_wrong_task_state_and_invalid_commit(self):
         item = self.store.load(self.task["id"])
