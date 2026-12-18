@@ -9,6 +9,7 @@ Codex auth, selected provider and quota are checked before every model invocatio
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import ast
 import fcntl
 import hashlib
@@ -2053,95 +2054,116 @@ def watch_all_candidates(items: list[dict]) -> list[dict]:
     return sorted(candidates, key=lambda item: (str(item.get("created_at", "")), str(item.get("id", ""))))
 
 
+def _dispatch_watch_all_candidate(
+    root: Path, store: TaskStore, task_id: str, args: argparse.Namespace,
+) -> tuple[str, str]:
+    """Claim/recover one isolated task, then continue its individually locked stages."""
+    try:
+        with task_lock(root, task_id):
+            item = store.load(task_id)
+            if item.get("auto_pipeline") is not True:
+                return "skipped", "auto_pipeline выключен"
+            if item.get("isolate") is not True:
+                return "needs_isolation", "для watch-all требуется явный --isolate"
+            status = item.get("status")
+            if status in {"planning", "executing", "reviewing"}:
+                stage = item.get("active_stage") or {
+                    "planning": "plan", "executing": "execute", "reviewing": "review",
+                }[status]
+                workspace_root = root
+                if item.get("worktree") is not None or stage != "plan":
+                    if stage == "plan":
+                        raise RuntimeError("У задачи на этапе plan неожиданно привязан worktree.")
+                    workspace_root, item = resolve_task_workspace(root, store, item)
+                    validate_plan_baseline(item, root)
+                recovery_paths = git_status_paths(workspace_root)
+                item["status"] = "interrupted"
+                item["interrupted_stage"] = stage
+                item["recovery_paths"] = recovery_paths
+                item["recovery_hashes"] = hash_dirty_paths(workspace_root, recovery_paths)
+                item["error"] = (
+                    "Процесс был прерван во время активного этапа; dispatcher проверит "
+                    "привязку и snapshot перед продолжением."
+                )
+                store.save(item)
+                status = "interrupted"
+
+            if status not in {
+                "planned", "executed", "reviewed", "interrupted",
+                "quota_paused", "router_paused",
+            }:
+                return "skipped", f"статус {status} не требует dispatch"
+            if status in {"quota_paused", "router_paused", "interrupted"}:
+                delay, reason = _watch_delay(root, item, args.poll_seconds, args.codex_bin, args.timeout)
+                if delay is None:
+                    return "manual", reason
+                if delay > 0:
+                    return "waiting", reason
+
+        # Stage functions own their task lock. Releasing the recovery lock here
+        # avoids nested flock acquisition while still serializing each task.
+        if status in {"planned", "executed", "reviewed"}:
+            continue_auto_pipeline(root, task_id, args.codex_bin, args.timeout)
+        else:
+            resume_args = SimpleNamespace(
+                root=str(root), id=task_id, codex_bin=args.codex_bin, timeout=args.timeout,
+            )
+            resume_task(resume_args)
+        return "processed", ""
+    except LockBusyError:
+        return "busy", "задача уже выполняется другим процессом"
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as exc:
+        try:
+            latest = store.load(task_id)
+            state = latest.get("status", "unknown")
+        except Exception:
+            state = "unavailable"
+        return "error", f"{exc.__class__.__name__}; статус {state}"
+
+
 def watch_all_task(args: argparse.Namespace) -> int:
-    """Continuously dispatch eligible saved tasks with per-task and global Codex locks."""
+    """Dispatch isolated auto-pipeline tasks concurrently with one workspace per task."""
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
     poll_seconds = max(15, min(int(args.poll_seconds), 3600))
     max_wait_hours = max(0, int(args.max_wait_hours))
+    max_workers = max(1, min(int(getattr(args, "workers", 2)), 4))
     started = time.monotonic()
-    print("AI TEAM dispatcher запущен. Обрабатываются только задачи с auto_pipeline=true.")
-    print("Codex-задачи выполняются последовательно; платные этапы автоматически не повторяются.")
+    warned_legacy: set[str] = set()
+    print("AI TEAM parallel dispatcher запущен. Автоматически запускаются только задачи с auto_pipeline=true и isolate=true.")
+    print(f"Параллельных task workers: {max_workers}; каждый task использует отдельный worktree.")
+    print("Codex-вызовы сериализуются общей project-level блокировкой; Router-этапы и подготовка worktree могут идти параллельно.")
     try:
-        while True:
-            if max_wait_hours and time.monotonic() - started >= max_wait_hours * 3600:
-                print(f"Достигнут предел ожидания {max_wait_hours} ч. Все незавершённые задачи сохранены.")
-                return 0
-            candidates = watch_all_candidates(store.list())
-            processed = 0
-            for listed in candidates:
-                task_id = listed.get("id")
-                if not isinstance(task_id, str):
-                    continue
-                try:
-                    with task_lock(root, task_id):
-                        item = store.load(task_id)
-                        if item.get("auto_pipeline") is not True:
-                            continue
-                        status = item.get("status")
-                        if status in {"planning", "executing", "reviewing"}:
-                            stage = item.get("active_stage") or {
-                                "planning": "plan", "executing": "execute", "reviewing": "review",
-                            }[status]
-                            recovery_paths = git_status_paths(root)
-                            item["status"] = "interrupted"
-                            item["interrupted_stage"] = stage
-                            item["recovery_paths"] = recovery_paths
-                            item["recovery_hashes"] = hash_dirty_paths(root, recovery_paths)
-                            item["error"] = (
-                                "Предыдущий процесс завершился во время активного этапа; "
-                                "dispatcher проверит состояние перед продолжением."
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="ai-team-task") as pool:
+            while True:
+                if max_wait_hours and time.monotonic() - started >= max_wait_hours * 3600:
+                    print(f"Достигнут предел ожидания {max_wait_hours} ч. Все незавершённые задачи сохранены.")
+                    return 0
+                candidates = watch_all_candidates(store.list())
+                futures = []
+                for listed in candidates:
+                    task_id = listed.get("id")
+                    if not isinstance(task_id, str):
+                        continue
+                    if listed.get("isolate") is not True:
+                        if task_id not in warned_legacy:
+                            warned_legacy.add(task_id)
+                            print(
+                                f"{task_id}: оставлена в очереди без изменений — "
+                                "для безопасного параллельного выполнения пересоздай/подготовь задачу с --isolate."
                             )
-                            store.save(item)
-                            status = "interrupted"
+                        continue
+                    futures.append(pool.submit(_dispatch_watch_all_candidate, root, store, task_id, args))
 
-                        if status not in {
-                            "planned", "executed", "reviewed", "interrupted",
-                            "quota_paused", "router_paused",
-                        }:
-                            continue
-                        if status in {"quota_paused", "router_paused", "interrupted"}:
-                            delay, reason = _watch_delay(
-                                root, item, poll_seconds, args.codex_bin, args.timeout
-                            )
-                            if delay is None:
-                                print(f"{task_id}: ручное действие требуется — {reason}")
-                                continue
-                            if delay > 0:
-                                continue
-                        # The global lock still protects Codex from parallel execution by
-                        # separate watcher/CLI processes. Check before changing task state.
-                        if not codex_lock_is_free(root):
-                            continue
-                        print(f"Dispatcher: продолжение задачи {task_id} [{status}].")
-                        if status in {"planned", "executed", "reviewed"}:
-                            continue_auto_pipeline(root, task_id, args.codex_bin, args.timeout)
-                        else:
-                            resume_args = SimpleNamespace(
-                                root=str(root), id=task_id,
-                                codex_bin=args.codex_bin, timeout=args.timeout,
-                            )
-                            resume_task(resume_args)
-                        processed += 1
-                except LockBusyError:
-                    # Another live process owns this task. Never mark it interrupted.
-                    continue
-                except (KeyboardInterrupt, SystemExit):
-                    raise
-                except Exception as exc:
-                    try:
-                        latest = store.load(task_id)
-                        state = latest.get("status", "unknown")
-                    except Exception:
-                        state = "unavailable"
-                    print(
-                        f"Dispatcher: задача {task_id} не продолжена "
-                        f"({exc.__class__.__name__}); статус {state}. "
-                        "Другие задачи остаются в очереди."
-                    )
-            time.sleep(poll_seconds)
+                for future in as_completed(futures):
+                    outcome, detail = future.result()
+                    if outcome in {"error", "manual"}:
+                        print(f"Dispatcher: {outcome}: {detail}")
+                time.sleep(poll_seconds)
     except KeyboardInterrupt:
-        print("AI TEAM dispatcher остановлен пользователем; состояние задач сохранено.")
+        print("AI TEAM dispatcher остановлен пользователем; состояние всех задач и worktree сохранено.")
         return 130
 
 
