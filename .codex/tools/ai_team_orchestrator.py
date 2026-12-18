@@ -341,6 +341,10 @@ class CodexQuotaBlocked(RuntimeError):
 class RouterPausedError(RuntimeError):
     """Router cannot safely continue; task stays resumable without Codex fallback."""
 
+    def __init__(self, message: str, router_error: dict | None = None):
+        super().__init__(message)
+        self.router_error = dict(router_error) if isinstance(router_error, dict) else None
+
 
 def codex_command(binary: str, sandbox: str, root: Path) -> list[str]:
     if sandbox not in ("read-only", "workspace-write"):
@@ -482,6 +486,16 @@ def _router_generate(root: Path, role: str, prompt: str, system: str, max_output
                 # llm_router intentionally returns a generic RuntimeError after a route fails.
                 diagnostic = str(exc)
                 classified = classify_router_error(exc)
+                if classified is not None and classified.code in {"auth_required", "billing_required"}:
+                    # Preserve HTTP classification across the Router/TaskStore boundary.
+                    # Do not rely on diagnostic text or a route cooldown.
+                    router_error = classified.to_record()
+                    router_error["provider"] = route["provider"]
+                    router_error["model"] = route["model"]
+                    raise RouterPausedError(
+                        safe_error_summary(classified),
+                        router_error=router_error,
+                    ) from None
                 status_match = re.search(r"HTTP\s+(400|401|402|403|404|408|409|413|425|429|500|502|503|504)\b", diagnostic, re.IGNORECASE)
                 status = int(status_match.group(1)) if status_match else None
                 if classified is not None and classified.__class__.__name__ == "RouterRateLimitError":
@@ -544,6 +558,9 @@ def _router_generate(root: Path, role: str, prompt: str, system: str, max_output
         detail = "; ".join(failures) or "все маршруты недоступны"
         raise RouterCooldownError("Не удалось использовать подтверждённые бесплатные маршруты: " + detail)
     except Exception as exc:
+        # A typed terminal Router pause must reach the task boundary intact.
+        if isinstance(exc, RouterPausedError):
+            raise
         # Never expose exception text from provider/helper code beyond our own bounded status summaries.
         if exc.__class__.__name__ in {"RouterBudgetError", "RouterCooldownError", "RouterPolicyError"}:
             raise RouterPausedError(str(exc)) from None
@@ -1279,6 +1296,8 @@ def run_full_task(args: argparse.Namespace) -> int:
             elif isinstance(exc, RouterPausedError):
                 current["status"] = "router_paused"
                 current["pause_stage"] = current.get("active_stage") or "plan"
+                if exc.router_error is not None:
+                    current["router_error"] = dict(exc.router_error)
             else:
                 current["status"] = "interrupted"
                 current["interrupted_stage"] = current.get("active_stage") or "plan"
@@ -1332,6 +1351,8 @@ def create_plan(args: argparse.Namespace) -> int:
         elif isinstance(exc, RouterPausedError):
             item["status"] = "router_paused"
             item["pause_stage"] = "plan"
+            if exc.router_error is not None:
+                item["router_error"] = dict(exc.router_error)
         elif isinstance(exc, subprocess.TimeoutExpired):
             item["status"] = "interrupted"
             item["interrupted_stage"] = "plan"
@@ -1487,6 +1508,8 @@ def review_task(args: argparse.Namespace) -> int:
         elif isinstance(exc, RouterPausedError):
             item["status"] = "router_paused"
             item["pause_stage"] = "review"
+            if exc.router_error is not None:
+                item["router_error"] = dict(exc.router_error)
         elif isinstance(exc, subprocess.TimeoutExpired):
             item["status"] = "interrupted"
             item["interrupted_stage"] = "review"
@@ -1686,6 +1709,8 @@ def resume_task(args: argparse.Namespace) -> int:
             elif isinstance(exc, RouterPausedError):
                 latest["status"] = "router_paused"
                 latest["pause_stage"] = active_stage
+                if exc.router_error is not None:
+                    latest["router_error"] = dict(exc.router_error)
             else:
                 latest["status"] = "interrupted"
                 latest["interrupted_stage"] = active_stage
@@ -1730,12 +1755,26 @@ def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, time
         return float(poll_seconds), reason
 
     if status == "router_paused":
+        router_error = item.get("router_error")
+        if (
+            isinstance(router_error, dict)
+            and router_error.get("schema_version") == 1
+            and router_error.get("code") in {"auth_required", "billing_required"}
+            and router_error.get("retryable") is False
+            and router_error.get("requires_user_action") is True
+        ):
+            return None, (
+                "Router остановлен по HTTP "
+                + str(router_error.get("status"))
+                + "; требуется вмешательство владельца. Watcher не будет повторять запрос."
+            )
         stage = item.get("pause_stage") or item.get("interrupted_stage")
         role = "planner" if stage == "plan" else "reviewer" if stage == "review" else None
         if role is None:
             return None, "Не удалось определить роль Router для возобновления."
         error_text = str(item.get("error", "")).lower()
-        if "ключ не настроен" in error_text or "http 401" in error_text or "http 403" in error_text or "http 404" in error_text:
+        if ("ключ не настроен" in error_text or "http 401" in error_text
+                or "http 402" in error_text or "http 403" in error_text or "http 404" in error_text):
             return None, "Маршрут требует исправления ключа/доступа; watcher не будет повторять запрос автоматически."
         if "внутренний лимит ai team router" in error_text:
             now = datetime.now(timezone.utc)
