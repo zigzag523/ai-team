@@ -1616,6 +1616,13 @@ def resume_task(args: argparse.Namespace) -> int:
     if stage not in {"plan", "execute", "review"}:
         raise RuntimeError("Не удалось определить этап для продолжения.")
 
+    baseline_commit = item.get("baseline_commit")
+    if baseline_commit is not None and git_head_commit(root) != baseline_commit:
+        raise RuntimeError(
+            "Git HEAD изменился после создания задачи. Продолжение остановлено; "
+            "проверь изменения и создай новую задачу."
+        )
+
     current_paths = git_status_paths(root)
     current_hashes = hash_dirty_paths(root, current_paths)
     if item.get("status") == "interrupted":
