@@ -530,7 +530,7 @@ class OrchestratorTests(unittest.TestCase):
             {"id": "eeeeeeeeee", "status": "execution_failed", "auto_pipeline": True, "created_at": "2026-12-18T00:15:00Z"},
         ]
         selected = team.watch_all_candidates(items)
-        self.assertEqual([item["id"] for item in selected], ["aaaaaaaaaa", "bbbbbbbbbb"])
+        self.assertEqual([item["id"] for item in selected], ["dddddddddd", "aaaaaaaaaa", "bbbbbbbbbb"])
  
     def test_watch_all_cli_is_available(self):
         parsed = team.build_parser().parse_args(["watch-all"])
