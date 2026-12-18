@@ -39,6 +39,7 @@ PROVIDERS = {
 }
 ROLES = ("general", "planner", "coder", "reviewer", "tester")
 TRANSIENT_HTTP = {408, 409, 425, 429, 500, 502, 503, 504}
+MAX_ROUTE_AUDIT_EVENTS = 200
 # Tooken Club is a paid provider in AI TEAM.  It is configured separately in
 # router_paid_routes and must never be written into the automatic router.json
 # chain or used by `ask` without the orchestrator's explicit paid-router mode.
@@ -53,6 +54,11 @@ def config_path() -> Path:
 def usage_path() -> Path:
     root = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")).expanduser()
     return root / "ai-team" / "router-usage.json"
+
+
+def route_audit_path() -> Path:
+    root = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")).expanduser()
+    return root / "ai-team" / "router-audit.json"
 
 
 def default_config() -> dict:
@@ -624,6 +630,75 @@ class ModelRouter:
         raise RuntimeError("Все маршруты исчерпаны: " + detail)
 
 
+def _record_route_audit(action: str, role: str, provider: str, model: str,
+                        **details: int | str) -> None:
+    """Append a local route-change event without secrets, prompts or keys."""
+    path = route_audit_path()
+    lock_path = path.with_suffix(".lock")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if path.parent.is_symlink() or path.is_symlink() or lock_path.is_symlink():
+            return
+        os.chmod(path.parent, 0o700)
+        with lock_path.open("a+", encoding="utf-8") as stream:
+            os.chmod(lock_path, 0o600)
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            try:
+                data = {"schema_version": 1, "events": []}
+                if path.exists():
+                    if path.stat().st_size > 512 * 1024:
+                        return
+                    try:
+                        loaded = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                        return
+                    if not isinstance(loaded, dict) or not isinstance(loaded.get("events"), list):
+                        return
+                    data = loaded
+                event = {
+                    "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "action": action,
+                    "role": role,
+                    "provider": provider,
+                    "model": model,
+                }
+                for key in ("index", "direction", "previous_index", "new_index"):
+                    if key in details:
+                        event[key] = details[key]
+                data["schema_version"] = 1
+                data["events"] = (data.get("events", []) + [event])[-MAX_ROUTE_AUDIT_EVENTS:]
+                _atomic_json(path, data)
+            finally:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    except (OSError, ValueError, json.JSONDecodeError):
+        # Audit is local observability; a filesystem failure must not corrupt routing.
+        return
+
+
+def recent_route_audit(limit: int = 10) -> list[dict]:
+    """Return up to `limit` newest local route-change events."""
+    path = route_audit_path()
+    if limit < 1 or path.is_symlink() or not path.is_file():
+        return []
+    try:
+        if path.stat().st_size > 512 * 1024:
+            return []
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        return []
+    events = data.get("events")
+    if not isinstance(events, list):
+        return []
+    valid = [event for event in events if isinstance(event, dict)
+             and isinstance(event.get("action"), str)
+             and isinstance(event.get("role"), str)
+             and isinstance(event.get("provider"), str)
+             and isinstance(event.get("model"), str)]
+    return list(reversed(valid[-limit:]))
+
+
 def _normalize_route(role: str, provider: str, model: str) -> dict[str, str]:
     if role not in ROLES:
         raise RuntimeError(f"Роль должна быть одной из: {', '.join(ROLES)}")
@@ -647,7 +722,9 @@ def add_route(role: str, provider: str, model: str, path: Path | None = None) ->
     cfg = load_config(path)
     if route not in cfg["roles"][role]:
         cfg["roles"][role].append(route)
-    save_config(cfg, path)
+        save_config(cfg, path)
+        _record_route_audit("add-route", role, route["provider"], route["model"],
+                            index=len(cfg["roles"][role]))
 
 
 def set_primary_route(role: str, provider: str, model: str,
@@ -655,8 +732,15 @@ def set_primary_route(role: str, provider: str, model: str,
     """Make an explicitly selected free route primary while preserving fallbacks."""
     route = _normalize_route(role, provider, model)
     cfg = load_config(path)
-    cfg["roles"][role] = [route] + [item for item in cfg["roles"][role] if item != route]
+    previous = cfg["roles"][role]
+    previous_index = next((position for position, item in enumerate(previous, 1)
+                           if item.get("provider") == route["provider"]
+                           and item.get("model") == route["model"]), None)
+    cfg["roles"][role] = [route] + [item for item in previous if item != route]
     save_config(cfg, path)
+    _record_route_audit("set-primary", role, route["provider"], route["model"],
+                        previous_index=previous_index if previous_index is not None else 0,
+                        new_index=1)
 
 
 def discover_models(opener: Callable | None = None) -> int:
@@ -725,6 +809,8 @@ def move_route(role: str, index: int, direction: str,
     routes[index - 1], routes[target] = routes[target], routes[index - 1]
     save_config(cfg, path)
     moved = routes[target]
+    _record_route_audit("move-route", role, moved["provider"], moved["model"],
+                        index=index, direction=direction, new_index=target + 1)
     return moved
 
 
@@ -737,6 +823,8 @@ def remove_route(role: str, index: int, path: Path | None = None) -> None:
         raise RuntimeError(f"Нет маршрута с номером {index} для роли {role}")
     removed = routes.pop(index - 1)
     save_config(cfg, path)
+    _record_route_audit("remove-route", role, removed["provider"], removed["model"],
+                        index=index)
     print(f"Удалён маршрут {role}: {removed['provider']}/{removed['model']}")
 
 
@@ -877,6 +965,8 @@ def main() -> int:
     primary.add_argument("--provider", required=True, choices=tuple(PROVIDERS))
     primary.add_argument("--model", required=True)
     sub.add_parser("show-routes", help="показать назначения ролей и fallback-порядок")
+    audit = sub.add_parser("audit-log", help="показать последние локальные изменения маршрутов")
+    audit.add_argument("--limit", type=int, default=20)
     sub.add_parser("diagnose", help="локально проверить policy, маршруты и наличие ключей без API-запросов")
     remove = sub.add_parser("remove-route", help="удалить маршрут по номеру из show-routes")
     remove.add_argument("--role", required=True, choices=ROLES)
@@ -912,6 +1002,20 @@ def main() -> int:
         print(f"Основной маршрут {args.role}: {args.provider}/{args.model}; fallback сохранены")
         return 0
     if args.cmd == "show-routes": return show_routes()
+    if args.cmd == "audit-log":
+        events = recent_route_audit(max(1, min(args.limit, MAX_ROUTE_AUDIT_EVENTS)))
+        if not events:
+            print("Локальный аудит изменений маршрутов пока пуст.")
+        for event in events:
+            suffix = ""
+            if event.get("direction"):
+                suffix = f" ({event['direction']})"
+            elif event.get("index") is not None:
+                suffix = f" (позиция {event['index']})"
+            print(f"{event.get('at', '?')}  {event['action']}  {event['role']}: "
+                  f"{event['provider']}/{event['model']}{suffix}")
+        print("Аудит хранится локально; ключи и промпты не записываются.")
+        return 0
     if args.cmd == "diagnose": return diagnose()
     if args.cmd == "remove-route":
         remove_route(args.role, args.index)

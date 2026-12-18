@@ -949,10 +949,54 @@ class Controller:
             else:
                 paid_lines.append(f"{labels[role]}: не разрешён")
         lines.extend(["", "Платный Tooken Club:", *[f"• {item}" for item in paid_lines]])
+        audit_reader = getattr(router, "recent_route_audit", None)
+        recent = audit_reader(3) if callable(audit_reader) else []
+        if recent:
+            lines.extend(["", "Последние изменения router.json:"])
+            for event in recent:
+                lines.append(
+                    f"• {str(event.get('at', '?'))[:32]} — {event.get('action', '?')} "
+                    f"{event.get('role', '?')}: {event.get('provider', '?')}/{event.get('model', '?')}"
+                )
+        else:
+            lines.extend(["", "Локальный аудит изменений маршрутов пока пуст."])
         lines.extend(["", "Меню не меняет policy, не проверяет тарифы и не отправляет API-запросы."])
+        rows.append([{"text": "🕘 История маршрутов", "callback_data": "home:models-audit"}])
         rows.append([{"text": "🔄 Обновить", "callback_data": "home:models"},
                      {"text": "🏠 Главное меню", "callback_data": "home:menu"}])
         self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": rows})
+
+    def _show_route_audit(self, chat_id: int, message_id: int | None = None) -> None:
+        try:
+            router, _config, _policy, _keys = self._load_model_context()
+            reader = getattr(router, "recent_route_audit", None)
+            events = reader(20) if callable(reader) else []
+        except Exception as exc:  # noqa: BLE001
+            self._reply(chat_id, message_id,
+                        f"⚠️ Не удалось прочитать аудит маршрутов ({type(exc).__name__}).",
+                        main_keyboard())
+            return
+        lines = ["🕘 ИСТОРИЯ ИЗМЕНЕНИЙ МАРШРУТОВ", ""]
+        if not events:
+            lines.append("Изменений через Router CLI/Telegram пока нет.")
+        for event in events:
+            suffix = ""
+            if event.get("direction"):
+                suffix = f" ({event['direction']})"
+            elif event.get("index") is not None:
+                suffix = f" (позиция {event['index']})"
+            lines.append(
+                f"• {str(event.get('at', '?'))[:32]} · {event.get('action', '?')} · "
+                f"{event.get('role', '?')}: {event.get('provider', '?')}/"
+                f"{event.get('model', '?')}{suffix}"
+            )
+        lines.extend([
+            "",
+            "Хранятся только действие, роль, provider/model и локальное время. "
+            "Ключи, промпты и тексты задач не записываются.",
+        ])
+        keyboard = {"inline_keyboard": [[{"text": "⬅️ К моделям", "callback_data": "home:models"}]]}
+        self._reply(chat_id, message_id, "\n".join(lines), keyboard)
 
     def _show_model_choices(self, chat_id: int, message_id: int | None, role: str) -> None:
         router, config, policy, keys = self._load_model_context()
@@ -1513,6 +1557,8 @@ class Controller:
                 self.show_router_diagnostics(chat_id, message_id)
             elif data == "home:models":
                 self._show_models(chat_id, message_id)
+            elif data == "home:models-audit":
+                self._show_route_audit(chat_id, message_id)
             elif len(parts) == 3 and parts[0] == "models" and parts[1] == "role":
                 self._show_model_choices(chat_id, message_id, parts[2])
             elif len(parts) == 3 and parts[0] == "models" and parts[1] == "select":
