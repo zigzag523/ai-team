@@ -12,6 +12,8 @@ from typing import Any
 
 MAX_STAGE_METRICS = 100
 STAGES = ("plan", "execute", "review")
+# The orchestrator records the selected policy mode, not a model response or prompt.
+MODES = ("auto", "router", "paid-router", "codex", "other")
 
 
 def start_measurement() -> dict[str, Any]:
@@ -50,42 +52,51 @@ def record_measurement(
     return event
 
 
+def _summarize_events(events: list[dict[str, Any]]) -> dict[str, Any]:
+    durations = sorted(event["duration_ms"] for event in events)
+    if not durations:
+        return {
+            "count": 0, "success": 0, "failed": 0, "paused": 0,
+            "avg_ms": 0, "median_ms": 0, "p95_ms": 0,
+        }
+    p95_index = max(0, min(len(durations) - 1, int((len(durations) * 0.95) + 0.999999) - 1))
+    return {
+        "count": len(events),
+        "success": sum(event["outcome"] == "success" for event in events),
+        "failed": sum(event["outcome"] == "failed" for event in events),
+        "paused": sum(event["outcome"] == "paused" for event in events),
+        "avg_ms": round(sum(durations) / len(durations), 1),
+        "median_ms": round(statistics.median(durations), 1),
+        "p95_ms": durations[p95_index],
+    }
+
+
 def summarize_performance(items: list[dict[str, Any]]) -> dict[str, Any]:
     grouped: dict[str, list[dict[str, Any]]] = {stage: [] for stage in STAGES}
+    by_mode: dict[str, list[dict[str, Any]]] = {}
     for task in items:
         metrics = task.get("stage_metrics", [])
         if not isinstance(metrics, list):
             continue
         for metric in metrics:
-            if isinstance(metric, dict) and metric.get("stage") in grouped:
-                duration = metric.get("duration_ms")
-                outcome = metric.get("outcome")
-                if type(duration) is int and duration >= 0 and outcome in {"success", "failed", "paused"}:
-                    grouped[metric["stage"]].append(metric)
+            if not isinstance(metric, dict) or metric.get("stage") not in grouped:
+                continue
+            duration = metric.get("duration_ms")
+            outcome = metric.get("outcome")
+            if type(duration) is not int or duration < 0 or outcome not in {"success", "failed", "paused"}:
+                continue
+            grouped[metric["stage"]].append(metric)
+            raw_mode = metric.get("mode")
+            mode = raw_mode if isinstance(raw_mode, str) and raw_mode in MODES[:-1] else "other"
+            by_mode.setdefault(mode, []).append(metric)
 
-    stages: dict[str, dict[str, Any]] = {}
-    for stage, events in grouped.items():
-        durations = sorted(event["duration_ms"] for event in events)
-        if not durations:
-            stages[stage] = {
-                "count": 0, "success": 0, "failed": 0, "paused": 0,
-                "avg_ms": 0, "median_ms": 0, "p95_ms": 0,
-            }
-            continue
-        p95_index = max(0, min(len(durations) - 1, int((len(durations) * 0.95) + 0.999999) - 1))
-        stages[stage] = {
-            "count": len(events),
-            "success": sum(event["outcome"] == "success" for event in events),
-            "failed": sum(event["outcome"] == "failed" for event in events),
-            "paused": sum(event["outcome"] == "paused" for event in events),
-            "avg_ms": round(sum(durations) / len(durations), 1),
-            "median_ms": round(statistics.median(durations), 1),
-            "p95_ms": durations[p95_index],
-        }
+    stages = {stage: _summarize_events(events) for stage, events in grouped.items()}
+    modes = {mode: _summarize_events(events) for mode, events in sorted(by_mode.items())}
     return {
         "tasks": len(items),
         "events": sum(stage["count"] for stage in stages.values()),
         "stages": stages,
+        "modes": modes,
     }
 
 
@@ -105,6 +116,14 @@ def format_performance_summary(items: list[dict[str, Any]]) -> str:
             f"median={data['median_ms']}, p95={data['p95_ms']}, "
             f"success={data['success']}, failed={data['failed']}, paused={data['paused']}"
         )
+    if summary["modes"]:
+        lines.extend(["", "По режимам задач:"])
+        for mode, data in summary["modes"].items():
+            lines.append(
+                f"{mode}: n={data['count']}, avg={data['avg_ms']}, "
+                f"p95={data['p95_ms']}, success={data['success']}, "
+                f"failed={data['failed']}, paused={data['paused']}"
+            )
     if not summary["events"]:
         lines.extend(["", "Метрик пока нет. Они начнут собираться для новых этапов после обновления AI TEAM."])
     lines.extend(["", "В метрики не записываются промпты, ответы моделей, исходники, ключи или токены."])
