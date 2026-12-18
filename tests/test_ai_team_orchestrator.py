@@ -226,6 +226,94 @@ class OrchestratorTests(unittest.TestCase):
             self.assertEqual(recovered["recovery_paths"], [])
             self.assertEqual(recovered["recovery_hashes"], {})
 
+    def test_run_does_not_mark_a_live_task_interrupted_when_task_lock_is_busy(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "README.md").write_text("base\\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+            args = SimpleNamespace(
+                root=str(root), request="Analyze a task", title=None,
+                planner="router", reviewer="router", isolate=True,
+                codex_bin="codex", timeout=10,
+            )
+
+            def simulate_dispatcher_claim(project, task_id):
+                store = team.TaskStore(project)
+                item = store.load(task_id)
+                item["status"] = "planning"
+                item["active_stage"] = "plan"
+                store.save(item)
+                raise team.LockBusyError("dispatcher owns task lock")
+
+            with patch.object(team, "task_lock", side_effect=simulate_dispatcher_claim):
+                with patch.object(team, "generate_plan_for_item", side_effect=AssertionError("must not plan without task lock")):
+                    self.assertEqual(team.run_full_task(args), 0)
+
+            records = team.TaskStore(root).list()
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["status"], "planning")
+            self.assertEqual(records[0]["active_stage"], "plan")
+
+    def test_run_resumes_dispatcher_recovered_task_without_generating_duplicate_plan(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "README.md").write_text("base\\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+            args = SimpleNamespace(
+                root=str(root), request="Analyze a task", title=None,
+                planner="router", reviewer="router", isolate=True,
+                codex_bin="codex", timeout=10,
+            )
+
+            @__import__("contextlib").contextmanager
+            def dispatcher_won_lock(project, task_id):
+                store = team.TaskStore(project)
+                item = store.load(task_id)
+                item["status"] = "interrupted"
+                item["interrupted_stage"] = "plan"
+                item["recovery_paths"] = []
+                item["recovery_hashes"] = {}
+                store.save(item)
+                yield
+
+            def fake_resume(resume_args):
+                store = team.TaskStore(root)
+                item = store.load(resume_args.id)
+                item["status"] = "planned"
+                item["plan"] = (
+                    "1. Understanding\\n2. Design\\n"
+                    "3. Разрешённые к изменению файлы\\n- feature.py\\n"
+                    "4. Steps\\n"
+                )
+                store.save(item)
+                return 0
+
+            with patch.object(team, "task_lock", side_effect=dispatcher_won_lock):
+                with patch.object(team, "generate_plan_for_item", side_effect=AssertionError("duplicate plan generation")):
+                    with patch.object(team, "resume_task", side_effect=fake_resume) as resume:
+                        with patch.object(team, "continue_auto_pipeline", return_value=0) as pipeline:
+                            self.assertEqual(team.run_full_task(args), 0)
+
+            saved = team.TaskStore(root).list()[0]
+            self.assertEqual(saved["status"], "planned")
+            self.assertIn("feature.py", saved["plan"])
+            resume.assert_called_once()
+            pipeline.assert_called_once()
+
     def test_watch_recovers_stale_active_stage_after_restart(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
             root = Path(td) / "repo"
