@@ -72,9 +72,6 @@ def contains_secret_like_text(value: str) -> bool:
     return any(pattern.search(value) for pattern in SECRET_PATTERNS)
 
 
-REVIEW_VERDICTS = frozenset({"APPROVE", "CHANGES_REQUIRED", "INCOMPLETE"})
-
-
 def parse_review_verdict(report: str) -> str | None:
     """Accept only one unambiguous, explicitly labelled final-review verdict."""
     if not isinstance(report, str):
