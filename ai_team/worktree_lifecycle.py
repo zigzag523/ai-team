@@ -25,6 +25,20 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _current_head_commit(root: Path) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD^{commit}"],
+            text=True, capture_output=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    value = proc.stdout.strip().lower()
+    return value if FULL_COMMIT_RE.fullmatch(value) else None
+
+
 def _has_uncommitted_files(worktree_path: Path) -> bool:
     """Include ignored files when deciding whether a newly-created tree is safe."""
     try:
@@ -84,6 +98,10 @@ class WorktreeLifecycle:
         if not isinstance(pinned_commit, str) or pinned_commit != base_commit.lower():
             raise WorktreeLifecycleError(
                 "Base commit worktree не совпадает с commit, на котором создана задача; создание запрещено."
+            )
+        if _current_head_commit(self.store.root) != pinned_commit:
+            raise WorktreeLifecycleError(
+                "Git HEAD изменился после планирования; создавать worktree от устаревшего состояния запрещено."
             )
         if item.get("worktree") is not None:
             raise WorktreeLifecycleError("У задачи уже есть состояние worktree; повторное создание запрещено.")
