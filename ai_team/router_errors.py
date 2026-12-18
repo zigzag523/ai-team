@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-import re
 from typing import Any
 
 from ai_team.router_policy import RouterPolicyError
@@ -146,8 +145,7 @@ def classify_router_error(exc: BaseException) -> RouterSafetyError | None:
     model = _safe_field(getattr(exc, "model", None), 120)
     retry_after = retry_after_of(exc)
 
-    # HTTP semantics take precedence over body-derived categories. In particular,
-    # 403 is always an owner-access/authentication stop, while 402 is billing.
+    # HTTP semantics take precedence over body-derived categories.
     if status in {401, 403}:
         return RouterAuthError(
             "Ключ или права доступа Router требуют проверки владельца.",
@@ -158,6 +156,11 @@ def classify_router_error(exc: BaseException) -> RouterSafetyError | None:
             "Провайдер сообщил об оплате; автоматический платный fallback запрещён.",
             status=status, provider=provider, model=model,
         )
+    # A 429 is always handled as a per-route rate/quota limit, even when a
+    # provider labels its body "quota_exhausted". Do not retry that route;
+    # only another exact owner-approved Gemini/OpenRouter route may be tried.
+    if status == 429:
+        return RouterRateLimitError(provider or "router", retry_after, status=429)
     if category in {"invalid_key", "permission_denied"}:
         return RouterAuthError(
             "Ключ или права доступа Router требуют проверки владельца.",
@@ -168,10 +171,6 @@ def classify_router_error(exc: BaseException) -> RouterSafetyError | None:
             "Провайдер сообщил об оплате или квоте; автоматический платный fallback запрещён.",
             status=status, provider=provider, model=model,
         )
-    # HTTP 429 is retryable only at the route level. The caller may try another
-    # explicitly approved free route, or pause until its persistent cooldown.
-    if status == 429:
-        return RouterRateLimitError(provider or "router", retry_after, status=429)
     if "rate_limit" in category:
         return RouterRateLimitError(provider or "router", retry_after)
     if status in {408, 409, 425, 500, 502, 503, 504}:
