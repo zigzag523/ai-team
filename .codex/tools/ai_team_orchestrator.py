@@ -2238,6 +2238,8 @@ def _dispatch_watch_all_candidate(
         return "processed", ""
     except LockBusyError:
         return "busy", "задача уже выполняется другим процессом"
+    except TaskScopeConflictError as exc:
+        return "scope_wait", str(exc)
     except (KeyboardInterrupt, SystemExit):
         raise
     except Exception as exc:
@@ -2258,6 +2260,7 @@ def watch_all_task(args: argparse.Namespace) -> int:
     max_workers = max(1, min(int(getattr(args, "workers", 2)), 4))
     started = time.monotonic()
     warned_legacy: set[str] = set()
+    warned_scope_waits: dict[str, str] = {}
     print("AI TEAM parallel dispatcher запущен. Автоматически запускаются только задачи с auto_pipeline=true и isolate=true.")
     print(f"Параллельных task workers: {max_workers}; каждый task использует отдельный worktree.")
     print("Codex-вызовы сериализуются общей project-level блокировкой; Router-этапы и подготовка worktree могут идти параллельно.")
@@ -2268,7 +2271,7 @@ def watch_all_task(args: argparse.Namespace) -> int:
                     print(f"Достигнут предел ожидания {max_wait_hours} ч. Все незавершённые задачи сохранены.")
                     return 0
                 candidates = watch_all_candidates(store.list())
-                futures = []
+                futures = {}
                 for listed in candidates:
                     task_id = listed.get("id")
                     if not isinstance(task_id, str):
@@ -2278,13 +2281,21 @@ def watch_all_task(args: argparse.Namespace) -> int:
                             warned_legacy.add(task_id)
                             print(
                                 f"{task_id}: оставлена в очереди без изменений — "
-                                "для безопасного параллельного выполнения пересоздай/подготовь задачу с --isolate."
+                                f"при необходимости запусти execute {task_id} --isolate; "
+                                "dispatcher не меняет старые задачи автоматически."
                             )
                         continue
-                    futures.append(pool.submit(_dispatch_watch_all_candidate, root, store, task_id, args))
+                    futures[pool.submit(_dispatch_watch_all_candidate, root, store, task_id, args)] = task_id
 
                 for future in as_completed(futures):
+                    task_id = futures[future]
                     outcome, detail = future.result()
+                    if outcome == "scope_wait":
+                        if warned_scope_waits.get(task_id) != detail:
+                            print(f"Dispatcher: задача {task_id} ждёт освобождения файлов: {detail}")
+                            warned_scope_waits[task_id] = detail
+                    else:
+                        warned_scope_waits.pop(task_id, None)
                     if outcome in {"error", "manual"}:
                         print(f"Dispatcher: {outcome}: {detail}")
                 time.sleep(poll_seconds)
