@@ -44,19 +44,28 @@ def rank_free_routes(role: str, complexity: str,
         and route["model"].strip()
     ]
 
-    def score(item: tuple[int, dict[str, Any]]) -> tuple[int, int]:
+    def score(item: tuple[int, dict[str, Any]]) -> tuple[int, int, int]:
         index, route = item
         model = route["model"].lower()
         lightweight = any(token in model for token in ("flash", "lite", "mini", "small", "fast"))
         reasoning = any(token in model for token in ("pro", "reason", "thinking", "deep", "large"))
+
         if complexity == "simple":
             preference = 0 if lightweight else 1 if not reasoning else 2
         elif complexity == "complex":
             preference = 0 if reasoning else 1 if not lightweight else 2
         else:
             preference = 0 if not lightweight and not reasoning else 1
-        if role in {"planner", "reviewer"} and complexity == "complex" and reasoning:
-            preference = max(0, preference - 1)
-        return preference, index
+
+        # Planner/reviewer work benefits from stronger reasoning models even
+        # for medium-sized tasks. This role tie-break is deliberately local
+        # and only ranks already-approved Gemini/OpenRouter routes.
+        role_preference = 0
+        if role in {"planner", "reviewer"} and complexity == "normal":
+            if reasoning:
+                preference = 0
+            role_preference = 0 if reasoning else 1
+
+        return preference, role_preference, index
 
     return [route for _, route in sorted(safe, key=score)]
