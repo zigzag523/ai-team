@@ -114,6 +114,21 @@ def project_root(start: Path | None = None) -> Path:
     return root
 
 
+def git_head_commit(root: Path) -> str | None:
+    """Read HEAD as a full commit SHA; None means the repo has no usable HEAD."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD^{commit}"],
+            text=True, capture_output=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    commit = proc.stdout.strip().lower()
+    return commit if re.fullmatch(r"[0-9a-f]{40,64}", commit) else None
+
+
 def git_status_paths(root: Path) -> list[str]:
     proc = subprocess.run(
         ["git", "-C", str(root), "status", "--porcelain=v1", "--untracked-files=all"],
@@ -213,6 +228,12 @@ def allowed_plan_paths(plan: str) -> list[str]:
 
 def validate_plan_baseline(item: dict, root: Path) -> None:
     """Refuse execution when the workspace has drifted since the plan was created."""
+    baseline_commit = item.get("baseline_commit")
+    if baseline_commit is not None and git_head_commit(root) != baseline_commit:
+        raise RuntimeError(
+            "Git HEAD изменился после создания задачи. План привязан к другому commit; "
+            "повтори планирование после проверки изменений."
+        )
     baseline_paths = set(item.get("baseline_paths") or [])
     current_paths = set(git_status_paths(root))
     if current_paths != baseline_paths:
