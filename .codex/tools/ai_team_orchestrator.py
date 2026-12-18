@@ -1864,8 +1864,7 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
         item["active_stage"] = ""
         store.save(item)
         print(f"Задача {item['id']} продолжена на этапе {stage}; статус: {item['status']}.")
-        if item.get("auto_pipeline") and item.get("status") in {"planned", "executed", "reviewed"}:
-            return continue_auto_pipeline(root, item["id"], args.codex_bin, args.timeout)
+        # The caller continues the auto pipeline only after this task lock is released.
         return 0
     except Exception as exc:
         latest = store.load(args.id)
@@ -1894,7 +1893,11 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
 def resume_task(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     with task_lock(root, args.id):
-        return _resume_task_unlocked(args)
+        result = _resume_task_unlocked(args)
+    item = TaskStore(root).load(args.id)
+    if item.get("auto_pipeline") and item.get("status") in {"planned", "executed", "reviewed"}:
+        return continue_auto_pipeline(root, args.id, args.codex_bin, args.timeout)
+    return result
 
 def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, timeout: int) -> tuple[float | None, str]:
     """Return a safe wait for a paused task; None means configuration needs owner action."""
