@@ -157,7 +157,7 @@ class OrchestratorTests(unittest.TestCase):
             item = store.create("Approved", "Complete a harmless task", [])
             item["status"] = "reviewed"
             item["auto_pipeline"] = True
-            item["review_report"] = "Tests passed. Verdict: APPROVE"
+            item["review_report"] = "Tests passed.\\nVerdict: APPROVE"
             store.save(item)
 
             self.assertEqual(team.continue_auto_pipeline(root, item["id"], "codex", 10), 0)
