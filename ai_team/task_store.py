@@ -25,6 +25,7 @@ TASK_STATUSES = frozenset({
     "review_failed", "plan_failed", "quota_paused", "router_paused",
     "interrupted", "patch_ready", "cancelled",
 })
+TASK_MODES = frozenset({"auto", "codex", "router", "paid-router"})
 _SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{25,}\b"),
@@ -120,8 +121,17 @@ class TaskStore:
         if not isinstance(status, str) or status not in TASK_STATUSES:
             raise TaskCorruptError("В записи задачи неизвестный статус.")
         pipeline_complete = value.get("auto_pipeline_complete", False)
-        if type(pipeline_complete) is not bool:
-            raise TaskCorruptError("В записи задачи некорректный флаг завершения автопроцесса.")
+        auto_pipeline = value.get("auto_pipeline", False)
+        isolate = value.get("isolate", False)
+        planner_mode = value.get("planner_mode", "auto")
+        reviewer_mode = value.get("reviewer_mode", "auto")
+        repair_cycles = value.get("repair_cycles", 0)
+        if type(pipeline_complete) is not bool or type(auto_pipeline) is not bool or type(isolate) is not bool:
+            raise TaskCorruptError("В записи задачи некорректные флаги автопроцесса/изоляции.")
+        if planner_mode not in TASK_MODES or reviewer_mode not in TASK_MODES:
+            raise TaskCorruptError("В записи задачи указан неизвестный режим planner/reviewer.")
+        if type(repair_cycles) is not int or not 0 <= repair_cycles <= 100:
+            raise TaskCorruptError("В записи задачи некорректное число циклов исправления.")
         revision = value.get("revision", 0)
         if type(revision) is not int or revision < 0:
             raise TaskCorruptError("В записи задачи некорректная ревизия.")
@@ -230,6 +240,11 @@ class TaskStore:
         result["history"] = list(history)
         result["stage_metrics"] = clean_metrics
         result["auto_pipeline_complete"] = pipeline_complete
+        result["auto_pipeline"] = auto_pipeline
+        result["isolate"] = isolate
+        result["planner_mode"] = planner_mode
+        result["reviewer_mode"] = reviewer_mode
+        result["repair_cycles"] = repair_cycles
         return result
 
     def _read_path(self, path: Path, expected_id: str) -> dict[str, Any]:
@@ -343,6 +358,11 @@ class TaskStore:
         baseline_paths: list[str],
         baseline_hashes: dict[str, str] | None = None,
         baseline_commit: str | None = None,
+        *,
+        auto_pipeline: bool = False,
+        planner_mode: str = "auto",
+        reviewer_mode: str = "auto",
+        isolate: bool = False,
     ) -> dict[str, Any]:
         if not isinstance(title, str) or not isinstance(request, str):
             raise TaskStoreError("Название и текст задачи должны быть строками.")
@@ -359,6 +379,10 @@ class TaskStore:
             raise TaskStoreError("Некорректный список исходных изменений проекта.")
         if baseline_hashes is not None and not isinstance(baseline_hashes, dict):
             raise TaskStoreError("Некорректная карта исходных хешей проекта.")
+        if type(auto_pipeline) is not bool or type(isolate) is not bool:
+            raise TaskStoreError("Флаги auto_pipeline и isolate должны быть bool.")
+        if planner_mode not in TASK_MODES or reviewer_mode not in TASK_MODES:
+            raise TaskStoreError("Неизвестный режим planner/reviewer.")
         if baseline_commit is None:
             baseline_commit = _git_head_commit(self.root)
         if baseline_commit is not None and (
@@ -379,6 +403,11 @@ class TaskStore:
             "after_hashes": {}, "allowed_paths": [], "unexpected_paths": [], "error": "",
             "revision": 0, "history": [], "stage_metrics": [],
             "auto_pipeline_complete": False,
+            "auto_pipeline": auto_pipeline,
+            "planner_mode": planner_mode,
+            "reviewer_mode": reviewer_mode,
+            "isolate": isolate,
+            "repair_cycles": 0,
         }
         self.save(item)
         return item
