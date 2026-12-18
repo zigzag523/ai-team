@@ -739,18 +739,18 @@ class OrchestratorTests(unittest.TestCase):
 
     def test_read_only_plan_uses_explicit_empty_file_sentinel(self):
         plan = (
-            "1. Понимание задачи\\n"
-            "2. Найденная архитектура\\n"
-            "3. Разрешённые к изменению файлы\\n"
-            f"- {team.READ_ONLY_FILES_SENTINEL}\\n"
-            "4. Этапы реализации\\n"
+            "1. Понимание задачи\n"
+            "2. Найденная архитектура\n"
+            "3. Разрешённые к изменению файлы\n"
+            f"- {team.READ_ONLY_FILES_SENTINEL}\n"
+            "4. Этапы реализации\n"
         )
         self.assertEqual(team.allowed_plan_paths(plan), [])
         self.assertEqual(team.validate_execution_scope({"plan": plan, "baseline_paths": []}, Path("/repo")), [])
 
         mixed = plan.replace(
-            f"- {team.READ_ONLY_FILES_SENTINEL}\\n",
-            f"- {team.READ_ONLY_FILES_SENTINEL}\\n- `src/change.py`\\n",
+            f"- {team.READ_ONLY_FILES_SENTINEL}\n",
+            f"- {team.READ_ONLY_FILES_SENTINEL}\n- `src/change.py`\n",
         )
         with self.assertRaisesRegex(RuntimeError, "нельзя смешивать"):
             team.allowed_plan_paths(mixed)
@@ -764,7 +764,7 @@ class OrchestratorTests(unittest.TestCase):
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
             subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
-            (root / "README.md").write_text("base\\n", encoding="utf-8")
+            (root / "README.md").write_text("base\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
             subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
 
@@ -772,11 +772,11 @@ class OrchestratorTests(unittest.TestCase):
             item = store.create("Read-only task", "Inspect architecture without changes", [], baseline_hashes={})
             item["status"] = "planned"
             item["plan"] = (
-                "1. Понимание задачи\\n"
-                "2. Найденная архитектура\\n"
-                "3. Разрешённые к изменению файлы\\n"
-                f"- {team.READ_ONLY_FILES_SENTINEL}\\n"
-                "4. Этапы реализации\\n"
+                "1. Понимание задачи\n"
+                "2. Найденная архитектура\n"
+                "3. Разрешённые к изменению файлы\n"
+                f"- {team.READ_ONLY_FILES_SENTINEL}\n"
+                "4. Этапы реализации\n"
             )
             store.save(item)
             args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
@@ -796,14 +796,14 @@ class OrchestratorTests(unittest.TestCase):
             item["status"] = "planned"
             item["auto_pipeline"] = True
             item["plan"] = (
-                "1. Понимание задачи\\n"
-                "2. Найденная архитектура\\n"
-                "3. Разрешённые к изменению файлы\\n"
-                f"- {team.READ_ONLY_FILES_SENTINEL}\\n"
-                "4. Этапы реализации\\n"
+                "1. Понимание задачи\n"
+                "2. Найденная архитектура\n"
+                "3. Разрешённые к изменению файлы\n"
+                f"- {team.READ_ONLY_FILES_SENTINEL}\n"
+                "4. Этапы реализации\n"
             )
             store.save(item)
-            with patch.object(team, "execute_task", side_effect=AssertionError("execute must not run")), \\
+            with patch.object(team, "execute_task", side_effect=AssertionError("execute must not run")), \
                  patch.object(team, "review_task", side_effect=AssertionError("review must not run")):
                 self.assertEqual(team.continue_auto_pipeline(root, item["id"], "codex", 10), 0)
             saved = store.load(item["id"])
@@ -832,7 +832,7 @@ class OrchestratorTests(unittest.TestCase):
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
             subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
-            (root / "README.md").write_text("base\\n", encoding="utf-8")
+            (root / "README.md").write_text("base\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
             subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
 
@@ -841,9 +841,9 @@ class OrchestratorTests(unittest.TestCase):
             item["status"] = "planned"
             item["isolate"] = True
             item["plan"] = (
-                "1. Понимание задачи\\n2. Архитектура\\n"
-                "3. Разрешённые к изменению файлы\\n- `new_feature.py`\\n"
-                "4. Этапы реализации\\n"
+                "1. Понимание задачи\n2. Архитектура\n"
+                "3. Разрешённые к изменению файлы\n- `new_feature.py`\n"
+                "4. Этапы реализации\n"
             )
             store.save(item)
             args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
@@ -851,7 +851,7 @@ class OrchestratorTests(unittest.TestCase):
             def fake_run_codex(prompt, workspace, sandbox, binary, timeout=10, lock_root=None):
                 self.assertNotEqual(workspace.resolve(), root.resolve())
                 self.assertEqual(lock_root.resolve(), root.resolve())
-                (workspace / "new_feature.py").write_text("VALUE = 1\\n", encoding="utf-8")
+                (workspace / "new_feature.py").write_text("VALUE = 1\n", encoding="utf-8")
                 return "Implemented in isolated worktree"
 
             with patch.object(team, "run_codex", side_effect=fake_run_codex):
@@ -861,7 +861,7 @@ class OrchestratorTests(unittest.TestCase):
             self.assertEqual(saved["status"], "executed")
             self.assertEqual(saved["worktree"]["state"], "ready")
             worktree = Path(saved["worktree"]["path"])
-            self.assertEqual((worktree / "new_feature.py").read_text(encoding="utf-8"), "VALUE = 1\\n")
+            self.assertEqual((worktree / "new_feature.py").read_text(encoding="utf-8"), "VALUE = 1\n")
             self.assertFalse((root / "new_feature.py").exists())
             self.assertEqual(team.git_status_paths(root), [])
 
@@ -874,7 +874,7 @@ class OrchestratorTests(unittest.TestCase):
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
             subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
-            (root / "README.md").write_text("base\\n", encoding="utf-8")
+            (root / "README.md").write_text("base\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
             subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
 
@@ -883,9 +883,9 @@ class OrchestratorTests(unittest.TestCase):
             item["status"] = "planned"
             item["isolate"] = True
             item["plan"] = (
-                "1. Понимание задачи\\n2. Архитектура\\n"
-                "3. Разрешённые к изменению файлы\\n- `new_feature.py`\\n"
-                "4. Этапы реализации\\n"
+                "1. Понимание задачи\n2. Архитектура\n"
+                "3. Разрешённые к изменению файлы\n- `new_feature.py`\n"
+                "4. Этапы реализации\n"
             )
             store.save(item)
             args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
@@ -895,10 +895,10 @@ class OrchestratorTests(unittest.TestCase):
                 calls.append(workspace)
                 target = workspace / "new_feature.py"
                 if len(calls) == 1:
-                    target.write_text("PARTIAL = True\\n", encoding="utf-8")
+                    target.write_text("PARTIAL = True\n", encoding="utf-8")
                     raise team.CodexQuotaBlocked("quota exhausted")
-                self.assertEqual(target.read_text(encoding="utf-8"), "PARTIAL = True\\n")
-                target.write_text("PARTIAL = True\\nCOMPLETE = True\\n", encoding="utf-8")
+                self.assertEqual(target.read_text(encoding="utf-8"), "PARTIAL = True\n")
+                target.write_text("PARTIAL = True\nCOMPLETE = True\n", encoding="utf-8")
                 return "Resumed without discarding partial output"
 
             with patch.object(team, "run_codex", side_effect=fake_run_codex):
@@ -907,7 +907,7 @@ class OrchestratorTests(unittest.TestCase):
                 paused = store.load(item["id"])
                 self.assertEqual(paused["status"], "quota_paused")
                 worktree_path = Path(paused["worktree"]["path"])
-                self.assertEqual((worktree_path / "new_feature.py").read_text(encoding="utf-8"), "PARTIAL = True\\n")
+                self.assertEqual((worktree_path / "new_feature.py").read_text(encoding="utf-8"), "PARTIAL = True\n")
                 resume_args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
                 self.assertEqual(team.resume_task(resume_args), 0)
 
@@ -916,7 +916,7 @@ class OrchestratorTests(unittest.TestCase):
             self.assertEqual(Path(resumed["worktree"]["path"]), worktree_path)
             self.assertEqual(
                 (worktree_path / "new_feature.py").read_text(encoding="utf-8"),
-                "PARTIAL = True\\nCOMPLETE = True\\n",
+                "PARTIAL = True\nCOMPLETE = True\n",
             )
             self.assertEqual(team.git_status_paths(root), [])
 
