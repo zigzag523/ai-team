@@ -318,7 +318,12 @@ class OrchestratorTests(unittest.TestCase):
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             (root / "AGENTS.md").write_text("Do not access secrets. Local-only test.", encoding="utf-8")
             store = team.TaskStore(root)
-            item = store.create("Add harmless module", "Create a local module with a constant.", team.git_status_paths(root))
+            baseline_paths = team.git_status_paths(root)
+            baseline_hashes = team.hash_dirty_paths(root, baseline_paths)
+            item = store.create(
+                "Add harmless module", "Create a local module with a constant.",
+                baseline_paths, baseline_hashes,
+            )
             item["status"] = "planned"
             item["reviewer_mode"] = "codex"  # explicit opt-in to the extra Codex review call
             item["plan"] = (
