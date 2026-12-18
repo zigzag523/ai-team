@@ -44,6 +44,27 @@ class PerformanceMetricsTests(unittest.TestCase):
         self.assertEqual(summary["stages"]["execute"]["paused"], 1)
         self.assertIn("Планирование", format_performance_summary(items))
 
+    def test_summary_groups_latency_and_outcomes_by_task_mode(self):
+        items = [{
+            "stage_metrics": [
+                {"stage": "plan", "mode": "router", "duration_ms": 100, "outcome": "success"},
+                {"stage": "review", "mode": "router", "duration_ms": 300, "outcome": "failed"},
+                {"stage": "plan", "mode": "codex", "duration_ms": 500, "outcome": "paused"},
+                {"stage": "execute", "mode": "unexpected-free-text", "duration_ms": 50, "outcome": "success"},
+            ],
+        }]
+        summary = summarize_performance(items)
+        self.assertEqual(summary["modes"]["router"]["count"], 2)
+        self.assertEqual(summary["modes"]["router"]["avg_ms"], 200)
+        self.assertEqual(summary["modes"]["router"]["p95_ms"], 300)
+        self.assertEqual(summary["modes"]["router"]["failed"], 1)
+        self.assertEqual(summary["modes"]["codex"]["paused"], 1)
+        self.assertEqual(summary["modes"]["other"]["count"], 1)
+        rendered = format_performance_summary(items)
+        self.assertIn("По режимам задач", rendered)
+        self.assertIn("router: n=2", rendered)
+        self.assertNotIn("unexpected-free-text", rendered)
+
     def test_task_store_roundtrip_sanitizes_stage_metrics(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "project"
