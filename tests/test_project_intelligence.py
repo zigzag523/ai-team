@@ -84,6 +84,39 @@ class ProjectIntelligenceTests(unittest.TestCase):
                 if os.name == "posix":
                     self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 
+    def test_task_context_is_hard_bounded_and_prioritizes_relevant_symbols(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "project"
+            root.mkdir()
+            for index in range(80):
+                (root / f"module_{index:02d}.py").write_text(
+                    f"class Module{index}:\\n    pass\\n\\ndef run_{index}():\\n    return None\\n",
+                    encoding="utf-8",
+                )
+            (root / "router_service.py").write_text(
+                "class RouterService:\\n    pass\\n\\ndef cooldown_route():\\n    return None\\n",
+                encoding="utf-8",
+            )
+            profile = analyze_project(root)
+            rendered = format_profile(profile, max_chars=99_999, query="router cooldown")
+
+            self.assertLessEqual(len(rendered), 12_000)
+            self.assertIn("router_service.py", rendered)
+            self.assertLess(
+                rendered.index("router_service.py"),
+                rendered.index("module_00.py"),
+            )
+            self.assertLessEqual(len(format_profile(profile, max_chars=2_000)), 2_000)
+
+    def test_profile_context_rejects_invalid_character_budget(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "main.py").write_text("def main():\\n    pass\\n", encoding="utf-8")
+            profile = analyze_project(root)
+            for value in (0, -1, True, "1000"):
+                with self.subTest(max_chars=value), self.assertRaises(ValueError):
+                    format_profile(profile, max_chars=value)
+
     def test_skips_secret_named_files_and_symlink_directories(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "project"
