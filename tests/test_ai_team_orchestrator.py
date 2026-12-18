@@ -105,6 +105,50 @@ class OrchestratorTests(unittest.TestCase):
             with self.assertRaises(team.CodexQuotaBlocked):
                 team.run_codex("hello", Path("/repo"), "read-only", binary=os.sys.executable, runner=fake_runner)
 
+    def test_review_verdict_parser_requires_a_single_explicit_label(self):
+        valid = {
+            "No blockers.\\nВердикт: APPROVE": "APPROVE",
+            "**Verdict:** **CHANGES_REQUIRED**": "CHANGES_REQUIRED",
+            "- Вердикт: INCOMPLETE.": "INCOMPLETE",
+        }
+        for report, expected in valid.items():
+            with self.subTest(report=report):
+                self.assertEqual(team.parse_review_verdict(report), expected)
+
+        invalid = (
+            "APPROVE is not warranted by the available evidence.",
+            "Вердикт: APPROVE, although blocking issues remain.",
+            "Вердикт: APPROVE / CHANGES_REQUIRED / INCOMPLETE",
+            "Вердикт: APPROVE\\nVerdict: CHANGES_REQUIRED",
+            "No verdict was provided.",
+        )
+        for report in invalid:
+            with self.subTest(report=report):
+                self.assertIsNone(team.parse_review_verdict(report))
+
+    def test_auto_pipeline_does_not_accept_approve_mentioned_only_in_prose(self):
+        reports = (
+            "APPROVE is not supported; manual inspection is required.",
+            "Вердикт: APPROVE / CHANGES_REQUIRED",
+            "Вердикт: APPROVE\\nVerdict: CHANGES_REQUIRED",
+        )
+        for report in reports:
+            with self.subTest(report=report):
+                with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+                    root = Path(td) / "repo"
+                    root.mkdir()
+                    store = team.TaskStore(root)
+                    item = store.create("Ambiguous review", "Check verdict parser", [])
+                    item["status"] = "reviewed"
+                    item["auto_pipeline"] = True
+                    item["review_report"] = report
+                    store.save(item)
+
+                    self.assertEqual(team.continue_auto_pipeline(root, item["id"], "codex", 10), 1)
+                    saved = store.load(item["id"])
+                    self.assertEqual(saved["status"], "review_incomplete")
+                    self.assertFalse(saved["auto_pipeline_complete"])
+
     def test_auto_pipeline_marks_approved_task_complete_and_does_not_repeat(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
             root = Path(td) / "repo"
