@@ -182,6 +182,8 @@ class TaskStore:
                         }
                     )
                 )
+                or (worktree["state"] == "needs_review" and worktree.get("issue") is None)
+                or (worktree["state"] != "needs_review" and worktree.get("issue") is not None)
             ):
                 raise TaskCorruptError("В записи задачи некорректны идентификаторы Git worktree.")
             try:
