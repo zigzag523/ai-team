@@ -228,12 +228,6 @@ def allowed_plan_paths(plan: str) -> list[str]:
 
 def validate_plan_baseline(item: dict, root: Path) -> None:
     """Refuse execution when the workspace has drifted since the plan was created."""
-    workspace_root, item = resolve_task_workspace(root, store, item)
-    if item.get("worktree") is not None:
-        if stage == "plan":
-            raise RuntimeError("Нельзя продолжить этап plan внутри уже созданного worktree.")
-        validate_plan_baseline(item, root)
-
     baseline_commit = item.get("baseline_commit")
     if baseline_commit is not None and git_head_commit(root) != baseline_commit:
         raise RuntimeError(
@@ -1681,6 +1675,12 @@ def resume_task(args: argparse.Namespace) -> int:
     if stage not in {"plan", "execute", "review"}:
         raise RuntimeError("Не удалось определить этап для продолжения.")
 
+    workspace_root, item = resolve_task_workspace(root, store, item)
+    if item.get("worktree") is not None:
+        if stage == "plan":
+            raise RuntimeError("Нельзя продолжить этап plan внутри уже созданного worktree.")
+        validate_plan_baseline(item, root)
+
     baseline_commit = item.get("baseline_commit")
     if baseline_commit is not None and git_head_commit(root) != baseline_commit:
         raise RuntimeError(
@@ -1735,7 +1735,7 @@ def resume_task(args: argparse.Namespace) -> int:
             item["execution_report"] = report
             item["status"] = "executed"
             item["after_paths"] = git_status_paths(workspace_root)
-            item["after_hashes"] = hash_dirty_paths(root, item["after_paths"])
+            item["after_hashes"] = hash_dirty_paths(workspace_root, item["after_paths"])
             after = set(item["after_paths"])
             item["new_or_changed_paths"] = sorted(after - baseline)
             item["unexpected_paths"] = sorted(set(item["new_or_changed_paths"]) - set(allowed_paths))
