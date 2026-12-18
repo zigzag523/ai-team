@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from ai_team.task_store import TaskCorruptError, TaskStore
+from ai_team.worktree_lifecycle import WorktreeLifecycle, WorktreeLifecycleError
+from ai_team.worktrees import WorktreeError, WorktreeManager
+
+
+class WorktreeLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.base = Path(self.temp.name)
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        self.state_home = self.base / "state"
+        os.environ["XDG_STATE_HOME"] = str(self.state_home)
+        self.root = self.base / "project"
+        self.root.mkdir()
+        self._git("init", "-q")
+        self._git("config", "user.email", "tests@example.invalid")
+        self._git("config", "user.name", "AI Team Tests")
+        (self.root / "README.md").write_text("baseline\n", encoding="utf-8")
+        self._git("add", "README.md")
+        self._git("commit", "-qm", "baseline")
+        self.base_commit = self._git("rev-parse", "HEAD")
+        self.store = TaskStore(self.root)
+        self.task = self.store.create("Task", "Implement a bounded change", [])
+        self.task["status"] = "planned"
+        self.task["plan"] = "Approved test plan"
+        self.store.save(self.task)
+        self.manager = WorktreeManager(self.root, state_home=self.state_home)
+        self.lifecycle = WorktreeLifecycle(self.store, self.manager)
+
+    def tearDown(self):
+        if self.old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state
+        self.temp.cleanup()
+
+    def _git(self, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(self.root), *args],
+            text=True, capture_output=True, check=True,
+        )
+        return proc.stdout.strip()
+
+    def test_prepare_persists_intent_then_ready_binding(self):
+        binding = self.lifecycle.prepare(self.task["id"], self.base_commit)
+        saved = self.store.load(self.task["id"])
+        self.assertEqual(binding["state"], "ready")
+        self.assertEqual(saved["worktree"], binding)
+        self.assertEqual(Path(binding["path"]).resolve(), (self.manager.worktrees_directory / self.task["id"]).resolve())
+        inspected = self.manager.inspect(self.task["id"])
+        self.assertEqual(inspected["branch"], binding["branch"])
+        self.assertFalse(inspected["dirty"])
+        self.assertEqual(saved["status"], "planned")
+
+    def test_interrupted_after_git_creation_is_reconciled_without_recreation(self):
+        original_inspect = self.manager.inspect
+
+        def simulate_crash(_task_id):
+            raise WorktreeError("simulated process boundary after create")
+
+        self.manager.inspect = simulate_crash
+        with self.assertRaises(WorktreeLifecycleError):
+            self.lifecycle.prepare(self.task["id"], self.base_commit)
+        pending = self.store.load(self.task["id"])["worktree"]
+        self.assertEqual(pending["state"], "creating")
+        self.manager.inspect = original_inspect
+
+        recovered = self.lifecycle.reconcile(self.task["id"])
+        self.assertEqual(recovered["state"], "ready")
+        self.assertTrue(Path(recovered["path"]).is_dir())
+        self.assertEqual(self.store.load(self.task["id"])["worktree"]["state"], "ready")
+
+    def test_missing_worktree_after_interrupted_create_requires_review(self):
+        def fail_before_creation(_task_id, _base_commit):
+            raise WorktreeError("simulated failure before side effect")
+
+        self.manager.create = fail_before_creation
+        with self.assertRaises(WorktreeLifecycleError):
+            self.lifecycle.prepare(self.task["id"], self.base_commit)
+
+        recovered = self.lifecycle.reconcile(self.task["id"])
+        self.assertEqual(recovered["state"], "needs_review")
+        self.assertEqual(recovered["issue"], "worktree_unverifiable")
+        self.assertEqual(self.store.load(self.task["id"])["status"], "planned")
+
+    def test_dirty_worktree_during_pending_recovery_requires_review(self):
+        original_inspect = self.manager.inspect
+
+        def fail_after_create(_task_id):
+            raise WorktreeError("simulated interruption")
+
+        self.manager.inspect = fail_after_create
+        with self.assertRaises(WorktreeLifecycleError):
+            self.lifecycle.prepare(self.task["id"], self.base_commit)
+        self.manager.inspect = original_inspect
+        tree = self.manager.worktrees_directory / self.task["id"]
+        (tree / "owner-note.txt").write_text("do not overwrite\n", encoding="utf-8")
+
+        recovered = self.lifecycle.reconcile(self.task["id"])
+        self.assertEqual(recovered["state"], "needs_review")
+        self.assertEqual(recovered["issue"], "unexpected_changes")
+        self.assertEqual((tree / "owner-note.txt").read_text(encoding="utf-8"), "do not overwrite\n")
+
+    def test_prepare_refuses_wrong_task_state_and_invalid_commit(self):
+        item = self.store.load(self.task["id"])
+        item["status"] = "executing"
+        self.store.save(item)
+        with self.assertRaises(WorktreeLifecycleError):
+            self.lifecycle.prepare(self.task["id"], self.base_commit)
+
+        item = self.store.load(self.task["id"])
+        item["status"] = "planned"
+        self.store.save(item)
+        with self.assertRaises(WorktreeLifecycleError):
+            self.lifecycle.prepare(self.task["id"], "deadbeef")
+
+    def test_second_prepare_never_replaces_existing_worktree(self):
+        self.lifecycle.prepare(self.task["id"], self.base_commit)
+        before = self.store.load(self.task["id"])["worktree"]
+        with self.assertRaises(WorktreeLifecycleError):
+            self.lifecycle.prepare(self.task["id"], self.base_commit)
+        self.assertEqual(self.store.load(self.task["id"])["worktree"], before)
+        self.assertTrue(Path(before["path"]).is_dir())
+
+    def test_ready_binding_is_not_relabelled_when_execution_has_dirty_files(self):
+        binding = self.lifecycle.prepare(self.task["id"], self.base_commit)
+        tree = Path(binding["path"])
+        (tree / "result.txt").write_text("task output\n", encoding="utf-8")
+        recovered = self.lifecycle.reconcile(self.task["id"])
+        self.assertEqual(recovered["state"], "ready")
+        self.assertEqual(self.store.load(self.task["id"])["status"], "planned")
+
+    def test_task_store_rejects_corrupt_worktree_identity(self):
+        item = self.store.load(self.task["id"])
+        item["worktree"] = {
+            "schema_version": 1,
+            "state": "ready",
+            "task_id": item["id"],
+            "project_root": str(self.root),
+            "path": str(self.base / "outside"),
+            "branch": "ai-team/task-wrong",
+            "base_commit": self.base_commit,
+            "updated_at": "2026-12-18T00:00:00+00:00",
+            "issue": None,
+        }
+        with self.assertRaises(TaskCorruptError):
+            self.store.save(item)
+
+
+if __name__ == "__main__":
+    unittest.main()
