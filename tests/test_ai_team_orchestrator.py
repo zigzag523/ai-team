@@ -107,7 +107,7 @@ class OrchestratorTests(unittest.TestCase):
 
     def test_review_verdict_parser_requires_a_single_explicit_label(self):
         valid = {
-            "No blockers.\\nВердикт: APPROVE": "APPROVE",
+            "No blockers.\nВердикт: APPROVE": "APPROVE",
             "**Verdict:** **CHANGES_REQUIRED**": "CHANGES_REQUIRED",
             "- Вердикт: INCOMPLETE.": "INCOMPLETE",
         }
@@ -119,7 +119,7 @@ class OrchestratorTests(unittest.TestCase):
             "APPROVE is not warranted by the available evidence.",
             "Вердикт: APPROVE, although blocking issues remain.",
             "Вердикт: APPROVE / CHANGES_REQUIRED / INCOMPLETE",
-            "Вердикт: APPROVE\\nVerdict: CHANGES_REQUIRED",
+            "Вердикт: APPROVE\nVerdict: CHANGES_REQUIRED",
             "No verdict was provided.",
         )
         for report in invalid:
@@ -130,7 +130,7 @@ class OrchestratorTests(unittest.TestCase):
         reports = (
             "APPROVE is not supported; manual inspection is required.",
             "Вердикт: APPROVE / CHANGES_REQUIRED",
-            "Вердикт: APPROVE\\nVerdict: CHANGES_REQUIRED",
+            "Вердикт: APPROVE\nVerdict: CHANGES_REQUIRED",
         )
         for report in reports:
             with self.subTest(report=report):
