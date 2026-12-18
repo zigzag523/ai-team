@@ -6,6 +6,7 @@ resume quota-paused work, merge branches, or delete worktrees.
 from __future__ import annotations
 
 import re
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,6 +23,23 @@ class WorktreeLifecycleError(RuntimeError):
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _has_uncommitted_files(worktree_path: Path) -> bool:
+    """Include ignored files when deciding whether a newly-created tree is safe."""
+    try:
+        proc = subprocess.run(
+            [
+                "git", "-C", str(worktree_path), "status", "--porcelain=v1",
+                "--untracked-files=all", "--ignored=traditional",
+            ],
+            text=True, capture_output=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise WorktreeLifecycleError("Не удалось проверить полный статус worktree.") from None
+    if proc.returncode != 0:
+        raise WorktreeLifecycleError("Git не смог подтвердить полный статус worktree.")
+    return bool(proc.stdout.strip())
 
 
 class WorktreeLifecycle:
@@ -81,8 +99,8 @@ class WorktreeLifecycle:
             inspected = self.manager.inspect(task_id)
             if not self._matches(record, created) or not self._matches(record, inspected):
                 raise WorktreeLifecycleError("Git worktree не совпал с сохранённым намерением.")
-            if inspected.get("dirty"):
-                raise WorktreeLifecycleError("Новый worktree оказался изменён; автоматическое подключение запрещено.")
+            if inspected.get("dirty") or _has_uncommitted_files(Path(record["path"])):
+                raise WorktreeLifecycleError("Новый worktree содержит tracked, untracked или ignored файлы; автоматическое подключение запрещено.")
         except WorktreeLifecycleError:
             raise
         except Exception:
@@ -136,7 +154,11 @@ class WorktreeLifecycle:
         if record["state"] == "creating":
             if item.get("status") != "planned":
                 return self._needs_review(task_id, "unexpected_task_state")
-            if actual.get("dirty"):
+            try:
+                has_changes = actual.get("dirty") or _has_uncommitted_files(Path(record["path"]))
+            except WorktreeLifecycleError:
+                return self._needs_review(task_id, "worktree_unverifiable")
+            if has_changes:
                 return self._needs_review(task_id, "unexpected_changes")
             ready = dict(record)
             ready["state"] = "ready"
@@ -148,6 +170,11 @@ class WorktreeLifecycle:
 
         # For an already-ready task, dirty files are expected after execution
         # starts. A planned task, however, must still have a clean worktree.
-        if item.get("status") == "planned" and actual.get("dirty"):
-            return self._needs_review(task_id, "unexpected_changes")
+        if item.get("status") == "planned":
+            try:
+                has_changes = actual.get("dirty") or _has_uncommitted_files(Path(record["path"]))
+            except WorktreeLifecycleError:
+                return self._needs_review(task_id, "worktree_unverifiable")
+            if has_changes:
+                return self._needs_review(task_id, "unexpected_changes")
         return record
