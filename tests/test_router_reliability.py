@@ -323,5 +323,48 @@ class RouterReliabilityTests(unittest.TestCase):
                 store._validate(corrupted, saved["id"])
 
 
+    def test_watch_stops_without_retry_for_401_403_and_402_task_records(self):
+        from ai_team.router_errors import RouterAuthError, RouterBillingError
+        from ai_team.task_store import TaskStore
+
+        orchestrator_path = Path(__file__).resolve().parents[1] / ".codex/tools/ai_team_orchestrator.py"
+        spec = importlib.util.spec_from_file_location("router_all_terminal_statuses_orchestrator", orchestrator_path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+
+        cases = (
+            (401, RouterAuthError, "auth_required"),
+            (403, RouterAuthError, "auth_required"),
+            (402, RouterBillingError, "billing_required"),
+        )
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            store = TaskStore(Path(td))
+            for status, error_type, code in cases:
+                with self.subTest(status=status):
+                    record = error_type("manual intervention required", status=status).to_record()
+                    item = store.create(
+                        f"Router HTTP {status}",
+                        f"Do not retry while HTTP {status} remains unresolved",
+                        [],
+                    )
+                    item["status"] = "router_paused"
+                    item["pause_stage"] = "plan"
+                    item["router_error"] = record
+                    store.save(item)
+                    saved = store.load(item["id"])
+                    self.assertEqual(saved["router_error"]["code"], code)
+                    self.assertEqual(saved["router_error"]["status"], status)
+                    with patch(
+                        "ai_team.router_cooldowns.route_retry_at",
+                        side_effect=AssertionError("terminal auth/billing errors must not check cooldowns"),
+                    ):
+                        delay, reason = module._watch_delay(Path(td), saved, 15, "codex", 30)
+                    self.assertIsNone(delay)
+                    self.assertIn("не будет повторять запрос", reason)
+
 if __name__ == "__main__":
     unittest.main()
