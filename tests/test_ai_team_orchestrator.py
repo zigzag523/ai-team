@@ -884,7 +884,7 @@ class OrchestratorTests(unittest.TestCase):
             item["isolate"] = True
             item["auto_pipeline"] = True
             item["reviewer_mode"] = "router"
-            item["plan" = (
+            item["plan"] = (
                 "1. Понимание задачи\n2. Архитектура\n"
                 "3. Разрешённые к изменению файлы\n- `new_feature.py`\n"
                 "4. Этапы реализации\n"
