@@ -1892,10 +1892,15 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
     if changed_baseline:
         raise RuntimeError("Изменились пользовательские файлы, существовавшие до задачи: " + ", ".join(changed_baseline[:20]))
 
-    item["status"] = {"plan": "planning", "execute": "executing", "review": "reviewing"}[stage]
-    item["active_stage"] = stage
-    item["error"] = ""
-    store.save(item)
+    resume_allowed_paths: list[str] | None = None
+    if stage == "execute":
+        resume_allowed_paths = validate_execution_scope(item, workspace_root)
+        begin_execution_stage(root, store, item, resume_allowed_paths)
+    else:
+        item["status"] = {"plan": "planning", "review": "reviewing"}[stage]
+        item["active_stage"] = stage
+        item["error"] = ""
+        store.save(item)
     try:
         if stage == "plan":
             planner_mode = item.get("planner_mode", "auto")
@@ -1905,7 +1910,7 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             item["status"] = "planned"
             item["pause_stage"] = ""
         elif stage == "execute":
-            allowed_paths = validate_execution_scope(item, workspace_root)
+            allowed_paths = resume_allowed_paths or []
             baseline = set(item.get("baseline_paths") or [])
             newly_changed = set(current_paths) - baseline
             if not newly_changed.issubset(set(allowed_paths)):
