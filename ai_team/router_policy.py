@@ -19,6 +19,7 @@ class RouterPolicyError(RuntimeError):
 # belong to router_paid_routes and must never leak into the automatic free
 # allow-list or into a free fallback chain.
 PAID_PROVIDERS = frozenset({"tookenclub"})
+FREE_AUTO_PROVIDERS = frozenset({"gemini", "openrouter"})
 
 
 def policy_path() -> Path:
@@ -69,6 +70,11 @@ def load_policy(path: Path | None = None) -> dict[str, Any]:
                 raise RouterPolicyError(
                     "Платный провайдер tookenclub запрещён в router_free_routes. "
                     "Добавляй его только в router_paid_routes и запускай через явный paid-router."
+                )
+            if provider not in FREE_AUTO_PROVIDERS:
+                raise RouterPolicyError(
+                    f"Автоматические бесплатные маршруты разрешают только Gemini и OpenRouter; "
+                    f"провайдер {provider!r} отклонён."
                 )
             pair = (provider, model)
             if pair not in seen:
@@ -154,6 +160,10 @@ def restrict_router_config(config: dict[str, Any], role: str,
     if any(provider in PAID_PROVIDERS for provider, _model in allowed):
         raise RouterPolicyError(
             "Платный провайдер не может входить в бесплатный allowlist автоматического Router."
+        )
+    if any(provider not in FREE_AUTO_PROVIDERS for provider, _model in allowed):
+        raise RouterPolicyError(
+            "Бесплатный автоматический Router разрешает только Gemini и OpenRouter."
         )
     routes = config.get("roles", {}).get(role, [])
     filtered = [
