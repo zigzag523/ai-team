@@ -239,5 +239,89 @@ class RouterReliabilityTests(unittest.TestCase):
             ])
 
 
+    def test_auth_error_survives_orchestrator_taskstore_and_watcher_boundary(self):
+        from ai_team.router_errors import RouterAuthError
+        from ai_team.task_store import TaskStore, TaskCorruptError
+
+        orchestrator_path = Path(__file__).resolve().parents[1] / ".codex/tools/ai_team_orchestrator.py"
+        spec = importlib.util.spec_from_file_location("router_auth_persistence_orchestrator", orchestrator_path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {
+            "XDG_CONFIG_HOME": str(Path(td) / "config"),
+            "XDG_STATE_HOME": str(Path(td) / "state"),
+        }):
+            config_dir = Path(td) / "config" / "ai-team"
+            config_dir.mkdir(parents=True)
+            policy_path = config_dir / "ai-team-policy.json"
+            policy_path.write_text(json.dumps({
+                "schema_version": 1,
+                "router_free_routes": {"planner": [
+                    {"provider": "gemini", "model": "gemini-flash"},
+                    {"provider": "openrouter", "model": "openrouter-balanced"},
+                ]},
+                "router_paid_routes": {},
+            }), encoding="utf-8")
+
+            config = ROUTER.default_config()
+            config["roles"]["planner"] = [
+                {"provider": "gemini", "model": "gemini-flash"},
+                {"provider": "openrouter", "model": "openrouter-balanced"},
+            ]
+            attempted = []
+
+            class FailingAuthRouter:
+                def __init__(self, config):
+                    self.route = dict(config["roles"]["planner"][0])
+                def generate(self, *_args, **_kwargs):
+                    attempted.append(self.route)
+                    raise RouterAuthError("owner action required", status=401)
+
+            keys = {
+                ROUTER.PROVIDERS["gemini"]["key"]: "mock-gemini-key",
+                ROUTER.PROVIDERS["openrouter"]["key"]: "mock-openrouter-key",
+            }
+            with patch.object(ROUTER, "load_config", return_value=config), \
+                 patch.object(ROUTER, "available_keys", return_value=keys), \
+                 patch.object(ROUTER, "ModelRouter", FailingAuthRouter), \
+                 patch.dict(sys.modules, {"llm_router": ROUTER}):
+                with self.assertRaises(module.RouterPausedError) as caught:
+                    module._router_generate(Path(td), "planner", "Summarize this short note.", "", 128)
+
+            self.assertEqual(len(attempted), 1, "auth failure must not probe another route")
+            self.assertEqual(caught.exception.router_error["code"], "auth_required")
+            self.assertEqual(caught.exception.router_error["status"], 401)
+            self.assertEqual(caught.exception.router_error["provider"], "gemini")
+            self.assertFalse(caught.exception.router_error["retryable"])
+
+            store = TaskStore(Path(td))
+            item = store.create("Persist Router pause", "Preserve the task after provider auth failure", [])
+            item["status"] = "router_paused"
+            item["pause_stage"] = "plan"
+            item["router_error"] = caught.exception.router_error
+            store.save(item)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["router_error"], caught.exception.router_error)
+
+            with patch(
+                "ai_team.router_cooldowns.route_retry_at",
+                side_effect=AssertionError("watcher must not consult cooldowns for auth stops"),
+            ):
+                delay, reason = module._watch_delay(Path(td), saved, 15, "codex", 30)
+            self.assertIsNone(delay)
+            self.assertIn("вмешательство владельца", reason)
+
+            corrupted = dict(saved)
+            corrupted["router_error"] = {
+                **saved["router_error"],
+                "status": 402,
+            }
+            with self.assertRaises(TaskCorruptError):
+                store._validate(corrupted, saved["id"])
+
+
 if __name__ == "__main__":
     unittest.main()
