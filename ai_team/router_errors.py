@@ -80,9 +80,14 @@ def classify_router_error(exc: BaseException) -> RouterSafetyError | None:
     retry_after = retry_after_of(exc)
     if status == 401 or category in {"invalid_key", "permission_denied"}:
         return RouterAuthError("Ключ или права доступа Router требуют проверки владельца.")
+    # HTTP 429 remains a retryable route-level quota/rate signal. The
+    # orchestrator records its cooldown and may try another approved free route;
+    # if none are ready, the task pauses until the stored retry time.
+    if status == 429:
+        return RouterRateLimitError(provider, retry_after, status=429)
     if status == 402 or category in {"billing_required", "quota_or_billing", "quota_exhausted"}:
-        return RouterBillingError("Провайдер сообщил об оплате или квоте; автоматический fallback запрещён.")
-    if status == 429 or "rate_limit" in category:
+        return RouterBillingError("Провайдер сообщил об оплате или квоте; автоматический платный fallback запрещён.")
+    if "rate_limit" in category:
         return RouterRateLimitError(provider, retry_after)
     if status in {408, 409, 425, 500, 502, 503, 504}:
         return RouterTransientError(provider, status or 500, retry_after)
