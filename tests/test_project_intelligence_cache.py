@@ -17,7 +17,7 @@ class ProjectIntelligenceCacheTests(unittest.TestCase):
         package.mkdir(parents=True)
         source = package / "service.py"
         source.write_text(
-            "class Service:\\n    pass\\n\\ndef run():\\n    return Service()\\n",
+            "class Service:\n    pass\n\ndef run():\n    return Service()\n",
             encoding="utf-8",
         )
         (package / "__init__.py").write_text("", encoding="utf-8")
@@ -53,7 +53,7 @@ class ProjectIntelligenceCacheTests(unittest.TestCase):
                 first = analyze_project(root)
                 self.assertEqual(first["analysis_cache"]["misses"], 2)
                 source.write_text(
-                    "class ServiceV2:\\n    pass\\n\\ndef run():\\n    return ServiceV2()\\n",
+                    "class ServiceV2:\n    pass\n\ndef run():\n    return ServiceV2()\n",
                     encoding="utf-8",
                 )
                 second = analyze_project(root)
@@ -80,7 +80,7 @@ class ProjectIntelligenceCacheTests(unittest.TestCase):
             source = self._project(root)
             secret_marker = "DO_NOT_PERSIST_SOURCE_83f2"
             source.write_text(
-                f'API_TOKEN = "{secret_marker}"\\n\\ndef visible():\\n    pass\\n',
+                f'API_TOKEN = "{secret_marker}"\n\ndef visible():\n    pass\n',
                 encoding="utf-8",
             )
             with patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
