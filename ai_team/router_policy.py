@@ -15,6 +15,12 @@ class RouterPolicyError(RuntimeError):
     pass
 
 
+# Tooken Club is the only explicitly paid provider in AI TEAM.  Its models
+# belong to router_paid_routes and must never leak into the automatic free
+# allow-list or into a free fallback chain.
+PAID_PROVIDERS = frozenset({"tookenclub"})
+
+
 def policy_path() -> Path:
     base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).expanduser()
     return base / "ai-team" / "ai-team-policy.json"
@@ -59,6 +65,11 @@ def load_policy(path: Path | None = None) -> dict[str, Any]:
             provider, model = provider.strip(), model.strip()
             if not provider or not model or len(provider) > 40 or len(model) > 180:
                 continue
+            if provider in PAID_PROVIDERS:
+                raise RouterPolicyError(
+                    "Платный провайдер tookenclub запрещён в router_free_routes. "
+                    "Добавляй его только в router_paid_routes и запускай через явный paid-router."
+                )
             pair = (provider, model)
             if pair not in seen:
                 accepted.append({"provider": provider, "model": model})
@@ -140,6 +151,10 @@ def restrict_router_config(config: dict[str, Any], role: str,
                            allowlist: list[dict[str, str]]) -> dict[str, Any]:
     """Return a copy containing only exact provider/model pairs in allowlist."""
     allowed = {(item["provider"], item["model"]) for item in allowlist}
+    if any(provider in PAID_PROVIDERS for provider, _model in allowed):
+        raise RouterPolicyError(
+            "Платный провайдер не может входить в бесплатный allowlist автоматического Router."
+        )
     routes = config.get("roles", {}).get(role, [])
     filtered = [
         {"provider": route["provider"], "model": route["model"]}

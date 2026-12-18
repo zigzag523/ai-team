@@ -39,6 +39,10 @@ PROVIDERS = {
 }
 ROLES = ("general", "planner", "coder", "reviewer", "tester")
 TRANSIENT_HTTP = {408, 409, 425, 429, 500, 502, 503, 504}
+# Tooken Club is a paid provider in AI TEAM.  It is configured separately in
+# router_paid_routes and must never be written into the automatic router.json
+# chain or used by `ask` without the orchestrator's explicit paid-router mode.
+PAID_PROVIDERS = frozenset({"tookenclub"})
 
 
 def config_path() -> Path:
@@ -620,18 +624,27 @@ class ModelRouter:
         raise RuntimeError("Все маршруты исчерпаны: " + detail)
 
 
-def add_route(role: str, provider: str, model: str, path: Path | None = None) -> None:
+def _normalize_route(role: str, provider: str, model: str) -> dict[str, str]:
     if role not in ROLES:
         raise RuntimeError(f"Роль должна быть одной из: {', '.join(ROLES)}")
     if provider not in PROVIDERS:
         raise RuntimeError(f"Провайдер должен быть одним из: {', '.join(PROVIDERS)}")
+    if provider in PAID_PROVIDERS:
+        raise RuntimeError(
+            "Платный провайдер Tooken Club нельзя записывать в router.json: "
+            "он доступен только через router_paid_routes и явный режим paid-router."
+        )
     model = model.strip()
     if provider == "gemini" and model.startswith("models/"):
         model = model[len("models/"):]
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}", model):
         raise RuntimeError("Недопустимый ID модели")
+    return {"provider": provider, "model": model}
+
+
+def add_route(role: str, provider: str, model: str, path: Path | None = None) -> None:
+    route = _normalize_route(role, provider, model)
     cfg = load_config(path)
-    route = {"provider": provider, "model": model}
     if route not in cfg["roles"][role]:
         cfg["roles"][role].append(route)
     save_config(cfg, path)
@@ -639,18 +652,9 @@ def add_route(role: str, provider: str, model: str, path: Path | None = None) ->
 
 def set_primary_route(role: str, provider: str, model: str,
                       path: Path | None = None) -> None:
-    """Make an explicitly selected route primary while preserving fallbacks."""
-    if role not in ROLES:
-        raise RuntimeError(f"Роль должна быть одной из: {', '.join(ROLES)}")
-    if provider not in PROVIDERS:
-        raise RuntimeError(f"Провайдер должен быть одним из: {', '.join(PROVIDERS)}")
-    model = model.strip()
-    if provider == "gemini" and model.startswith("models/"):
-        model = model[len("models/"):]
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}", model):
-        raise RuntimeError("Недопустимый ID модели")
+    """Make an explicitly selected free route primary while preserving fallbacks."""
+    route = _normalize_route(role, provider, model)
     cfg = load_config(path)
-    route = {"provider": provider, "model": model}
     cfg["roles"][role] = [route] + [item for item in cfg["roles"][role] if item != route]
     save_config(cfg, path)
 
@@ -861,7 +865,7 @@ def main() -> int:
     limit.add_argument("--name", required=True, choices=("max_output_tokens", "timeout_seconds", "retry_attempts", "max_fallbacks", "daily_request_limit", "daily_token_limit"))
     limit.add_argument("--value", required=True, type=int)
     sub.add_parser("usage", help="показать счётчик запросов и токенов за UTC-сутки")
-    ask = sub.add_parser("ask", help="выполнить один текстовый запрос с fallback")
+    ask = sub.add_parser("ask", help="выполнить один текстовый запрос по разрешённым бесплатным маршрутам с fallback")
     ask.add_argument("--role", choices=ROLES, default="general")
     src = ask.add_mutually_exclusive_group(required=True)
     src.add_argument("--prompt")
@@ -893,8 +897,13 @@ def main() -> int:
         return 0
     if args.cmd == "usage": return show_usage()
     if args.cmd == "ask":
+        from ai_team.router_policy import approved_routes, restrict_router_config
         prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else args.prompt
-        result = ModelRouter().generate(args.role, prompt, args.system, args.max_output_tokens)
+        allowed = approved_routes(args.role)
+        safe_config = restrict_router_config(load_config(), args.role, allowed)
+        result = ModelRouter(config=safe_config).generate(
+            args.role, prompt, args.system, args.max_output_tokens
+        )
         print(result.text)
         print(f"\n[route={result.provider}/{result.model}; attempts={result.attempts}; tokens={result.total_tokens if result.total_tokens is not None else 'n/a'}]", file=sys.stderr)
         return 0
