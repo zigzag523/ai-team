@@ -222,6 +222,14 @@ def validate_plan_baseline(item: dict, root: Path) -> None:
         )
 
     baseline_hashes = item.get("baseline_hashes") or {}
+    if (
+        not isinstance(baseline_hashes, dict)
+        or any(not isinstance(path, str) or not isinstance(digest, str)
+               for path, digest in baseline_hashes.items())
+        or not set(baseline_hashes).issubset(baseline_paths)
+    ):
+        raise RuntimeError("В задаче повреждён hash snapshot исходных изменений; пересоздай план.")
+
     unverified = [
         path for path in baseline_paths
         if not is_protected_path(path) and path not in baseline_hashes
