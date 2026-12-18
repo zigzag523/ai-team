@@ -148,6 +148,40 @@ class TaskStore:
                 or not isinstance(finished_at, str) or not 1 <= len(finished_at) <= 64
             ):
                 raise TaskCorruptError("В записи задачи повреждены метрики этапов.")
+        worktree = value.get("worktree")
+        if worktree is not None:
+            required_worktree_fields = {
+                "schema_version", "state", "task_id", "project_root", "path",
+                "branch", "base_commit", "updated_at", "issue",
+            }
+            if not isinstance(worktree, dict) or set(worktree) != required_worktree_fields:
+                raise TaskCorruptError("В записи задачи повреждено состояние Git worktree.")
+            if (
+                type(worktree.get("schema_version")) is not int
+                or worktree["schema_version"] != 1
+                or worktree.get("task_id") != task_id
+                or worktree.get("project_root") != str(self.root)
+                or worktree.get("state") not in {"creating", "ready", "needs_review"}
+                or worktree.get("branch") != "ai-team/task-" + task_id
+                or not isinstance(worktree.get("base_commit"), str)
+                or re.fullmatch(r"[0-9a-f]{40,64}", worktree["base_commit"]) is None
+                or not isinstance(worktree.get("path"), str)
+                or not Path(worktree["path"]).is_absolute()
+                or os.path.normpath(worktree["path"]) != worktree["path"]
+                or not isinstance(worktree.get("updated_at"), str)
+                or not 1 <= len(worktree["updated_at"]) <= 64
+                or worktree.get("issue") not in {
+                    None, "worktree_unverifiable", "identity_mismatch",
+                    "unexpected_changes", "unexpected_task_state",
+                }
+            ):
+                raise TaskCorruptError("В записи задачи некорректны идентификаторы Git worktree.")
+            try:
+                recorded_at = datetime.fromisoformat(worktree["updated_at"].replace("Z", "+00:00"))
+                if recorded_at.tzinfo is None:
+                    raise ValueError("timezone required")
+            except ValueError:
+                raise TaskCorruptError("В записи задачи некорректное время состояния Git worktree.") from None
         clean_metrics = [
             {
                 "stage": metric["stage"],
