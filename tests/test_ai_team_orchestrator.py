@@ -265,6 +265,52 @@ class OrchestratorTests(unittest.TestCase):
             hashes = team.hash_dirty_paths(root, ["secret_store/x.secret", "safe.py"])
             self.assertEqual(list(hashes), ["safe.py"])
 
+    def test_execute_rejects_new_workspace_changes_after_planning(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Stale plan", "Do not overwrite later edits", [], {})
+            item["status"] = "planned"
+            item["plan"] = (
+                "3. Разрешённые к изменению файлы\\n- `new_feature.py`\\n"
+                "4. Этапы\\n- Implement"
+            ).replace("\\n", "\n")
+            store.save(item)
+            (root / "user_change.py").write_text("OWNER_EDIT = True\\n", encoding="utf-8")
+
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
+            with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")):
+                with self.assertRaisesRegex(RuntimeError, "изменилось после формирования плана"):
+                    team.execute_task(args)
+            self.assertEqual(store.load(item["id"])["status"], "planned")
+
+    def test_execute_rejects_modified_preexisting_dirty_file_after_planning(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            user_file = root / "draft.py"
+            user_file.write_text("OWNER_EDIT = 1\\n", encoding="utf-8")
+            baseline = team.git_status_paths(root)
+            baseline_hashes = team.hash_dirty_paths(root, baseline)
+            store = team.TaskStore(root)
+            item = store.create("Stale dirty baseline", "Preserve the owner's draft", baseline, baseline_hashes)
+            item["status"] = "planned"
+            item["plan"] = (
+                "3. Разрешённые к изменению файлы\\n- `new_feature.py`\\n"
+                "4. Этапы\\n- Implement"
+            ).replace("\\n", "\n")
+            store.save(item)
+            user_file.write_text("OWNER_EDIT = 2\\n", encoding="utf-8")
+
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
+            with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")):
+                with self.assertRaisesRegex(RuntimeError, "Содержимое пользовательских изменений"):
+                    team.execute_task(args)
+            self.assertEqual(store.load(item["id"])["status"], "planned")
+
     def test_execute_and_review_flow_in_isolated_git_repo(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
             root = Path(td) / "repo"
