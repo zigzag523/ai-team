@@ -1443,7 +1443,12 @@ def execute_task(args: argparse.Namespace) -> int:
     if item.get("status") != "planned" or not item.get("plan"):
         raise RuntimeError("Выполнять можно только задачу со статусом planned и сохранённым планом.")
     validate_plan_baseline(item, root)
-    allowed_paths = validate_execution_scope(item, root)
+    isolate_requested = bool(getattr(args, "isolate", False) or item.get("isolate", False))
+    if isolate_requested:
+        item = prepare_task_worktree(root, store, item)
+    workspace_root, item = resolve_task_workspace(root, store, item)
+    validate_plan_baseline(item, root)
+    allowed_paths = validate_execution_scope(item, workspace_root)
     if contains_secret_like_text(item["plan"] + item["request"]):
         raise RuntimeError("В задаче/плане обнаружен текст, похожий на секрет; запуск отменён.")
     item["status"] = "executing"
@@ -1455,21 +1460,21 @@ def execute_task(args: argparse.Namespace) -> int:
     metric_recorded = False
     try:
         report = run_codex(
-            build_execution_prompt(item), root, "workspace-write", args.codex_bin,
-            timeout=args.timeout,
+            build_execution_prompt(item), workspace_root, "workspace-write", args.codex_bin,
+            timeout=args.timeout, lock_root=root,
         )
         if contains_secret_like_text(report):
             raise RuntimeError("В отчёте Codex обнаружен текст, похожий на секрет; отчёт не сохранён.")
         item["execution_report"] = report
         item["status"] = "executed"
-        item["after_paths"] = git_status_paths(root)
-        item["after_hashes"] = hash_dirty_paths(root, item["after_paths"])
+        item["after_paths"] = git_status_paths(workspace_root)
+        item["after_hashes"] = hash_dirty_paths(workspace_root, item["after_paths"])
         baseline = set(item.get("baseline_paths") or [])
         after = set(item["after_paths"])
         item["new_or_changed_paths"] = sorted(after - baseline)
         item["unexpected_paths"] = sorted(set(item["new_or_changed_paths"]) - set(allowed_paths))
         item["disappeared_from_status_paths"] = sorted(baseline - after)
-        after_hashes = hash_dirty_paths(root, list(baseline))
+        after_hashes = hash_dirty_paths(workspace_root, list(baseline))
         before_hashes = item.get("baseline_hashes") or {}
         item["preexisting_paths_modified_during_task"] = sorted(
             rel for rel, old_hash in before_hashes.items()
@@ -1503,8 +1508,8 @@ def execute_task(args: argparse.Namespace) -> int:
             outcome = "paused" if isinstance(exc, CodexQuotaBlocked) else "failed"
             record_measurement(item, "execute", "codex", measurement, outcome)
         item["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
-        item["after_paths"] = git_status_paths(root)
-        item["after_hashes"] = hash_dirty_paths(root, item["after_paths"])
+        item["after_paths"] = git_status_paths(workspace_root)
+        item["after_hashes"] = hash_dirty_paths(workspace_root, item["after_paths"])
         if isinstance(exc, CodexQuotaBlocked):
             item["status"] = "quota_paused"
             item["pause_stage"] = "execute"
