@@ -90,11 +90,11 @@ class ProjectIntelligenceTests(unittest.TestCase):
             root.mkdir()
             for index in range(80):
                 (root / f"module_{index:02d}.py").write_text(
-                    f"class Module{index}:\\n    pass\\n\\ndef run_{index}():\\n    return None\\n",
+                    f"class Module{index}:\n    pass\n\ndef run_{index}():\n    return None\n",
                     encoding="utf-8",
                 )
             (root / "router_service.py").write_text(
-                "class RouterService:\\n    pass\\n\\ndef cooldown_route():\\n    return None\\n",
+                "class RouterService:\n    pass\n\ndef cooldown_route():\n    return None\n",
                 encoding="utf-8",
             )
             profile = analyze_project(root)
@@ -111,7 +111,7 @@ class ProjectIntelligenceTests(unittest.TestCase):
     def test_profile_context_rejects_invalid_character_budget(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            (root / "main.py").write_text("def main():\\n    pass\\n", encoding="utf-8")
+            (root / "main.py").write_text("def main():\n    pass\n", encoding="utf-8")
             profile = analyze_project(root)
             for value in (0, -1, True, "1000"):
                 with self.subTest(max_chars=value), self.assertRaises(ValueError):
