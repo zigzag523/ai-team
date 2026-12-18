@@ -9,6 +9,8 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / "ai_team" / "telegram_controller.py"
 SPEC = importlib.util.spec_from_file_location("ai_team_telegram_controller", SOURCE)
@@ -603,6 +605,193 @@ class TestPersistentTelegramQueue(unittest.TestCase):
         })
         self.controller._show_queue(12345)
         self.assertTrue(any("Прервано после перезапуска" in msg[1] for msg in self.api.messages))
+
+
+class TestTelegramControllerHardening(unittest.TestCase):
+    """Regression tests for confirmed authorization/config/callback weaknesses."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        self.old_config = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.temp.name) / "config")
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir()
+        self.api = FakeAPI()
+        self.controller = MODULE.Controller(self.root, self.api, owner_id=12345)
+
+    def tearDown(self):
+        for name, old in (("XDG_STATE_HOME", self.old_state), ("XDG_CONFIG_HOME", self.old_config)):
+            if old is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = old
+        self.temp.cleanup()
+
+    def _planned_task(self, status="planned"):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Hardening", "Regression fixture", [])
+        item["status"] = status
+        store.save(item)
+        return item
+
+    def test_authorization_requires_owner_private_chat_and_strict_ids(self):
+        owner_dm = {"message": {"from": {"id": 12345}, "chat": {"id": 12345, "type": "private"}}}
+        self.assertTrue(self.controller.authorized(owner_dm)[0])
+
+        foreign_chat = {"message": {"from": {"id": 12345}, "chat": {"id": 98765, "type": "private"}}}
+        self.assertFalse(self.controller.authorized(foreign_chat)[0])
+        bool_ids = {"message": {"from": {"id": True}, "chat": {"id": True, "type": "private"}}}
+        bool_controller = MODULE.Controller(self.root, FakeAPI(), owner_id=1)
+        self.assertFalse(bool_controller.authorized(bool_ids)[0])
+        ambiguous = dict(owner_dm, callback_query={"id": "cb", "data": "home:menu"})
+        self.assertFalse(self.controller.authorized(ambiguous)[0])
+        self.assertFalse(self.controller.authorized({})[0])
+
+    def test_callback_authorization_uses_nested_private_chat_of_owner(self):
+        valid = {"callback_query": {
+            "id": "cb", "data": "home:menu",
+            "from": {"id": 12345}, "message": {"chat": {"id": 12345, "type": "private"}},
+        }}
+        self.assertTrue(self.controller.authorized(valid)[0])
+        forged = {"callback_query": {
+            "id": "cb", "data": "home:menu",
+            "from": {"id": 12345}, "message": {"chat": {"id": 777, "type": "private"}},
+        }}
+        self.assertFalse(self.controller.authorized(forged)[0])
+
+    def test_process_update_replies_only_into_configured_owner_chat(self):
+        with patch.object(self.controller, "_show_status") as show:
+            update = {"message": {"from": {"id": 12345}, "chat": {"id": 999, "type": "private"},
+                                  "text": "/status"}}
+            self.controller.process_update(update)
+        show.assert_not_called()
+        forged = {"message": {"from": {"id": 12345}, "chat": {"id": 12345, "type": "private"},
+                              "text": "/status"}}
+        with patch.object(self.controller, "_show_status") as show:
+            self.controller.process_update(forged)
+        show.assert_called_once_with(12345)
+
+    def test_config_rejects_symlink_in_ancestor_directory(self):
+        real_dir = Path(self.temp.name) / "real-config"
+        real_dir.mkdir()
+        link = Path(self.temp.name) / "linked-config"
+        link.symlink_to(real_dir, target_is_directory=True)
+        os.environ["XDG_CONFIG_HOME"] = str(link)
+        source = MODULE.config_path()
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(json.dumps({
+            "schema_version": 1,
+            "bot_token": "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ_1234567890",
+            "owner_telegram_id": 12345,
+        }), encoding="utf-8")
+        os.chmod(source, 0o600)
+        with self.assertRaisesRegex(RuntimeError, "symlink"):
+            MODULE.load_config()
+        self.assertEqual(MODULE.load_config(real_dir / "ai-team" / "telegram-controller.json")[1], 12345)
+
+    def test_exec_confirmation_is_single_use_and_cannot_be_forged(self):
+        self._planned_task("planned")
+        task_id = MODULE.list_tasks(self.root)[0]["id"]
+        with patch.object(self.controller, "_perform") as perform:
+            self.controller.handle_callback(
+                {"id": "ask", "data": f"ask:exec:{task_id}", "message": {"message_id": 1}}, 12345
+            )
+            keyboard = self.api.messages[-1][2]["inline_keyboard"]
+            yes = next(button["callback_data"] for row in keyboard for button in row
+                       if button["callback_data"].startswith("yes:exec:"))
+
+            perform.reset_mock()
+            self.controller.handle_callback(
+                {"id": "old", "data": f"yes:exec:{task_id}", "message": {"message_id": 1}}, 12345
+            )
+            perform.assert_not_called()
+            self.controller.handle_callback(
+                {"id": "bad", "data": f"yes:exec:{task_id}:{'0' * 16}", "message": {"message_id": 1}}, 12345
+            )
+            perform.assert_not_called()
+            self.controller.handle_callback(
+                {"id": "good", "data": yes, "message": {"message_id": 1}}, 12345
+            )
+            perform.assert_called_once()
+            perform.reset_mock()
+            self.controller.handle_callback(
+                {"id": "replay", "data": yes, "message": {"message_id": 1}}, 12345
+            )
+            perform.assert_not_called()
+
+    def test_confirmation_is_invalidated_by_task_revision_change(self):
+        self._planned_task("planned")
+        task_id = MODULE.list_tasks(self.root)[0]["id"]
+        with patch.object(self.controller, "_perform") as perform:
+            self.controller.handle_callback(
+                {"id": "ask", "data": f"ask:exec:{task_id}", "message": {"message_id": 1}}, 12345
+            )
+            yes = next(button["callback_data"] for row in self.api.messages[-1][2]["inline_keyboard"]
+                       for button in row if button["callback_data"].startswith("yes:exec:"))
+            item = MODULE.load_task(self.root, task_id)
+            item["title"] = "Changed after confirmation"
+            MODULE.save_task(self.root, item)
+            self.controller.handle_callback(
+                {"id": "late", "data": yes, "message": {"message_id": 1}}, 12345
+            )
+            perform.assert_not_called()
+
+    def test_model_selection_rejects_paid_provider_even_if_policy_was_tampered(self):
+        router = SimpleNamespace(
+            ROLES=("planner",),
+            PROVIDERS={
+                "gemini": {"key": "GEMINI_API_KEY", "label": "Gemini"},
+                "tookenclub": {"key": "TOOKENCLUB_API_KEY", "label": "Paid"},
+            },
+        )
+        policy = {"router_free_routes": {"planner": [{"provider": "tookenclub", "model": "paid"}]}}
+        self.controller._model_choices["abcd1234"] = {
+            "role": "planner", "provider": "tookenclub", "model": "paid",
+        }
+        with patch.object(self.controller, "_load_model_context",
+                          return_value=(router, {"roles": {"planner": []}}, policy,
+                                        {"TOOKENCLUB_API_KEY": "dummy"})), \
+             patch.object(MODULE.subprocess, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "Платный"):
+                self.controller._select_model_route(12345, None, "abcd1234")
+        run.assert_not_called()
+
+    def test_model_action_token_cannot_be_substituted_for_another_operation(self):
+        token = self.controller._remember_model_action(
+            "planner", "gemini", "free", purpose="add"
+        )
+        with patch.object(self.controller, "_load_model_context") as context, \
+             patch.object(MODULE.subprocess, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "устарела"):
+                self.controller._move_model_route(12345, None, token, "up")
+            context.assert_not_called()
+            run.assert_not_called()
+
+    def test_error_replies_and_routes_output_never_expose_secrets(self):
+        secret = "123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        with patch.object(self.controller, "_create_plan", side_effect=RuntimeError(f"leak {secret}")):
+            self.controller.pending_new_task = True
+            self.controller.handle_message({"text": "task text"}, 12345)
+        for _chat, text, _keyboard in self.api.messages:
+            self.assertNotIn(secret, text)
+
+        self.api.messages.clear()
+        item = self._planned_task("planned")
+        task_id = item["id"]
+        with patch.object(MODULE, "load_task", side_effect=RuntimeError(f"leak {secret}")):
+            self.controller.handle_callback(
+                {"id": "cb", "data": f"task:{task_id}", "message": {"message_id": 1}}, 12345
+            )
+        for _chat, text, _keyboard in self.api.messages:
+            self.assertNotIn(secret, text)
+
+        self.api.messages.clear()
+        with patch.object(MODULE.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=0, stdout=f"key={secret}", stderr="")):
+            self.controller._show_routes_sync(12345)
+        self.assertNotIn(secret, self.api.messages[-1][1])
 
 
 if __name__ == "__main__":
