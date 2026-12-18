@@ -102,10 +102,9 @@ class ProjectIntelligenceTests(unittest.TestCase):
 
             self.assertLessEqual(len(rendered), 12_000)
             self.assertIn("router_service.py", rendered)
-            self.assertLess(
-                rendered.index("router_service.py"),
-                rendered.index("module_00.py"),
-            )
+            symbol_section = rendered.split("Ключевые Python-файлы и символы:", 1)[1]
+            self.assertIn("router_service.py", symbol_section)
+            self.assertNotIn("module_00.py", symbol_section)
             self.assertLessEqual(len(format_profile(profile, max_chars=2_000)), 2_000)
 
     def test_profile_context_rejects_invalid_character_budget(self):
