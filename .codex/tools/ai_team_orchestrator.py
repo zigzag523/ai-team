@@ -674,18 +674,20 @@ def _router_generate(root: Path, role: str, prompt: str, system: str,
                 result = ModelRouter(config=one).generate(role, prompt, system=system, max_output_tokens=max_output_tokens)
             except Exception as exc:
                 classified = classify_router_error(exc)
-                if isinstance(classified, (RouterAuthError, RouterBillingError, RouterSafetyError)):
-                    record = router_error_record(classified) or {}
-                    code = str(record.get("code") or "router_safety_stop")
-                    settle_router_budget(ticket, None, attempts)
-                    settled = True
-                    raise RouterPausedError(f"ROUTER_STOP:{code}:{safe_error_summary(classified)}") from None
+                # 429/transient failures may try a different already-approved free route.
+                # They must be handled before RouterSafetyError (their common base class).
                 if isinstance(classified, (RouterRateLimitError, RouterTransientError)):
                     status = int(getattr(classified, "status", 429))
                     retry_at = mark_route_failed(route["provider"], route["model"], status,
                                                   retry_after=getattr(classified, "retry_after", None))
                     failures.append(f"{route['provider']}/{route['model']}: HTTP {status}; cooldown до {format_retry_time(retry_at)}")
                     continue
+                if isinstance(classified, (RouterAuthError, RouterBillingError, RouterSafetyError)):
+                    record = router_error_record(classified) or {}
+                    code = str(record.get("code") or "router_safety_stop")
+                    settle_router_budget(ticket, None, attempts)
+                    settled = True
+                    raise RouterPausedError(f"ROUTER_STOP:{code}:{safe_error_summary(classified)}") from None
                 if "ключ не настроен" in str(exc).lower():
                     failures.append(f"{route['provider']}/{route['model']}: ключ не настроен")
                     continue
@@ -2197,9 +2199,6 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--title", help="короткое название задачи")
     run.add_argument("--planner", choices=("auto", "codex", "router"), default="auto")
     run.add_argument("--reviewer", choices=("auto", "codex", "router"), default="auto")
-    run_isolation = run.add_mutually_exclusive_group()
-    run_isolation.add_argument("--isolate", dest="isolate", action="store_true", help="выполнять задачу в отдельном Git worktree (по умолчанию)")
-    run_isolation.add_argument("--no-isolate", dest="isolate", action="store_false", help="использовать исходный checkout (только осознанно)")
     run.set_defaults(isolate=True)
     run.add_argument("--codex-bin", default="codex")
     run.add_argument("--timeout", type=int, default=3600)
@@ -2210,9 +2209,6 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--task-file", required=True)
     plan.add_argument("--planner", choices=("auto", "codex", "router"), default="auto", help="auto/router: только подтверждённый бесплатный allow-list; codex: явный выбор Codex")
     plan.add_argument("--reviewer", choices=("auto", "codex", "router"), default="auto", help="auto/router: только бесплатный allow-list; codex: явный выбор Codex")
-    plan_isolation = plan.add_mutually_exclusive_group()
-    plan_isolation.add_argument("--isolate", dest="isolate", action="store_true", help="выполнять будущую реализацию в отдельном worktree (по умолчанию)")
-    plan_isolation.add_argument("--no-isolate", dest="isolate", action="store_false", help="использовать исходный checkout при execute")
     plan.set_defaults(isolate=True)
     plan.add_argument("--allow-router", action="store_true", help=argparse.SUPPRESS)  # backward-compatible alias
     plan.add_argument("--codex-bin", default="codex")
