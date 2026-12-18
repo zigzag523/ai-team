@@ -732,6 +732,143 @@ except BaseException as exc:
             self.assertEqual(partial.read_bytes(), before)
             self.assertEqual(saved["review_source"], "router")
 
+    def test_review_fails_closed_when_isolated_worktree_binding_is_lost(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item = team.prepare_task_worktree(root, store, item)
+            worktree = Path(item["worktree"]["path"])
+            partial = worktree / "change.py"
+            partial.write_text("PARTIAL_REVIEW_TARGET = True\n", encoding="utf-8")
+
+            item = store.load(item["id"])
+            item["status"] = "executed"
+            item["active_stage"] = ""
+            item["isolate"] = True
+            # Deliberately empty snapshots ensure a source-checkout snapshot
+            # cannot accidentally make this regression test pass.
+            item["after_paths"] = []
+            item["after_hashes"] = {}
+            item.pop("worktree")
+            store.save(item)
+            before_record = store.load(item["id"])
+            source_before = (root / "tracked.py").read_bytes()
+            partial_before = partial.read_bytes()
+            source_status_before = team.git_status_paths(root)
+
+            args = SimpleNamespace(
+                root=str(root), id=item["id"], reviewer="router",
+                codex_bin="codex", timeout=10,
+            )
+            with patch.object(
+                team, "generate_review_for_item",
+                side_effect=AssertionError("reviewer must not run"),
+            ) as reviewer, patch.object(
+                team, "run_codex",
+                side_effect=AssertionError("Codex must not run"),
+            ) as codex, patch.object(
+                team, "prepare_task_worktree",
+                side_effect=AssertionError("worktree must not be recreated"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Потеряна обязательная привязка"):
+                    team.review_task(args)
+
+            reviewer.assert_not_called()
+            codex.assert_not_called()
+            self.assertEqual(store.load(item["id"]), before_record)
+            self.assertEqual((root / "tracked.py").read_bytes(), source_before)
+            self.assertEqual(partial.read_bytes(), partial_before)
+            self.assertEqual(team.git_status_paths(root), source_status_before)
+
+    def test_watch_waits_for_free_router_cooldown_then_reviews_in_same_worktree(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item = team.prepare_task_worktree(root, store, item)
+            worktree = Path(item["worktree"]["path"])
+            partial = worktree / "change.py"
+            partial.write_text("PARTIAL_IMPLEMENTATION = 42\n", encoding="utf-8")
+
+            item = store.load(item["id"])
+            item["isolate"] = True
+            item["status"] = "router_paused"
+            item["pause_stage"] = "review"
+            item["reviewer_mode"] = "router"
+            item["error"] = "All approved free routes temporarily unavailable (HTTP 429)"
+            item["after_paths"] = team.git_status_paths(worktree)
+            item["after_hashes"] = team.hash_dirty_paths(worktree, item["after_paths"])
+            store.save(item)
+            partial_before = partial.read_bytes()
+            source_before = (root / "tracked.py").read_bytes()
+
+            fake_now = [1000.0]
+            approved = [
+                {"provider": "gemini", "model": "free-review-a"},
+                {"provider": "cerebras", "model": "free-review-b"},
+            ]
+            retry_checks = []
+            sleeps = []
+            review_calls = []
+
+            def fake_retry_at(provider, model):
+                retry_checks.append((provider, model, fake_now[0]))
+                return 1020.0 if fake_now[0] < 1020.0 else None
+
+            def fake_sleep(seconds):
+                sleeps.append(seconds)
+                fake_now[0] += seconds
+
+            def fake_review(workspace, saved_item, paths, mode, *_args, **kwargs):
+                review_calls.append((Path(workspace), mode, kwargs.get("lock_root")))
+                self.assertEqual(Path(workspace), worktree)
+                self.assertEqual(mode, "router")
+                self.assertEqual(paths, ["change.py"])
+                self.assertEqual(partial.read_bytes(), partial_before)
+                self.assertEqual(saved_item["isolate"], True)
+                return "APPROVE", "router"
+
+            args = SimpleNamespace(
+                root=str(root), id=item["id"], poll_seconds=15,
+                max_wait_hours=1, codex_bin="codex", timeout=10,
+            )
+            with patch("ai_team.router_policy.approved_routes", return_value=approved) as routes_mock, \
+                 patch("ai_team.router_cooldowns.route_retry_at", side_effect=fake_retry_at), \
+                 patch.object(team.time, "time", side_effect=lambda: fake_now[0]), \
+                 patch.object(team, "_watch_sleep", side_effect=fake_sleep), \
+                 patch.object(team, "generate_review_for_item", side_effect=fake_review), \
+                 patch.object(team, "run_codex", side_effect=AssertionError("no Codex fallback")) as codex, \
+                 patch.object(team, "_router_generate_paid", side_effect=AssertionError("no paid fallback")) as paid, \
+                 patch.object(team, "generate_plan_for_item", side_effect=AssertionError("review stage only")):
+                self.assertEqual(team.watch_task(args), 0)
+
+            routes_mock.assert_called()
+            self.assertEqual(sleeps, [22.0])
+            self.assertEqual(
+                [(provider, model) for provider, model, _now in retry_checks],
+                [
+                    ("gemini", "free-review-a"),
+                    ("cerebras", "free-review-b"),
+                    ("gemini", "free-review-a"),
+                    ("cerebras", "free-review-b"),
+                ],
+            )
+            self.assertEqual(retry_checks[0][2], 1000.0)
+            self.assertEqual(retry_checks[-1][2], 1022.0)
+            self.assertEqual(review_calls, [(worktree, "router", root)])
+            codex.assert_not_called()
+            paid.assert_not_called()
+
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "reviewed")
+            self.assertEqual(saved["worktree"]["path"], str(worktree))
+            self.assertEqual(partial.read_bytes(), partial_before)
+            self.assertEqual((root / "tracked.py").read_bytes(), source_before)
+            self.assertFalse((root / "change.py").exists())
+
     def test_watch_does_not_retry_router_without_owner_allowlist(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_CONFIG_HOME": td}):
             delay, reason = team._watch_delay(
