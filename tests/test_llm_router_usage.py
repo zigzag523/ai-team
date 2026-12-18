@@ -201,6 +201,31 @@ class TestRouterUsageAccounting(unittest.TestCase):
             self.assertEqual(call.call_args_list[0].args[0], "openrouter")
             self.assertEqual(call.call_args_list[1].args[0], "gemini")
 
+    def test_usage_summary_attributes_tokens_to_free_provider_and_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = MODULE.BudgetLedger(Path(directory) / "usage.json")
+            limits = MODULE.default_config()["limits"]
+            ticket = ledger.reserve(
+                20, limits, provider="gemini", model="gemini-flash-free"
+            )
+            ledger.settle(ticket, 17, "success")
+            summary = ledger.summary()
+            route = summary["by_route"]["gemini/gemini-flash-free"]
+            self.assertEqual(route["requests"], 1)
+            self.assertEqual(route["success"], 1)
+            self.assertEqual(route["tokens"], 17)
+            self.assertEqual(route["failed"], 0)
+
+    def test_usage_summary_never_attributes_non_free_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = MODULE.BudgetLedger(Path(directory) / "usage.json")
+            limits = MODULE.default_config()["limits"]
+            ticket = ledger.reserve(
+                20, limits, provider="groq", model="paid-or-unknown"
+            )
+            ledger.settle(ticket, 17, "success")
+            self.assertEqual(ledger.summary()["by_route"], {})
+
     def test_settlement_is_idempotent_for_known_and_unknown_usage(self):
         with tempfile.TemporaryDirectory() as directory:
             ledger = MODULE.BudgetLedger(Path(directory) / "usage.json")
