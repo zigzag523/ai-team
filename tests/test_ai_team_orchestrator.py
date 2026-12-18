@@ -577,6 +577,91 @@ except BaseException as exc:
             self.assertEqual(Path(fake_codex.call_args.args[1]), worktree)
             self.assertNotEqual(Path(fake_codex.call_args.args[1]), root)
 
+    def test_resume_fails_closed_when_isolated_worktree_binding_is_lost(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item = team.prepare_task_worktree(root, store, item)
+            worktree = Path(item["worktree"]["path"])
+            (worktree / "change.py").write_text("PARTIAL = True\\n", encoding="utf-8")
+            item = store.load(item["id"])
+            item["status"] = "quota_paused"
+            item["pause_stage"] = "execute"
+            item["after_paths"] = team.git_status_paths(worktree)
+            item["after_hashes"] = team.hash_dirty_paths(worktree, item["after_paths"])
+            item["isolate"] = True
+            item.pop("worktree")
+            store.save(item)
+            source_before = (root / "tracked.py").read_bytes()
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
+            with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")), \\
+                 patch.object(team, "prepare_task_worktree", side_effect=AssertionError("must not recreate")):
+                with self.assertRaisesRegex(RuntimeError, "Потеряна обязательная привязка"):
+                    team.resume_task(args)
+            saved = store.load(item["id"])
+            self.assertTrue(saved["isolate"])
+            self.assertNotIn("worktree", saved)
+            self.assertEqual(saved["status"], "quota_paused")
+            self.assertEqual((root / "tracked.py").read_bytes(), source_before)
+            self.assertTrue((worktree / "change.py").exists())
+
+    def test_watch_and_recover_fail_closed_for_lost_isolated_binding(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root, auto_pipeline=True)
+            item = team.prepare_task_worktree(root, store, item)
+            item["status"] = "executing"
+            item["active_stage"] = "execute"
+            item["isolate"] = True
+            item.pop("worktree")
+            store.save(item)
+            source_before = (root / "tracked.py").read_bytes()
+            watch_args = SimpleNamespace(
+                root=str(root), id=item["id"], poll_seconds=15, max_wait_hours=1,
+                codex_bin="codex", timeout=30,
+            )
+            with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")):
+                with self.assertRaisesRegex(RuntimeError, "Потеряна обязательная привязка"):
+                    team.watch_task(watch_args)
+                class StopDispatcher(Exception):
+                    pass
+                with patch.object(team, "_watch_sleep", side_effect=StopDispatcher):
+                    with self.assertRaises(StopDispatcher):
+                        team.watch_all_task(SimpleNamespace(
+                            root=str(root), poll_seconds=15, max_wait_hours=1,
+                            codex_bin="codex", timeout=30,
+                        ))
+                self.assertEqual(team.recover_tasks(SimpleNamespace(root=str(root))), 0)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "executing")
+            self.assertNotIn("recovery_paths", saved)
+            self.assertNotIn("recovery_hashes", saved)
+            self.assertEqual((root / "tracked.py").read_bytes(), source_before)
+
+    def test_isolated_plan_stage_without_worktree_remains_recoverable(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item["isolate"] = True
+            item["status"] = "quota_paused"
+            item["pause_stage"] = "plan"
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
+            with patch.object(team, "generate_plan_for_item", return_value=(
+                item["plan"], "mock-plan"
+            )):
+                self.assertEqual(team.resume_task(args), 0)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "planned")
+            self.assertTrue(saved["isolate"])
+            self.assertNotIn("worktree", saved)
+
     def test_watch_does_not_retry_router_without_owner_allowlist(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_CONFIG_HOME": td}):
             delay, reason = team._watch_delay(

@@ -304,6 +304,18 @@ def prepare_task_worktree(root: Path, store: TaskStore, item: dict) -> dict:
 def resolve_task_workspace(root: Path, store: TaskStore, item: dict) -> tuple[Path, dict]:
     """Resolve a task's verified workspace, reconciling a safe interrupted prepare."""
     if item.get("worktree") is None:
+        stage = (
+            item.get("active_stage")
+            or item.get("pause_stage")
+            or item.get("interrupted_stage")
+            or {"executing": "execute", "reviewing": "review"}.get(item.get("status"))
+        )
+        if item.get("isolate") is True and stage in {"execute", "review"}:
+            raise RuntimeError(
+                "Потеряна обязательная привязка изолированного worktree "
+                "для этапа execute/review. Запуск и recovery запрещены; "
+                "привязку нельзя создавать автоматически. Проверь задачу вручную."
+            )
         return root, item
     from ai_team.worktree_lifecycle import WorktreeLifecycle
     from ai_team.worktrees import WorktreeManager
@@ -1662,7 +1674,9 @@ def recover_tasks(args: argparse.Namespace) -> int:
                             "planning": "plan", "executing": "execute", "reviewing": "review",
                         }.get(item.get("status"), "unknown")
                         workspace_root = root
-                        if item.get("worktree") is not None:
+                        if item.get("worktree") is not None or (
+                            item.get("isolate") is True and stage != "plan"
+                        ):
                             if stage == "plan":
                                 raise RuntimeError("У задачи на этапе plan неожиданно привязан worktree.")
                             workspace_root, item = resolve_task_workspace(root, store, item)
@@ -1895,7 +1909,9 @@ def watch_task(args: argparse.Namespace) -> int:
                 stage = item.get("active_stage") or {"planning": "plan", "executing": "execute", "reviewing": "review"}[status]
                 # Never fall back to the source checkout when a task is bound to a worktree.
                 workspace_root = root
-                if item.get("worktree") is not None:
+                if item.get("worktree") is not None or (
+                    item.get("isolate") is True and stage != "plan"
+                ):
                     if stage == "plan":
                         raise RuntimeError("У задачи на этапе plan неожиданно привязан worktree.")
                     workspace_root, item = resolve_task_workspace(root, store, item)
@@ -2003,7 +2019,9 @@ def watch_all_task(args: argparse.Namespace) -> int:
                             # A worktree-bound task must be verified before any recovery
                             # snapshot is taken; invalid bindings fail closed, never to root.
                             workspace_root = root
-                            if item.get("worktree") is not None:
+                            if item.get("worktree") is not None or (
+                                item.get("isolate") is True and stage != "plan"
+                            ):
                                 if stage == "plan":
                                     raise RuntimeError("У задачи на этапе plan неожиданно привязан worktree.")
                                 workspace_root, item = resolve_task_workspace(root, store, item)
