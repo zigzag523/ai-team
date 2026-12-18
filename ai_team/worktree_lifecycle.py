@@ -1,0 +1,153 @@
+"""Crash-aware binding between persistent tasks and isolated Git worktrees.
+
+This module is deliberately opt-in: it does not dispatch tasks, invoke models,
+resume quota-paused work, merge branches, or delete worktrees.
+"""
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+
+from ai_team.task_store import TaskStore
+from ai_team.worktrees import WorktreeError, WorktreeManager
+
+FULL_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
+WORKTREE_RECORD_VERSION = 1
+
+
+class WorktreeLifecycleError(RuntimeError):
+    """A task/worktree transition could not be proven safe."""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class WorktreeLifecycle:
+    """Persist intent before Git side effects and reconcile only verified state.
+
+    A task record in state creating is a durable intent. Recovery may promote
+    it to ready only when WorktreeManager metadata, Git identity, task state,
+    and a clean worktree all agree. Ambiguous states are retained as
+    needs_review; no filesystem cleanup is attempted.
+    """
+
+    def __init__(self, store: TaskStore, manager: WorktreeManager):
+        if store.root != manager.root:
+            raise WorktreeLifecycleError("TaskStore и WorktreeManager относятся к разным проектам.")
+        self.store = store
+        self.manager = manager
+
+    def _identity(self, task_id: str, base_commit: str) -> dict:
+        return {
+            "schema_version": WORKTREE_RECORD_VERSION,
+            "task_id": task_id,
+            "project_root": str(self.store.root),
+            "path": str(self.manager.worktrees_directory / task_id),
+            "branch": "ai-team/task-" + task_id,
+            "base_commit": base_commit.lower(),
+        }
+
+    @staticmethod
+    def _matches(record: dict, actual: dict) -> bool:
+        return all(actual.get(key) == record.get(key) for key in (
+            "task_id", "project_root", "path", "branch", "base_commit",
+        ))
+
+    def prepare(self, task_id: str, base_commit: str) -> dict:
+        """Create a worktree for an approved planned task, recording intent first."""
+        if not isinstance(base_commit, str) or FULL_COMMIT_RE.fullmatch(base_commit) is None:
+            raise WorktreeLifecycleError("Для worktree требуется полный SHA commit.")
+        item = self.store.load(task_id)
+        if item.get("status") != "planned" or not str(item.get("plan", "")).strip():
+            raise WorktreeLifecycleError("Worktree можно подготовить только для задачи со статусом planned и сохранённым планом.")
+        if item.get("worktree") is not None:
+            raise WorktreeLifecycleError("У задачи уже есть состояние worktree; повторное создание запрещено.")
+
+        record = self._identity(task_id, base_commit)
+        record.update({
+            "state": "creating",
+            "updated_at": _now(),
+            "issue": None,
+        })
+        item["worktree"] = record
+        self.store.save(item)
+
+        # The intent is now durable. Any failure below deliberately leaves it
+        # in place so a later reconcile can inspect Git without deleting data.
+        try:
+            created = self.manager.create(task_id, base_commit)
+            inspected = self.manager.inspect(task_id)
+            if not self._matches(record, created) or not self._matches(record, inspected):
+                raise WorktreeLifecycleError("Git worktree не совпал с сохранённым намерением.")
+            if inspected.get("dirty"):
+                raise WorktreeLifecycleError("Новый worktree оказался изменён; автоматическое подключение запрещено.")
+        except WorktreeLifecycleError:
+            raise
+        except Exception:
+            raise WorktreeLifecycleError(
+                "Создание worktree не подтверждено. Намерение сохранено; проверь состояние через reconcile."
+            ) from None
+
+        latest = self.store.load(task_id)
+        current = latest.get("worktree")
+        if current != record:
+            raise WorktreeLifecycleError(
+                "Запись задачи изменилась во время создания worktree; состояние оставлено для ручной сверки."
+            )
+        ready = dict(record)
+        ready["state"] = "ready"
+        ready["updated_at"] = _now()
+        latest["worktree"] = ready
+        self.store.save(latest)
+        return ready
+
+    def _needs_review(self, task_id: str, issue: str) -> dict:
+        latest = self.store.load(task_id)
+        record = latest.get("worktree")
+        if not isinstance(record, dict):
+            raise WorktreeLifecycleError("В задаче отсутствует журнал worktree.")
+        changed = dict(record)
+        changed["state"] = "needs_review"
+        changed["issue"] = issue
+        changed["updated_at"] = _now()
+        latest["worktree"] = changed
+        self.store.save(latest)
+        return changed
+
+    def reconcile(self, task_id: str) -> dict:
+        """Reconcile a pending binding; never auto-resume, remove, or overwrite."""
+        item = self.store.load(task_id)
+        record = item.get("worktree")
+        if not isinstance(record, dict):
+            raise WorktreeLifecycleError("У задачи нет сохранённого состояния worktree.")
+        if record["state"] == "needs_review":
+            return record
+
+        try:
+            actual = self.manager.inspect(task_id)
+        except WorktreeError:
+            return self._needs_review(task_id, "worktree_unverifiable")
+
+        if not self._matches(record, actual):
+            return self._needs_review(task_id, "identity_mismatch")
+
+        if record["state"] == "creating":
+            if item.get("status") != "planned":
+                return self._needs_review(task_id, "unexpected_task_state")
+            if actual.get("dirty"):
+                return self._needs_review(task_id, "unexpected_changes")
+            ready = dict(record)
+            ready["state"] = "ready"
+            ready["issue"] = None
+            ready["updated_at"] = _now()
+            item["worktree"] = ready
+            self.store.save(item)
+            return ready
+
+        # For an already-ready task, dirty files are expected after execution
+        # starts. A planned task, however, must still have a clean worktree.
+        if item.get("status") == "planned" and actual.get("dirty"):
+            return self._needs_review(task_id, "unexpected_changes")
+        return record
