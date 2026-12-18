@@ -745,7 +745,7 @@ class OrchestratorTests(unittest.TestCase):
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
             subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
-            (root / "README.md").write_text("base\\n", encoding="utf-8")
+            (root / "README.md").write_text("base\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
             subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
 
@@ -784,7 +784,7 @@ class OrchestratorTests(unittest.TestCase):
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
             subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
-            (root / "README.md").write_text("base\\n", encoding="utf-8")
+            (root / "README.md").write_text("base\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
             subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
 
@@ -802,10 +802,10 @@ class OrchestratorTests(unittest.TestCase):
                 )
                 item["status"] = "planned"
                 item["plan"] = (
-                    "1. Understanding\\n2. Design\\n"
-                    "3. Разрешённые к изменению файлы\\n"
-                    f"- feature_{index}.py\\n"
-                    "4. Steps\\n"
+                    "1. Understanding\n2. Design\n"
+                    "3. Разрешённые к изменению файлы\n"
+                    f"- feature_{index}.py\n"
+                    "4. Steps\n"
                 )
                 store.save(item)
                 item = team.prepare_task_worktree(root, store, item)
