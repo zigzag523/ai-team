@@ -133,10 +133,13 @@ class WorktreeLifecycleTests(unittest.TestCase):
     def test_ready_binding_is_not_relabelled_when_execution_has_dirty_files(self):
         binding = self.lifecycle.prepare(self.task["id"], self.base_commit)
         tree = Path(binding["path"])
+        task = self.store.load(self.task["id"])
+        task["status"] = "executing"
+        self.store.save(task)
         (tree / "result.txt").write_text("task output\n", encoding="utf-8")
         recovered = self.lifecycle.reconcile(self.task["id"])
         self.assertEqual(recovered["state"], "ready")
-        self.assertEqual(self.store.load(self.task["id"])["status"], "planned")
+        self.assertEqual(self.store.load(self.task["id"])["status"], "executing")
 
     def test_task_store_rejects_corrupt_worktree_identity(self):
         item = self.store.load(self.task["id"])
