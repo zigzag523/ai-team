@@ -42,6 +42,27 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(self.store.task_path(item["id"]).stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.store.directory.stat().st_mode & 0o777, 0o700)
 
+    def test_create_pins_current_git_head_commit(self):
+        subprocess.run(["git", "-C", str(self.root), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.email", "tests@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.name", "AI Team Tests"], check=True)
+        (self.root / "README.md").write_text("baseline\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "baseline"], check=True)
+        expected = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"],
+            text=True, capture_output=True, check=True,
+        ).stdout.strip()
+        item = self._create()
+        self.assertEqual(item["baseline_commit"], expected)
+        self.assertEqual(self.store.load(item["id"])["baseline_commit"], expected)
+
+    def test_invalid_baseline_commit_is_rejected(self):
+        item = self._create()
+        item["baseline_commit"] = "not-a-full-sha"
+        with self.assertRaises(TaskCorruptError):
+            self.store.save(item)
+
     def test_status_changes_append_bounded_data_minimal_history(self):
         item = self._create()
         item["status"] = "planning"
