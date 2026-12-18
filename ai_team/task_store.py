@@ -213,7 +213,6 @@ class TaskStore:
         result.pop("stage_metrics", None)
         result["revision"] = revision
         result["history"] = list(history)
-        result["stage_metrics"] = clean_metrics
         result["auto_pipeline_complete"] = pipeline_complete
         result["auto_pipeline"] = auto_pipeline
         result["isolate"] = isolate
