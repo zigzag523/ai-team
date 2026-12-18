@@ -92,7 +92,9 @@ class WorktreeManager:
 
     @contextmanager
     def _lock(self) -> Iterator[None]:
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        if not hasattr(os, "O_NOFOLLOW"):
+            raise WorktreeError("Платформа не поддерживает безопасное открытие lock-файлов.")
+        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
         try:
             fd = os.open(self.lock_path, flags, 0o600)
             info = os.fstat(fd)
@@ -230,7 +232,8 @@ class WorktreeManager:
                 raise WorktreeError("Нельзя подтвердить идентичность worktree; удаление запрещено.")
             if _run_git(tree, "branch", "--show-current") != value["branch"]:
                 raise WorktreeError("Ветка worktree изменилась; удаление запрещено.")
-            if _run_git(tree, "status", "--porcelain=v1", "--untracked-files=all"):
+            # Include ignored files: Git may otherwise delete them during worktree removal.
+            if _run_git(tree, "status", "--porcelain=v1", "--untracked-files=all", "--ignored"):
                 raise WorktreeError("Worktree содержит изменения; удаление без потери данных запрещено.")
             _run_git(self.root, "worktree", "remove", "--", str(tree))
             metadata = self._metadata_path(task_id)
