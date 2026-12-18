@@ -103,6 +103,9 @@ class TaskStore:
             raise TaskCorruptError("В записи задачи некорректный текст запроса.")
         if not isinstance(status, str) or status not in TASK_STATUSES:
             raise TaskCorruptError("В записи задачи неизвестный статус.")
+        pipeline_complete = value.get("auto_pipeline_complete", False)
+        if type(pipeline_complete) is not bool:
+            raise TaskCorruptError("В записи задачи некорректный флаг завершения автопроцесса.")
         revision = value.get("revision", 0)
         if type(revision) is not int or revision < 0:
             raise TaskCorruptError("В записи задачи некорректная ревизия.")
@@ -160,6 +163,7 @@ class TaskStore:
         result["revision"] = revision
         result["history"] = list(history)
         result["stage_metrics"] = clean_metrics
+        result["auto_pipeline_complete"] = pipeline_complete
         return result
 
     def _read_path(self, path: Path, expected_id: str) -> dict[str, Any]:
@@ -292,6 +296,7 @@ class TaskStore:
             "planner_advice": "", "plan": "", "execution_report": "", "review_report": "",
             "after_hashes": {}, "allowed_paths": [], "unexpected_paths": [], "error": "",
             "revision": 0, "history": [], "stage_metrics": [],
+            "auto_pipeline_complete": False,
         }
         self.save(item)
         return item
