@@ -516,5 +516,10 @@ class OrchestratorTests(unittest.TestCase):
             self.assertIn("некорректные записи", output.getvalue().lower())
             self.assertIn(bad.name, output.getvalue())
 
+    def test_performance_cli_command_is_available_without_external_calls(self):
+        parsed = team.build_parser().parse_args(["performance"])
+        self.assertEqual(parsed.command, "performance")
+        self.assertTrue(callable(parsed.func))
+
 if __name__ == "__main__":
     unittest.main()

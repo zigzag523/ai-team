@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import tomllib
 from collections import Counter
 from datetime import datetime, timezone
@@ -382,6 +383,7 @@ def _analyze_python_source(source: str, module: str, relative: str) -> dict[str,
 
 def analyze_project(root: Path, max_files: int = DEFAULT_MAX_FILES) -> dict[str, Any]:
     """Build a bounded, deterministic metadata profile without executing project code."""
+    analysis_started_ns = time.perf_counter_ns()
     root = root.expanduser().resolve(strict=True)
     if not root.is_dir():
         raise ValueError("Целевой путь должен быть каталогом.")
@@ -399,6 +401,7 @@ def analyze_project(root: Path, max_files: int = DEFAULT_MAX_FILES) -> dict[str,
     truncated = False
     total_bytes = 0
     directories: set[str] = set()
+    inventory_started_ns = time.perf_counter_ns()
 
     for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
         base = Path(current)
@@ -461,6 +464,8 @@ def analyze_project(root: Path, max_files: int = DEFAULT_MAX_FILES) -> dict[str,
         if truncated:
             break
 
+    inventory_ms = round((time.perf_counter_ns() - inventory_started_ns) / 1_000_000, 3)
+    python_analysis_started_ns = time.perf_counter_ns()
     module_to_path: dict[str, str] = {}
     for relative in python_files:
         name = _module_name(relative)
@@ -532,6 +537,7 @@ def analyze_project(root: Path, max_files: int = DEFAULT_MAX_FILES) -> dict[str,
                     import_edges.add((module, parent))
 
     _save_analysis_cache(root, next_cache)
+    python_analysis_ms = round((time.perf_counter_ns() - python_analysis_started_ns) / 1_000_000, 3)
 
     for path in main_guards:
         if not any(item["path"] == path for item in entrypoints):
@@ -624,6 +630,11 @@ def analyze_project(root: Path, max_files: int = DEFAULT_MAX_FILES) -> dict[str,
         "recommendations": recommendations[:20],
         "file_paths": [entry["path"] for entry in entries[:MAX_PROFILE_PATHS]],
         "analysis_cache": {"hits": cache_hits, "misses": cache_misses, "entries": len(next_cache)},
+        "analysis_timing_ms": {
+            "inventory": inventory_ms,
+            "python_ast": python_analysis_ms,
+            "total": round((time.perf_counter_ns() - analysis_started_ns) / 1_000_000, 3),
+        },
     }
 
 
@@ -670,7 +681,47 @@ def save_profile(root: Path, profile: dict[str, Any]) -> Path:
     return target
 
 
-def format_profile(profile: dict[str, Any], max_chars: int = 18_000) -> str:
+def relevant_python_symbols(profile: dict[str, Any], query: str, limit: int = 20) -> list[dict[str, Any]]:
+    """Rank indexed Python paths by lexical overlap; results are advisory, never exclusion rules."""
+    if not isinstance(query, str) or not query.strip():
+        return []
+    stop_words = {
+        "the", "and", "for", "with", "from", "that", "this", "into", "when", "what",
+        "как", "для", "это", "или", "что", "чтобы", "надо", "нужно", "добавить",
+        "сделать", "улучшить", "проект", "задача", "функция", "работа",
+    }
+    tokens = {
+        token.casefold()
+        for token in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{3,}", query)
+        if token.casefold() not in stop_words
+    }
+    if not tokens:
+        return []
+    symbols = profile.get("python", {}).get("symbols", {})
+    if not isinstance(symbols, dict):
+        return []
+    ranked: list[dict[str, Any]] = []
+    for path, names in symbols.items():
+        if not isinstance(path, str) or not isinstance(names, list):
+            continue
+        path_tokens = set(re.findall(r"[A-Za-zА-Яа-яЁё0-9]{3,}", path.casefold()))
+        symbol_text = " ".join(value for value in names if isinstance(value, str))
+        symbol_tokens = set(re.findall(r"[A-Za-zА-Яа-яЁё0-9]{3,}", symbol_text.casefold()))
+        path_matches = sorted(tokens & path_tokens)
+        symbol_matches = sorted(tokens & symbol_tokens)
+        score = len(path_matches) * 3 + len(symbol_matches)
+        if score:
+            ranked.append({
+                "path": path,
+                "score": score,
+                "matched_terms": sorted(set(path_matches + symbol_matches)),
+                "symbols": [value for value in names[:20] if isinstance(value, str)],
+            })
+    ranked.sort(key=lambda item: (-item["score"], item["path"]))
+    return ranked[:max(1, min(int(limit), 100))]
+
+
+def format_profile(profile: dict[str, Any], max_chars: int = 18_000, query: str = "") -> str:
     """Render a compact, prompt-safe summary. All paths/names are untrusted metadata."""
     inv = profile.get("inventory", {})
     git = profile.get("git", {})
@@ -687,11 +738,23 @@ def format_profile(profile: dict[str, Any], max_chars: int = 18_000) -> str:
         "Архитектурные подсказки: " + (", ".join(f"{x['path']} — {x['role']}" for x in profile.get("architecture", [])[:20]) or "не определены"),
         f"Python: {profile.get('python', {}).get('files', 0)} файлов, {profile.get('python', {}).get('functions', 0)} функций, {profile.get('python', {}).get('classes', 0)} классов; локальных import edges={profile.get('python', {}).get('local_import_edges', 0)}",
         f"Кэш AST: {profile.get('analysis_cache', {}).get('hits', 0)} повторно использовано, {profile.get('analysis_cache', {}).get('misses', 0)} разобрано заново.",
+        "Время анализа (мс): " + ", ".join(f"{key}={value}" for key, value in profile.get("analysis_timing_ms", {}).items()),
         "Точки входа: " + (", ".join(f"{x['path']} [{x['reason']}]" for x in profile.get("entrypoints", [])[:40]) or "не найдены"),
         f"Тесты: {profile.get('tests', {}).get('files', 0)} файлов; frameworks={', '.join(profile.get('tests', {}).get('frameworks', [])) or 'не определены'}",
         "Ключевые Python-файлы и символы:",
     ]
     symbols = profile.get("python", {}).get("symbols", {})
+    relevant = relevant_python_symbols(profile, query, limit=20) if query else []
+    if relevant:
+        lines.append("Кандидаты по тексту задачи (эвристика, подсказки для проверки):")
+        for item in relevant:
+            detail = ", ".join(item["symbols"][:12])
+            terms = ",".join(item["matched_terms"])
+            lines.append(
+                "- {} (score={}; terms={}): {}".format(
+                    _safe_label(item["path"]), item["score"], terms, detail
+                )
+            )
     for path, names in list(sorted(symbols.items()))[:100]:
         lines.append(f"- {_safe_label(path)}: {', '.join(_safe_label(x, 100) for x in names[:25])}")
     lines.append("Локальные Python-зависимости (from -> to):")

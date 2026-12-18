@@ -42,6 +42,7 @@ from ai_team.router_patch import (
 from ai_team.task_store import TaskStore, TaskConflictError
 from ai_team.project_intelligence import analyze_project, format_profile, save_profile
 from ai_team.project_memory import ProjectMemoryStore, ProjectMemoryError, extract_memory_proposals
+from ai_team.performance_metrics import start_measurement, record_measurement, format_performance_summary
 
 SCHEMA_VERSION = 1
 CODEX_MIN_REMAINING_PERCENT = 20.0
@@ -1052,39 +1053,64 @@ def build_review_prompt(item: dict, current_paths: list[str]) -> str:
 
 
 def generate_plan_for_item(root: Path, item: dict, planner_mode: str, codex_bin: str, timeout: int) -> tuple[str, str]:
-    # Refresh metadata before every new planning pass. No project code is executed,
-    # and the persisted profile lives in AI TEAM's private XDG state directory.
-    profile = analyze_project(root)
-    profile_file = save_profile(root, profile)
-    item["project_intelligence"] = format_profile(profile, max_chars=18_000)
-    item["project_profile_generated_at"] = profile.get("generated_at", "")
-    item["project_profile_schema"] = profile.get("schema_version", 1)
-    item["project_profile_saved"] = str(profile_file)
-    item["project_memory_context"] = ProjectMemoryStore(root).context()
-    if planner_mode == "paid-router":
-        # This mode is an explicit owner opt-in; it has its own Tooken Club allowlist and budget.
-        plan = router_plan(root, item, paid=True)
-        validate_execution_scope({**item, "plan": plan}, root)
-        source = "tookenclub-paid"
-    elif use_router_mode(planner_mode, "planner"):
-        # Auto is deliberately Router-only: if free routes are down, pause and resume later.
-        plan = router_plan(root, item)
-        validate_execution_scope({**item, "plan": plan}, root)
-        source = "router"
-    else:
-        plan = run_codex(build_plan_prompt(item), root, "read-only", codex_bin, timeout=timeout)
-        source = "codex-explicit"
-    if contains_secret_like_text(plan):
-        raise RuntimeError("В плане обнаружен текст, похожий на секрет; план не сохранён.")
-    return plan, source
+    measurement = start_measurement()
+    outcome = "failed"
+    try:
+        # Refresh metadata before every new planning pass. No project code is executed,
+        # and the persisted profile lives in AI TEAM's private XDG state directory.
+        profile = analyze_project(root)
+        profile_file = save_profile(root, profile)
+        item["project_intelligence"] = format_profile(
+            profile, max_chars=18_000, query=item.get("request", "")
+        )
+        item["project_profile_generated_at"] = profile.get("generated_at", "")
+        item["project_profile_schema"] = profile.get("schema_version", 1)
+        item["project_profile_saved"] = str(profile_file)
+        item["project_memory_context"] = ProjectMemoryStore(root).context()
+        if planner_mode == "paid-router":
+            # This mode is an explicit owner opt-in; it has its own Tooken Club allowlist and budget.
+            plan = router_plan(root, item, paid=True)
+            validate_execution_scope({**item, "plan": plan}, root)
+            source = "tookenclub-paid"
+        elif use_router_mode(planner_mode, "planner"):
+            # Auto is deliberately Router-only: if free routes are down, pause and resume later.
+            plan = router_plan(root, item)
+            validate_execution_scope({**item, "plan": plan}, root)
+            source = "router"
+        else:
+            plan = run_codex(build_plan_prompt(item), root, "read-only", codex_bin, timeout=timeout)
+            source = "codex-explicit"
+        if contains_secret_like_text(plan):
+            raise RuntimeError("В плане обнаружен текст, похожий на секрет; план не сохранён.")
+        outcome = "success"
+        return plan, source
+    except (CodexQuotaBlocked, RouterPausedError):
+        outcome = "paused"
+        raise
+    finally:
+        record_measurement(item, "plan", planner_mode, measurement, outcome)
 
 
 def generate_review_for_item(root: Path, item: dict, current: list[str], reviewer_mode: str, codex_bin: str, timeout: int) -> tuple[str, str]:
-    if reviewer_mode == "paid-router":
-        return router_review(root, item, current, paid=True), "tookenclub-paid"
-    if use_router_mode(reviewer_mode, "reviewer"):
-        return router_review(root, item, current), "router"
-    return run_codex(build_review_prompt(item, current), root, "read-only", codex_bin, timeout=timeout), "codex-explicit"
+    measurement = start_measurement()
+    outcome = "failed"
+    try:
+        if reviewer_mode == "paid-router":
+            result = (router_review(root, item, current, paid=True), "tookenclub-paid")
+        elif use_router_mode(reviewer_mode, "reviewer"):
+            result = (router_review(root, item, current), "router")
+        else:
+            result = (
+                run_codex(build_review_prompt(item, current), root, "read-only", codex_bin, timeout=timeout),
+                "codex-explicit",
+            )
+        outcome = "success"
+        return result
+    except (CodexQuotaBlocked, RouterPausedError):
+        outcome = "paused"
+        raise
+    finally:
+        record_measurement(item, "review", reviewer_mode, measurement, outcome)
 
 
 def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: int) -> int:
@@ -1248,6 +1274,8 @@ def execute_task(args: argparse.Namespace) -> int:
     item["allowed_paths"] = allowed_paths
     item["error"] = ""
     store.save(item)
+    measurement = start_measurement()
+    metric_recorded = False
     try:
         report = run_codex(
             build_execution_prompt(item), root, "workspace-write", args.codex_bin,
@@ -1270,6 +1298,8 @@ def execute_task(args: argparse.Namespace) -> int:
             rel for rel, old_hash in before_hashes.items()
             if after_hashes.get(rel) != old_hash
         )
+        record_measurement(item, "execute", "codex", measurement, "success")
+        metric_recorded = True
         store.save(item)
         print(f"Реализация завершила работу. ID задачи: {item['id']}")
         print("\n" + report)
@@ -1292,6 +1322,9 @@ def execute_task(args: argparse.Namespace) -> int:
                 print(f"  {path}")
         return 0
     except Exception as exc:
+        if not metric_recorded:
+            outcome = "paused" if isinstance(exc, CodexQuotaBlocked) else "failed"
+            record_measurement(item, "execute", "codex", measurement, outcome)
         item["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
         item["after_paths"] = git_status_paths(root)
         item["after_hashes"] = hash_dirty_paths(root, item["after_paths"])
@@ -1731,6 +1764,13 @@ def task_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def performance_report(args: argparse.Namespace) -> int:
+    root = project_root(Path(args.root) if args.root else None)
+    items = TaskStore(root).list()
+    print(format_performance_summary(items))
+    return 0
+
+
 def inspect_project(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     profile = analyze_project(root)
@@ -1881,6 +1921,9 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--codex-bin", default="codex")
     status.add_argument("--timeout", type=float, default=15.0)
     status.set_defaults(func=task_status)
+
+    performance = sub.add_parser("performance", help="сводка времени и успешности этапов AI Team")
+    performance.set_defaults(func=performance_report)
 
     memory = sub.add_parser("memory", help="просмотреть и управлять долгосрочной памятью целевого проекта")
     memory_actions = memory.add_subparsers(dest="memory_action", required=True)
