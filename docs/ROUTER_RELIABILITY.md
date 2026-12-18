@@ -40,7 +40,7 @@ The actual values are generated from the exception; the example is illustrative.
 
 ## Required Chat #1 adapter
 
-The Router can preserve the error type and emit the structured record, but it cannot persist a task-specific error without the task context owned by the Orchestrator. The Orchestrator adapter should:
+The Router can preserve the error type and emit the structured record, but it cannot persist a task-specific error without the task context owned by the Orchestrator. At the PR #16 head inspected for this change, the TaskStore keeps unknown top-level fields during load/save, and the existing per-task/global locking remains outside the Router boundary. The Orchestrator adapter should:
 
 1. Catch `RouterAuthError` / `RouterBillingError` at the Router boundary before converting them to a generic `RuntimeError`.
 2. Construct `router_error_record(exc)` and persist it as an optional `router_error` object in the same TaskStore write that sets `status="router_paused"` and `pause_stage`.
@@ -49,7 +49,7 @@ The Router can preserve the error type and emit the structured record, but it ca
 5. Keep `quota_paused` handling separate. It is not a Router auth/billing error and retains its existing quota reset flow.
 6. Clear the structured stop record only after an explicit owner action has corrected the relevant key, permission, billing entitlement, or exact free-route policy. A watcher must never clear it itself.
 
-TaskStore must accept and validate the optional object without changing existing records that do not contain it. Preserve the existing TaskStore schema compatibility, per-task lock, global lock, `WorktreeLifecycle` binding, and existing `lock_root` behavior. The Router does not need a new lock or a new task-status value.
+At the inspected PR #16 head, `TaskStore._validate()` copies the task dictionary (`result = dict(value)`) and therefore preserves unknown top-level fields such as `router_error`, but it does not validate their shape or allowed values. The optional field is therefore storage-compatible today, but not schema-validated. Chat #1 should add bounded validation for exactly the version-1 fields above while retaining records that do not contain `router_error`. Preserve the existing TaskStore schema compatibility, per-task lock, global lock, `WorktreeLifecycle` binding, and existing `lock_root` behavior. The Router does not need a new lock or a new task-status value.
 
 ### Current integration gap
 
