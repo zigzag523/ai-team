@@ -470,7 +470,7 @@ def resolve_task_workspace(root: Path, store: TaskStore, item: dict) -> tuple[Pa
     if binding.get("state") != "ready":
         issue = binding.get("issue") or "state_not_ready"
         raise RuntimeError(
-            f"Worktree задачи не прошёл проверку ({issue}); автоматический запуск запрещён, требуется ручная проверка."
+            f"Worktree задачи не прошёл проверку ({issue}); запуск запрещён, требуется прохождение ручной проверки."
         )
     return Path(binding["path"]), latest
 
