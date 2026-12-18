@@ -23,6 +23,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable
 
+from ai_team.router_selection import classify_task_complexity, rank_free_routes
 from ai_team.router_errors import (
     RouterAuthError, RouterBillingError, RouterConfigError,
     RouterRateLimitError, RouterTransientError, classify_router_error,
@@ -704,9 +705,17 @@ class ModelRouter:
             raise ValueError("prompt не должен быть пустым")
         if contains_secret_like_text(prompt + "\n" + system):
             raise ValueError("В финальном prompt обнаружен текст, похожий на секрет; запрос не отправлен")
-        routes = self.config["roles"].get(role, [])
+        configured_routes = self.config["roles"].get(role, [])
+        routes = rank_free_routes(
+            role,
+            classify_task_complexity(role, prompt, system),
+            configured_routes,
+        )
         if not routes:
-            raise RuntimeError(f"Для роли {role} не настроены модели. Сначала выполни llm_router.py set-route.")
+            raise RuntimeError(
+                f"Для роли {role} нет разрешённых бесплатных маршрутов Gemini/OpenRouter. "
+                "Проверь точный allow-list; запрос не отправлен."
+            )
         limits = self.config["limits"]
         requested = max_output_tokens if max_output_tokens is not None else limits["max_output_tokens"]
         max_output = cap_output_tokens(
