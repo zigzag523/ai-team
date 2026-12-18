@@ -39,6 +39,20 @@ def _current_head_commit(root: Path) -> str | None:
     return value if FULL_COMMIT_RE.fullmatch(value) else None
 
 
+def _source_has_uncommitted_changes(project_root: Path) -> bool:
+    """Mirror WorktreeManager's source cleanliness gate before writing intent."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(project_root), "status", "--porcelain=v1", "--untracked-files=all"],
+            text=True, capture_output=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise WorktreeLifecycleError("Не удалось проверить исходный Git checkout.") from None
+    if proc.returncode != 0:
+        raise WorktreeLifecycleError("Git не смог подтвердить состояние исходного checkout.")
+    return bool(proc.stdout.strip())
+
+
 def _has_uncommitted_files(worktree_path: Path) -> bool:
     """Include ignored files when deciding whether a newly-created tree is safe."""
     try:
@@ -102,6 +116,10 @@ class WorktreeLifecycle:
         if _current_head_commit(self.store.root) != pinned_commit:
             raise WorktreeLifecycleError(
                 "Git HEAD изменился после планирования; создавать worktree от устаревшего состояния запрещено."
+            )
+        if _source_has_uncommitted_changes(self.store.root):
+            raise WorktreeLifecycleError(
+                "Исходный checkout изменён. Сначала проверь/сохрани изменения владельца; worktree не создан."
             )
         if item.get("worktree") is not None:
             raise WorktreeLifecycleError("У задачи уже есть состояние worktree; повторное создание запрещено.")
