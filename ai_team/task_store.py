@@ -128,7 +128,10 @@ class TaskStore:
         repair_cycles = value.get("repair_cycles", 0)
         if type(pipeline_complete) is not bool or type(auto_pipeline) is not bool or type(isolate) is not bool:
             raise TaskCorruptError("В записи задачи некорректные флаги автопроцесса/изоляции.")
-        if planner_mode not in TASK_MODES or reviewer_mode not in TASK_MODES:
+        if (
+            not isinstance(planner_mode, str) or planner_mode not in TASK_MODES
+            or not isinstance(reviewer_mode, str) or reviewer_mode not in TASK_MODES
+        ):
             raise TaskCorruptError("В записи задачи указан неизвестный режим planner/reviewer.")
         if type(repair_cycles) is not int or not 0 <= repair_cycles <= 100:
             raise TaskCorruptError("В записи задачи некорректное число циклов исправления.")
@@ -381,7 +384,10 @@ class TaskStore:
             raise TaskStoreError("Некорректная карта исходных хешей проекта.")
         if type(auto_pipeline) is not bool or type(isolate) is not bool:
             raise TaskStoreError("Флаги auto_pipeline и isolate должны быть bool.")
-        if planner_mode not in TASK_MODES or reviewer_mode not in TASK_MODES:
+        if (
+            not isinstance(planner_mode, str) or planner_mode not in TASK_MODES
+            or not isinstance(reviewer_mode, str) or reviewer_mode not in TASK_MODES
+        ):
             raise TaskStoreError("Неизвестный режим planner/reviewer.")
         if baseline_commit is None:
             baseline_commit = _git_head_commit(self.root)
