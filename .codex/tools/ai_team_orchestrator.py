@@ -464,7 +464,7 @@ def resolve_task_workspace(root: Path, store: TaskStore, item: dict) -> tuple[Pa
         binding = lifecycle.reconcile(item["id"])
     except (WorktreeLifecycleError, OSError, RuntimeError):
         raise RuntimeError(
-            "Не удалось подтвердить привязку worktree; автоматический запуск запрещён, требуется ручная проверка."
+            "Не удалось подтвердить привязку worktree; автоматический запуск запрещён; требуется прохождение ручной проверки."
         ) from None
     latest = store.load(item["id"])
     if binding.get("state") != "ready":
