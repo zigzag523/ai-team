@@ -265,6 +265,33 @@ class OrchestratorTests(unittest.TestCase):
             hashes = team.hash_dirty_paths(root, ["secret_store/x.secret", "safe.py"])
             self.assertEqual(list(hashes), ["safe.py"])
 
+    def test_resume_rejects_owner_edit_to_partial_output_after_quota_pause(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Quota-paused execution", "Continue only unchanged partial work", [], {})
+            item["status"] = "quota_paused"
+            item["pause_stage"] = "execute"
+            item["plan"] = (
+                "3. Разрешённые к изменению файлы\\n- `partial.py`\\n"
+                "4. Этапы\\n- Implement"
+            ).replace("\\n", "\n")
+            item["allowed_paths"] = ["partial.py"]
+            partial = root / "partial.py"
+            partial.write_text("AGENT_PARTIAL = 1\\n", encoding="utf-8")
+            item["after_paths"] = team.git_status_paths(root)
+            item["after_hashes"] = team.hash_dirty_paths(root, item["after_paths"])
+            store.save(item)
+
+            partial.write_text("OWNER_EDIT = 2\\n", encoding="utf-8")
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
+            with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")):
+                with self.assertRaisesRegex(RuntimeError, "изменилось после паузы квоты"):
+                    team.resume_task(args)
+            self.assertEqual(store.load(item["id"])["status"], "quota_paused")
+
     def test_execute_rejects_new_workspace_changes_after_planning(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
             root = Path(td) / "repo"
