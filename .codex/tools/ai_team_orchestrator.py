@@ -1254,7 +1254,10 @@ def generate_plan_for_item(root: Path, item: dict, planner_mode: str, codex_bin:
         record_measurement(item, "plan", planner_mode, measurement, outcome)
 
 
-def generate_review_for_item(root: Path, item: dict, current: list[str], reviewer_mode: str, codex_bin: str, timeout: int) -> tuple[str, str]:
+def generate_review_for_item(
+    root: Path, item: dict, current: list[str], reviewer_mode: str,
+    codex_bin: str, timeout: int, lock_root: Path | None = None,
+) -> tuple[str, str]:
     measurement = start_measurement()
     outcome = "failed"
     try:
@@ -1264,7 +1267,10 @@ def generate_review_for_item(root: Path, item: dict, current: list[str], reviewe
             result = (router_review(root, item, current), "router")
         else:
             result = (
-                run_codex(build_review_prompt(item, current), root, "read-only", codex_bin, timeout=timeout),
+                run_codex(
+                    build_review_prompt(item, current), root, "read-only", codex_bin,
+                    timeout=timeout, lock_root=lock_root,
+                ),
                 "codex-explicit",
             )
         outcome = "success"
