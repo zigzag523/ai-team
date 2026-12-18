@@ -1599,11 +1599,7 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
         raise RuntimeError("План явно помечен как read-only; этап execute не запускается.")
     if contains_secret_like_text(item["plan"] + item["request"]):
         raise RuntimeError("В задаче/плане обнаружен текст, похожий на секрет; запуск отменён.")
-    item["status"] = "executing"
-    item["active_stage"] = "execute"
-    item["allowed_paths"] = allowed_paths
-    item["error"] = ""
-    store.save(item)
+    begin_execution_stage(root, store, item, allowed_paths)
     measurement = start_measurement()
     metric_recorded = False
     try:
