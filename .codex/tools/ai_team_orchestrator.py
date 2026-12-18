@@ -1489,39 +1489,84 @@ def run_full_task(args: argparse.Namespace) -> int:
         reviewer_mode=args.reviewer,
         isolate=bool(getattr(args, "isolate", True)),
     )
-    print(f"Создана задача AI Team: {item['id']}")
+    item_id = item["id"]
+    print(f"Создана задача AI Team: {item_id}")
     try:
-        with task_lock(root, item["id"]):
-            item = store.load(item["id"])
-            item["status"] = "planning"
-            item["active_stage"] = "plan"
-            store.save(item)
-            plan, source = generate_plan_for_item(root, item, args.planner, args.codex_bin, args.timeout)
-            item["plan"] = plan
-            item["plan_source"] = source
-            item["status"] = "planned"
-            item["active_stage"] = ""
-            store.save(item)
-            print(f"План составлен ({source}); разрешённые файлы проверены локально.")
-            print("\n" + plan)
-            # The explicit `run` command itself is the owner's request to execute the task.
-        return continue_auto_pipeline(root, item["id"], args.codex_bin, args.timeout)
+        with task_lock(root, item_id):
+            item = store.load(item_id)
+            status = item.get("status")
+            if status == "created":
+                item["status"] = "planning"
+                item["active_stage"] = "plan"
+                store.save(item)
+                plan, source = generate_plan_for_item(
+                    root, item, item.get("planner_mode", args.planner),
+                    args.codex_bin, args.timeout,
+                )
+                item = store.load(item_id)
+                item["plan"] = plan
+                item["plan_source"] = source
+                item["status"] = "planned"
+                item["active_stage"] = ""
+                store.save(item)
+                print(f"План составлен ({source}); разрешённые файлы проверены локально.")
+                print("\\n" + plan)
+            elif status in {"planning", "executing", "reviewing"}:
+                # We own the task lock, so an active status here belongs to a
+                # process that stopped before releasing its lock (e.g. a crash).
+                stage = item.get("active_stage") or {
+                    "planning": "plan", "executing": "execute", "reviewing": "review",
+                }[status]
+                workspace_root = root
+                if item.get("worktree") is not None or (
+                    item.get("isolate") is True and stage != "plan"
+                ):
+                    if stage == "plan":
+                        raise RuntimeError("У задачи на этапе plan неожиданно привязан worktree.")
+                    workspace_root, item = resolve_task_workspace(root, store, item)
+                    validate_plan_baseline(item, root)
+                item["status"] = "interrupted"
+                item["interrupted_stage"] = stage
+                item["active_stage"] = ""
+                item["pause_stage"] = ""
+                item["recovery_paths"] = git_status_paths(workspace_root)
+                item["recovery_hashes"] = hash_dirty_paths(workspace_root, item["recovery_paths"])
+                item["error"] = (
+                    "run обнаружил оставшийся активный статус после получения task-lock; "
+                    "состояние переведено в проверяемое восстановление."
+                )
+                store.save(item)
+            # If watch-all already recovered or advanced this new task, never
+            # overwrite that state or generate a second plan.
+        item = store.load(item_id)
+        if item.get("status") in {"interrupted", "quota_paused", "router_paused"}:
+            resume_args = SimpleNamespace(
+                root=str(root), id=item_id, codex_bin=args.codex_bin, timeout=args.timeout,
+            )
+            resume_task(resume_args)
+        return continue_auto_pipeline(root, item_id, args.codex_bin, args.timeout)
+    except LockBusyError:
+        # Another live process owns this task. Its state is authoritative;
+        # do not mark it interrupted merely because this invocation lost the race.
+        print(f"Задача {item_id} уже обрабатывается другим процессом AI Team; состояние не изменено.")
+        return 0
     except Exception as exc:
-        current = store.load(item["id"])
-        if current.get("status") in {"planning", "executing", "reviewing"}:
+        current_item = store.load(item_id)
+        if current_item.get("status") in {"planning", "executing", "reviewing"}:
             if isinstance(exc, CodexQuotaBlocked):
-                current["status"] = "quota_paused"
-                current["pause_stage"] = current.get("active_stage") or "plan"
+                current_item["status"] = "quota_paused"
+                current_item["pause_stage"] = current_item.get("active_stage") or "plan"
             elif isinstance(exc, RouterPausedError):
-                current["status"] = "router_paused"
-                current["pause_stage"] = current.get("active_stage") or "plan"
+                current_item["status"] = "router_paused"
+                current_item["pause_stage"] = current_item.get("active_stage") or "plan"
             else:
-                current["status"] = "interrupted"
-                current["interrupted_stage"] = current.get("active_stage") or "plan"
-                current["recovery_paths"] = git_status_paths(root)
-                current["recovery_hashes"] = hash_dirty_paths(root, current["recovery_paths"])
-            current["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
-            store.save(current)
+                active_stage = current_item.get("active_stage") or "plan"
+                current_item["status"] = "interrupted"
+                current_item["interrupted_stage"] = active_stage
+                current_item["recovery_paths"] = git_status_paths(root)
+                current_item["recovery_hashes"] = hash_dirty_paths(root, current_item["recovery_paths"])
+            current_item["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
+            store.save(current_item)
         raise
 
 
