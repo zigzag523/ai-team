@@ -1646,17 +1646,31 @@ def recover_tasks(args: argparse.Namespace) -> int:
                     continue
                 try:
                     with task_lock(root, item["id"]):
-                        stage = item.get("active_stage") or {"planning": "plan", "executing": "execute", "reviewing": "review"}.get(item.get("status"), "unknown")
-                        current_paths = git_status_paths(root)
+                        stage = item.get("active_stage") or {
+                            "planning": "plan", "executing": "execute", "reviewing": "review",
+                        }.get(item.get("status"), "unknown")
+                        workspace_root = root
+                        if item.get("worktree") is not None:
+                            if stage == "plan":
+                                raise RuntimeError("У задачи на этапе plan неожиданно привязан worktree.")
+                            workspace_root, item = resolve_task_workspace(root, store, item)
+                            validate_plan_baseline(item, root)
+                        current_paths = git_status_paths(workspace_root)
                         item["status"] = "interrupted"
                         item["interrupted_stage"] = stage
                         item["recovery_paths"] = current_paths
-                        item["recovery_hashes"] = hash_dirty_paths(root, current_paths)
-                        item["error"] = "Процесс был прерван. Перед resume проверяются частичные изменения и исходное состояние."
+                        item["recovery_hashes"] = hash_dirty_paths(workspace_root, current_paths)
+                        item["error"] = (
+                            "Процесс был прерван. Перед resume проверяются частичные изменения "
+                            "в исходном checkout или подтверждённом task worktree."
+                        )
                         store.save(item)
                         recovered += 1
                 except LockBusyError:
                     skipped += 1
+                except (RuntimeError, OSError) as exc:
+                    skipped += 1
+                    print(f"Задача {item['id']} пропущена при recover: {exc}")
     except RuntimeError as exc:
         print(f"Восстановление не запускалось: {exc}")
         return 2
