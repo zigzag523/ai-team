@@ -292,6 +292,29 @@ class OrchestratorTests(unittest.TestCase):
                     team.resume_task(args)
             self.assertEqual(store.load(item["id"])["status"], "quota_paused")
 
+    def test_resume_rejects_git_head_advance_after_quota_pause(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "tests@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            (root / "README.md").write_text("planning baseline\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "planning baseline"], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Paused task", "Do not resume from stale base", [])
+            item["status"] = "quota_paused"
+            item["pause_stage"] = "plan"
+            store.save(item)
+            (root / "README.md").write_text("owner advanced HEAD\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "commit", "-qam", "owner advanced HEAD"], check=True)
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
+            with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")):
+                with self.assertRaisesRegex(RuntimeError, "Git HEAD изменился"):
+                    team.resume_task(args)
+            self.assertEqual(store.load(item["id"])["status"], "quota_paused")
+
     def test_plan_baseline_rejects_git_head_advance(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
             root = Path(td) / "repo"
