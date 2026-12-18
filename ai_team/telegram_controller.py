@@ -77,10 +77,24 @@ def project_root(value: str | None = None) -> Path:
     return root
 
 
+def _reject_symlink_components(path: Path) -> None:
+    """Fail closed when any existing path component is a symbolic link.
+
+    Checking only the file and its immediate parent leaves ancestor links
+    (for example a symlinked XDG_CONFIG_HOME) able to redirect config reads.
+    """
+    current = path
+    while True:
+        if current.is_symlink():
+            raise RuntimeError("Путь к настройкам Telegram содержит symlink; запуск остановлен.")
+        if current.parent == current:
+            return
+        current = current.parent
+
+
 def load_config(path: Path | None = None) -> tuple[str, int]:
     source = path or config_path()
-    if source.is_symlink() or source.parent.is_symlink():
-        raise RuntimeError("Путь к настройкам Telegram содержит symlink; запуск остановлен.")
+    _reject_symlink_components(source)
     if not source.is_file():
         raise RuntimeError(f"Не найден файл настроек {source}. Сначала запусти scripts/configure_telegram.py.")
     if source.stat().st_size > 16_384:
@@ -224,14 +238,15 @@ def agent_detail_keyboard(role: str, paused: bool) -> dict[str, Any]:
     ]}
 
 
-def confirm_keyboard(action: str, task_id: str) -> dict[str, Any]:
+def confirm_keyboard(action: str, task_id: str, token: str) -> dict[str, Any]:
+    """Build a confirmation keyboard whose approve button carries a one-time token."""
     labels = {
         "exec": "Да, запустить Codex",
         "apply": "Да, применить проверенный diff",
         "delete": "Да, удалить задачу",
     }
     return {"inline_keyboard": [
-        [{"text": labels[action], "callback_data": f"yes:{action}:{task_id}"}],
+        [{"text": labels[action], "callback_data": f"yes:{action}:{task_id}:{token}"}],
         [{"text": "Отмена", "callback_data": f"task:{task_id}"}],
     ]}
 
@@ -456,6 +471,9 @@ class Controller:
         self.pending_new_task = False
         self._model_choices: dict[str, dict[str, str]] = {}
         self._model_actions: dict[str, dict[str, str]] = {}
+        self._model_action_purposes: dict[str, str] = {}
+        # Single-use, owner-bound confirmations for destructive decisions.
+        self._pending_confirmations: dict[str, dict[str, Any]] = {}
         self.offset_path = state_base() / "ai-team" / "telegram-controller" / "offset.json"
         self.offset = self._load_offset()
         self.queue_path = job_queue_path(root)
@@ -465,6 +483,42 @@ class Controller:
         # Queue recovery mutates persistent state and therefore runs only after
         # run() has acquired the process-wide Telegram polling lock.
         self._recovered_jobs: list[dict[str, Any]] = []
+
+    def _remember_confirmation(self, action: str, task_id: str, chat_id: int,
+                               item: dict[str, Any]) -> str:
+        """Issue a single-use token bound to action, task, revision and owner chat."""
+        self._prune_confirmations()
+        token = secrets.token_hex(8)
+        while token in self._pending_confirmations:
+            token = secrets.token_hex(8)
+        self._pending_confirmations[token] = {
+            "action": action,
+            "task_id": task_id,
+            "chat_id": chat_id,
+            "revision": item.get("revision"),
+            "created_at": time.time(),
+        }
+        return token
+
+    def _prune_confirmations(self) -> None:
+        now = time.time()
+        for token, record in list(self._pending_confirmations.items()):
+            if now - record.get("created_at", 0) > 900:
+                self._pending_confirmations.pop(token, None)
+
+    def _consume_confirmation(self, token: str, action: str, task_id: str,
+                              chat_id: int, item: dict[str, Any]) -> None:
+        """Validate and burn a confirmation before the underlying action runs."""
+        record = self._pending_confirmations.pop(token, None)
+        if record is None:
+            raise RuntimeError("Подтверждение уже использовано или устарело. Открой задачу заново.")
+        if (record.get("action") != action or record.get("task_id") != task_id
+                or record.get("chat_id") != chat_id):
+            raise RuntimeError("Подтверждение не соответствует операции. Открой задачу заново.")
+        if time.time() - record.get("created_at", 0) > 900:
+            raise RuntimeError("Срок действия подтверждения истёк. Открой задачу заново.")
+        if item.get("revision") != record.get("revision"):
+            raise RuntimeError("Задача изменилась после подтверждения. Открой её заново.")
 
     def _load_job_queue(self) -> list[dict[str, Any]]:
         path = self.queue_path
@@ -821,12 +875,44 @@ class Controller:
         return stream
 
     def authorized(self, update: dict[str, Any]) -> tuple[bool, int | None]:
-        message = update.get("message") or update.get("callback_query") or {}
-        user = message.get("from") or {}
-        chat = message.get("chat") or (message.get("message") or {}).get("chat") or {}
+        """Authorize an update strictly: one source, owner sender, owner private chat.
+
+        A private Telegram chat always has chat.id == from.id.  Accepting any
+        private chat id would let a forged update redirect replies (including
+        plans and diffs) to a different chat.  Booleans are rejected explicitly
+        because bool is a subclass of int in Python.
+        """
+        if not isinstance(update, dict):
+            return False, None
+        has_message = "message" in update
+        has_callback = "callback_query" in update
+        if has_message == has_callback:
+            # Missing or ambiguous update source: fail closed.
+            return False, None
+        source = update.get("message") if has_message else update.get("callback_query")
+        if not isinstance(source, dict):
+            return False, None
+        user = source.get("from")
+        if not isinstance(user, dict):
+            return False, None
+        if has_message:
+            chat = source.get("chat")
+        else:
+            nested = source.get("message")
+            chat = nested.get("chat") if isinstance(nested, dict) else None
+            if chat is None:
+                chat = source.get("chat")
+        if not isinstance(chat, dict):
+            return False, None
         user_id = user.get("id")
         chat_id = chat.get("id")
-        return user_id == self.owner_id and chat.get("type") == "private" and isinstance(chat_id, int), chat_id
+        if type(user_id) is not int or type(chat_id) is not int:
+            return False, None
+        if chat_id <= 0 or chat.get("type") != "private":
+            return False, None
+        if user_id != self.owner_id or chat_id != self.owner_id:
+            return False, None
+        return True, chat_id
 
     def _require_agent(self, role: str) -> None:
         if role not in AGENT_ROLES:
@@ -864,14 +950,26 @@ class Controller:
                 seen.add(pair)
         return pairs
 
-    def _remember_model_action(self, role: str, provider: str, model: str) -> str:
+    def _remember_model_action(self, role: str, provider: str, model: str,
+                               *, purpose: str | None = None) -> str:
         while len(self._model_actions) >= 200:
-            self._model_actions.pop(next(iter(self._model_actions)))
+            stale = next(iter(self._model_actions))
+            self._model_actions.pop(stale, None)
+            self._model_action_purposes.pop(stale, None)
         token = secrets.token_hex(4)
-        while token in self._model_actions or token in self._model_choices:
+        while (token in self._model_actions or token in self._model_choices
+               or token in self._model_action_purposes):
             token = secrets.token_hex(4)
         self._model_actions[token] = {"role": role, "provider": provider, "model": model}
+        if purpose is not None:
+            self._model_action_purposes[token] = purpose
         return token
+
+    def _check_model_action_purpose(self, token: str, expected: str) -> None:
+        """Reject a callback token reused for a different model operation."""
+        actual = self._model_action_purposes.pop(token, None)
+        if actual is not None and actual != expected:
+            raise RuntimeError("Кнопка устарела. Открой раздел «Модели» заново.")
 
     def _validate_free_action(self, action: dict[str, str], router: Any, policy: dict[str, Any],
                               keys: dict[str, str], *, require_key: bool = False) -> tuple[str, str, str]:
@@ -1016,7 +1114,7 @@ class Controller:
             if not isinstance(entry, dict):
                 continue
             provider, model = entry.get("provider"), entry.get("model")
-            if provider not in router.PROVIDERS or not isinstance(model, str):
+            if provider in PAID_PROVIDERS or provider not in router.PROVIDERS or not isinstance(model, str):
                 continue
             meta = router.PROVIDERS[provider]
             if not keys.get(meta["key"]):
@@ -1072,11 +1170,12 @@ class Controller:
                 status = "✅ бесплатный allow-list и ключ"
             lines.append(f"{index}. {label} / {model} — {status}")
             if (provider, model) in approved_pairs:
-                token = self._remember_model_action(role, provider, model)
+                move_token = self._remember_model_action(role, provider, model, purpose="move")
+                remove_token = self._remember_model_action(role, provider, model, purpose="askremove")
                 rows.append([
-                    {"text": f"⬆️ {index}", "callback_data": f"models:move:{token}:up"},
-                    {"text": f"⬇️ {index}", "callback_data": f"models:move:{token}:down"},
-                    {"text": f"🗑 {index}", "callback_data": f"models:askremove:{token}"},
+                    {"text": f"⬆️ {index}", "callback_data": f"models:move:{move_token}:up"},
+                    {"text": f"⬇️ {index}", "callback_data": f"models:move:{move_token}:down"},
+                    {"text": f"🗑 {index}", "callback_data": f"models:askremove:{remove_token}"},
                 ])
         if not routes:
             lines.extend(["", "Маршруты роли не настроены."])
@@ -1098,7 +1197,7 @@ class Controller:
         if addable:
             lines.extend(["", "Добавить из бесплатного allow-list:"])
             for entry in addable[:10]:
-                token = self._remember_model_action(role, entry["provider"], entry["model"])
+                token = self._remember_model_action(role, entry["provider"], entry["model"], purpose="add")
                 meta = router.PROVIDERS[entry["provider"]]
                 caption = f"➕ {meta['label']} · {entry['model']}"[:60]
                 rows.append([{"text": caption, "callback_data": f"models:add:{token}"}])
@@ -1112,6 +1211,7 @@ class Controller:
 
     def _add_model_route(self, chat_id: int, message_id: int | None, token: str) -> None:
         action = self._model_actions.pop(token, None)
+        self._check_model_action_purpose(token, "add")
         if action is None:
             self._stale_model_action(chat_id, message_id)
             return
@@ -1132,6 +1232,7 @@ class Controller:
     def _move_model_route(self, chat_id: int, message_id: int | None, token: str,
                           direction: str) -> None:
         action = self._model_actions.pop(token, None)
+        self._check_model_action_purpose(token, "move")
         if action is None:
             self._stale_model_action(chat_id, message_id)
             return
@@ -1153,6 +1254,7 @@ class Controller:
 
     def _ask_remove_model_route(self, chat_id: int, message_id: int | None, token: str) -> None:
         action = self._model_actions.pop(token, None)
+        self._check_model_action_purpose(token, "askremove")
         if action is None:
             self._stale_model_action(chat_id, message_id)
             return
@@ -1161,7 +1263,7 @@ class Controller:
         routes = config["roles"].get(role, [])
         if not any(item.get("provider") == provider and item.get("model") == model for item in routes):
             raise RuntimeError("Маршрут больше не настроен; открой раздел «Модели» заново.")
-        confirm_token = self._remember_model_action(role, provider, model)
+        confirm_token = self._remember_model_action(role, provider, model, purpose="yesremove")
         keyboard = {"inline_keyboard": [
             [{"text": "✅ Удалить маршрут", "callback_data": f"models:yesremove:{confirm_token}"}],
             [{"text": "⬅️ Отмена", "callback_data": f"models:fallbacks:{role}"}],
@@ -1175,6 +1277,7 @@ class Controller:
 
     def _remove_model_route(self, chat_id: int, message_id: int | None, token: str) -> None:
         action = self._model_actions.pop(token, None)
+        self._check_model_action_purpose(token, "yesremove")
         if action is None:
             self._stale_model_action(chat_id, message_id)
             return
@@ -1201,9 +1304,16 @@ class Controller:
             return
         role, provider, model = choice["role"], choice["provider"], choice["model"]
         router, _config, policy, keys = self._load_model_context()
-        approved = policy.get("router_free_routes", {}).get(role, [])
-        if not any(isinstance(item, dict) and item.get("provider") == provider and item.get("model") == model
-                   for item in approved):
+        # Re-validate against the live policy immediately before writing.  A
+        # cached choice must never activate a paid or unknown route, even if
+        # the policy loader is bypassed or the policy changed since rendering.
+        if provider in PAID_PROVIDERS:
+            raise RuntimeError("Платный провайдер нельзя активировать из Telegram. Маршрут не изменён.")
+        roles = getattr(router, "ROLES", None)
+        if provider not in router.PROVIDERS or (roles is not None and role not in roles):
+            raise RuntimeError("Провайдер или роль неизвестны. Маршрут не изменён.")
+        approved = self._free_policy_pairs(policy, role)
+        if not any(item["provider"] == provider and item["model"] == model for item in approved):
             raise RuntimeError("Эта модель больше не разрешена в бесплатной policy. Маршрут не изменён.")
         meta = router.PROVIDERS.get(provider)
         if not meta or not keys.get(meta["key"]):
@@ -1494,7 +1604,8 @@ class Controller:
             try:
                 self._create_plan(chat_id, text)
             except Exception as exc:  # noqa: BLE001
-                self.api.send(chat_id, f"Не удалось создать задачу: {type(exc).__name__}: {str(exc)[:300]}", main_keyboard())
+                detail = _redact_secrets(str(exc))[:300]
+                self.api.send(chat_id, f"Не удалось создать задачу: {type(exc).__name__}: {detail}", main_keyboard())
         else:
             self.api.send(chat_id, "Нажми «Новая задача» или отправь /start, чтобы открыть панель.", main_keyboard())
 
@@ -1507,7 +1618,7 @@ class Controller:
             proc = subprocess.run([sys.executable, str(script), "show-routes"], cwd=self.root,
                                   capture_output=True, text=True, timeout=30, check=False)
             code = proc.returncode
-            output = "\n".join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x)
+            output = _redact_secrets("\n".join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x))
         except (OSError, subprocess.TimeoutExpired) as exc:
             code, output = 1, f"Не удалось прочитать маршруты: {type(exc).__name__}."
         self._safe_reply(chat_id, message_id, ("🧠 Маршруты Router\n\n" if code == 0 else "⚠️ Ошибка чтения маршрутов\n\n") + (output or "Нет вывода."), main_keyboard())
@@ -1595,10 +1706,15 @@ class Controller:
                 item = load_task(self.root, parts[2])
                 if item.get("status") in {"created", "planning", "executing", "reviewing"}:
                     raise RuntimeError("Нельзя удалить задачу в активном состоянии.")
+                token = self._remember_confirmation("delete", parts[2], chat_id, item)
                 self.api.edit(chat_id, message_id,
                               f"⚠️ Удаление задачи {parts[2]}.\n\nФайл задачи будет удалён безвозвратно. Изменения в проекте не откатываются.",
-                              confirm_keyboard("delete", parts[2]))
-            elif len(parts) == 3 and parts[0] == "yes" and parts[1] == "delete":
+                              confirm_keyboard("delete", parts[2], token))
+            elif len(parts) == 4 and parts[0] == "yes" and parts[1] == "delete":
+                item = load_task(self.root, parts[2])
+                self._consume_confirmation(parts[3], "delete", parts[2], chat_id, item)
+                if item.get("status") in {"created", "planning", "executing", "reviewing"}:
+                    raise RuntimeError("Нельзя удалить задачу в активном состоянии.")
                 self._delete_task(chat_id, parts[2])
             elif len(parts) == 3 and parts[0] == "view" and parts[1] == "diff":
                 item = load_task(self.root, parts[2])
@@ -1635,11 +1751,13 @@ class Controller:
                     warning = ("⚠️ Подтверждение применения diff\n\n"
                                "Оркестратор повторно проверит хэши и применит подготовленный diff локально к файлам проекта.\n"
                                "Провайдеру новый запрос не отправляется.")
-                self.api.edit(chat_id, message_id, warning, confirm_keyboard(action, parts[2]))
-            elif len(parts) == 3 and parts[0] == "yes" and parts[1] in {"exec", "apply"}:
+                token = self._remember_confirmation(action, parts[2], chat_id, item)
+                self.api.edit(chat_id, message_id, warning, confirm_keyboard(action, parts[2], token))
+            elif len(parts) == 4 and parts[0] == "yes" and parts[1] in {"exec", "apply"}:
                 self._require_agent("coder")
                 item = load_task(self.root, parts[2])
                 action = parts[1]
+                self._consume_confirmation(parts[3], action, parts[2], chat_id, item)
                 expected = "planned" if action == "exec" else "patch_ready"
                 if item.get("status") != expected:
                     raise RuntimeError("Статус задачи изменился; действие заблокировано.")
@@ -1652,7 +1770,8 @@ class Controller:
             else:
                 raise RuntimeError("Кнопка устарела. Открой /start заново.")
         except Exception as exc:  # noqa: BLE001
-            self.api.send(chat_id, f"⚠️ {type(exc).__name__}: {str(exc)[:500]}", main_keyboard())
+            detail = _redact_secrets(str(exc))[:300]
+            self.api.send(chat_id, f"⚠️ {type(exc).__name__}: {detail}", main_keyboard())
 
     def _resume_task(self, chat_id: int, message_id: int | None, task_id: str) -> None:
         item = load_task(self.root, task_id)
@@ -1728,13 +1847,15 @@ class Controller:
                         lock_stream.close()
 
     def process_update(self, update: dict[str, Any]) -> None:
-        ok, chat_id = self.authorized(update)
-        if not ok or chat_id is None:
+        ok, _chat_id = self.authorized(update)
+        if not ok:
             return
+        # Always use the configured owner id as the delivery target, never a
+        # chat id taken from the update itself.
         if "message" in update:
-            self.handle_message(update["message"], chat_id)
+            self.handle_message(update["message"], self.owner_id)
         elif "callback_query" in update:
-            self.handle_callback(update["callback_query"], chat_id)
+            self.handle_callback(update["callback_query"], self.owner_id)
 
     def run(self) -> None:
         instance_lock = self._acquire_instance_lock()
@@ -1789,7 +1910,7 @@ class Controller:
                 failure_count += 1
                 delay = polling_retry_delay(failure_count, exc)
                 print(
-                    f"Ошибка Telegram controller: {type(exc).__name__}: {str(exc)[:240]}. "
+                    f"Ошибка Telegram controller: {type(exc).__name__}: {_redact_secrets(str(exc))[:240]}. "
                     f"Повтор через {delay:g} с."
                 )
                 time.sleep(delay)
@@ -1807,7 +1928,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as exc:  # noqa: BLE001
-        print(f"Ошибка запуска AI Team Telegram: {type(exc).__name__}: {str(exc)[:400]}", file=sys.stderr)
+        print(f"Ошибка запуска AI Team Telegram: {type(exc).__name__}: {_redact_secrets(str(exc))[:400]}", file=sys.stderr)
         return 2
 
 
