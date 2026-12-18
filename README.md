@@ -30,7 +30,7 @@ AI TEAM объединяет оркестратор задач, LLM Router, пр
 pkg update
 pkg install python git gh -y
 cd ~
-git clone https://github.com/zigzag523/ai-team.git ai-team
+git clone --branch feat/autonomous-core-clean https://github.com/zigzag523/ai-team.git ai-team
 cd ~/ai-team
 python -m pip install -r requirements-dev.txt
 ```
