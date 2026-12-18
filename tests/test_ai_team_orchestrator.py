@@ -736,5 +736,79 @@ class OrchestratorTests(unittest.TestCase):
         self.assertTrue(callable(parsed.func))
 
 
+
+    def test_read_only_plan_uses_explicit_empty_file_sentinel(self):
+        plan = (
+            "1. Понимание задачи\\n"
+            "2. Найденная архитектура\\n"
+            "3. Разрешённые к изменению файлы\\n"
+            f"- {team.READ_ONLY_FILES_SENTINEL}\\n"
+            "4. Этапы реализации\\n"
+        )
+        self.assertEqual(team.allowed_plan_paths(plan), [])
+        self.assertEqual(team.validate_execution_scope({"plan": plan, "baseline_paths": []}, Path("/repo")), [])
+
+        mixed = plan.replace(
+            f"- {team.READ_ONLY_FILES_SENTINEL}\\n",
+            f"- {team.READ_ONLY_FILES_SENTINEL}\\n- `src/change.py`\\n",
+        )
+        with self.assertRaisesRegex(RuntimeError, "нельзя смешивать"):
+            team.allowed_plan_paths(mixed)
+
+    def test_read_only_plan_is_never_executed_by_codex(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "README.md").write_text("base\\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+
+            store = team.TaskStore(root)
+            item = store.create("Read-only task", "Inspect architecture without changes", [], baseline_hashes={})
+            item["status"] = "planned"
+            item["plan"] = (
+                "1. Понимание задачи\\n"
+                "2. Найденная архитектура\\n"
+                "3. Разрешённые к изменению файлы\\n"
+                f"- {team.READ_ONLY_FILES_SENTINEL}\\n"
+                "4. Этапы реализации\\n"
+            )
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
+            with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not execute a read-only plan")):
+                with self.assertRaisesRegex(RuntimeError, "read-only"):
+                    team.execute_task(args)
+            self.assertEqual(store.load(item["id"])["status"], "planned")
+
+    def test_auto_pipeline_completes_read_only_plan_without_execute_or_review(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            store = team.TaskStore(root)
+            item = store.create("Read-only pipeline", "Analyze only", [])
+            item["status"] = "planned"
+            item["auto_pipeline"] = True
+            item["plan"] = (
+                "1. Понимание задачи\\n"
+                "2. Найденная архитектура\\n"
+                "3. Разрешённые к изменению файлы\\n"
+                f"- {team.READ_ONLY_FILES_SENTINEL}\\n"
+                "4. Этапы реализации\\n"
+            )
+            store.save(item)
+            with patch.object(team, "execute_task", side_effect=AssertionError("execute must not run")), \\
+                 patch.object(team, "review_task", side_effect=AssertionError("review must not run")):
+                self.assertEqual(team.continue_auto_pipeline(root, item["id"], "codex", 10), 0)
+            saved = store.load(item["id"])
+            self.assertTrue(saved["auto_pipeline_complete"])
+            self.assertIn("read-only", saved["error"])
+
 if __name__ == "__main__":
     unittest.main()
