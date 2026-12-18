@@ -285,19 +285,35 @@ class WorktreeManager:
             value["dirty"] = bool(_run_git(tree, "status", "--porcelain=v1", "--untracked-files=all"))
             return value
 
-    def remove(self, task_id: str) -> None:
-        """Remove a clean, registered worktree; preserve its task branch."""
+    def remove(self, task_id: str, expected_commit: str) -> None:
+        """Remove a clean worktree only against its trusted task baseline.
+
+        expected_commit must come from the immutable TaskStore baseline,
+        never from this manager mutable metadata. Requiring it prevents a
+        caller from legitimizing a reset simply by rewriting base_commit.
+        """
+        if (
+            not isinstance(expected_commit, str)
+            or re.fullmatch(r"[0-9a-fA-F]{40,64}", expected_commit) is None
+        ):
+            raise WorktreeError("Для удаления нужен доверенный полный SHA commit задачи.")
+        trusted_commit = expected_commit.lower()
+
         with self._lock():
             value = self._read_metadata(task_id)
+            if value["base_commit"] != trusted_commit:
+                raise WorktreeHeadMismatchError(
+                    "Metadata worktree не совпадает с доверенным commit задачи; удаление запрещено."
+                )
             tree = Path(value["path"])
             if not tree.is_dir() or _project_root(tree) != tree.resolve():
                 raise WorktreeError("Нельзя подтвердить идентичность worktree; удаление запрещено.")
             if _run_git(tree, "branch", "--show-current") != value["branch"]:
                 raise WorktreeError("Ветка worktree изменилась; удаление запрещено.")
             actual_head = _run_git(tree, "rev-parse", "--verify", "HEAD^{commit}").lower()
-            if actual_head != value["base_commit"]:
+            if actual_head != trusted_commit:
                 raise WorktreeHeadMismatchError(
-                    "HEAD worktree изменился; удаление без ручной проверки запрещено."
+                    "HEAD worktree изменился относительно доверенного commit задачи; удаление запрещено."
                 )
             # Include ignored files: Git may otherwise delete them during worktree removal.
             if _run_git(tree, "status", "--porcelain=v1", "--untracked-files=all", "--ignored"):
