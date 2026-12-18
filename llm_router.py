@@ -708,6 +708,26 @@ def discover_models(opener: Callable | None = None) -> int:
     return 1 if failed else 0
 
 
+def move_route(role: str, index: int, direction: str,
+               path: Path | None = None) -> dict[str, str]:
+    """Move a configured route one position up or down inside a role chain."""
+    if role not in ROLES:
+        raise RuntimeError(f"Роль должна быть одной из: {', '.join(ROLES)}")
+    if direction not in {"up", "down"}:
+        raise RuntimeError("Направление должно быть up или down")
+    cfg = load_config(path)
+    routes = cfg["roles"][role]
+    if index < 1 or index > len(routes):
+        raise RuntimeError(f"Нет маршрута с номером {index} для роли {role}")
+    target = index - 2 if direction == "up" else index
+    if target < 0 or target >= len(routes):
+        raise RuntimeError("Маршрут уже находится на границе списка")
+    routes[index - 1], routes[target] = routes[target], routes[index - 1]
+    save_config(cfg, path)
+    moved = routes[target]
+    return moved
+
+
 def remove_route(role: str, index: int, path: Path | None = None) -> None:
     if role not in ROLES:
         raise RuntimeError(f"Роль должна быть одной из: {', '.join(ROLES)}")
@@ -861,6 +881,10 @@ def main() -> int:
     remove = sub.add_parser("remove-route", help="удалить маршрут по номеру из show-routes")
     remove.add_argument("--role", required=True, choices=ROLES)
     remove.add_argument("--index", required=True, type=int)
+    move = sub.add_parser("move-route", help="переместить маршрут вверх или вниз в цепочке fallback")
+    move.add_argument("--role", required=True, choices=ROLES)
+    move.add_argument("--index", required=True, type=int)
+    move.add_argument("--direction", required=True, choices=("up", "down"))
     limit = sub.add_parser("set-limit", help="изменить безопасный лимит маршрутизатора")
     limit.add_argument("--name", required=True, choices=("max_output_tokens", "timeout_seconds", "retry_attempts", "max_fallbacks", "daily_request_limit", "daily_token_limit"))
     limit.add_argument("--value", required=True, type=int)
@@ -891,6 +915,10 @@ def main() -> int:
     if args.cmd == "diagnose": return diagnose()
     if args.cmd == "remove-route":
         remove_route(args.role, args.index)
+        return 0
+    if args.cmd == "move-route":
+        moved = move_route(args.role, args.index, args.direction)
+        print(f"Маршрут {args.role}: {moved['provider']}/{moved['model']} перемещён ({args.direction})")
         return 0
     if args.cmd == "set-limit":
         set_limit(args.name, args.value)

@@ -33,7 +33,7 @@ from ai_team.agent_registry import (
 )
 from ai_team.stats import format_task_stats
 from ai_team.task_store import TaskStore, TaskStoreError
-from ai_team.router_policy import load_policy
+from ai_team.router_policy import PAID_PROVIDERS, load_policy
 
 TEAM_ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "AI Team Control"
@@ -46,6 +46,10 @@ MAX_QUEUE_RECORDS = 100
 MAX_PENDING_JOBS = 50
 MAX_QUEUED_PLAN_CHARS = 50_000
 BOT_TOKEN_RE = re.compile(r"^\d{6,}:[A-Za-z0-9_-]{20,}$")
+MODEL_ROLE_LABELS = {
+    "general": "General", "planner": "Planner", "coder": "Coder",
+    "reviewer": "Reviewer", "tester": "Tester",
+}
 
 
 def config_path() -> Path:
@@ -451,6 +455,7 @@ class Controller:
         self.owner_id = owner_id
         self.pending_new_task = False
         self._model_choices: dict[str, dict[str, str]] = {}
+        self._model_actions: dict[str, dict[str, str]] = {}
         self.offset_path = state_base() / "ai-team" / "telegram-controller" / "offset.json"
         self.offset = self._load_offset()
         self.queue_path = job_queue_path(root)
@@ -840,6 +845,63 @@ class Controller:
         spec.loader.exec_module(module)
         return module, module.load_config(), load_policy(), module.available_keys()
 
+    @staticmethod
+    def _free_policy_pairs(policy: dict[str, Any], role: str) -> list[dict[str, str]]:
+        entries = policy.get("router_free_routes", {}).get(role, []) if isinstance(policy, dict) else []
+        pairs: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            provider, model = entry.get("provider"), entry.get("model")
+            if not isinstance(provider, str) or not isinstance(model, str):
+                continue
+            if provider in PAID_PROVIDERS:
+                continue
+            pair = (provider, model)
+            if pair not in seen:
+                pairs.append({"provider": provider, "model": model})
+                seen.add(pair)
+        return pairs
+
+    def _remember_model_action(self, role: str, provider: str, model: str) -> str:
+        while len(self._model_actions) >= 200:
+            self._model_actions.pop(next(iter(self._model_actions)))
+        token = secrets.token_hex(4)
+        while token in self._model_actions or token in self._model_choices:
+            token = secrets.token_hex(4)
+        self._model_actions[token] = {"role": role, "provider": provider, "model": model}
+        return token
+
+    def _validate_free_action(self, action: dict[str, str], router: Any, policy: dict[str, Any],
+                              keys: dict[str, str], *, require_key: bool = False) -> tuple[str, str, str]:
+        role, provider, model = action.get("role"), action.get("provider"), action.get("model")
+        if role not in router.ROLES:
+            raise RuntimeError("Неизвестная роль модели.")
+        if provider in PAID_PROVIDERS or provider not in router.PROVIDERS:
+            raise RuntimeError("Платный или неизвестный провайдер запрещён для управления из Telegram.")
+        approved = self._free_policy_pairs(policy, role)
+        if not any(item["provider"] == provider and item["model"] == model for item in approved):
+            raise RuntimeError("Этот маршрут не разрешён в бесплатной policy. Изменение отменено.")
+        if require_key:
+            meta = router.PROVIDERS.get(provider)
+            if not isinstance(meta, dict) or not keys.get(meta.get("key", "")):
+                raise RuntimeError("Ключ выбранного провайдера не найден. Изменение отменено.")
+        return role, provider, model
+
+    def _run_router_config_command(self, chat_id: int, message_id: int | None,
+                                   arguments: list[str], success_text: str) -> None:
+        command = [sys.executable, str(TEAM_ROOT / "llm_router.py"), *arguments]
+        try:
+            proc = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=30, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"Не удалось сохранить настройки Router ({type(exc).__name__}).") from None
+        output = _redact_secrets("\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part))[:1200]
+        if proc.returncode != 0:
+            raise RuntimeError(output or f"Router завершился с кодом {proc.returncode}.")
+        self._safe_reply(chat_id, message_id,
+                         success_text + ("\n\n" + output if output else ""), main_keyboard())
+
     def _show_models(self, chat_id: int, message_id: int | None = None) -> None:
         try:
             router, config, policy, keys = self._load_model_context()
@@ -848,14 +910,11 @@ class Controller:
                         f"⚠️ Не удалось прочитать настройки моделей ({type(exc).__name__}).",
                         main_keyboard())
             return
-        labels = {
-            "general": "General", "planner": "Planner", "coder": "Coder",
-            "reviewer": "Reviewer", "tester": "Tester",
-        }
+        labels = MODEL_ROLE_LABELS
         lines = [
             "🎛 МОДЕЛИ AI TEAM", "",
-            "Основная модель выбирается только среди вариантов, заранее разрешённых владельцем в бесплатной policy.",
-            "Fallback-маршруты сохраняются. Платные маршруты не меняются и не запускаются из этого меню.",
+            "Основная модель и fallback-цепочка меняются только среди пар из бесплатного allow-list.",
+            "Платные маршруты не меняются и не запускаются из этого меню.",
             "", "Основные модели по ролям:",
         ]
         rows: list[list[dict[str, str]]] = []
@@ -874,7 +933,10 @@ class Controller:
                     lines.append(f"  Fallback-маршрутов: {len(routes) - 1}")
             else:
                 lines.append(f"• {labels[role]}: не настроена")
-            rows.append([{"text": f"Настроить {labels[role]}", "callback_data": f"models:role:{role}"}])
+            rows.append([
+                {"text": f"🎯 {labels[role]}", "callback_data": f"models:role:{role}"},
+                {"text": f"🔁 Fallback {labels[role]}", "callback_data": f"models:fallbacks:{role}"},
+            ])
         lines.extend(["", "Провайдеры с найденными ключами:"])
         available = [meta["label"] for meta in router.PROVIDERS.values() if keys.get(meta["key"])]
         lines.append(", ".join(available) if available else "Ключи не найдены в окружении процесса.")
@@ -896,10 +958,7 @@ class Controller:
         router, config, policy, keys = self._load_model_context()
         if role not in router.ROLES:
             raise RuntimeError("Неизвестная роль модели.")
-        labels = {
-            "general": "General", "planner": "Planner", "coder": "Coder",
-            "reviewer": "Reviewer", "tester": "Tester",
-        }
+        labels = MODEL_ROLE_LABELS
         entries = policy.get("router_free_routes", {}).get(role, [])
         current = config["roles"].get(role, [])
         current_primary = current[0] if current else None
@@ -934,6 +993,160 @@ class Controller:
         lines.extend(["", "Нажатие назначит модель основной, сохранив остальные маршруты как fallback."])
         rows.append([{"text": "⬅️ К моделям", "callback_data": "home:models"}])
         self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": rows})
+
+    def _stale_model_action(self, chat_id: int, message_id: int | None) -> None:
+        self._reply(chat_id, message_id,
+                    "Эта кнопка устарела. Открой раздел «Модели» и выбери вариант заново.",
+                    main_keyboard())
+
+    def _show_fallbacks(self, chat_id: int, message_id: int | None, role: str) -> None:
+        router, config, policy, keys = self._load_model_context()
+        if role not in router.ROLES:
+            raise RuntimeError("Неизвестная роль модели.")
+        labels = MODEL_ROLE_LABELS
+        approved = self._free_policy_pairs(policy, role)
+        approved_pairs = {(item["provider"], item["model"]) for item in approved}
+        routes = config["roles"].get(role, [])
+        lines = [
+            f"🔁 Fallback-цепочка · {labels[role]}", "",
+            "Менять можно только пары из бесплатного allow-list. Платные маршруты и policy не изменяются.",
+        ]
+        rows: list[list[dict[str, str]]] = []
+        configured_pairs: set[tuple[str, str]] = set()
+        for index, route in enumerate(routes[:12], 1):
+            provider, model = route.get("provider"), route.get("model")
+            if not isinstance(provider, str) or not isinstance(model, str):
+                continue
+            configured_pairs.add((provider, model))
+            meta = router.PROVIDERS.get(provider)
+            label = meta["label"] if isinstance(meta, dict) else str(provider)
+            if (provider, model) not in approved_pairs:
+                status = "⛔ не в бесплатном allow-list"
+            elif not isinstance(meta, dict) or not keys.get(meta.get("key", "")):
+                status = "⚠️ нет ключа провайдера"
+            else:
+                status = "✅ бесплатный allow-list и ключ"
+            lines.append(f"{index}. {label} / {model} — {status}")
+            if (provider, model) in approved_pairs:
+                token = self._remember_model_action(role, provider, model)
+                rows.append([
+                    {"text": f"⬆️ {index}", "callback_data": f"models:move:{token}:up"},
+                    {"text": f"⬇️ {index}", "callback_data": f"models:move:{token}:down"},
+                    {"text": f"🗑 {index}", "callback_data": f"models:askremove:{token}"},
+                ])
+        if not routes:
+            lines.extend(["", "Маршруты роли не настроены."])
+        elif len(routes) > 12:
+            lines.append(f"… и ещё {len(routes) - 12} маршрутов (показаны первые 12).")
+        addable: list[dict[str, str]] = []
+        skipped_no_key = 0
+        for entry in approved:
+            pair = (entry["provider"], entry["model"])
+            if pair in configured_pairs:
+                continue
+            meta = router.PROVIDERS.get(entry["provider"])
+            if not isinstance(meta, dict):
+                continue
+            if not keys.get(meta.get("key", "")):
+                skipped_no_key += 1
+                continue
+            addable.append(entry)
+        if addable:
+            lines.extend(["", "Добавить из бесплатного allow-list:"])
+            for entry in addable[:10]:
+                token = self._remember_model_action(role, entry["provider"], entry["model"])
+                meta = router.PROVIDERS[entry["provider"]]
+                caption = f"➕ {meta['label']} · {entry['model']}"[:60]
+                rows.append([{"text": caption, "callback_data": f"models:add:{token}"}])
+        else:
+            lines.extend(["", "Новых бесплатных маршрутов с доступным ключом нет."])
+        if skipped_no_key:
+            lines.append(f"Пропущено разрешённых маршрутов без ключа: {skipped_no_key}.")
+        lines.extend(["", "Перемещение и удаление меняют только локальный router.json."])
+        rows.append([{"text": "⬅️ К моделям", "callback_data": "home:models"}])
+        self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": rows})
+
+    def _add_model_route(self, chat_id: int, message_id: int | None, token: str) -> None:
+        action = self._model_actions.pop(token, None)
+        if action is None:
+            self._stale_model_action(chat_id, message_id)
+            return
+        router, config, policy, keys = self._load_model_context()
+        role, provider, model = self._validate_free_action(
+            action, router, policy, keys, require_key=True
+        )
+        current = config["roles"].get(role, [])
+        if any(item.get("provider") == provider and item.get("model") == model for item in current):
+            raise RuntimeError("Этот маршрут уже настроен для роли.")
+        self._run_router_config_command(
+            chat_id, message_id,
+            ["set-route", "--role", role, "--provider", provider, "--model", model],
+            f"✅ Маршрут добавлен в конец fallback-цепочки: {provider}/{model}",
+        )
+        self._show_fallbacks(chat_id, None, role)
+
+    def _move_model_route(self, chat_id: int, message_id: int | None, token: str,
+                          direction: str) -> None:
+        action = self._model_actions.pop(token, None)
+        if action is None:
+            self._stale_model_action(chat_id, message_id)
+            return
+        if direction not in {"up", "down"}:
+            raise RuntimeError("Некорректное направление перемещения.")
+        router, config, policy, keys = self._load_model_context()
+        role, provider, model = self._validate_free_action(action, router, policy, keys)
+        routes = config["roles"].get(role, [])
+        index = next((position for position, item in enumerate(routes, 1)
+                      if item.get("provider") == provider and item.get("model") == model), None)
+        if index is None:
+            raise RuntimeError("Маршрут больше не настроен; открой раздел «Модели» заново.")
+        self._run_router_config_command(
+            chat_id, message_id,
+            ["move-route", "--role", role, "--index", str(index), "--direction", direction],
+            f"↕️ Маршрут перемещён ({direction}): {provider}/{model}",
+        )
+        self._show_fallbacks(chat_id, None, role)
+
+    def _ask_remove_model_route(self, chat_id: int, message_id: int | None, token: str) -> None:
+        action = self._model_actions.pop(token, None)
+        if action is None:
+            self._stale_model_action(chat_id, message_id)
+            return
+        router, config, policy, keys = self._load_model_context()
+        role, provider, model = self._validate_free_action(action, router, policy, keys)
+        routes = config["roles"].get(role, [])
+        if not any(item.get("provider") == provider and item.get("model") == model for item in routes):
+            raise RuntimeError("Маршрут больше не настроен; открой раздел «Модели» заново.")
+        confirm_token = self._remember_model_action(role, provider, model)
+        keyboard = {"inline_keyboard": [
+            [{"text": "✅ Удалить маршрут", "callback_data": f"models:yesremove:{confirm_token}"}],
+            [{"text": "⬅️ Отмена", "callback_data": f"models:fallbacks:{role}"}],
+        ]}
+        self._reply(
+            chat_id, message_id,
+            f"⚠️ Удалить маршрут {provider}/{model} из роли {MODEL_ROLE_LABELS.get(role, role)}?\n"
+            "Изменяется только локальный router.json; policy и платные маршруты не затрагиваются.",
+            keyboard,
+        )
+
+    def _remove_model_route(self, chat_id: int, message_id: int | None, token: str) -> None:
+        action = self._model_actions.pop(token, None)
+        if action is None:
+            self._stale_model_action(chat_id, message_id)
+            return
+        router, config, policy, keys = self._load_model_context()
+        role, provider, model = self._validate_free_action(action, router, policy, keys)
+        routes = config["roles"].get(role, [])
+        index = next((position for position, item in enumerate(routes, 1)
+                      if item.get("provider") == provider and item.get("model") == model), None)
+        if index is None:
+            raise RuntimeError("Маршрут больше не настроен; открой раздел «Модели» заново.")
+        self._run_router_config_command(
+            chat_id, message_id,
+            ["remove-route", "--role", role, "--index", str(index)],
+            f"🗑 Маршрут удалён: {provider}/{model}",
+        )
+        self._show_fallbacks(chat_id, None, role)
 
     def _select_model_route(self, chat_id: int, message_id: int | None, token: str) -> None:
         choice = self._model_choices.pop(token, None)
@@ -1180,7 +1393,7 @@ class Controller:
             "/status — состояние и активность\n"
             "/tasks или /list — список задач\n"
             "/new — создать задачу через бесплатный Router\n"
-            "/models — просмотр и выбор разрешённых моделей\n"
+            "/models — выбор основной модели и безопасное управление fallback из бесплатного allow-list\n"
             "/routes — текущие маршруты Router\n"
             "/routercheck — локальная проверка ключей, policy и маршрутов\n"
             "/agents — управление агентами\n"
@@ -1304,6 +1517,16 @@ class Controller:
                 self._show_model_choices(chat_id, message_id, parts[2])
             elif len(parts) == 3 and parts[0] == "models" and parts[1] == "select":
                 self._select_model_route(chat_id, message_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "models" and parts[1] == "fallbacks":
+                self._show_fallbacks(chat_id, message_id, parts[2])
+            elif len(parts) == 4 and parts[0] == "models" and parts[1] == "move":
+                self._move_model_route(chat_id, message_id, parts[2], parts[3])
+            elif len(parts) == 3 and parts[0] == "models" and parts[1] == "add":
+                self._add_model_route(chat_id, message_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "models" and parts[1] == "askremove":
+                self._ask_remove_model_route(chat_id, message_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "models" and parts[1] == "yesremove":
+                self._remove_model_route(chat_id, message_id, parts[2])
             elif data == "home:doctor":
                 self._perform(chat_id, message_id, "Проверяю установку", "doctor", timeout=60)
             elif data == "home:quota":
