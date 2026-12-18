@@ -211,6 +211,48 @@ def allowed_plan_paths(plan: str) -> list[str]:
     return sorted(set(collected))
 
 
+def validate_plan_baseline(item: dict, root: Path) -> None:
+    """Refuse execution when the workspace has drifted since the plan was created."""
+    baseline_paths = set(item.get("baseline_paths") or [])
+    current_paths = set(git_status_paths(root))
+    if current_paths != baseline_paths:
+        raise RuntimeError(
+            "Рабочее дерево изменилось после формирования плана. "
+            "Пересоздай план после проверки новых пользовательских изменений."
+        )
+
+    baseline_hashes = item.get("baseline_hashes") or {}
+    unverified = [
+        path for path in baseline_paths
+        if not is_protected_path(path) and path not in baseline_hashes
+    ]
+    if unverified:
+        raise RuntimeError(
+            "У исходных пользовательских изменений нет hash snapshot. "
+            "Для безопасного выполнения пересоздай план."
+        )
+    unverifiable = [
+        path for path, digest in baseline_hashes.items()
+        if digest in {"too-large", "unreadable", "missing", "directory"}
+    ]
+    if unverifiable:
+        raise RuntimeError(
+            "Не удалось подтвердить исходное содержимое пользовательских файлов. "
+            "Пересоздай план после проверки рабочего дерева."
+        )
+    current_hashes = hash_dirty_paths(root, list(baseline_hashes))
+    changed = [
+        path for path, digest in baseline_hashes.items()
+        if current_hashes.get(path) != digest
+    ]
+    if changed:
+        raise RuntimeError(
+            "Содержимое пользовательских изменений поменялось после планирования: "
+            + ", ".join(sorted(changed)[:20])
+            + ". Пересоздай план после проверки."
+        )
+
+
 def validate_execution_scope(item: dict, root: Path) -> list[str]:
     paths = allowed_plan_paths(item.get("plan", ""))
     baseline = set(item.get("baseline_paths") or [])
