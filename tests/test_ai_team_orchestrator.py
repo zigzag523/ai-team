@@ -596,7 +596,7 @@ except BaseException as exc:
             store.save(item)
             source_before = (root / "tracked.py").read_bytes()
             args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
-            with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")), \\
+            with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")), \
                  patch.object(team, "prepare_task_worktree", side_effect=AssertionError("must not recreate")):
                 with self.assertRaisesRegex(RuntimeError, "Потеряна обязательная привязка"):
                     team.resume_task(args)
@@ -721,8 +721,8 @@ except BaseException as exc:
                 self.assertEqual(partial.read_bytes(), before)
                 self.assertEqual(paths, ["change.py"])
                 return "APPROVE", "router"
-            with patch.object(team, "generate_review_for_item", side_effect=fake_review), \\
-                 patch.object(team, "generate_plan_for_item", side_effect=AssertionError("no plan")), \\
+            with patch.object(team, "generate_review_for_item", side_effect=fake_review), \
+                 patch.object(team, "generate_plan_for_item", side_effect=AssertionError("no plan")), \
                  patch.object(team, "run_codex", side_effect=AssertionError("no Codex fallback")):
                 self.assertEqual(team.resume_task(args), 0)
             saved = store.load(item["id"])
