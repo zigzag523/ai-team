@@ -662,6 +662,76 @@ except BaseException as exc:
             self.assertTrue(saved["isolate"])
             self.assertNotIn("worktree", saved)
 
+    def test_resume_after_quota_pause_reuses_existing_worktree_and_partial_changes(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item = team.prepare_task_worktree(root, store, item)
+            worktree = Path(item["worktree"]["path"])
+            partial = worktree / "change.py"
+            partial.write_text("PARTIAL_IMPLEMENTATION = 1\\n", encoding="utf-8")
+            item = store.load(item["id"])
+            item["isolate"] = True
+            item["status"] = "quota_paused"
+            item["pause_stage"] = "execute"
+            item["after_paths"] = team.git_status_paths(worktree)
+            item["after_hashes"] = team.hash_dirty_paths(worktree, item["after_paths"])
+            store.save(item)
+            before = partial.read_bytes()
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
+            seen = []
+            def fake_codex(_prompt, workspace, _sandbox, _binary, **_kwargs):
+                seen.append(Path(workspace))
+                self.assertEqual(partial.read_bytes(), before)
+                return "continued safely"
+            with patch.object(team, "run_codex", side_effect=fake_codex):
+                self.assertEqual(team.resume_task(args), 0)
+            saved = store.load(item["id"])
+            self.assertEqual(seen, [worktree])
+            self.assertEqual(saved["worktree"]["path"], str(worktree))
+            self.assertEqual(partial.read_bytes(), before)
+            self.assertEqual(saved["status"], "executed")
+            self.assertFalse((root / "change.py").exists())
+
+    def test_router_cooldown_resume_keeps_isolated_worktree_and_never_uses_paid_fallback(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item = team.prepare_task_worktree(root, store, item)
+            worktree = Path(item["worktree"]["path"])
+            partial = worktree / "change.py"
+            partial.write_text("IMPLEMENTED = True\\n", encoding="utf-8")
+            item = store.load(item["id"])
+            item["isolate"] = True
+            item["status"] = "router_paused"
+            item["pause_stage"] = "review"
+            item["reviewer_mode"] = "router"
+            item["after_paths"] = team.git_status_paths(worktree)
+            item["after_hashes"] = team.hash_dirty_paths(worktree, item["after_paths"])
+            store.save(item)
+            before = partial.read_bytes()
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
+            seen = []
+            def fake_review(workspace, _item, paths, mode, *_args, **kwargs):
+                seen.append((Path(workspace), mode, kwargs.get("lock_root")))
+                self.assertEqual(partial.read_bytes(), before)
+                self.assertEqual(paths, ["change.py"])
+                return "APPROVE", "router"
+            with patch.object(team, "generate_review_for_item", side_effect=fake_review), \\
+                 patch.object(team, "generate_plan_for_item", side_effect=AssertionError("no plan")), \\
+                 patch.object(team, "run_codex", side_effect=AssertionError("no Codex fallback")):
+                self.assertEqual(team.resume_task(args), 0)
+            saved = store.load(item["id"])
+            self.assertEqual(seen, [(worktree, "router", root)])
+            self.assertEqual(saved["status"], "reviewed")
+            self.assertEqual(saved["worktree"]["path"], str(worktree))
+            self.assertEqual(partial.read_bytes(), before)
+            self.assertEqual(saved["review_source"], "router")
+
     def test_watch_does_not_retry_router_without_owner_allowlist(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_CONFIG_HOME": td}):
             delay, reason = team._watch_delay(
