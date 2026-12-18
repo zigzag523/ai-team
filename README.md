@@ -74,6 +74,8 @@ python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py doctor
 python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py plan --help
 python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py run --help
 python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py status
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py performance
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py watch-all --poll-seconds 300
 python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py memory show
 ```
 
@@ -206,6 +208,9 @@ python /путь/к/ai-team/ai_team/telegram_controller.py --root "$PWD"
 ```
 
 Пульт предназначен только для личного чата владельца. Не добавляй его в группы. Для остановки нажми `Ctrl+C`.
+
+
+`watch-all` — постоянный диспетчер очереди. Он подхватывает только сохранённые задачи, изначально созданные командой `run` с `auto_pipeline=true`; обычные планы, ожидающие ручного подтверждения, не запускаются. Перед каждой задачей проверяются отдельная блокировка задачи и общая блокировка Codex. Живые процессы пропускаются, прерванные задачи проходят ту же проверку состояния, что и `resume`. При ошибке одной задачи dispatcher сохраняет её состояние и продолжает проверять остальные. Бесплатные маршруты могут продолжаться после cooldown/сброса квоты; платные этапы не повторяются автоматически.
 
 ## Где хранятся локальные данные
 

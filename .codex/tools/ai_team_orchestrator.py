@@ -1706,6 +1706,111 @@ def watch_task(args: argparse.Namespace) -> int:
         return 130
 
 
+def watch_all_candidates(items: list[dict]) -> list[dict]:
+    """Return only persisted end-to-end tasks approved for automatic continuation."""
+    eligible_statuses = {
+        "planning", "executing", "reviewing", "planned", "executed", "reviewed",
+        "interrupted", "quota_paused", "router_paused",
+    }
+    candidates = [
+        item for item in items
+        if item.get("auto_pipeline") is True and item.get("status") in eligible_statuses
+    ]
+    return sorted(candidates, key=lambda item: (str(item.get("created_at", "")), str(item.get("id", ""))))
+
+
+def watch_all_task(args: argparse.Namespace) -> int:
+    """Continuously dispatch eligible saved tasks with per-task and global Codex locks."""
+    root = project_root(Path(args.root) if args.root else None)
+    store = TaskStore(root)
+    poll_seconds = max(15, min(int(args.poll_seconds), 3600))
+    max_wait_hours = max(0, int(args.max_wait_hours))
+    started = time.monotonic()
+    print("AI TEAM dispatcher запущен. Обрабатываются только задачи с auto_pipeline=true.")
+    print("Codex-задачи выполняются последовательно; платные этапы автоматически не повторяются.")
+    try:
+        while True:
+            if max_wait_hours and time.monotonic() - started >= max_wait_hours * 3600:
+                print(f"Достигнут предел ожидания {max_wait_hours} ч. Все незавершённые задачи сохранены.")
+                return 0
+            candidates = watch_all_candidates(store.list())
+            processed = 0
+            for listed in candidates:
+                task_id = listed.get("id")
+                if not isinstance(task_id, str):
+                    continue
+                try:
+                    with task_lock(root, task_id):
+                        item = store.load(task_id)
+                        if item.get("auto_pipeline") is not True:
+                            continue
+                        status = item.get("status")
+                        if status in {"planning", "executing", "reviewing"}:
+                            stage = item.get("active_stage") or {
+                                "planning": "plan", "executing": "execute", "reviewing": "review",
+                            }[status]
+                            recovery_paths = git_status_paths(root)
+                            item["status"] = "interrupted"
+                            item["interrupted_stage"] = stage
+                            item["recovery_paths"] = recovery_paths
+                            item["recovery_hashes"] = hash_dirty_paths(root, recovery_paths)
+                            item["error"] = (
+                                "Предыдущий процесс завершился во время активного этапа; "
+                                "dispatcher проверит состояние перед продолжением."
+                            )
+                            store.save(item)
+                            status = "interrupted"
+
+                        if status not in {
+                            "planned", "executed", "reviewed", "interrupted",
+                            "quota_paused", "router_paused",
+                        }:
+                            continue
+                        if status in {"quota_paused", "router_paused", "interrupted"}:
+                            delay, reason = _watch_delay(
+                                root, item, poll_seconds, args.codex_bin, args.timeout
+                            )
+                            if delay is None:
+                                print(f"{task_id}: ручное действие требуется — {reason}")
+                                continue
+                            if delay > 0:
+                                continue
+                        # The global lock still protects Codex from parallel execution by
+                        # separate watcher/CLI processes. Check before changing task state.
+                        if not codex_lock_is_free(root):
+                            continue
+                        print(f"Dispatcher: продолжение задачи {task_id} [{status}].")
+                        if status in {"planned", "executed", "reviewed"}:
+                            continue_auto_pipeline(root, task_id, args.codex_bin, args.timeout)
+                        else:
+                            resume_args = SimpleNamespace(
+                                root=str(root), id=task_id,
+                                codex_bin=args.codex_bin, timeout=args.timeout,
+                            )
+                            resume_task(resume_args)
+                        processed += 1
+                except LockBusyError:
+                    # Another live process owns this task. Never mark it interrupted.
+                    continue
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except Exception as exc:
+                    try:
+                        latest = store.load(task_id)
+                        state = latest.get("status", "unknown")
+                    except Exception:
+                        state = "unavailable"
+                    print(
+                        f"Dispatcher: задача {task_id} не продолжена "
+                        f"({exc.__class__.__name__}); статус {state}. "
+                        "Другие задачи остаются в очереди."
+                    )
+            time.sleep(poll_seconds)
+    except KeyboardInterrupt:
+        print("AI TEAM dispatcher остановлен пользователем; состояние задач сохранено.")
+        return 130
+
+
 def task_status(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
@@ -1916,6 +2021,13 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--codex-bin", default="codex")
     watch.add_argument("--timeout", type=int, default=3600)
     watch.set_defaults(func=watch_task)
+
+    watch_all = sub.add_parser("watch-all", help="постоянно обрабатывать очередь сохранённых end-to-end задач")
+    watch_all.add_argument("--poll-seconds", type=int, default=300, help="частота сканирования очереди, 15–3600 секунд")
+    watch_all.add_argument("--max-wait-hours", type=int, default=0, help="максимум работы; 0 = без ограничения")
+    watch_all.add_argument("--codex-bin", default="codex")
+    watch_all.add_argument("--timeout", type=int, default=3600)
+    watch_all.set_defaults(func=watch_all_task)
 
     status = sub.add_parser("status", help="показать задачи и текущие квоты AI Team")
     status.add_argument("--codex-bin", default="codex")

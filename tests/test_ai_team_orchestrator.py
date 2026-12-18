@@ -521,5 +521,22 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(parsed.command, "performance")
         self.assertTrue(callable(parsed.func))
 
+    def test_watch_all_candidates_only_include_auto_pipeline_tasks_and_sort_oldest_first(self):
+        items = [
+            {"id": "bbbbbbbbbb", "status": "planned", "auto_pipeline": True, "created_at": "2026-12-18T02:00:00Z"},
+            {"id": "aaaaaaaaaa", "status": "interrupted", "auto_pipeline": True, "created_at": "2026-12-18T01:00:00Z"},
+            {"id": "cccccccccc", "status": "planned", "auto_pipeline": False, "created_at": "2026-12-18T00:00:00Z"},
+            {"id": "dddddddddd", "status": "reviewed", "auto_pipeline": True, "created_at": "2026-12-18T00:30:00Z"},
+            {"id": "eeeeeeeeee", "status": "execution_failed", "auto_pipeline": True, "created_at": "2026-12-18T00:15:00Z"},
+        ]
+        selected = team.watch_all_candidates(items)
+        self.assertEqual([item["id"] for item in selected], ["aaaaaaaaaa", "bbbbbbbbbb"])
+ 
+    def test_watch_all_cli_is_available(self):
+        parsed = team.build_parser().parse_args(["watch-all"])
+        self.assertEqual(parsed.command, "watch-all")
+        self.assertTrue(callable(parsed.func))
+
+
 if __name__ == "__main__":
     unittest.main()
