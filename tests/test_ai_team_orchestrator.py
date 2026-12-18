@@ -334,7 +334,7 @@ class OrchestratorTests(unittest.TestCase):
             cfg = {
                 "roles": {"planner": [
                     {"provider": "gemini", "model": "flash-a"},
-                    {"provider": "cerebras", "model": "flash-b"},
+                    {"provider": "openrouter", "model": "flash-b"},
                     {"provider": "openrouter", "model": "unapproved"},
                 ]},
                 "limits": {"max_output_tokens": 1200, "timeout_seconds": 60},
