@@ -1,23 +1,28 @@
-"""Fail-closed allow-list for Router routes explicitly verified as free by owner.
-
-This policy contains only provider/model identifiers, never API credentials.
-"""
+"""Fail-closed exact allow-list for zero-cost Gemini and OpenRouter routes."""
 from __future__ import annotations
-
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
+FREE_AUTO_PROVIDERS = frozenset({"gemini", "openrouter"})
+FREE_GEMINI_MODELS = frozenset({"gemini-3.5-flash-lite"})
+FREE_ROLES = frozenset({"general", "planner", "coder", "reviewer", "tester"})
 
 class RouterPolicyError(RuntimeError):
     pass
-
 
 def policy_path() -> Path:
     base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).expanduser()
     return base / "ai-team" / "ai-team-policy.json"
 
+def _is_confirmed_free(provider: str, model: str) -> bool:
+    if provider == "gemini":
+        return model in FREE_GEMINI_MODELS
+    if provider == "openrouter":
+        return model == "openrouter/free" or model.endswith(":free")
+    return False
 
 def load_policy(path: Path | None = None) -> dict[str, Any]:
     source = path or policy_path()
@@ -33,26 +38,30 @@ def load_policy(path: Path | None = None) -> dict[str, Any]:
         raise RouterPolicyError("Не удалось прочитать AI Team policy.") from None
     if not isinstance(data, dict) or data.get("schema_version") != 1:
         raise RouterPolicyError("Неподдерживаемая схема AI Team policy.")
+    if data.get("router_paid_routes"):
+        raise RouterPolicyError("Платные Router-маршруты запрещены; удали router_paid_routes.")
+    if set(data) - {"schema_version", "router_free_routes"}:
+        raise RouterPolicyError("В AI Team policy найдены неизвестные или запрещённые поля.")
     roles = data.get("router_free_routes", {})
     if not isinstance(roles, dict):
         raise RouterPolicyError("router_free_routes должен быть объектом.")
     cleaned: dict[str, list[dict[str, str]]] = {}
     for role, entries in roles.items():
-        if role not in {"general", "planner", "coder", "reviewer", "tester"}:
-            continue
-        if not isinstance(entries, list):
-            raise RouterPolicyError(f"Список бесплатных маршрутов {role} должен быть массивом.")
+        if role not in FREE_ROLES or not isinstance(entries, list):
+            raise RouterPolicyError("Некорректная роль или список бесплатных маршрутов.")
         accepted: list[dict[str, str]] = []
         seen: set[tuple[str, str]] = set()
         for entry in entries:
-            if not isinstance(entry, dict):
-                continue
+            if not isinstance(entry, dict) or set(entry) != {"provider", "model"}:
+                raise RouterPolicyError("Маршрут должен содержать только provider и model.")
             provider, model = entry.get("provider"), entry.get("model")
             if not isinstance(provider, str) or not isinstance(model, str):
-                continue
+                raise RouterPolicyError("Некорректная пара provider/model.")
             provider, model = provider.strip(), model.strip()
-            if not provider or not model or len(provider) > 40 or len(model) > 180:
-                continue
+            if not model or len(model) > 180 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}", model):
+                raise RouterPolicyError("Недопустимый ID модели.")
+            if not _is_confirmed_free(provider, model):
+                raise RouterPolicyError(f"Маршрут {provider}/{model} не входит в подтверждённый бесплатный allow-list.")
             pair = (provider, model)
             if pair not in seen:
                 accepted.append({"provider": provider, "model": model})
@@ -60,33 +69,25 @@ def load_policy(path: Path | None = None) -> dict[str, Any]:
         cleaned[role] = accepted
     return {"schema_version": 1, "router_free_routes": cleaned}
 
-
 def approved_routes(role: str, path: Path | None = None) -> list[dict[str, str]]:
     policy = load_policy(path)
     routes = policy["router_free_routes"].get(role, [])
     if not routes:
-        raise RouterPolicyError(
-            f"Для роли {role} нет явно подтверждённых бесплатных маршрутов. "
-            f"Проверь тарифы у провайдера и добавь только бесплатные пары provider/model в {policy_path()}."
-        )
-    return routes
+        raise RouterPolicyError(f"Для роли {role} нет явно разрешённых бесплатных моделей. Настрой точные бесплатные пары в {policy_path()}.")
+    return [dict(route) for route in routes]
 
-
-def restrict_router_config(config: dict[str, Any], role: str,
-                           allowlist: list[dict[str, str]]) -> dict[str, Any]:
-    """Return a copy containing only exact provider/model pairs in allowlist."""
+def restrict_router_config(config: dict[str, Any], role: str, allowlist: list[dict[str, str]]) -> dict[str, Any]:
     allowed = {(item["provider"], item["model"]) for item in allowlist}
+    if not allowed or any(not _is_confirmed_free(provider, model) for provider, model in allowed):
+        raise RouterPolicyError("Router разрешает только подтверждённые бесплатные пары Gemini/OpenRouter.")
     routes = config.get("roles", {}).get(role, [])
     filtered = [
         {"provider": route["provider"], "model": route["model"]}
         for route in routes
-        if isinstance(route, dict)
-        and (route.get("provider"), route.get("model")) in allowed
+        if isinstance(route, dict) and (route.get("provider"), route.get("model")) in allowed
     ]
     if not filtered:
-        raise RouterPolicyError(
-            f"В текущем Router config нет маршрутов роли {role}, совпадающих с бесплатным allowlist. Запрос не отправлен."
-        )
+        raise RouterPolicyError(f"В router.json нет маршрутов роли {role}, совпадающих с бесплатной policy. Запрос не отправлен.")
     result = dict(config)
     result["roles"] = dict(config.get("roles", {}))
     result["roles"][role] = filtered
