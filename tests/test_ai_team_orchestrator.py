@@ -24,15 +24,15 @@ class OrchestratorTests(unittest.TestCase):
         subprocess.run(["git", "init", "-q", str(root)], check=True)
         subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
         subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
-        (root / "tracked.py").write_text("VALUE = 1\\n", encoding="utf-8")
+        (root / "tracked.py").write_text("VALUE = 1\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(root), "add", "tracked.py"], check=True)
         subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
         store = team.TaskStore(root)
         item = store.create("Worktree task", "Recover task-local changes safely", [], baseline_hashes={})
         item["status"] = "planned"
         item["plan"] = (
-            "1. Понимание задачи\\n2. Архитектура\\n"
-            "3. Разрешённые к изменению файлы\\n- `change.py`\\n"
+            "1. Понимание задачи\n2. Архитектура\n"
+            "3. Разрешённые к изменению файлы\n- `change.py`\n"
             "4. Этапы реализации"
         )
         item["auto_pipeline"] = auto_pipeline
@@ -366,7 +366,7 @@ except BaseException as exc:
             store, item = self._create_planned_task(root)
             item = team.prepare_task_worktree(root, store, item)
             worktree = Path(item["worktree"]["path"])
-            (worktree / "change.py").write_text("VALUE = 2\\n", encoding="utf-8")
+            (worktree / "change.py").write_text("VALUE = 2\n", encoding="utf-8")
             item = store.load(item["id"])
             item["status"] = "executing"
             item["active_stage"] = "execute"
@@ -396,7 +396,7 @@ except BaseException as exc:
             store, item = self._create_planned_task(root, auto_pipeline=True)
             item = team.prepare_task_worktree(root, store, item)
             worktree = Path(item["worktree"]["path"])
-            (worktree / "change.py").write_text("VALUE = 3\\n", encoding="utf-8")
+            (worktree / "change.py").write_text("VALUE = 3\n", encoding="utf-8")
             item = store.load(item["id"])
             item["status"] = "executing"
             item["active_stage"] = "execute"
@@ -424,7 +424,7 @@ except BaseException as exc:
             root = Path(td) / "repo"
             store, item = self._create_planned_task(root)
             item = team.prepare_task_worktree(root, store, item)
-            (root / "source-only.py").write_text("OWNER_CHANGE = True\\n", encoding="utf-8")
+            (root / "source-only.py").write_text("OWNER_CHANGE = True\n", encoding="utf-8")
             item = store.load(item["id"])
             item["status"] = "executing"
             item["active_stage"] = "execute"
@@ -511,17 +511,17 @@ except BaseException as exc:
             item["status"] = "quota_paused"
             item["pause_stage"] = "execute"
             item["plan"] = (
-                "3. Разрешённые к изменению файлы\\n- `partial.py`\\n"
-                "4. Этапы\\n- Implement"
-            ).replace("\\n", "\n")
+                "3. Разрешённые к изменению файлы\n- `partial.py`\n"
+                "4. Этапы\n- Implement"
+            ).replace("\n", "\n")
             item["allowed_paths"] = ["partial.py"]
             partial = root / "partial.py"
-            partial.write_text("AGENT_PARTIAL = 1\\n", encoding="utf-8")
+            partial.write_text("AGENT_PARTIAL = 1\n", encoding="utf-8")
             item["after_paths"] = team.git_status_paths(root)
             item["after_hashes"] = team.hash_dirty_paths(root, item["after_paths"])
             store.save(item)
 
-            partial.write_text("OWNER_EDIT = 2\\n", encoding="utf-8")
+            partial.write_text("OWNER_EDIT = 2\n", encoding="utf-8")
             args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
             with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")):
                 with self.assertRaisesRegex(RuntimeError, "изменилось после паузы квоты"):
@@ -579,11 +579,11 @@ except BaseException as exc:
             item = store.create("Stale plan", "Do not overwrite later edits", [], {})
             item["status"] = "planned"
             item["plan"] = (
-                "3. Разрешённые к изменению файлы\\n- `new_feature.py`\\n"
-                "4. Этапы\\n- Implement"
-            ).replace("\\n", "\n")
+                "3. Разрешённые к изменению файлы\n- `new_feature.py`\n"
+                "4. Этапы\n- Implement"
+            ).replace("\n", "\n")
             store.save(item)
-            (root / "user_change.py").write_text("OWNER_EDIT = True\\n", encoding="utf-8")
+            (root / "user_change.py").write_text("OWNER_EDIT = True\n", encoding="utf-8")
 
             args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
             with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")):
@@ -597,18 +597,18 @@ except BaseException as exc:
             root.mkdir()
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             user_file = root / "draft.py"
-            user_file.write_text("OWNER_EDIT = 1\\n", encoding="utf-8")
+            user_file.write_text("OWNER_EDIT = 1\n", encoding="utf-8")
             baseline = team.git_status_paths(root)
             baseline_hashes = team.hash_dirty_paths(root, baseline)
             store = team.TaskStore(root)
             item = store.create("Stale dirty baseline", "Preserve the owner's draft", baseline, baseline_hashes)
             item["status"] = "planned"
             item["plan"] = (
-                "3. Разрешённые к изменению файлы\\n- `new_feature.py`\\n"
-                "4. Этапы\\n- Implement"
-            ).replace("\\n", "\n")
+                "3. Разрешённые к изменению файлы\n- `new_feature.py`\n"
+                "4. Этапы\n- Implement"
+            ).replace("\n", "\n")
             store.save(item)
-            user_file.write_text("OWNER_EDIT = 2\\n", encoding="utf-8")
+            user_file.write_text("OWNER_EDIT = 2\n", encoding="utf-8")
 
             args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
             with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")):
@@ -632,10 +632,10 @@ except BaseException as exc:
             item["status"] = "planned"
             item["reviewer_mode"] = "codex"  # explicit opt-in to the extra Codex review call
             item["plan"] = (
-                "1. Понимание задачи\\n2. Архитектура\\n"
-                "3. Разрешённые к изменению файлы\\n- `new_feature.py`\\n"
-                "4. Этапы\\n5. Проверки"
-            ).replace("\\n", "\n")
+                "1. Понимание задачи\n2. Архитектура\n"
+                "3. Разрешённые к изменению файлы\n- `new_feature.py`\n"
+                "4. Этапы\n5. Проверки"
+            ).replace("\n", "\n")
             store.save(item)
 
             fake = Path(td) / "fake-codex"
@@ -646,7 +646,7 @@ except BaseException as exc:
                 "root=pathlib.Path(args[args.index('--cd')+1])\n"
                 "prompt=sys.stdin.read()\n"
                 "if 'Ты исполнитель главной универсальной AI Team' in prompt:\n"
-                " (root/'new_feature.py').write_text('VALUE = 1\\n', encoding='utf-8')\n"
+                " (root/'new_feature.py').write_text('VALUE = 1\n', encoding='utf-8')\n"
                 " print('Implemented and checked the isolated change.')\n"
                 "elif 'независимое read-only ревью' in prompt:\n"
                 " print('Блокирующих замечаний нет. Вердикт: APPROVE')\n"
