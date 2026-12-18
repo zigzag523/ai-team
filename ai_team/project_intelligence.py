@@ -26,6 +26,9 @@ MAX_TOTAL_SOURCE_BYTES = 32 * 1024 * 1024
 MAX_SOURCE_BYTES = 400_000
 MAX_MANIFEST_BYTES = 1_000_000
 MAX_PROFILE_PATHS = 1200
+MAX_PROFILE_CONTEXT_CHARS = 12_000
+MAX_PROFILE_SYMBOL_PATHS = 40
+MAX_PROFILE_IMPORT_EDGES = 60
 INDEX_CACHE_SCHEMA_VERSION = 1
 MAX_INDEX_CACHE_BYTES = 8 * 1024 * 1024
 MAX_INDEX_CACHE_FILES = 20_000
@@ -722,7 +725,10 @@ def relevant_python_symbols(profile: dict[str, Any], query: str, limit: int = 20
 
 
 def format_profile(profile: dict[str, Any], max_chars: int = 18_000, query: str = "") -> str:
-    """Render a compact, prompt-safe summary. All paths/names are untrusted metadata."""
+    """Render a compact, prompt-safe summary with a hard context budget."""
+    if type(max_chars) is not int or max_chars < 1:
+        raise ValueError("max_chars должен быть положительным целым числом.")
+    max_chars = min(max_chars, MAX_PROFILE_CONTEXT_CHARS)
     inv = profile.get("inventory", {})
     git = profile.get("git", {})
     lines = [
@@ -755,11 +761,27 @@ def format_profile(profile: dict[str, Any], max_chars: int = 18_000, query: str 
                     _safe_label(item["path"]), item["score"], terms, detail
                 )
             )
-    for path, names in list(sorted(symbols.items()))[:100]:
-        lines.append(f"- {_safe_label(path)}: {', '.join(_safe_label(x, 100) for x in names[:25])}")
+    if relevant:
+        symbol_paths = [item["path"] for item in relevant[:MAX_PROFILE_SYMBOL_PATHS]]
+    else:
+        symbol_paths = list(sorted(symbols))[:MAX_PROFILE_SYMBOL_PATHS]
+    for path in symbol_paths:
+        names = symbols.get(path, [])
+        if isinstance(names, list):
+            lines.append(f"- {_safe_label(path)}: {', '.join(_safe_label(x, 100) for x in names[:20])}")
     lines.append("Локальные Python-зависимости (from -> to):")
-    for edge in profile.get("python", {}).get("edges", [])[:100]:
-        lines.append(f"- {_safe_label(edge['from'])} -> {_safe_label(edge['to'])}")
+    edges = profile.get("python", {}).get("edges", [])
+    preferred = set(symbol_paths)
+    if relevant and isinstance(edges, list):
+        ranked_edges = [
+            edge for edge in edges
+            if isinstance(edge, dict)
+            and (edge.get("from") in preferred or edge.get("to") in preferred)
+        ]
+        edges = ranked_edges or edges
+    for edge in edges[:MAX_PROFILE_IMPORT_EDGES]:
+        if isinstance(edge, dict) and isinstance(edge.get("from"), str) and isinstance(edge.get("to"), str):
+            lines.append(f"- {_safe_label(edge['from'])} -> {_safe_label(edge['to'])}")
     if profile.get("recommendations"):
         lines.append("Диагностика:")
         lines.extend(f"- {_safe_label(x, 240)}" for x in profile["recommendations"][:15])
