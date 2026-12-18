@@ -141,6 +141,25 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(recovered["state"], "ready")
         self.assertEqual(self.store.load(self.task["id"])["status"], "executing")
 
+    def test_task_store_rejects_unhashable_and_malformed_worktree_fields(self):
+        for field, invalid in (("state", []), ("issue", []), ("updated_at", "not-a-time")):
+            with self.subTest(field=field):
+                item = self.store.load(self.task["id"])
+                item["worktree"] = {
+                    "schema_version": 1,
+                    "state": "ready",
+                    "task_id": item["id"],
+                    "project_root": str(self.root),
+                    "path": str(self.manager.worktrees_directory / self.task["id"]),
+                    "branch": "ai-team/task-" + item["id"],
+                    "base_commit": self.base_commit,
+                    "updated_at": "2026-12-18T00:00:00+00:00",
+                    "issue": None,
+                }
+                item["worktree"][field] = invalid
+                with self.assertRaises(TaskCorruptError):
+                    self.store.save(item)
+
     def test_task_store_rejects_corrupt_worktree_identity(self):
         item = self.store.load(self.task["id"])
         item["worktree"] = {
