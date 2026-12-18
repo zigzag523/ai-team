@@ -269,7 +269,10 @@ class FileLock:
             flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
             if hasattr(os, "O_CLOEXEC"):
                 flags |= os.O_CLOEXEC
-            descriptor = os.open(self.path, flags, 0o600)
+            try:
+                descriptor = os.open(self.path, flags, 0o600)
+            except OSError:
+                raise RuntimeError("Файл блокировки недоступен или является symlink.") from None
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise RuntimeError("Файл блокировки должен быть обычным файлом.")
             os.fchmod(descriptor, 0o600)
