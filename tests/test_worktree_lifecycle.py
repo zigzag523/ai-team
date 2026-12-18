@@ -160,6 +160,24 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 with self.assertRaises(TaskCorruptError):
                     self.store.save(item)
 
+    def test_task_store_requires_issue_only_for_needs_review_state(self):
+        for state, issue in (("needs_review", None), ("ready", "unexpected_changes")):
+            with self.subTest(state=state, issue=issue):
+                item = self.store.load(self.task["id"])
+                item["worktree"] = {
+                    "schema_version": 1,
+                    "state": state,
+                    "task_id": item["id"],
+                    "project_root": str(self.root),
+                    "path": str(self.manager.worktrees_directory / self.task["id"]),
+                    "branch": "ai-team/task-" + item["id"],
+                    "base_commit": self.base_commit,
+                    "updated_at": "2026-12-18T00:00:00+00:00",
+                    "issue": issue,
+                }
+                with self.assertRaises(TaskCorruptError):
+                    self.store.save(item)
+
     def test_task_store_rejects_corrupt_worktree_identity(self):
         item = self.store.load(self.task["id"])
         item["worktree"] = {
