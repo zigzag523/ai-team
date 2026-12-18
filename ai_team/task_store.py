@@ -304,6 +304,14 @@ class TaskStore:
         with self._write_lock(task_id):
             existing = self._read_path(path, task_id) if path.exists() else None
             actual = existing["revision"] if existing else 0
+            if existing and existing.get("baseline_commit") is not None:
+                if payload_baseline := validated_input.get("baseline_commit"):
+                    if payload_baseline != existing["baseline_commit"]:
+                        raise TaskStoreError("Baseline commit задачи неизменяем; создай новую задачу для другого состояния проекта.")
+                elif "baseline_commit" not in validated_input:
+                    raise TaskStoreError("Нельзя удалить закреплённый baseline commit задачи.")
+                else:
+                    raise TaskStoreError("Нельзя удалить закреплённый baseline commit задачи.")
             if actual != expected:
                 raise TaskConflictError(
                     f"Задача {task_id} уже обновлена другим процессом "
