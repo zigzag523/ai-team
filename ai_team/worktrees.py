@@ -95,6 +95,7 @@ class WorktreeManager:
         if not hasattr(os, "O_NOFOLLOW"):
             raise WorktreeError("Платформа не поддерживает безопасное открытие lock-файлов.")
         flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+        fd = None
         try:
             fd = os.open(self.lock_path, flags, 0o600)
             info = os.fstat(fd)
@@ -102,7 +103,13 @@ class WorktreeManager:
                 raise WorktreeError("Файл блокировки worktree небезопасен.")
             os.fchmod(fd, 0o600)
         except OSError:
+            if fd is not None:
+                os.close(fd)
             raise WorktreeError("Не удалось безопасно открыть lock worktree.") from None
+        except WorktreeError:
+            if fd is not None:
+                os.close(fd)
+            raise
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
@@ -117,14 +124,27 @@ class WorktreeManager:
 
     def _read_metadata(self, task_id: str) -> dict:
         path = self._metadata_path(task_id)
-        if path.is_symlink() or not path.is_file():
-            raise WorktreeError("Для задачи нет зарегистрированного worktree.")
+        if not hasattr(os, "O_NOFOLLOW"):
+            raise WorktreeError("Платформа не поддерживает безопасное чтение metadata.")
+        fd = None
         try:
-            if path.stat().st_size > 16_384:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                raise WorktreeError("Файл metadata worktree имеет небезопасный тип или права.")
+            if info.st_size > 16_384:
                 raise WorktreeError("Метаданные worktree превышают допустимый размер.")
-            value = json.loads(path.read_text(encoding="utf-8"))
+            with os.fdopen(fd, "r", encoding="utf-8") as stream:
+                fd = None
+                raw = stream.read(16_385)
+            if len(raw) > 16_384:
+                raise WorktreeError("Метаданные worktree превышают допустимый размер.")
+            value = json.loads(raw)
         except (OSError, UnicodeError, json.JSONDecodeError):
             raise WorktreeError("Метаданные worktree повреждены или недоступны.") from None
+        finally:
+            if fd is not None:
+                os.close(fd)
         if (
             not isinstance(value, dict)
             or value.get("schema_version") != SCHEMA_VERSION
