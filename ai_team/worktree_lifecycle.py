@@ -80,6 +80,11 @@ class WorktreeLifecycle:
         item = self.store.load(task_id)
         if item.get("status") != "planned" or not str(item.get("plan", "")).strip():
             raise WorktreeLifecycleError("Worktree можно подготовить только для задачи со статусом planned и сохранённым планом.")
+        pinned_commit = item.get("baseline_commit")
+        if not isinstance(pinned_commit, str) or pinned_commit != base_commit.lower():
+            raise WorktreeLifecycleError(
+                "Base commit worktree не совпадает с commit, на котором создана задача; создание запрещено."
+            )
         if item.get("worktree") is not None:
             raise WorktreeLifecycleError("У задачи уже есть состояние worktree; повторное создание запрещено.")
 
