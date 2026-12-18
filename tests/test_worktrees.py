@@ -46,7 +46,7 @@ class WorktreeManagerTests(unittest.TestCase):
         self.assertTrue(self.manager.inspect("0123456789")["dirty"])
 
     def _create_second_commit(self) -> str:
-        (self.repo / "later.txt").write_text("later commit\\n", encoding="utf-8")
+        (self.repo / "later.txt").write_text("later commit\n", encoding="utf-8")
         git(self.repo, "add", "later.txt")
         git(self.repo, "commit", "-qm", "later commit")
         return git(self.repo, "rev-parse", "HEAD")
@@ -75,7 +75,7 @@ class WorktreeManagerTests(unittest.TestCase):
             != "",
             True,
         )
-        self.assertEqual((tree / "later.txt").read_text(encoding="utf-8"), "later commit\\n")
+        self.assertEqual((tree / "later.txt").read_text(encoding="utf-8"), "later commit\n")
 
     def test_metadata_and_head_tampering_cannot_override_trusted_commit(self):
         item = self.manager.create("0123456789", self.commit)
