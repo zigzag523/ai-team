@@ -1824,12 +1824,13 @@ def recover_tasks(args: argparse.Namespace) -> int:
     try:
         with codex_lock(root):
             for item in store.list():
-                if item.get("status") not in {"planning", "executing", "reviewing"}:
+                if item.get("status") not in {"created", "planning", "executing", "reviewing"}:
                     continue
                 try:
                     with task_lock(root, item["id"]):
                         stage = item.get("active_stage") or {
-                            "planning": "plan", "executing": "execute", "reviewing": "review",
+                            "created": "plan", "planning": "plan",
+                            "executing": "execute", "reviewing": "review",
                         }.get(item.get("status"), "unknown")
                         workspace_root = root
                         if item.get("worktree") is not None or (
