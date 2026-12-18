@@ -97,9 +97,22 @@ class WorktreeManagerTests(unittest.TestCase):
         item = self.manager.create("0123456789", self.commit)
         tree = Path(item["path"])
         git(tree, "switch", "-c", "unexpected-task-branch")
+        owner_note = tree / "owner-note.txt"
+        owner_note.write_text("preserve branch-check data\n", encoding="utf-8")
         with self.assertRaises(WorktreeError):
             self.manager.inspect("0123456789", expected_commit=self.commit)
+        with self.assertRaises(WorktreeError):
+            self.manager.remove("0123456789", expected_commit=self.commit)
         self.assertTrue(tree.is_dir())
+        self.assertEqual(owner_note.read_text(encoding="utf-8"), "preserve branch-check data\n")
+        self.assertEqual(git(tree, "branch", "--show-current"), "unexpected-task-branch")
+        self.assertEqual(
+            subprocess.run(
+                ["git", "-C", str(self.repo), "show-ref", "--verify", "refs/heads/ai-team/task-0123456789"],
+                text=True, capture_output=True, check=False,
+            ).returncode,
+            0,
+        )
 
     def test_create_refuses_dirty_source_checkout(self):
         (self.repo / "README.md").write_text("owner edit\n", encoding="utf-8")
@@ -126,6 +139,14 @@ class WorktreeManagerTests(unittest.TestCase):
             self.manager.remove("0123456789", expected_commit=self.commit)
         self.assertEqual((tree / "new.txt").read_text(encoding="utf-8"), "preserve me\n")
         self.assertTrue(tree.is_dir())
+        self.assertTrue((self.manager.directory / "0123456789.json").is_file())
+        self.assertEqual(
+            subprocess.run(
+                ["git", "-C", str(self.repo), "show-ref", "--verify", "refs/heads/ai-team/task-0123456789"],
+                text=True, capture_output=True, check=False,
+            ).returncode,
+            0,
+        )
 
     def test_remove_requires_explicit_trusted_baseline(self):
         self.manager.create("0123456789", self.commit)
@@ -155,7 +176,7 @@ class WorktreeManagerTests(unittest.TestCase):
         self.assertTrue(tree.is_dir())
         self.assertEqual(git(tree, "rev-parse", "HEAD"), commit_b)
         self.assertEqual(git(tree, "branch", "--show-current"), "ai-team/task-0123456789")
-        self.assertEqual((tree / "later.txt").read_text(encoding="utf-8"), "later commit\\n")
+        self.assertEqual((tree / "later.txt").read_text(encoding="utf-8"), "later commit\n")
         self.assertTrue(metadata_path.is_file())
         self.assertEqual(json.loads(metadata_path.read_text(encoding="utf-8"))["base_commit"], commit_b)
         self.assertEqual(
@@ -165,6 +186,7 @@ class WorktreeManagerTests(unittest.TestCase):
             ).returncode,
             0,
         )
+
     def test_remove_clean_worktree_preserves_branch_for_review(self):
         self.manager.create("0123456789", self.commit)
         self.manager.remove("0123456789", expected_commit=self.commit)
@@ -179,7 +201,7 @@ class WorktreeManagerTests(unittest.TestCase):
         tree = Path(item["path"])
         ignored_file = tree / "generated" / "important.txt"
         ignored_file.parent.mkdir()
-        ignored_file.write_text("keep me\\n", encoding="utf-8")
+        ignored_file.write_text("keep me\n", encoding="utf-8")
         check = subprocess.run(
             ["git", "-C", str(tree), "check-ignore", "-q", "generated/important.txt"],
             text=True, capture_output=True, check=False,
@@ -188,7 +210,7 @@ class WorktreeManagerTests(unittest.TestCase):
         with self.assertRaisesRegex(WorktreeError, "изменения без потери данных запрещено"):
             self.manager.remove("0123456789", expected_commit=self.commit)
         self.assertTrue(tree.is_dir())
-        self.assertEqual(ignored_file.read_text(encoding="utf-8"), "keep me\\n")
+        self.assertEqual(ignored_file.read_text(encoding="utf-8"), "keep me\n")
         self.assertTrue((self.manager.directory / "0123456789.json").is_file())
         self.assertEqual(
             subprocess.run(
@@ -197,6 +219,7 @@ class WorktreeManagerTests(unittest.TestCase):
             ).returncode,
             0,
         )
+
     def test_metadata_and_directories_are_private(self):
         item = self.manager.create("0123456789", self.commit)
         metadata = self.manager.directory / "0123456789.json"
