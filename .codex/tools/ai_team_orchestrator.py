@@ -1336,6 +1336,12 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
             isolate=bool(item.get("isolate", False)),
         )
         if item.get("status") == "planned":
+            if not validate_execution_scope(item, root):
+                item["auto_pipeline_complete"] = True
+                item["error"] = "План read-only; задача завершена после исследования без запуска реализации и ревью."
+                store.save(item)
+                print(f"Задача {item_id}: read-only план сохранён; реализация не запускалась.")
+                return 0
             execute_task(args)
             continue
         if item.get("status") == "executed":
@@ -1458,11 +1464,14 @@ def create_plan(args: argparse.Namespace) -> int:
             print(f"План готов. ID задачи: {item['id']} (источник: {source})")
             print("Репозиторий не изменялся на этапе планирования.")
             print("\n" + plan)
-            isolate_arg = " --isolate" if item.get("isolate") else ""
-            print(
-                "\nПосле проверки плана: python3 .codex/tools/ai_team_orchestrator.py "
-                f"execute {item['id']}{isolate_arg}"
-            )
+            if allowed_plan_paths(plan):
+                isolate_arg = " --isolate" if item.get("isolate") else ""
+                print(
+                    "\nПосле проверки плана: python3 .codex/tools/ai_team_orchestrator.py "
+                    f"execute {item['id']}{isolate_arg}"
+                )
+            else:
+                print("\nЭто read-only план: реализация и команда execute не требуются.")
             return 0
     except Exception as exc:
         item = store.load(item["id"])
@@ -1504,6 +1513,8 @@ def execute_task(args: argparse.Namespace) -> int:
     workspace_root, item = resolve_task_workspace(root, store, item)
     validate_plan_baseline(item, root)
     allowed_paths = validate_execution_scope(item, workspace_root)
+    if not allowed_paths:
+        raise RuntimeError("План явно помечен как read-only; этап execute не запускается.")
     if contains_secret_like_text(item["plan"] + item["request"]):
         raise RuntimeError("В задаче/плане обнаружен текст, похожий на секрет; запуск отменён.")
     item["status"] = "executing"
