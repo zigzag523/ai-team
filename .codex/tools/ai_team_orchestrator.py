@@ -404,6 +404,54 @@ def codex_lock_is_free(root: Path) -> bool:
         return False
 
 
+def prepare_task_worktree(root: Path, store: TaskStore, item: dict) -> dict:
+    """Create and persist one task's isolated workspace from its immutable baseline."""
+    baseline_commit = item.get("baseline_commit")
+    if not isinstance(baseline_commit, str):
+        raise RuntimeError("У задачи нет доверенного baseline commit; worktree не создаётся.")
+    from ai_team.worktree_lifecycle import WorktreeLifecycle
+    from ai_team.worktrees import WorktreeManager
+
+    lifecycle = WorktreeLifecycle(store, WorktreeManager(root))
+    lifecycle.prepare(item["id"], baseline_commit)
+    return store.load(item["id"])
+
+
+def resolve_task_workspace(root: Path, store: TaskStore, item: dict) -> tuple[Path, dict]:
+    """Resolve only a verified task worktree; never fall back for isolated execution."""
+    stage = (
+        item.get("active_stage")
+        or item.get("pause_stage")
+        or item.get("interrupted_stage")
+        or {"executing": "execute", "executed": "review", "reviewing": "review"}.get(item.get("status"))
+    )
+    if item.get("worktree") is None:
+        if item.get("isolate") is True and stage in {"execute", "review"}:
+            raise RuntimeError(
+                "Потеряна обязательная привязка изолированного worktree для execute/review. "
+                "Запуск и recovery запрещены; требуется ручная проверка."
+            )
+        return root, item
+
+    from ai_team.worktree_lifecycle import WorktreeLifecycle, WorktreeLifecycleError
+    from ai_team.worktrees import WorktreeManager
+
+    try:
+        lifecycle = WorktreeLifecycle(store, WorktreeManager(root))
+        binding = lifecycle.reconcile(item["id"])
+    except (WorktreeLifecycleError, OSError, RuntimeError):
+        raise RuntimeError(
+            "Не удалось подтвердить привязку worktree; автоматический запуск запрещён, требуется ручная проверка."
+        ) from None
+    latest = store.load(item["id"])
+    if binding.get("state") != "ready":
+        issue = binding.get("issue") or "state_not_ready"
+        raise RuntimeError(
+            f"Worktree задачи не прошёл проверку ({issue}); автоматический запуск запрещён, требуется ручная проверка."
+        )
+    return Path(binding["path"]), latest
+
+
 class CodexQuotaBlocked(RuntimeError):
     pass
 
