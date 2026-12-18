@@ -92,7 +92,8 @@ class WorktreeManagerTests(unittest.TestCase):
         with self.assertRaises(WorktreeError):
             self.manager.remove("0123456789")
         self.assertEqual((tree / "generated" / "important.txt").read_text(encoding="utf-8"), "keep me\\n")
-\n    def test_metadata_and_directories_are_private(self):
+
+    def test_metadata_and_directories_are_private(self):
         item = self.manager.create("0123456789", self.commit)
         metadata = self.manager.directory / "0123456789.json"
         self.assertEqual(metadata.stat().st_mode & 0o777, 0o600)
