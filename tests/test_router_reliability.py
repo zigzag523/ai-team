@@ -199,7 +199,7 @@ class RouterReliabilityTests(unittest.TestCase):
                     )
 
             self.assertEqual(result, "mock response")
-            self.assertIn("openrouter/openrouter-balanced", identity)
+            self.assertIn("openrouter/openrouter/free", identity)
             self.assertEqual(attempted, [
                 {"provider": "openrouter", "model": "openrouter/free"}
             ])
