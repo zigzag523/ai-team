@@ -933,6 +933,86 @@ class OrchestratorTests(unittest.TestCase):
         watch_args = team.build_parser().parse_args(["watch-all", "--workers", "3"])
         self.assertEqual(watch_args.workers, 3)
 
+    def test_execution_path_overlap_detects_identical_and_nested_scopes(self):
+        self.assertTrue(team.execution_paths_overlap("src/shared.py", "src/shared.py"))
+        self.assertTrue(team.execution_paths_overlap("src/shared.py", "src/shared.py/generated.py"))
+        self.assertTrue(team.execution_paths_overlap("src/shared.py", "src"))
+        self.assertFalse(team.execution_paths_overlap("src/one.py", "src/two.py"))
+        self.assertFalse(team.execution_paths_overlap("tests/test_one.py", "src/one.py"))
+
+    def test_execution_scope_blocks_overlapping_task_and_allows_disjoint_task(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+
+            store = team.TaskStore(root)
+            active = store.create(
+                "Active file owner", "Update shared module", [], auto_pipeline=True, isolate=True,
+            )
+            active["status"] = "planned"
+            active["plan"] = (
+                "1. Understanding\n2. Design\n"
+                "3. Разрешённые к изменению файлы\n- src/shared.py\n"
+                "4. Steps\n"
+            )
+            store.save(active)
+            active = team.prepare_task_worktree(root, store, active)
+            active["status"] = "quota_paused"
+            active["pause_stage"] = "execute"
+            active["allowed_paths"] = ["src/shared.py"]
+            active["after_paths"] = []
+            active["after_hashes"] = {}
+            store.save(active)
+
+            queued = store.create(
+                "Queued file owner", "Update another module", [], auto_pipeline=True, isolate=True,
+            )
+            queued["status"] = "planned"
+            queued["plan"] = (
+                "1. Understanding\n2. Design\n"
+                "3. Разрешённые к изменению файлы\n- src/shared.py\n"
+                "4. Steps\n"
+            )
+            store.save(queued)
+            queued = team.prepare_task_worktree(root, store, queued)
+            args = SimpleNamespace(root=str(root), id=queued["id"], codex_bin="unused", timeout=10)
+
+            with patch.object(team, "run_codex", side_effect=AssertionError("overlapping scope must not execute")) as codex:
+                with self.assertRaisesRegex(team.TaskScopeConflictError, "пересекающимся scope"):
+                    team.execute_task(args)
+                codex.assert_not_called()
+            self.assertEqual(store.load(queued["id"])["status"], "planned")
+
+            queued = store.load(queued["id"])
+            queued["plan"] = (
+                "1. Understanding\n2. Design\n"
+                "3. Разрешённые к изменению файлы\n- src/other.py\n"
+                "4. Steps\n"
+            )
+            store.save(queued)
+
+            def fake_run_codex(_prompt, workspace, _sandbox, _binary, timeout=10, lock_root=None):
+                (workspace / "src").mkdir(parents=True, exist_ok=True)
+                (workspace / "src" / "other.py").write_text("VALUE = 1\n", encoding="utf-8")
+                return "Disjoint scope implemented"
+
+            with patch.object(team, "run_codex", side_effect=fake_run_codex):
+                self.assertEqual(team.execute_task(args), 0)
+            self.assertEqual(store.load(queued["id"])["status"], "executed")
+            self.assertEqual(
+                (Path(store.load(queued["id"])["worktree"]["path"]) / "src" / "other.py").read_text(encoding="utf-8"),
+                "VALUE = 1\n",
+            )
+            self.assertEqual(team.git_status_paths(root), [])
+
     def test_execute_isolated_task_writes_only_to_its_worktree(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
