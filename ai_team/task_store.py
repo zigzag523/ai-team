@@ -161,19 +161,27 @@ class TaskStore:
                 or worktree["schema_version"] != 1
                 or worktree.get("task_id") != task_id
                 or worktree.get("project_root") != str(self.root)
-                or worktree.get("state") not in {"creating", "ready", "needs_review"}
+                or not isinstance(worktree.get("state"), str)
+                or worktree["state"] not in {"creating", "ready", "needs_review"}
                 or worktree.get("branch") != "ai-team/task-" + task_id
                 or not isinstance(worktree.get("base_commit"), str)
                 or re.fullmatch(r"[0-9a-f]{40,64}", worktree["base_commit"]) is None
                 or not isinstance(worktree.get("path"), str)
                 or not Path(worktree["path"]).is_absolute()
+                or "\\x00" in worktree["path"]
                 or os.path.normpath(worktree["path"]) != worktree["path"]
                 or not isinstance(worktree.get("updated_at"), str)
                 or not 1 <= len(worktree["updated_at"]) <= 64
-                or worktree.get("issue") not in {
-                    None, "worktree_unverifiable", "identity_mismatch",
-                    "unexpected_changes", "unexpected_task_state",
-                }
+                or (
+                    worktree.get("issue") is not None
+                    and (
+                        not isinstance(worktree.get("issue"), str)
+                        or worktree["issue"] not in {
+                            "worktree_unverifiable", "identity_mismatch",
+                            "unexpected_changes", "unexpected_task_state",
+                        }
+                    )
+                )
             ):
                 raise TaskCorruptError("В записи задачи некорректны идентификаторы Git worktree.")
             try:
