@@ -259,5 +259,26 @@ class TaskStoreTests(unittest.TestCase):
             self.store.task_path("../outside")
 
 
+    def test_task_store_drops_deferred_stage_metrics(self):
+        item = self._create()
+        path = self.store.task_path(item["id"])
+        payload = self.store.load(item["id"])
+        payload["stage_metrics"] = [{
+            "stage": "plan",
+            "mode": "router",
+            "started_at": "2026-12-19T00:00:00+00:00",
+            "finished_at": "2026-12-19T00:00:01+00:00",
+            "duration_ms": 1000,
+            "outcome": "success",
+        }]
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(path, 0o600)
+        loaded = self.store.load(item["id"])
+        self.assertNotIn("stage_metrics", loaded)
+        self.store.save(loaded)
+        persisted = json.loads(path.read_text(encoding="utf-8"))
+        self.assertNotIn("stage_metrics", persisted)
+
+
 if __name__ == "__main__":
     unittest.main()
