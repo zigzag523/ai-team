@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import tempfile
 import time
@@ -12,7 +13,7 @@ from typing import Any
 
 
 INITIAL_BACKOFF_SECONDS = 60
-MAX_BACKOFF_SECONDS = 6 * 60 * 60
+MAX_BACKOFF_SECONDS = 24 * 60 * 60
 MAX_COOLDOWN_ENTRIES = 256
 
 
@@ -97,6 +98,13 @@ def mark_route_failed(provider: str, model: str, status: int,
                       retry_after: float | None = None) -> float:
     if status not in {408, 409, 425, 429, 500, 502, 503, 504}:
         raise ValueError("Для cooldown допустима только временная HTTP-ошибка.")
+    if retry_after is not None:
+        if (isinstance(retry_after, bool)
+                or not isinstance(retry_after, (int, float))
+                or not math.isfinite(float(retry_after))
+                or retry_after < 0):
+            raise ValueError("retry_after должно быть конечным числом секунд >= 0.")
+        retry_after = min(float(retry_after), float(MAX_BACKOFF_SECONDS))
     stream, path, data = _read_locked()
     try:
         key = route_key(provider, model)
@@ -104,9 +112,7 @@ def mark_route_failed(provider: str, model: str, status: int,
         failures = min(int(old.get("failures", 0)) + 1, 16) if isinstance(old, dict) else 1
         delay = min(INITIAL_BACKOFF_SECONDS * (2 ** (failures - 1)), MAX_BACKOFF_SECONDS)
         if retry_after is not None:
-            if isinstance(retry_after, bool) or not isinstance(retry_after, (int, float)):
-                raise ValueError("retry_after должно быть числом секунд.")
-            delay = min(max(delay, float(retry_after)), MAX_BACKOFF_SECONDS)
+            delay = min(max(delay, retry_after), MAX_BACKOFF_SECONDS)
         retry_at = time.time() + delay
         # Keep a bounded registry; expired entries are the first to go.
         if len(data["routes"]) >= MAX_COOLDOWN_ENTRIES:
