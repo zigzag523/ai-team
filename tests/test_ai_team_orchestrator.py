@@ -292,6 +292,25 @@ class OrchestratorTests(unittest.TestCase):
                     team.resume_task(args)
             self.assertEqual(store.load(item["id"])["status"], "quota_paused")
 
+    def test_plan_baseline_rejects_git_head_advance(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "tests@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            (root / "README.md").write_text("planning baseline\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "planning baseline"], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Pinned plan", "Do not use a stale base", [])
+            pinned = item["baseline_commit"]
+            (root / "README.md").write_text("later commit\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "commit", "-qam", "advance HEAD"], check=True)
+            self.assertNotEqual(team.git_head_commit(root), pinned)
+            with self.assertRaisesRegex(RuntimeError, "Git HEAD изменился"):
+                team.validate_plan_baseline(store.load(item["id"]), root)
+
     def test_execute_rejects_new_workspace_changes_after_planning(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
             root = Path(td) / "repo"
