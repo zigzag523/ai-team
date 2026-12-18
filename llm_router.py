@@ -263,7 +263,8 @@ class BudgetLedger:
     def _locked(self):
         return _LedgerLock(self.path, self.lock_path)
 
-    def reserve(self, estimate_tokens: int, limits: dict) -> str:
+    def reserve(self, estimate_tokens: int, limits: dict,
+                provider: str | None = None, model: str | None = None) -> str:
         reservation = f"{os.getpid()}-{time.time_ns()}"
         with self._locked() as data:
             day = data.setdefault(today_key(), {"requests": 0, "used_tokens": 0, "reserved_tokens": 0, "events": []})
@@ -272,9 +273,19 @@ class BudgetLedger:
                 raise RuntimeError(f"Достигнут дневной лимит запросов: {req_limit}")
             if token_limit and day["used_tokens"] + day["reserved_tokens"] + estimate_tokens > token_limit:
                 raise RuntimeError(f"Запрос превысит дневной лимит токенов: {token_limit}")
+            event = {
+                "id": reservation, "status": "reserved",
+                "reserved_tokens": estimate_tokens, "day": today_key(),
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+            # Provider/model IDs are bounded operational metadata, never prompt content.
+            if isinstance(provider, str) and provider in {"gemini", "openrouter"}:
+                event["provider"] = provider
+            if isinstance(model, str) and 0 < len(model) <= 180:
+                event["model"] = model
             day["requests"] += 1
             day["reserved_tokens"] += estimate_tokens
-            day["events"].append({"id": reservation, "status": "reserved", "reserved_tokens": estimate_tokens, "day": today_key(), "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+            day["events"].append(event)
             day["events"] = [e for e in day["events"] if e.get("status") == "reserved"] + [e for e in day["events"] if e.get("status") != "reserved"][-1000:]
         return reservation
 
@@ -328,7 +339,31 @@ class BudgetLedger:
     def summary(self) -> dict:
         with self._locked() as data:
             day = dict(data.get(today_key(), {}))
-        return day or {"requests": 0, "used_tokens": 0, "reserved_tokens": 0, "events": []}
+        if not day:
+            return {"requests": 0, "used_tokens": 0, "reserved_tokens": 0, "events": [], "by_route": {}}
+        by_route: dict[str, dict[str, int]] = {}
+        for event in day.get("events", []):
+            if not isinstance(event, dict):
+                continue
+            provider, model = event.get("provider"), event.get("model")
+            if provider not in {"gemini", "openrouter"} or not isinstance(model, str):
+                continue
+            if event.get("status") in {"reserved", "released"}:
+                continue
+            key = f"{provider}/{model}"
+            item = by_route.setdefault(key, {"requests": 0, "success": 0, "failed": 0, "tokens": 0, "unknown_usage": 0})
+            item["requests"] += 1
+            if event.get("status") == "success":
+                item["success"] += 1
+            else:
+                item["failed"] += 1
+            tokens = event.get("tokens")
+            if type(tokens) is int and tokens >= 0:
+                item["tokens"] += tokens
+            elif event.get("reservation_retained"):
+                item["unknown_usage"] += 1
+        day["by_route"] = by_route
+        return day
 
 
 class _LedgerLock:
@@ -736,7 +771,7 @@ class ModelRouter:
                 continue
             final_retries = retry_attempts + 1
             for retry_index in range(final_retries):
-                reservation = self.ledger.reserve(prompt_estimate + max_output, limits)
+                reservation = self.ledger.reserve(prompt_estimate + max_output, limits, provider=provider, model=model)
                 attempts += 1
                 try:
                     text, inp, out, total = self._call(provider, model, prompt, system, max_output, timeout)
@@ -1173,6 +1208,15 @@ def show_usage() -> int:
     print(f"API attempts: {usage.get('requests', 0)}")
     print(f"Tokens used: {usage.get('used_tokens', 0)}")
     print(f"Tokens reserved now: {usage.get('reserved_tokens', 0)}")
+    by_route = usage.get("by_route", {})
+    if by_route:
+        print("Recent usage by approved free route (bounded event history):")
+        for route, item in sorted(by_route.items()):
+            print(
+                f"  {route}: requests={item['requests']}, success={item['success']}, "
+                f"failed={item['failed']}, tokens={item['tokens']}, "
+                f"unknown_usage={item['unknown_usage']}"
+            )
     print("Prompts and API keys are not stored in the usage log.")
     return 0
 
