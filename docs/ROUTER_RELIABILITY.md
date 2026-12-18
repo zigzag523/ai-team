@@ -53,7 +53,12 @@ At the inspected PR #16 head, `TaskStore._validate()` copies the task dictionary
 
 ### Current integration gap
 
-At the inspected PR #16 head, `_watch_delay` uses text checks for `401/403/404` and does not check `402`. `watch-all` calls that same helper, so it inherits the 402 gap. The current Router exception can therefore be reduced to a generic error before TaskStore persistence, and a missing cooldown may permit an immediate watcher retry. This gap remains open until Chat #1 applies the structured `router_error` persistence and shared watcher guard above in its own branch. This Router PR does not alter PR #15 or PR #16.
+There are two layers to the remaining integration defect:
+
+- In PR #4's current `.codex/tools/ai_team_orchestrator.py::_router_generate`, the caught exception is converted to a generic `RuntimeError` after a text-based diagnostic pass. `RouterAuthError` / `RouterBillingError` are therefore not persisted as structured records or reliably translated into the task's `router_paused` status.
+- At the inspected PR #16 head, the Router boundary likewise does not preserve the typed error in TaskStore. Its shared `_watch_delay` uses text checks for `401/403/404` and omits `402`. `watch-all` calls the same helper and inherits the gap. With no matching cooldown, the helper can return a zero delay and allow another resume attempt.
+
+Therefore the Router-side typed error API is implemented, but the end-to-end P0 guarantee (durable `router_paused` until owner intervention, including both `watch` and `watch-all`) is **not complete** until Chat #1 adds the adapter and TaskStore validation above in its own branch. Do not treat `to_record()` alone as persistence. This Router PR does not alter PR #15 or PR #16.
 
 ## Retry-After and cooldown behavior
 
