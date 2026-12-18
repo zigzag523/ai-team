@@ -7,7 +7,7 @@ AI TEAM объединяет оркестратор задач, LLM Router, пр
 ## Возможности
 
 - **Оркестратор**: планирование, выполнение, независимое ревью, повторное продолжение и восстановление задач.
-- **LLM Router**: текстовые запросы к OpenRouter, TokenClub, Gemini, Groq, Cerebras и Mistral с fallback-маршрутами.
+- **LLM Router**: автоматические вызовы только по точному бесплатному allow-list Gemini/OpenRouter; платные и неподтверждённые модели отклоняются до отправки запроса.
 - **Политика маршрутов**: fail-closed allow-list для моделей, которые владелец отдельно проверил на бесплатный тариф.
 - **Защитные механизмы**: явное подтверждение выполнения, проверка защищённых путей, фиксация исходного Git-состояния, безопасная обработка diff.
 - **Учёт**: локальный дневной бюджет, cooldown после временных ошибок, учёт использования Codex.
@@ -19,7 +19,7 @@ AI TEAM объединяет оркестратор задач, LLM Router, пр
 - Python 3.11 или новее.
 - Git.
 - Для задач через Codex — установленный и авторизованный Codex CLI.
-- Для текстового Router — API-ключ одного или нескольких поддерживаемых провайдеров.
+- Для автоматического бесплатного Router — ключ Gemini и/или OpenRouter; бесплатные модели дополнительно указываются в локальной policy.
 - Для Telegram-пульта — отдельный Telegram Bot API token и числовой Telegram ID владельца.
 
 Основные модули используют стандартную библиотеку Python. Для тестов нужен `pytest`.
@@ -72,6 +72,7 @@ python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py doctor
 python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py plan --help
 python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py run --help
 python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py status
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py watch-all --help
 ```
 
 Перед `execute`, `resume`, `watch` или применением подготовленного diff внимательно проверяй план и список разрешённых файлов. Автоматические тесты не заменяют ревью изменений.
@@ -81,11 +82,7 @@ python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py status
 Ключи берутся из переменных окружения. Поддерживаемые имена:
 
 - `OPENROUTER_API_KEY`
-- `TOKENCLUB_API_KEY`
 - `GEMINI_API_KEY`
-- `GROQ_API_KEY`
-- `CEREBRAS_API_KEY`
-- `MISTRAL_API_KEY`
 
 Скопируй пример и заполни только используемые ключи:
 
@@ -99,7 +96,7 @@ set +a
 
 Файл `.env` исключён из Git. Не вставляй ключи в команды, скриншоты, задачи или исходный код. Можно не создавать `.env`, а экспортировать переменные непосредственно в текущей сессии оболочки.
 
-Посмотреть провайдеры и настроить маршрут:
+Посмотреть провайдеры и настроить маршруты (в этом ядре будут только Gemini и OpenRouter):
 
 ```bash
 python /путь/к/ai-team/llm_router.py providers
@@ -108,9 +105,61 @@ python /путь/к/ai-team/llm_router.py set-route --role planner --provider ge
 python /путь/к/ai-team/llm_router.py show-routes
 ```
 
-Router не делает предположений о бесплатности модели. Разрешённые бесплатные маршруты задаются отдельно в локальной policy; не добавляй туда модель, тариф которой не проверен самостоятельно.
+Автоматический Router разрешает только точные пары:
+- Gemini: `gemini-3.5-flash-lite`.
+- OpenRouter: `openrouter/free` или модель OpenRouter с суффиксом `:free`.
+
+Создай локальную policy (не добавляй этот файл в Git):
+```bash
+mkdir -p ~/.config/ai-team
+cat > ~/.config/ai-team/ai-team-policy.json <<'EOF'
+{
+  "schema_version": 1,
+  "router_free_routes": {
+    "planner": [
+      {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+      {"provider": "openrouter", "model": "openrouter/free"}
+    ],
+    "reviewer": [
+      {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+      {"provider": "openrouter", "model": "openrouter/free"}
+    ]
+  }
+}
+EOF
+chmod 600 ~/.config/ai-team/ai-team-policy.json
+```
+
+Добавь те же точные пары в локальный `router.json`:
+```bash
+python /путь/к/ai-team/llm_router.py set-route --role planner --provider gemini --model gemini-3.5-flash-lite
+python /путь/к/ai-team/llm_router.py set-route --role planner --provider openrouter --model openrouter/free
+python /путь/к/ai-team/llm_router.py set-route --role reviewer --provider gemini --model gemini-3.5-flash-lite
+python /путь/к/ai-team/llm_router.py set-route --role reviewer --provider openrouter --model openrouter/free
+python /путь/к/ai-team/llm_router.py diagnose
+```
+
+Policy проверяется перед каждым автоматическим вызовом. Ключ сам по себе не подтверждает бесплатный тариф. Доступ Gemini Free Tier зависит от eligibility аккаунта/проекта; HTTP 401/403/402 останавливает задачу и требует ручного исправления. Автоматического платного fallback нет.
 
 **Хранилище ключей:** этот релиз использует только переменные окружения. Он не импортирует `api_manager.py` из рабочих каталогов или других установок и не обещает зашифрованное сохранение ключей. Команда `discover` получает список моделей по API провайдера, передавая ключ только в заголовке запроса.
+
+## Автономный цикл и восстановление
+
+Запускай команду из целевого Git-репозитория после проверки, что исходный checkout чистый: создание изолированного worktree намеренно отказывается работать поверх незакоммиченных пользовательских изменений.
+
+```bash
+cd /путь/к/целевому-проекту
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py run "Краткое описание задачи"
+```
+
+По умолчанию `run` использует Router для read-only планирования и независимого ревью, Codex CLI — для исполнения в отдельном worktree. При `CHANGES_REQUIRED` допускается не более двух циклов исправления. Неоднозначный verdict, Router Auth/Billing отказ или ошибка проверки останавливает задачу.
+
+Запускай диспетчер в отдельной сессии Termux; он подбирает автоматические задачи, восстанавливает прерванные стадии и по умолчанию использует двух workers:
+```bash
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py watch-all --workers 2
+```
+
+После закрытия/перезапуска Termux повторно запускай ту же команду. Частичные изменения остаются в worktree задачи. Вызовы общего Codex CLI сериализованы блокировкой проекта; Router-этапы и подготовка независимых задач могут работать параллельно. Пересекающиеся file scopes ожидают освобождения; dispatcher не объединяет ветки автоматически.
 
 ## Необязательный Telegram-пульт
 
@@ -188,6 +237,6 @@ ai-sync docs/ARCHITECTURE.md
 ## Ограничения текущего релиза
 
 - Нативное хранение API-ключей через `api_manager.py` не реализовано; используются переменные окружения.
-- Вызовы реальных LLM-провайдеров, Codex и Telegram требуют внешних учётных данных и не проверяются unit-тестами.
+- Реальные запросы Router не запускаются unit-тестами; наличие API-ключа не гарантирует доступ к бесплатному тарифу. Codex CLI требует установленной авторизации и доступной квоты.
 - Telegram-пульт опционален; его включение требует отдельной настройки и ручного запуска.
 - Runtime-state, локальные конфигурации и журналы намеренно не поставляются.
