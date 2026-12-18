@@ -327,7 +327,7 @@ class OrchestratorTests(unittest.TestCase):
                 "schema_version": 1,
                 "router_free_routes": {"planner": [
                     {"provider": "gemini", "model": "flash-a"},
-                    {"provider": "cerebras", "model": "flash-b"},
+                    {"provider": "openrouter", "model": "flash-b"},
                 ]},
             }
             (policy_dir / "ai-team-policy.json").write_text(json.dumps(policy), encoding="utf-8")
@@ -357,7 +357,7 @@ class OrchestratorTests(unittest.TestCase):
                  patch.dict(sys.modules, {"llm_router": fake_router_module}):
                 text, identity = team._router_generate(Path(td), "planner", "Plan this", "System", 100)
                 self.assertEqual(text, "1. Понимание задачи")
-                self.assertIn("cerebras/flash-b", identity)
+                self.assertIn("openrouter/flash-b", identity)
                 from ai_team.router_cooldowns import route_retry_at
                 self.assertIsNotNone(route_retry_at("gemini", "flash-a"))
 
