@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 
@@ -138,6 +139,67 @@ class TestRouterUsageAccounting(unittest.TestCase):
             self.assertEqual(summary["reserved_tokens"], 0)
             self.assertEqual(event["status"], "failed")
             self.assertEqual(event["finish_reason"], "MAX_TOKENS")
+
+    def test_rate_limit_is_not_retried_and_retry_after_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = MODULE.default_config()
+            config["roles"]["general"] = [
+                {"provider": "openrouter", "model": "unit-test-model"},
+            ]
+            config["limits"].update({
+                "max_output_tokens": 16,
+                "retry_attempts": 3,
+                "max_fallbacks": 0,
+            })
+            ledger = MODULE.BudgetLedger(Path(directory) / "usage.json")
+            router = MODULE.ModelRouter(
+                config=config,
+                keys={"OPENROUTER_API_KEY": "unit-test-key"},
+                ledger=ledger,
+            )
+            rate_limit = MODULE.ProviderError(
+                "OpenRouter", "rate limited", True, 429, 900, "quota_exhausted"
+            )
+            with patch.object(router, "_call", side_effect=rate_limit) as call:
+                with self.assertRaises(MODULE.RouterRateLimitError) as caught:
+                    router.generate("general", "test")
+            self.assertEqual(call.call_count, 1)
+            self.assertEqual(caught.exception.status, 429)
+            self.assertEqual(caught.exception.retry_after, 900)
+
+    def test_rate_limited_route_moves_to_next_approved_route_without_same_route_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = MODULE.default_config()
+            config["roles"]["general"] = [
+                {"provider": "openrouter", "model": "first-model"},
+                {"provider": "gemini", "model": "second-model"},
+            ]
+            config["limits"].update({
+                "max_output_tokens": 16,
+                "retry_attempts": 3,
+                "max_fallbacks": 1,
+            })
+            router = MODULE.ModelRouter(
+                config=config,
+                keys={
+                    "OPENROUTER_API_KEY": "unit-test-key",
+                    "GEMINI_API_KEY": "unit-test-key",
+                },
+                ledger=MODULE.BudgetLedger(Path(directory) / "usage.json"),
+            )
+            rate_limit = MODULE.ProviderError(
+                "OpenRouter", "rate limited", True, 429, 120, "rate_limited"
+            )
+            with patch.object(
+                router, "_call",
+                side_effect=[rate_limit, ("fallback response", 5, 2, 7)],
+            ) as call:
+                result = router.generate("general", "test")
+            self.assertEqual(result.provider, "gemini")
+            self.assertEqual(result.text, "fallback response")
+            self.assertEqual(call.call_count, 2)
+            self.assertEqual(call.call_args_list[0].args[0], "openrouter")
+            self.assertEqual(call.call_args_list[1].args[0], "gemini")
 
     def test_settlement_is_idempotent_for_known_and_unknown_usage(self):
         with tempfile.TemporaryDirectory() as directory:
