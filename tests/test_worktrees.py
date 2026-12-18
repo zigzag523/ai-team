@@ -100,6 +100,14 @@ class WorktreeManagerTests(unittest.TestCase):
         self.assertEqual(self.manager.directory.stat().st_mode & 0o777, 0o700)
         self.assertEqual(Path(item["path"]).parent, self.manager.worktrees_directory)
 
+    def test_manager_lock_refuses_symlink_without_touching_target(self):
+        target = Path(self.temp.name) / "lock-target"
+        target.write_text("sentinel", encoding="utf-8")
+        self.manager.lock_path.symlink_to(target)
+        with self.assertRaises(WorktreeError):
+            self.manager.create("0123456789", self.commit)
+        self.assertEqual(target.read_text(encoding="utf-8"), "sentinel")
+
     def test_manager_rejects_symlinked_state_directory(self):
         link = Path(self.temp.name) / "linked-state"
         target = Path(self.temp.name) / "real-state"
