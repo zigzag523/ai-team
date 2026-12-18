@@ -282,6 +282,50 @@ def validate_plan_baseline(item: dict, root: Path) -> None:
         )
 
 
+
+def prepare_task_worktree(root: Path, store: TaskStore, item: dict) -> dict:
+    """Create an isolated workspace only after an explicit owner opt-in."""
+    if item.get("worktree") is not None:
+        return item
+    baseline_commit = item.get("baseline_commit")
+    if not isinstance(baseline_commit, str):
+        raise RuntimeError(
+            "У задачи нет закреплённого baseline commit; worktree изолировать нельзя. "
+            "Создай новую задачу в Git-проекте с существующим commit."
+        )
+    from ai_team.worktree_lifecycle import WorktreeLifecycle
+    from ai_team.worktrees import WorktreeManager
+
+    lifecycle = WorktreeLifecycle(store, WorktreeManager(root))
+    lifecycle.prepare(item["id"], baseline_commit)
+    return store.load(item["id"])
+
+
+def resolve_task_workspace(root: Path, store: TaskStore, item: dict) -> tuple[Path, dict]:
+    """Resolve a task's verified workspace, reconciling a safe interrupted prepare."""
+    if item.get("worktree") is None:
+        return root, item
+    from ai_team.worktree_lifecycle import WorktreeLifecycle
+    from ai_team.worktrees import WorktreeManager
+
+    lifecycle = WorktreeLifecycle(store, WorktreeManager(root))
+    binding = lifecycle.reconcile(item["id"])
+    if binding.get("state") != "ready":
+        raise RuntimeError(
+            "Изолированное рабочее дерево требует ручной проверки "
+            f"({binding.get('issue') or binding.get('state')}). Автоматический запуск запрещён."
+        )
+    latest = store.load(item["id"])
+    path = Path(binding["path"])
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise RuntimeError("Путь изолированного worktree недоступен; запуск запрещён.") from None
+    if resolved == root.resolve() or not resolved.is_dir():
+        raise RuntimeError("Worktree указывает на исходный проект или недопустимый каталог.")
+    return resolved, latest
+
+
 def validate_execution_scope(item: dict, root: Path) -> list[str]:
     paths = allowed_plan_paths(item.get("plan", ""))
     baseline = set(item.get("baseline_paths") or [])
@@ -386,7 +430,7 @@ def codex_lock(root: Path) -> FileLock:
 
 def codex_lock_is_free(root: Path) -> bool:
     try:
-        with codex_lock(root):
+        with codex_lock(lock_root or root):
             return True
     except RuntimeError:
         return False
@@ -414,6 +458,7 @@ def run_codex(
     runner: Callable = subprocess.run,
     timeout: int = 3600,
     usage_reader: Callable | None = None,
+    lock_root: Path | None = None,
 ) -> str:
     resolved = shutil.which(binary) if os.path.sep not in binary else binary
     if not resolved or not Path(resolved).exists():
