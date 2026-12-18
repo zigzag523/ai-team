@@ -43,6 +43,36 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(self.store.task_path(item["id"]).stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.store.directory.stat().st_mode & 0o777, 0o700)
 
+    def test_create_persists_dispatch_configuration_in_the_initial_revision(self):
+        item = self.store.create(
+            "Isolated automatic task",
+            "Implement a bounded change",
+            [],
+            auto_pipeline=True,
+            planner_mode="router",
+            reviewer_mode="router",
+            isolate=True,
+        )
+        loaded = self.store.load(item["id"])
+        self.assertEqual(item["revision"], 1)
+        self.assertEqual(loaded["revision"], 1)
+        self.assertTrue(loaded["auto_pipeline"])
+        self.assertTrue(loaded["isolate"])
+        self.assertEqual(loaded["planner_mode"], "router")
+        self.assertEqual(loaded["reviewer_mode"], "router")
+        self.assertEqual(loaded["repair_cycles"], 0)
+        self.assertEqual(loaded["status"], "created")
+
+    def test_invalid_dispatch_configuration_is_rejected(self):
+        with self.assertRaises(TaskStoreError):
+            self.store.create(
+                "Invalid mode", "Request", [], auto_pipeline=True, planner_mode="unknown",
+            )
+        item = self._create()
+        item["isolate"] = "yes"
+        with self.assertRaises(TaskCorruptError):
+            self.store.save(item)
+
     def test_create_pins_current_git_head_commit(self):
         subprocess.run(["git", "-C", str(self.root), "init", "-q"], check=True)
         subprocess.run(["git", "-C", str(self.root), "config", "user.email", "tests@example.invalid"], check=True)
