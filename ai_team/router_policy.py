@@ -38,8 +38,6 @@ def load_policy(path: Path | None = None) -> dict[str, Any]:
         raise RouterPolicyError("Не удалось прочитать AI Team policy.") from None
     if not isinstance(data, dict) or data.get("schema_version") != 1:
         raise RouterPolicyError("Неподдерживаемая схема AI Team policy.")
-    if data.get("router_paid_routes"):
-        raise RouterPolicyError("Платные Router-маршруты запрещены; удали router_paid_routes.")
     if set(data) - {"schema_version", "router_free_routes"}:
         raise RouterPolicyError("В AI Team policy найдены неизвестные или запрещённые поля.")
     roles = data.get("router_free_routes", {})
