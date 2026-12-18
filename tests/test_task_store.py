@@ -57,6 +57,20 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(item["baseline_commit"], expected)
         self.assertEqual(self.store.load(item["id"])["baseline_commit"], expected)
 
+    def test_saved_baseline_commit_cannot_be_changed(self):
+        subprocess.run(["git", "-C", str(self.root), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.email", "tests@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.name", "AI Team Tests"], check=True)
+        (self.root / "README.md").write_text("baseline\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "baseline"], check=True)
+        item = self._create()
+        pinned = item["baseline_commit"]
+        item["baseline_commit"] = "a" * 40 if pinned != "a" * 40 else "b" * 40
+        with self.assertRaisesRegex(TaskStoreError, "неизменяем"):
+            self.store.save(item)
+        self.assertEqual(self.store.load(item["id"])["baseline_commit"], pinned)
+
     def test_invalid_baseline_commit_is_rejected(self):
         item = self._create()
         item["baseline_commit"] = "not-a-full-sha"
