@@ -114,6 +114,46 @@ class TaskStore:
                     raise TaskCorruptError("Задача принадлежит другому Git-проекту.")
             except (OSError, RuntimeError):
                 raise TaskCorruptError("В записи задачи некорректный корень проекта.") from None
+        router_error = value.get("router_error")
+        if router_error is not None:
+            required_router_error = {
+                "schema_version", "type", "code", "status", "provider",
+                "model", "retryable", "requires_user_action", "retry_after",
+            }
+            if (
+                not isinstance(router_error, dict)
+                or set(router_error) != required_router_error
+                or type(router_error.get("schema_version")) is not int
+                or router_error.get("schema_version") != 1
+                or router_error.get("type") not in {"RouterAuthError", "RouterBillingError"}
+                or router_error.get("code") not in {"auth_required", "billing_required"}
+                or (
+                    (router_error.get("type") == "RouterAuthError"
+                     and (router_error.get("code") != "auth_required"
+                          or router_error.get("status") not in {401, 403}))
+                    or (router_error.get("type") == "RouterBillingError"
+                        and (router_error.get("code") != "billing_required"
+                             or router_error.get("status") != 402))
+                )
+                or type(router_error.get("retryable")) is not bool
+                or router_error.get("retryable") is not False
+                or type(router_error.get("requires_user_action")) is not bool
+                or router_error.get("requires_user_action") is not True
+                or router_error.get("retry_after") is not None
+                or (
+                    router_error.get("provider") is not None
+                    and (not isinstance(router_error.get("provider"), str)
+                         or not 1 <= len(router_error["provider"]) <= 40
+                         or any(ord(char) < 32 for char in router_error["provider"]))
+                )
+                or (
+                    router_error.get("model") is not None
+                    and (not isinstance(router_error.get("model"), str)
+                         or not 1 <= len(router_error["model"]) <= 120
+                         or any(ord(char) < 32 for char in router_error["model"]))
+                )
+            ):
+                raise TaskCorruptError("В записи задачи повреждена типизированная ошибка Router.")
         history = value.get("history", [])
         if not isinstance(history, list) or len(history) > MAX_HISTORY_EVENTS:
             raise TaskCorruptError("В записи задачи повреждена история переходов.")
