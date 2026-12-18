@@ -430,17 +430,34 @@ def execution_paths_overlap(first: str, second: str) -> bool:
 
 def _active_execution_paths(item: dict) -> list[str] | None:
     status = item.get("status")
-    stage = item.get("active_stage") if status == "executing" else (
+    stage = item.get("active_stage") if status in {"executing", "reviewing", "planning"} else (
         item.get("pause_stage") or item.get("interrupted_stage")
     )
-    is_active = (
-        (status == "executing" and stage == "execute")
-        or (status in {"interrupted", "quota_paused", "router_paused"} and stage == "execute")
-    )
+    if status == "executing":
+        is_active = True
+    elif status in {"interrupted", "quota_paused", "router_paused"}:
+        if stage in {"plan", "review"}:
+            return None
+        if stage != "execute":
+            return []
+        is_active = True
+    else:
+        return None
     if not is_active:
         return None
     paths = item.get("allowed_paths")
-    if not isinstance(paths, list) or not paths or any(not isinstance(path, str) for path in paths):
+    if (
+        not isinstance(paths, list)
+        or not paths
+        or any(
+            not isinstance(path, str)
+            or not path
+            or PurePosixPath(path).is_absolute()
+            or ".." in PurePosixPath(path).parts
+            or is_protected_path(path)
+            for path in paths
+        )
+    ):
         return []
     return paths
 
