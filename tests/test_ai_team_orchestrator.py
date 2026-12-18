@@ -203,6 +203,29 @@ class OrchestratorTests(unittest.TestCase):
             self.assertEqual(items[0]["interrupted_stage"], "plan")
             self.assertIn("recovery_hashes", items[0])
 
+    def test_recover_marks_created_task_as_interrupted_plan(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Crash before planning", "Analyze the project", [])
+            self.assertEqual(item["status"], "created")
+            args = SimpleNamespace(root=str(root))
+            self.assertEqual(team.recover_tasks(args), 0)
+            recovered = store.load(item["id"])
+            self.assertEqual(recovered["status"], "interrupted")
+            self.assertEqual(recovered["interrupted_stage"], "plan")
+            self.assertEqual(recovered["recovery_paths"], [])
+            self.assertEqual(recovered["recovery_hashes"], {})
+
     def test_watch_recovers_stale_active_stage_after_restart(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
             root = Path(td) / "repo"
