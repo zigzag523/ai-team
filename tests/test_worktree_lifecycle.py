@@ -66,7 +66,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(saved["status"], "planned")
 
     def _create_second_commit(self) -> str:
-        (self.root / "later.txt").write_text("later commit\\n", encoding="utf-8")
+        (self.root / "later.txt").write_text("later commit\n", encoding="utf-8")
         self._git("add", "later.txt")
         self._git("commit", "-qm", "later commit")
         return self._git("rev-parse", "HEAD")
