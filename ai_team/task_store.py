@@ -7,6 +7,7 @@ import json
 import os
 import re
 import tempfile
+import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,6 +68,21 @@ def _state_directory(root: Path) -> Path:
     return directory
 
 
+def _git_head_commit(root: Path) -> str | None:
+    """Return the immutable current commit, or None for non-Git/unborn projects."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD^{commit}"],
+            text=True, capture_output=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    commit = proc.stdout.strip().lower()
+    return commit if re.fullmatch(r"[0-9a-f]{40,64}", commit) else None
+
+
 def _secret_like(value: str) -> bool:
     return any(pattern.search(value) for pattern in _SECRET_PATTERNS)
 
@@ -118,6 +134,12 @@ class TaskStore:
                     raise TaskCorruptError("Задача принадлежит другому Git-проекту.")
             except (OSError, RuntimeError):
                 raise TaskCorruptError("В записи задачи некорректный корень проекта.") from None
+        baseline_commit = value.get("baseline_commit")
+        if baseline_commit is not None and (
+            not isinstance(baseline_commit, str)
+            or re.fullmatch(r"[0-9a-f]{40,64}", baseline_commit) is None
+        ):
+            raise TaskCorruptError("В записи задачи некорректный baseline commit.")
         history = value.get("history", [])
         if not isinstance(history, list) or len(history) > MAX_HISTORY_EVENTS:
             raise TaskCorruptError("В записи задачи повреждена история переходов.")
@@ -314,6 +336,7 @@ class TaskStore:
         request: str,
         baseline_paths: list[str],
         baseline_hashes: dict[str, str] | None = None,
+        baseline_commit: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(title, str) or not isinstance(request, str):
             raise TaskStoreError("Название и текст задачи должны быть строками.")
@@ -330,6 +353,14 @@ class TaskStore:
             raise TaskStoreError("Некорректный список исходных изменений проекта.")
         if baseline_hashes is not None and not isinstance(baseline_hashes, dict):
             raise TaskStoreError("Некорректная карта исходных хешей проекта.")
+        if baseline_commit is None:
+            baseline_commit = _git_head_commit(self.root)
+        if baseline_commit is not None and (
+            not isinstance(baseline_commit, str)
+            or re.fullmatch(r"[0-9a-fA-F]{40,64}", baseline_commit) is None
+        ):
+            raise TaskStoreError("Нужен полный SHA commit для фиксации исходной версии задачи.")
+        baseline_commit = baseline_commit.lower() if baseline_commit else None
         task_id = os.urandom(16).hex()[:10]
         stamp = _now()
         item: dict[str, Any] = {
@@ -337,6 +368,7 @@ class TaskStore:
             "request": request, "status": "created", "created_at": stamp,
             "updated_at": stamp, "project_root": str(self.root), "project_name": self.root.name,
             "baseline_paths": list(baseline_paths), "baseline_hashes": dict(baseline_hashes or {}),
+            "baseline_commit": baseline_commit,
             "planner_advice": "", "plan": "", "execution_report": "", "review_report": "",
             "after_hashes": {}, "allowed_paths": [], "unexpected_paths": [], "error": "",
             "revision": 0, "history": [], "stage_metrics": [],
