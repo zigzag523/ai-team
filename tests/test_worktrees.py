@@ -78,7 +78,19 @@ class WorktreeManagerTests(unittest.TestCase):
         with self.assertRaises(WorktreeError):
             self.manager.inspect("0123456789")
 
-    def test_metadata_and_directories_are_private(self):
+
+    def test_remove_refuses_ignored_files_that_git_would_otherwise_discard(self):
+        item = self.manager.create("0123456789", self.commit)
+        tree = Path(item["path"])
+        git(tree, "config", "core.excludesFile", "/dev/null")
+        git(tree, "config", "core.excludesFile", "")
+        (tree / ".gitignore").write_text("generated/\\n", encoding="utf-8")
+        (tree / "generated").mkdir()
+        (tree / "generated" / "important.txt").write_text("keep me\\n", encoding="utf-8")
+        with self.assertRaises(WorktreeError):
+            self.manager.remove("0123456789")
+        self.assertEqual((tree / "generated" / "important.txt").read_text(encoding="utf-8"), "keep me\\n")
+\n    def test_metadata_and_directories_are_private(self):
         item = self.manager.create("0123456789", self.commit)
         metadata = self.manager.directory / "0123456789.json"
         self.assertEqual(metadata.stat().st_mode & 0o777, 0o600)
