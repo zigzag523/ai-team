@@ -52,6 +52,7 @@ MAX_TASK_CHARS = 50_000
 MAX_OUTPUT_CHARS = 80_000
 MAX_ROUTER_CONTEXT_CHARS = 55_000
 MAX_ROUTER_DIFF_CHARS = 35_000
+READ_ONLY_FILES_SENTINEL = "Нет файлов для изменения (read-only исследование)"
 SAFE_REVIEW_SUFFIXES = {".py", ".md", ".toml", ".txt", ".json", ".yaml", ".yml", ".js", ".html", ".css", ".sql"}
 SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
@@ -200,6 +201,7 @@ def hash_dirty_paths(root: Path, paths: list[str]) -> dict[str, str]:
 
 
 def allowed_plan_paths(plan: str) -> list[str]:
+    """Parse exact writable paths or an explicit read-only declaration."""
     lines = plan.splitlines()
     start = None
     for index, line in enumerate(lines):
@@ -208,7 +210,9 @@ def allowed_plan_paths(plan: str) -> list[str]:
             break
     if start is None:
         raise RuntimeError("В плане нет отдельного раздела с разрешёнными к изменению файлами.")
+
     collected: list[str] = []
+    read_only_declared = False
     for line in lines[start:]:
         if re.match(r"^\s*(?:#{1,6}\s*)?\**\s*4[.)]\s", line):
             break
@@ -217,15 +221,23 @@ def allowed_plan_paths(plan: str) -> list[str]:
             continue
         if stripped.startswith(("-", "*", "•")):
             bullet = stripped.lstrip("-*• ").strip()
+            if bullet.casefold() == READ_ONLY_FILES_SENTINEL.casefold():
+                if read_only_declared:
+                    raise RuntimeError("В плане повторяется read-only маркер.")
+                read_only_declared = True
+                continue
             match = re.search(r"`([^`]+)`", bullet)
             token = match.group(1).strip() if match else bullet.split()[0].strip("`:,;()") if bullet.split() else ""
             if token and ("/" in token or "." in token or token.startswith("README")):
                 collected.append(token)
+
+    if read_only_declared:
+        if collected:
+            raise RuntimeError("Read-only маркер нельзя смешивать со списком файлов для изменения.")
+        return []
     if not collected:
         raise RuntimeError("План не содержит точного списка файлов для реализации; execute запрещён.")
     return sorted(set(collected))
-
-
 def validate_plan_baseline(item: dict, root: Path) -> None:
     """Refuse execution when the workspace has drifted since the plan was created."""
     baseline_commit = item.get("baseline_commit")
@@ -1057,7 +1069,7 @@ def build_plan_prompt(item: dict) -> str:
 ВЕРНИ ПЛАН В СЛЕДУЮЩЕМ ФОРМАТЕ:
 1. Понимание задачи и критерии готовности.
 2. Найденная архитектура: конкретные файлы/символы/тесты и доказательства.
-3. Разрешённые к изменению файлы (точный список; не включай уже изменённые на старте файлы без необходимости).
+3. Разрешённые к изменению файлы (точный список; не включай уже изменённые на старте файлы без необходимости). Для настоящего read-only исследования выведи ровно одну строку `- Нет файлов для изменения (read-only исследование)`; не подставляй фиктивные пути.
 4. Этапы реализации.
 5. Точные локальные тесты/проверки.
 6. Риски и условия остановки.
@@ -1243,6 +1255,12 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
             reviewer=item.get("reviewer_mode", "auto"),
         )
         if item.get("status") == "planned":
+            if not validate_execution_scope(item, root):
+                item["auto_pipeline_complete"] = True
+                item["error"] = "План read-only; задача завершена после исследования без запуска реализации и ревью."
+                store.save(item)
+                print(f"Задача {item_id}: read-only план сохранён; реализация не запускалась.")
+                return 0
             execute_task(args)
             continue
         if item.get("status") == "executed":
@@ -1360,7 +1378,10 @@ def create_plan(args: argparse.Namespace) -> int:
             print(f"План готов. ID задачи: {item['id']} (источник: {source})")
             print("Репозиторий не изменялся на этапе планирования.")
             print("\n" + plan)
-            print(f"\nПосле проверки плана: python3 .codex/tools/ai_team_orchestrator.py execute {item['id']}")
+            if allowed_plan_paths(plan):
+                print(f"\nПосле проверки плана: python3 .codex/tools/ai_team_orchestrator.py execute {item['id']}")
+            else:
+                print("\nЭто read-only план: реализация и команда execute не требуются.")
             return 0
     except Exception as exc:
         item = store.load(item["id"])
@@ -1393,6 +1414,8 @@ def execute_task(args: argparse.Namespace) -> int:
         raise RuntimeError("Выполнять можно только задачу со статусом planned и сохранённым планом.")
     validate_plan_baseline(item, root)
     allowed_paths = validate_execution_scope(item, root)
+    if not allowed_paths:
+        raise RuntimeError("План явно помечен как read-only; этап execute не запускается.")
     if contains_secret_like_text(item["plan"] + item["request"]):
         raise RuntimeError("В задаче/плане обнаружен текст, похожий на секрет; запуск отменён.")
     item["status"] = "executing"
