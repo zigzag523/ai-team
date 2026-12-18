@@ -1,0 +1,98 @@
+"""Integration tests for safe task worktree lifecycle."""
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from ai_team.worktrees import WorktreeError, WorktreeManager
+
+
+def git(root: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(root), *args],
+        text=True, capture_output=True, check=True,
+    )
+    return result.stdout.strip()
+
+
+class WorktreeManagerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.repo = base / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q")
+        git(self.repo, "config", "user.name", "AI Team Tests")
+        git(self.repo, "config", "user.email", "ai-team-tests@example.invalid")
+        (self.repo / "README.md").write_text("base\n", encoding="utf-8")
+        git(self.repo, "add", "README.md")
+        git(self.repo, "commit", "-qm", "initial")
+        self.commit = git(self.repo, "rev-parse", "HEAD")
+        self.state = base / "state"
+        self.manager = WorktreeManager(self.repo, self.state)
+
+    def test_create_isolates_changes_from_source_checkout(self):
+        item = self.manager.create("0123456789", self.commit)
+        tree = Path(item["path"])
+        self.assertTrue(tree.is_dir())
+        self.assertEqual(git(tree, "branch", "--show-current"), "ai-team/task-0123456789")
+        (tree / "README.md").write_text("task change\n", encoding="utf-8")
+        self.assertEqual((self.repo / "README.md").read_text(encoding="utf-8"), "base\n")
+        self.assertTrue(self.manager.inspect("0123456789")["dirty"])
+
+    def test_create_refuses_dirty_source_checkout(self):
+        (self.repo / "README.md").write_text("owner edit\n", encoding="utf-8")
+        with self.assertRaises(WorktreeError):
+            self.manager.create("0123456789", self.commit)
+        self.assertEqual((self.repo / "README.md").read_text(encoding="utf-8"), "owner edit\n")
+
+    def test_create_refuses_existing_task_branch(self):
+        git(self.repo, "branch", "ai-team/task-0123456789")
+        with self.assertRaises(WorktreeError):
+            self.manager.create("0123456789", self.commit)
+
+    def test_create_refuses_short_or_invalid_commit_and_task_id(self):
+        with self.assertRaises(WorktreeError):
+            self.manager.create("0123456789", self.commit[:8])
+        with self.assertRaises(WorktreeError):
+            self.manager.create("../escape", self.commit)
+
+    def test_remove_refuses_dirty_worktree_without_losing_changes(self):
+        item = self.manager.create("0123456789", self.commit)
+        tree = Path(item["path"])
+        (tree / "new.txt").write_text("preserve me\n", encoding="utf-8")
+        with self.assertRaises(WorktreeError):
+            self.manager.remove("0123456789")
+        self.assertEqual((tree / "new.txt").read_text(encoding="utf-8"), "preserve me\n")
+        self.assertTrue(tree.is_dir())
+
+    def test_remove_clean_worktree_preserves_branch_for_review(self):
+        self.manager.create("0123456789", self.commit)
+        self.manager.remove("0123456789")
+        self.assertFalse((self.manager.worktrees_directory / "0123456789").exists())
+        self.assertEqual(git(self.repo, "show-ref", "--verify", "refs/heads/ai-team/task-0123456789") != "", True)
+        with self.assertRaises(WorktreeError):
+            self.manager.inspect("0123456789")
+
+    def test_metadata_and_directories_are_private(self):
+        item = self.manager.create("0123456789", self.commit)
+        metadata = self.manager.directory / "0123456789.json"
+        self.assertEqual(metadata.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.manager.directory.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(Path(item["path"]).parent, self.manager.worktrees_directory)
+
+    def test_manager_rejects_symlinked_state_directory(self):
+        link = Path(self.temp.name) / "linked-state"
+        target = Path(self.temp.name) / "real-state"
+        target.mkdir()
+        link.symlink_to(target, target_is_directory=True)
+        with self.assertRaises(WorktreeError):
+            WorktreeManager(self.repo, link)
+
+
+if __name__ == "__main__":
+    unittest.main()
