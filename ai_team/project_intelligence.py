@@ -25,6 +25,9 @@ MAX_TOTAL_SOURCE_BYTES = 32 * 1024 * 1024
 MAX_SOURCE_BYTES = 400_000
 MAX_MANIFEST_BYTES = 1_000_000
 MAX_PROFILE_PATHS = 1200
+INDEX_CACHE_SCHEMA_VERSION = 1
+MAX_INDEX_CACHE_BYTES = 8 * 1024 * 1024
+MAX_INDEX_CACHE_FILES = 20_000
 SKIP_DIRS = {
     ".git", ".hg", ".svn", ".venv", ".harness", "venv", "env", "node_modules",
     "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
@@ -244,6 +247,138 @@ def _manifest_dependencies(root: Path, manifest_paths: set[str]) -> set[str]:
                     found.add(match.group(1).lower().replace("_", "-"))
     return found
 
+def index_cache_path(root: Path) -> Path:
+    """Return the private, per-project cache path; no cache lives in the workspace."""
+    return profile_path(root).with_name("project-index-cache.json")
+
+
+def _file_signature(path: Path) -> list[int]:
+    info = path.stat()
+    return [int(info.st_size), int(info.st_mtime_ns), int(info.st_ctime_ns), int(getattr(info, "st_ino", 0))]
+
+
+def _load_analysis_cache(root: Path) -> dict[str, dict[str, Any]]:
+    """Load bounded metadata-only AST results. A bad cache is disposable and rebuilt."""
+    path = index_cache_path(root)
+    if path.is_symlink() or not path.is_file():
+        return {}
+    try:
+        info = path.stat()
+        if info.st_size > MAX_INDEX_CACHE_BYTES:
+            return {}
+        if os.name == "posix" and info.st_mode & 0o077:
+            return {}
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    root_id = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:24]
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema_version") != INDEX_CACHE_SCHEMA_VERSION
+        or payload.get("root_id") != root_id
+        or not isinstance(payload.get("files"), dict)
+        or len(payload["files"]) > MAX_INDEX_CACHE_FILES
+    ):
+        return {}
+
+    clean: dict[str, dict[str, Any]] = {}
+    for relative, entry in payload["files"].items():
+        if (
+            not isinstance(relative, str)
+            or not relative
+            or Path(relative).is_absolute()
+            or ".." in Path(relative).parts
+            or _is_protected(relative)
+            or not isinstance(entry, dict)
+        ):
+            continue
+        signature = entry.get("signature")
+        imports = entry.get("imports")
+        symbols = entry.get("symbols")
+        functions, classes = entry.get("functions"), entry.get("classes")
+        main_guard, syntax_error = entry.get("main_guard"), entry.get("syntax_error")
+        if (
+            not isinstance(signature, list)
+            or len(signature) != 4
+            or any(type(value) is not int or value < 0 for value in signature)
+            or not isinstance(imports, list)
+            or len(imports) > 1000
+            or any(not isinstance(value, str) or len(value) > 500 for value in imports)
+            or not isinstance(symbols, list)
+            or len(symbols) > 80
+            or any(not isinstance(value, str) or len(value) > 200 for value in symbols)
+            or type(functions) is not int
+            or type(classes) is not int
+            or not 0 <= functions <= 100_000
+            or not 0 <= classes <= 100_000
+            or not isinstance(main_guard, bool)
+            or not isinstance(syntax_error, bool)
+        ):
+            continue
+        clean[relative] = {
+            "signature": signature, "imports": imports, "symbols": symbols,
+            "functions": functions, "classes": classes,
+            "main_guard": main_guard, "syntax_error": syntax_error,
+        }
+    return clean
+
+
+def _save_analysis_cache(root: Path, files: dict[str, dict[str, Any]]) -> None:
+    """Atomically persist only signatures and AST metadata; cache failures never fail analysis."""
+    try:
+        path = index_cache_path(root)
+        if path.is_symlink() or path.parent.is_symlink() or len(files) > MAX_INDEX_CACHE_FILES:
+            return
+        root_id = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:24]
+        payload = {"schema_version": INDEX_CACHE_SCHEMA_VERSION, "root_id": root_id, "files": files}
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+        if len(encoded.encode("utf-8")) > MAX_INDEX_CACHE_BYTES:
+            return
+        descriptor, temporary = tempfile.mkstemp(prefix=".index-cache-", dir=str(path.parent))
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            os.chmod(path, 0o600)
+            try:
+                directory_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError:
+                pass
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+    except OSError:
+        # This is an optimization only; constrained filesystems still get a full scan.
+        return
+
+
+def _analyze_python_source(source: str, module: str, relative: str) -> dict[str, Any]:
+    imports, symbols, functions, classes = _python_imports(
+        source, module, Path(relative).name == "__init__.py"
+    )
+    syntax_error = False
+    if not symbols and source.strip():
+        try:
+            ast.parse(source)
+        except (SyntaxError, ValueError):
+            syntax_error = True
+    return {
+        "imports": imports, "symbols": symbols[:80],
+        "functions": functions, "classes": classes,
+        "main_guard": re.search(
+            r"""(?m)^\s*if\s+__name__\s*==\s*["']__main__["']\s*:""", source
+        ) is not None,
+        "syntax_error": syntax_error,
+    }
 
 def analyze_project(root: Path, max_files: int = DEFAULT_MAX_FILES) -> dict[str, Any]:
     """Build a bounded, deterministic metadata profile without executing project code."""
@@ -339,30 +474,53 @@ def analyze_project(root: Path, max_files: int = DEFAULT_MAX_FILES) -> dict[str,
     functions = 0
     classes = 0
     main_guards: list[str] = []
+    previous_cache = _load_analysis_cache(root)
+    next_cache: dict[str, dict[str, Any]] = {}
+    cache_hits = 0
+    cache_misses = 0
     for relative in python_files:
         path = root / relative
-        try:
-            source_size = path.stat().st_size
-            if source_size > MAX_SOURCE_BYTES or analyzed_source_bytes + source_size > MAX_TOTAL_SOURCE_BYTES:
-                skipped_oversize += 1
-                continue
-            source = path.read_text(encoding="utf-8")
-            analyzed_source_bytes += source_size
-        except (OSError, UnicodeDecodeError):
-            continue
         module = _module_name(relative)
         if not module:
             continue
-        imports, symbols, fn_count, class_count = _python_imports(source, module, Path(relative).name == "__init__.py")
-        if not symbols and source.strip():
+        try:
+            signature = _file_signature(path)
+            source_size = signature[0]
+            if source_size > MAX_SOURCE_BYTES or analyzed_source_bytes + source_size > MAX_TOTAL_SOURCE_BYTES:
+                skipped_oversize += 1
+                continue
+            analyzed_source_bytes += source_size
+        except OSError:
+            continue
+
+        cached = previous_cache.get(relative)
+        if cached is not None and cached["signature"] == signature:
+            analysis = cached
+            cache_hits += 1
+        else:
             try:
-                ast.parse(source)
-            except (SyntaxError, ValueError) as exc:
-                syntax_errors.append(_safe_label(f"{relative}: {exc.__class__.__name__}", 220))
+                source = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            analysis = _analyze_python_source(source, module, relative)
+            cache_misses += 1
+
+        next_cache[relative] = {
+            "signature": signature, "imports": analysis["imports"],
+            "symbols": analysis["symbols"], "functions": analysis["functions"],
+            "classes": analysis["classes"], "main_guard": analysis["main_guard"],
+            "syntax_error": analysis["syntax_error"],
+        }
+        imports = analysis["imports"]
+        symbols = analysis["symbols"]
+        fn_count = analysis["functions"]
+        class_count = analysis["classes"]
+        if analysis["syntax_error"]:
+            syntax_errors.append(_safe_label(f"{relative}: SyntaxError", 220))
         symbols_by_path[relative] = symbols[:50]
         functions += fn_count
         classes += class_count
-        if re.search(r"""(?m)^\s*if\s+__name__\s*==\s*["']__main__["']\s*:""", source):
+        if analysis["main_guard"]:
             main_guards.append(relative)
         for imported in imports:
             import_counts[imported.split(".", 1)[0]] += 1
@@ -372,6 +530,8 @@ def analyze_project(root: Path, max_files: int = DEFAULT_MAX_FILES) -> dict[str,
                 parent = max((candidate for candidate in module_to_path if imported.startswith(candidate + ".")), key=len, default="")
                 if parent and parent != module:
                     import_edges.add((module, parent))
+
+    _save_analysis_cache(root, next_cache)
 
     for path in main_guards:
         if not any(item["path"] == path for item in entrypoints):
@@ -463,6 +623,7 @@ def analyze_project(root: Path, max_files: int = DEFAULT_MAX_FILES) -> dict[str,
         "large_files": large_files[:30],
         "recommendations": recommendations[:20],
         "file_paths": [entry["path"] for entry in entries[:MAX_PROFILE_PATHS]],
+        "analysis_cache": {"hits": cache_hits, "misses": cache_misses, "entries": len(next_cache)},
     }
 
 
@@ -525,6 +686,7 @@ def format_profile(profile: dict[str, Any], max_chars: int = 18_000) -> str:
         "Верхний уровень: " + (", ".join(f"{x['name']} ({x['files']})" for x in profile.get("top_level", [])[:30]) or "пусто"),
         "Архитектурные подсказки: " + (", ".join(f"{x['path']} — {x['role']}" for x in profile.get("architecture", [])[:20]) or "не определены"),
         f"Python: {profile.get('python', {}).get('files', 0)} файлов, {profile.get('python', {}).get('functions', 0)} функций, {profile.get('python', {}).get('classes', 0)} классов; локальных import edges={profile.get('python', {}).get('local_import_edges', 0)}",
+        f"Кэш AST: {profile.get('analysis_cache', {}).get('hits', 0)} повторно использовано, {profile.get('analysis_cache', {}).get('misses', 0)} разобрано заново.",
         "Точки входа: " + (", ".join(f"{x['path']} [{x['reason']}]" for x in profile.get("entrypoints", [])[:40]) or "не найдены"),
         f"Тесты: {profile.get('tests', {}).get('files', 0)} файлов; frameworks={', '.join(profile.get('tests', {}).get('frameworks', [])) or 'не определены'}",
         "Ключевые Python-файлы и символы:",
