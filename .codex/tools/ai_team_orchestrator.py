@@ -228,6 +228,12 @@ def allowed_plan_paths(plan: str) -> list[str]:
 
 def validate_plan_baseline(item: dict, root: Path) -> None:
     """Refuse execution when the workspace has drifted since the plan was created."""
+    workspace_root, item = resolve_task_workspace(root, store, item)
+    if item.get("worktree") is not None:
+        if stage == "plan":
+            raise RuntimeError("Нельзя продолжить этап plan внутри уже созданного worktree.")
+        validate_plan_baseline(item, root)
+
     baseline_commit = item.get("baseline_commit")
     if baseline_commit is not None and git_head_commit(root) != baseline_commit:
         raise RuntimeError(
@@ -1682,8 +1688,8 @@ def resume_task(args: argparse.Namespace) -> int:
             "проверь изменения и создай новую задачу."
         )
 
-    current_paths = git_status_paths(root)
-    current_hashes = hash_dirty_paths(root, current_paths)
+    current_paths = git_status_paths(workspace_root)
+    current_hashes = hash_dirty_paths(workspace_root, current_paths)
     if item.get("status") == "interrupted":
         if current_paths != item.get("recovery_paths", []) or current_hashes != item.get("recovery_hashes", {}):
             raise RuntimeError("После recover рабочее состояние изменилось. Автоматическое продолжение остановлено; сначала проверь git status и diff.")
@@ -1717,18 +1723,18 @@ def resume_task(args: argparse.Namespace) -> int:
             item["status"] = "planned"
             item["pause_stage"] = ""
         elif stage == "execute":
-            allowed_paths = validate_execution_scope(item, root)
+            allowed_paths = validate_execution_scope(item, workspace_root)
             baseline = set(item.get("baseline_paths") or [])
             newly_changed = set(current_paths) - baseline
             if not newly_changed.issubset(set(allowed_paths)):
                 raise RuntimeError("После прерывания появились изменения вне разрешённого плана: " + ", ".join(sorted(newly_changed - set(allowed_paths))[:20]))
             prompt = build_execution_prompt(item) + "\n\nПРОДОЛЖЕНИЕ ПОСЛЕ ПРЕРЫВАНИЯ:\nСначала осмотри текущие частичные изменения внутри разрешённых файлов. Не перезаписывай уже корректно выполненную работу. Продолжи с незавершённых пунктов плана, запусти целевые тесты и отчитайся."
-            report = run_codex(prompt, root, "workspace-write", args.codex_bin, timeout=args.timeout)
+            report = run_codex(prompt, workspace_root, "workspace-write", args.codex_bin, timeout=args.timeout, lock_root=root)
             if contains_secret_like_text(report):
                 raise RuntimeError("В отчёте Codex обнаружен текст, похожий на секрет; отчёт не сохранён.")
             item["execution_report"] = report
             item["status"] = "executed"
-            item["after_paths"] = git_status_paths(root)
+            item["after_paths"] = git_status_paths(workspace_root)
             item["after_hashes"] = hash_dirty_paths(root, item["after_paths"])
             after = set(item["after_paths"])
             item["new_or_changed_paths"] = sorted(after - baseline)
@@ -1743,7 +1749,7 @@ def resume_task(args: argparse.Namespace) -> int:
             if item.get("after_paths", []) != current_paths or item.get("after_hashes", {}) != current_hashes:
                 raise RuntimeError("Рабочее состояние отличается от состояния после execute; ревью остановлено.")
             reviewer_mode = item.get("reviewer_mode", "auto")
-            report, source = generate_review_for_item(root, item, current_paths, reviewer_mode, args.codex_bin, args.timeout)
+            report, source = generate_review_for_item(workspace_root, item, current_paths, reviewer_mode, args.codex_bin, args.timeout, lock_root=root)
             if contains_secret_like_text(report):
                 raise RuntimeError("В ревью обнаружен текст, похожий на секрет; отчёт не сохранён.")
             item["review_report"] = report
@@ -1771,8 +1777,8 @@ def resume_task(args: argparse.Namespace) -> int:
             else:
                 latest["status"] = "interrupted"
                 latest["interrupted_stage"] = active_stage
-                latest["recovery_paths"] = git_status_paths(root)
-                latest["recovery_hashes"] = hash_dirty_paths(root, latest["recovery_paths"])
+                latest["recovery_paths"] = git_status_paths(workspace_root)
+                latest["recovery_hashes"] = hash_dirty_paths(workspace_root, latest["recovery_paths"])
             latest["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
             store.save(latest)
         raise
