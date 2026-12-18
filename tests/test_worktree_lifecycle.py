@@ -139,6 +139,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertNotEqual(later_commit, self.task["baseline_commit"])
         with self.assertRaisesRegex(WorktreeLifecycleError, "не совпадает с commit"):
             self.lifecycle.prepare(self.task["id"], later_commit)
+        with self.assertRaisesRegex(WorktreeLifecycleError, "Git HEAD изменился после планирования"):
+            self.lifecycle.prepare(self.task["id"], self.task["baseline_commit"])
         self.assertNotIn("worktree", self.store.load(self.task["id"]))
 
     def test_prepare_refuses_wrong_task_state_and_invalid_commit(self):
