@@ -38,6 +38,7 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(loaded["history"][0]["revision"], 1)
         self.assertIsNone(loaded["history"][0]["from"])
         self.assertEqual(loaded["history"][0]["to"], "created")
+        self.assertFalse(loaded["auto_pipeline_complete"])
         self.assertEqual(self.store.task_path(item["id"]).stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.store.directory.stat().st_mode & 0o777, 0o700)
 
@@ -109,6 +110,26 @@ class TaskStoreTests(unittest.TestCase):
         upgraded = self.store.load(item["id"])
         self.assertEqual(upgraded["revision"], 1)
         self.assertEqual(upgraded["history"][0]["to"], "planned")
+
+    def test_legacy_record_defaults_auto_pipeline_completion_to_false(self):
+        item = self._create()
+        path = self.store.task_path(item["id"])
+        payload = self.store.load(item["id"])
+        payload.pop("auto_pipeline_complete")
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(path, 0o600)
+        loaded = self.store.load(item["id"])
+        self.assertFalse(loaded["auto_pipeline_complete"])
+
+    def test_invalid_auto_pipeline_completion_flag_is_rejected(self):
+        item = self._create()
+        path = self.store.task_path(item["id"])
+        payload = self.store.load(item["id"])
+        payload["auto_pipeline_complete"] = "yes"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(path, 0o600)
+        with self.assertRaises(TaskCorruptError):
+            self.store.load(item["id"])
 
     def test_cross_project_record_is_rejected(self):
         item = self._create()
