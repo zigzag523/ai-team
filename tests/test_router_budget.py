@@ -9,9 +9,15 @@ from ai_team.router_budget import (
 )
 
 
+def isolated_env(state_home: str, **values):
+    env = {"XDG_STATE_HOME": state_home}
+    env.update(values)
+    return patch.dict(os.environ, env, clear=True)
+
+
 class RouterBudgetTests(unittest.TestCase):
     def test_large_reservation_is_allowed_by_default(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+        with tempfile.TemporaryDirectory() as td, isolated_env(td):
             ticket = reserve_router_budget(30_000, 1_400, 2)
             self.assertEqual(ticket["reserved_tokens"], 62_800)
             status = router_budget_status()
@@ -19,7 +25,7 @@ class RouterBudgetTests(unittest.TestCase):
             self.assertIn("токенов: 62800/без лимита", status)
 
     def test_reserve_and_settle_actual_usage(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+        with tempfile.TemporaryDirectory() as td, isolated_env(td):
             ticket = reserve_router_budget(100, 50, 2)
             self.assertEqual(ticket["reserved_tokens"], 300)
             status = router_budget_status()
@@ -31,7 +37,7 @@ class RouterBudgetTests(unittest.TestCase):
             self.assertIn("токенов: 120/без лимита", status)
 
     def test_failed_request_keeps_conservative_reservation(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+        with tempfile.TemporaryDirectory() as td, isolated_env(td):
             reserve_router_budget(100, 50, 1)
             # No settle means a failed/interrupted provider request remains charged.
             status = router_budget_status()
@@ -39,43 +45,32 @@ class RouterBudgetTests(unittest.TestCase):
             self.assertIn("токенов: 150/без лимита", status)
 
     def test_configured_request_limit_blocks_before_external_call(self):
-        env = {
-            "XDG_STATE_HOME": "",
-            "AI_TEAM_ROUTER_MAX_DAILY_REQUESTS": "2",
-            "AI_TEAM_ROUTER_MAX_DAILY_TOKENS": "0",
-        }
-        with tempfile.TemporaryDirectory() as td:
-            env["XDG_STATE_HOME"] = td
-            with patch.dict(os.environ, env):
-                reserve_router_budget(1, 1, 2)
-                with self.assertRaisesRegex(RouterBudgetError, "2 попыток"):
-                    reserve_router_budget(1, 1, 1)
-                self.assertIn("Попытки: 2/2", router_budget_status())
+        with tempfile.TemporaryDirectory() as td, isolated_env(
+            td, AI_TEAM_ROUTER_MAX_DAILY_REQUESTS="2", AI_TEAM_ROUTER_MAX_DAILY_TOKENS="0"
+        ):
+            reserve_router_budget(1, 1, 2)
+            with self.assertRaisesRegex(RouterBudgetError, "2 попыток"):
+                reserve_router_budget(1, 1, 1)
+            self.assertIn("Попытки: 2/2", router_budget_status())
 
     def test_configured_token_limit_blocks_before_external_call(self):
-        env = {
-            "XDG_STATE_HOME": "",
-            "AI_TEAM_ROUTER_MAX_DAILY_REQUESTS": "0",
-            "AI_TEAM_ROUTER_MAX_DAILY_TOKENS": "100",
-        }
-        with tempfile.TemporaryDirectory() as td:
-            env["XDG_STATE_HOME"] = td
-            with patch.dict(os.environ, env):
-                reserve_router_budget(50, 50, 1)
-                with self.assertRaisesRegex(RouterBudgetError, "100 токенов"):
-                    reserve_router_budget(1, 1, 1)
-                self.assertIn("токенов: 100/100", router_budget_status())
+        with tempfile.TemporaryDirectory() as td, isolated_env(
+            td, AI_TEAM_ROUTER_MAX_DAILY_REQUESTS="0", AI_TEAM_ROUTER_MAX_DAILY_TOKENS="100"
+        ):
+            reserve_router_budget(50, 50, 1)
+            with self.assertRaisesRegex(RouterBudgetError, "100 токенов"):
+                reserve_router_budget(1, 1, 1)
+            self.assertIn("токенов: 100/100", router_budget_status())
 
     def test_invalid_limit_fails_closed(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {
-            "XDG_STATE_HOME": td,
-            "AI_TEAM_ROUTER_MAX_DAILY_TOKENS": "-1",
-        }):
+        with tempfile.TemporaryDirectory() as td, isolated_env(
+            td, AI_TEAM_ROUTER_MAX_DAILY_TOKENS="-1"
+        ):
             with self.assertRaisesRegex(RouterBudgetError, "целым числом"):
                 reserve_router_budget(1, 1, 1)
 
     def test_permissions_are_private(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+        with tempfile.TemporaryDirectory() as td, isolated_env(td):
             reserve_router_budget(1, 1, 1)
             base = Path(td) / "ai-team"
             self.assertEqual(base.stat().st_mode & 0o777, 0o700)
