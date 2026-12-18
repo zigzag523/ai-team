@@ -1409,7 +1409,7 @@ def run_full_task(args: argparse.Namespace) -> int:
             print(f"План составлен ({source}); разрешённые файлы проверены локально.")
             print("\n" + plan)
             # The explicit `run` command itself is the owner's request to execute the task.
-            return continue_auto_pipeline(root, item["id"], args.codex_bin, args.timeout)
+        return continue_auto_pipeline(root, item["id"], args.codex_bin, args.timeout)
     except Exception as exc:
         current = store.load(item["id"])
         if current.get("status") in {"planning", "executing", "reviewing"}:
@@ -1497,7 +1497,7 @@ def create_plan(args: argparse.Namespace) -> int:
 
 
 
-def execute_task(args: argparse.Namespace) -> int:
+def _execute_task_unlocked(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
     item = store.load(args.id)
@@ -1593,7 +1593,13 @@ def execute_task(args: argparse.Namespace) -> int:
 
 
 
-def review_task(args: argparse.Namespace) -> int:
+
+def execute_task(args: argparse.Namespace) -> int:
+    root = project_root(Path(args.root) if args.root else None)
+    with task_lock(root, args.id):
+        return _execute_task_unlocked(args)
+
+def _review_task_unlocked(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
     item = store.load(args.id)
@@ -1650,6 +1656,12 @@ def review_task(args: argparse.Namespace) -> int:
         raise
 
 
+
+
+def review_task(args: argparse.Namespace) -> int:
+    root = project_root(Path(args.root) if args.root else None)
+    with task_lock(root, args.id):
+        return _review_task_unlocked(args)
 
 def task_store_warning_lines(store: TaskStore) -> list[str]:
     errors = getattr(store, "last_list_errors", [])
@@ -1757,7 +1769,7 @@ def recover_tasks(args: argparse.Namespace) -> int:
 
 
 
-def resume_task(args: argparse.Namespace) -> int:
+def _resume_task_unlocked(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
     item = store.load(args.id)
@@ -1876,6 +1888,12 @@ def resume_task(args: argparse.Namespace) -> int:
         raise
 
 
+
+
+def resume_task(args: argparse.Namespace) -> int:
+    root = project_root(Path(args.root) if args.root else None)
+    with task_lock(root, args.id):
+        return _resume_task_unlocked(args)
 
 def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, timeout: int) -> tuple[float | None, str]:
     """Return a safe wait for a paused task; None means configuration needs owner action."""
