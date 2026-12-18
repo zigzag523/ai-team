@@ -1510,7 +1510,7 @@ def run_full_task(args: argparse.Namespace) -> int:
                 item["active_stage"] = ""
                 store.save(item)
                 print(f"План составлен ({source}); разрешённые файлы проверены локально.")
-                print("\\n" + plan)
+                print("\n" + plan)
             elif status in {"planning", "executing", "reviewing"}:
                 # We own the task lock, so an active status here belongs to a
                 # process that stopped before releasing its lock (e.g. a crash).
