@@ -5,6 +5,7 @@ import sys
 import types
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,26 @@ spec.loader.exec_module(team)
 
 
 class OrchestratorTests(unittest.TestCase):
+    def _create_planned_task(self, root: Path, auto_pipeline: bool = False):
+        root.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+        (root / "tracked.py").write_text("VALUE = 1\\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(root), "add", "tracked.py"], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+        store = team.TaskStore(root)
+        item = store.create("Worktree task", "Recover task-local changes safely", [], baseline_hashes={})
+        item["status"] = "planned"
+        item["plan"] = (
+            "1. Понимание задачи\\n2. Архитектура\\n"
+            "3. Разрешённые к изменению файлы\\n- `change.py`\\n"
+            "4. Этапы реализации"
+        )
+        item["auto_pipeline"] = auto_pipeline
+        store.save(item)
+        return store, item
+
     def test_secret_detector_flags_common_tokens(self):
         self.assertTrue(team.contains_secret_like_text("Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345"))
         self.assertTrue(team.contains_secret_like_text("OPENAI_API_KEY=sk-12345678901234567890"))
@@ -70,6 +91,117 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIn("--ephemeral", cmd)
         self.assertNotIn("--yolo", cmd)
         self.assertEqual(cmd[-1], "-")
+
+    def test_codex_lock_is_free_reports_free_and_occupied_states(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            project = Path(td) / "project"
+            self.assertTrue(team.codex_lock_is_free(project))
+            with team.codex_lock(project):
+                self.assertFalse(team.codex_lock_is_free(project))
+            self.assertTrue(team.codex_lock_is_free(project))
+
+    def test_run_codex_uses_one_project_lock_root_for_distinct_worktrees(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            project = Path(td) / "project"
+            workspaces = [Path(td) / "trees" / "task-a", Path(td) / "trees" / "task-b"]
+            usage = __import__("ai_team.codex_usage", fromlist=["CodexUsage", "UsageWindow"])
+            safe_usage = usage.CodexUsage(
+                True, (usage.UsageWindow("codex", "primary", 10.0, None),), True, "", "chatgpt"
+            )
+            original_lock = team.codex_lock
+            lock_roots = []
+            def recording_lock(lock_root):
+                lock_roots.append(Path(lock_root))
+                return original_lock(lock_root)
+            def fake_runner(cmd, **kwargs):
+                return SimpleNamespace(returncode=0, stdout="Done", stderr="")
+            with patch.object(team, "codex_lock", side_effect=recording_lock):
+                for workspace in workspaces:
+                    self.assertEqual(
+                        team.run_codex(
+                            "safe test prompt", workspace, "read-only",
+                            binary=os.sys.executable, runner=fake_runner,
+                            usage_reader=lambda _binary: safe_usage, lock_root=project,
+                        ),
+                        "Done",
+                    )
+            self.assertEqual(lock_roots, [project, project])
+
+    def test_second_codex_process_cannot_start_while_first_holds_project_lock(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            project = Path(td) / "project"
+            workspace_one = Path(td) / "trees" / "task-one"
+            workspace_two = Path(td) / "trees" / "task-two"
+            ready = Path(td) / "first-started"
+            release = Path(td) / "release-first"
+            outcome = Path(td) / "first-outcome"
+            child_code = r"""
+import importlib.util
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+module_path, project, workspace, ready, release, outcome = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("child_ai_team_orchestrator", module_path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+from ai_team.codex_usage import CodexUsage, UsageWindow
+usage = CodexUsage(True, (UsageWindow("codex", "primary", 10.0, None),), True, "", "chatgpt")
+
+def fake_runner(cmd, **kwargs):
+    Path(ready).write_text("started", encoding="utf-8")
+    deadline = time.monotonic() + 15
+    while not Path(release).exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return SimpleNamespace(returncode=0, stdout="first complete", stderr="")
+
+try:
+    result = module.run_codex(
+        "first prompt", Path(workspace), "read-only",
+        binary=sys.executable, runner=fake_runner,
+        usage_reader=lambda _binary: usage, lock_root=Path(project),
+    )
+    Path(outcome).write_text("ok:" + result, encoding="utf-8")
+except BaseException as exc:
+    Path(outcome).write_text("error:" + type(exc).__name__, encoding="utf-8")
+"""
+            first = subprocess.Popen(
+                [sys.executable, "-c", child_code, str(MODULE), str(project),
+                 str(workspace_one), str(ready), str(release), str(outcome)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            calls = []
+            usage = __import__("ai_team.codex_usage", fromlist=["CodexUsage", "UsageWindow"])
+            safe_usage = usage.CodexUsage(
+                True, (usage.UsageWindow("codex", "primary", 10.0, None),), True, "", "chatgpt"
+            )
+            try:
+                deadline = time.monotonic() + 8
+                while not ready.exists() and first.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(ready.exists(), "Первый процесс не дошёл до fake Codex runner.")
+                def second_runner(cmd, **kwargs):
+                    calls.append(cmd)
+                    return SimpleNamespace(returncode=0, stdout="second complete", stderr="")
+                with self.assertRaises(team.CodexQuotaBlocked):
+                    team.run_codex(
+                        "second prompt", workspace_two, "read-only",
+                        binary=os.sys.executable, runner=second_runner,
+                        usage_reader=lambda _binary: safe_usage, lock_root=project,
+                    )
+                self.assertEqual(calls, [], "Второй Codex runner не должен запускаться до освобождения общего lock.")
+            finally:
+                release.write_text("release", encoding="utf-8")
+                stdout, stderr = first.communicate(timeout=10)
+            self.assertEqual(first.returncode, 0, stderr or stdout)
+            self.assertEqual(outcome.read_text(encoding="utf-8"), "ok:first complete")
 
     def test_run_codex_captures_stdout_and_passes_prompt_on_stdin(self):
         seen = {}
@@ -225,6 +357,110 @@ class OrchestratorTests(unittest.TestCase):
             with patch.object(team, "resume_task", side_effect=fake_resume):
                 self.assertEqual(team.watch_task(args), 0)
             self.assertEqual(store.load(item["id"])["status"], "reviewed")
+
+    def test_watch_task_saves_recovery_snapshot_from_task_worktree(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item = team.prepare_task_worktree(root, store, item)
+            worktree = Path(item["worktree"]["path"])
+            (worktree / "change.py").write_text("VALUE = 2\\n", encoding="utf-8")
+            item = store.load(item["id"])
+            item["status"] = "executing"
+            item["active_stage"] = "execute"
+            store.save(item)
+            args = SimpleNamespace(
+                root=str(root), id=item["id"], poll_seconds=15, max_wait_hours=1,
+                codex_bin="codex", timeout=30,
+            )
+            def fake_resume(_resume_args):
+                current = store.load(item["id"])
+                self.assertEqual(current["recovery_paths"], ["change.py"])
+                self.assertEqual(
+                    current["recovery_hashes"],
+                    team.hash_dirty_paths(worktree, ["change.py"]),
+                )
+                current["status"] = "reviewed"
+                store.save(current)
+                return 0
+            with patch.object(team, "resume_task", side_effect=fake_resume):
+                self.assertEqual(team.watch_task(args), 0)
+
+    def test_watch_all_saves_recovery_snapshot_from_task_worktree(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root, auto_pipeline=True)
+            item = team.prepare_task_worktree(root, store, item)
+            worktree = Path(item["worktree"]["path"])
+            (worktree / "change.py").write_text("VALUE = 3\\n", encoding="utf-8")
+            item = store.load(item["id"])
+            item["status"] = "executing"
+            item["active_stage"] = "execute"
+            store.save(item)
+            args = SimpleNamespace(
+                root=str(root), poll_seconds=15, max_wait_hours=1,
+                codex_bin="codex", timeout=30,
+            )
+            with patch.object(team, "codex_lock_is_free", return_value=False), patch.object(
+                team.time, "sleep", side_effect=KeyboardInterrupt
+            ):
+                self.assertEqual(team.watch_all_task(args), 130)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "interrupted")
+            self.assertEqual(saved["recovery_paths"], ["change.py"])
+            self.assertEqual(
+                saved["recovery_hashes"],
+                team.hash_dirty_paths(worktree, ["change.py"]),
+            )
+
+    def test_invalid_task_worktree_never_falls_back_to_source_checkout_snapshot(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item = team.prepare_task_worktree(root, store, item)
+            (root / "source-only.py").write_text("OWNER_CHANGE = True\\n", encoding="utf-8")
+            item = store.load(item["id"])
+            item["status"] = "executing"
+            item["active_stage"] = "execute"
+            item["worktree"]["path"] = str(root)
+            store.save(item)
+            args = SimpleNamespace(
+                root=str(root), id=item["id"], poll_seconds=15, max_wait_hours=1,
+                codex_bin="codex", timeout=30,
+            )
+            with self.assertRaises(RuntimeError):
+                team.watch_task(args)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "executing")
+            self.assertNotIn("recovery_paths", saved)
+            self.assertNotIn("recovery_hashes", saved)
+            self.assertEqual(saved["worktree"]["state"], "needs_review")
+
+    def test_execute_cli_isolate_flag_prepares_and_uses_task_worktree(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            args = team.build_parser().parse_args([
+                "--root", str(root), "execute", item["id"], "--isolate",
+            ])
+            self.assertTrue(args.isolate)
+            with patch.object(team, "run_codex", return_value="mocked execution report") as fake_codex:
+                self.assertEqual(team.execute_task(args), 0)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "executed")
+            self.assertEqual(saved["worktree"]["state"], "ready")
+            worktree = Path(saved["worktree"]["path"])
+            self.assertTrue(worktree.is_dir())
+            self.assertEqual(Path(fake_codex.call_args.args[1]), worktree)
+            self.assertNotEqual(Path(fake_codex.call_args.args[1]), root)
 
     def test_watch_does_not_retry_router_without_owner_allowlist(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_CONFIG_HOME": td}):

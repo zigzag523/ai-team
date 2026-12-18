@@ -430,7 +430,7 @@ def codex_lock(root: Path) -> FileLock:
 
 def codex_lock_is_free(root: Path) -> bool:
     try:
-        with codex_lock(lock_root or root):
+        with codex_lock(root):
             return True
     except RuntimeError:
         return False
@@ -465,7 +465,8 @@ def run_codex(
         raise RuntimeError(f"Не найден Codex CLI: {binary}. Проверь команду codex.")
 
     try:
-        with codex_lock(root):
+        # All worktrees of one project must contend on the same project-level lock.
+        with codex_lock(lock_root or root):
             try:
                 usage = (usage_reader or read_codex_usage)(resolved)
             except CodexUsageError as exc:
@@ -1876,10 +1877,17 @@ def watch_task(args: argparse.Namespace) -> int:
             # this watcher owns the task lock now and can safely mark it interrupted.
             if status in {"planning", "executing", "reviewing"}:
                 stage = item.get("active_stage") or {"planning": "plan", "executing": "execute", "reviewing": "review"}[status]
+                # Never fall back to the source checkout when a task is bound to a worktree.
+                workspace_root = root
+                if item.get("worktree") is not None:
+                    if stage == "plan":
+                        raise RuntimeError("У задачи на этапе plan неожиданно привязан worktree.")
+                    workspace_root, item = resolve_task_workspace(root, store, item)
+                    validate_plan_baseline(item, root)
                 item["status"] = "interrupted"
                 item["interrupted_stage"] = stage
-                item["recovery_paths"] = git_status_paths(root)
-                item["recovery_hashes"] = hash_dirty_paths(root, item["recovery_paths"])
+                item["recovery_paths"] = git_status_paths(workspace_root)
+                item["recovery_hashes"] = hash_dirty_paths(workspace_root, item["recovery_paths"])
                 item["error"] = "Предыдущий процесс завершился во время активного этапа; watcher проверит состояние перед продолжением."
                 store.save(item)
                 status = "interrupted"
@@ -1976,11 +1984,19 @@ def watch_all_task(args: argparse.Namespace) -> int:
                             stage = item.get("active_stage") or {
                                 "planning": "plan", "executing": "execute", "reviewing": "review",
                             }[status]
-                            recovery_paths = git_status_paths(root)
+                            # A worktree-bound task must be verified before any recovery
+                            # snapshot is taken; invalid bindings fail closed, never to root.
+                            workspace_root = root
+                            if item.get("worktree") is not None:
+                                if stage == "plan":
+                                    raise RuntimeError("У задачи на этапе plan неожиданно привязан worktree.")
+                                workspace_root, item = resolve_task_workspace(root, store, item)
+                                validate_plan_baseline(item, root)
+                            recovery_paths = git_status_paths(workspace_root)
                             item["status"] = "interrupted"
                             item["interrupted_stage"] = stage
                             item["recovery_paths"] = recovery_paths
-                            item["recovery_hashes"] = hash_dirty_paths(root, recovery_paths)
+                            item["recovery_hashes"] = hash_dirty_paths(workspace_root, recovery_paths)
                             item["error"] = (
                                 "Предыдущий процесс завершился во время активного этапа; "
                                 "dispatcher проверит состояние перед продолжением."
@@ -2208,6 +2224,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     execute = sub.add_parser("execute", help="выполнить ранее изученный план через Codex (явное подтверждение владельца)")
     execute.add_argument("id")
+    execute.add_argument(
+        "--isolate", action="store_true",
+        help="подготовить отдельный Git worktree для этой задачи перед запуском",
+    )
     execute.add_argument("--codex-bin", default="codex")
     execute.add_argument("--timeout", type=int, default=3600)
     execute.set_defaults(func=execute_task)
