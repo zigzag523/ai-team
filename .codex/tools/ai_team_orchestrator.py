@@ -1320,6 +1320,7 @@ def execute_task(args: argparse.Namespace) -> int:
     item = store.load(args.id)
     if item.get("status") != "planned" or not item.get("plan"):
         raise RuntimeError("Выполнять можно только задачу со статусом planned и сохранённым планом.")
+    validate_plan_baseline(item, root)
     allowed_paths = validate_execution_scope(item, root)
     if contains_secret_like_text(item["plan"] + item["request"]):
         raise RuntimeError("В задаче/плане обнаружен текст, похожий на секрет; запуск отменён.")
