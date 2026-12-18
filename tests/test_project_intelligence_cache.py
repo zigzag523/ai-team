@@ -103,7 +103,7 @@ class ProjectIntelligenceCacheTests(unittest.TestCase):
             root.mkdir()
             self._project(root)
             with patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
-                with patch.object(project_intelligence, "_save_analysis_cache", side_effect=OSError("read-only")):
+                with patch.object(project_intelligence.tempfile, "mkstemp", side_effect=OSError("read-only")):
                     profile = analyze_project(root)
                 self.assertEqual(profile["python"]["files"], 2)
                 self.assertEqual(profile["analysis_cache"]["misses"], 2)
