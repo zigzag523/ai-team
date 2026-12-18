@@ -1532,17 +1532,20 @@ def review_task(args: argparse.Namespace) -> int:
     item = store.load(args.id)
     if item.get("status") != "executed":
         raise RuntimeError("Ревью доступно только после успешного завершения execute.")
+    workspace_root, item = resolve_task_workspace(root, store, item)
+    if item.get("worktree") is not None:
+        validate_plan_baseline(item, root)
     reviewer_mode = getattr(args, "reviewer", None) or item.get("reviewer_mode", "auto")
     item["reviewer_mode"] = reviewer_mode
     item["status"] = "reviewing"
     item["active_stage"] = "review"
     store.save(item)
     try:
-        current = git_status_paths(root)
-        current_hashes = hash_dirty_paths(root, current)
+        current = git_status_paths(workspace_root)
+        current_hashes = hash_dirty_paths(workspace_root, current)
         if current != item.get("after_paths", []) or current_hashes != item.get("after_hashes", {}):
             raise RuntimeError("Git status/файлы изменились после execute. Сначала проверь новые изменения; ревью остановлено, чтобы не смешать задачи.")
-        report, source = generate_review_for_item(root, item, current, reviewer_mode, args.codex_bin, args.timeout)
+        report, source = generate_review_for_item(workspace_root, item, current, reviewer_mode, args.codex_bin, args.timeout, lock_root=root)
         item["review_source"] = source
         if contains_secret_like_text(report):
             raise RuntimeError("В ревью обнаружен текст, похожий на секрет; отчёт не сохранён.")
@@ -1563,8 +1566,8 @@ def review_task(args: argparse.Namespace) -> int:
         elif isinstance(exc, subprocess.TimeoutExpired):
             item["status"] = "interrupted"
             item["interrupted_stage"] = "review"
-            item["recovery_paths"] = git_status_paths(root)
-            item["recovery_hashes"] = hash_dirty_paths(root, item["recovery_paths"])
+            item["recovery_paths"] = git_status_paths(workspace_root)
+            item["recovery_hashes"] = hash_dirty_paths(workspace_root, item["recovery_paths"])
             item["pause_stage"] = ""
         else:
             item["status"] = "review_failed"
