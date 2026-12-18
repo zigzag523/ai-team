@@ -49,12 +49,12 @@ class TestRouterHTTPDiagnostics(unittest.TestCase):
 
     def test_local_diagnostics_match_policy_config_and_key_without_leaking_value(self):
         cfg = MODULE.default_config()
-        cfg["roles"]["general"] = [{"provider": "gemini", "model": "gemini-test-model"}]
+        cfg["roles"]["general"] = [{"provider": "gemini", "model": "gemini-3.5-flash-lite"}]
         cfg["roles"]["coder"] = [{"provider": "openrouter", "model": "openrouter/free"}]
         policy = {
             "schema_version": 1,
             "router_free_routes": {
-                "general": [{"provider": "gemini", "model": "gemini-test-model"}],
+                "general": [{"provider": "gemini", "model": "gemini-3.5-flash-lite"}],
                 "coder": [{"provider": "openrouter", "model": "different-model"}],
             },
         }
@@ -64,18 +64,16 @@ class TestRouterHTTPDiagnostics(unittest.TestCase):
             keys={"GEMINI_API_KEY": key_secret},
             policy=policy,
         )
-        self.assertIn("policy, router.json и наличие ключа совпадают", output)
-        self.assertIn("router.json не содержит совпадающих", output)
+        self.assertIn("готов: gemini/gemini-3.5-flash-lite", output)
+        self.assertIn("нет совпадающего разрешённого бесплатного маршрута", output)
+        self.assertIn("API-запросы не выполнялись", output)
         self.assertNotIn(key_secret, output)
-        self.assertIn("сетевые запросы", output)
-
     def test_missing_policy_is_fail_closed(self):
         cfg = MODULE.default_config()
-        cfg["roles"]["planner"] = [{"provider": "gemini", "model": "model-x"}]
+        cfg["roles"]["planner"] = [{"provider": "gemini", "model": "gemini-3.5-flash-lite"}]
         output = MODULE.render_diagnostics(config=cfg, keys={}, policy={"router_free_routes": {}})
-        self.assertIn("нет разрешённых пар", output)
-        self.assertIn("не выполнялись", output)
-
+        self.assertIn("нет совпадающего разрешённого бесплатного маршрута", output)
+        self.assertIn("API-запросы не выполнялись", output)
     def test_discover_models_uses_authorization_header_not_query_string(self):
         seen = {}
         class FakeResponse:
@@ -90,13 +88,11 @@ class TestRouterHTTPDiagnostics(unittest.TestCase):
             seen["headers"] = dict(request.header_items())
             seen["timeout"] = timeout
             return FakeResponse()
-        with patch.dict(os.environ, {"GROQ_API_KEY": "dummy-test-key"}, clear=True):
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "dummy-test-key"}, clear=True):
             status = MODULE.discover_models(opener=opener)
         self.assertEqual(status, 0)
         self.assertNotIn("dummy-test-key", seen["url"])
         self.assertIn("Authorization", seen["headers"])
         self.assertEqual(seen["timeout"], 15)
-
-
 if __name__ == "__main__":
     unittest.main()
