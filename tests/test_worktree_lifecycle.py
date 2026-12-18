@@ -54,6 +54,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         binding = self.lifecycle.prepare(self.task["id"], self.base_commit)
         saved = self.store.load(self.task["id"])
         self.assertEqual(binding["state"], "ready")
+        self.assertEqual(saved["baseline_commit"], self.base_commit)
         self.assertEqual(saved["worktree"], binding)
         self.assertEqual(Path(binding["path"]).resolve(), (self.manager.worktrees_directory / self.task["id"]).resolve())
         inspected = self.manager.inspect(self.task["id"])
@@ -129,6 +130,16 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(recovered["state"], "needs_review")
         self.assertEqual(recovered["issue"], "unexpected_changes")
         self.assertEqual((tree / ".env").read_text(encoding="utf-8"), "LOCAL_SECRET=do-not-touch\n")
+
+    def test_prepare_rejects_commit_different_from_task_planning_baseline(self):
+        (self.root / "later.txt").write_text("new baseline\n", encoding="utf-8")
+        self._git("add", "later.txt")
+        self._git("commit", "-qm", "later baseline")
+        later_commit = self._git("rev-parse", "HEAD")
+        self.assertNotEqual(later_commit, self.task["baseline_commit"])
+        with self.assertRaisesRegex(WorktreeLifecycleError, "не совпадает с commit"):
+            self.lifecycle.prepare(self.task["id"], later_commit)
+        self.assertNotIn("worktree", self.store.load(self.task["id"]))
 
     def test_prepare_refuses_wrong_task_state_and_invalid_commit(self):
         item = self.store.load(self.task["id"])
