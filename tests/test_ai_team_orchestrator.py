@@ -810,5 +810,133 @@ class OrchestratorTests(unittest.TestCase):
             self.assertTrue(saved["auto_pipeline_complete"])
             self.assertIn("read-only", saved["error"])
 
+
+    def test_cli_exposes_isolation_and_parallel_worker_limits(self):
+        run_args = team.build_parser().parse_args(["run", "change module", "--isolate"])
+        self.assertTrue(run_args.isolate)
+        plan_args = team.build_parser().parse_args([
+            "plan", "--title", "change module", "--task-file", "TASK.md", "--isolate",
+        ])
+        self.assertTrue(plan_args.isolate)
+        execute_args = team.build_parser().parse_args(["execute", "0123456789", "--isolate"])
+        self.assertTrue(execute_args.isolate)
+        watch_args = team.build_parser().parse_args(["watch-all", "--workers", "3"])
+        self.assertEqual(watch_args.workers, 3)
+
+    def test_execute_isolated_task_writes_only_to_its_worktree(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "README.md").write_text("base\\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+
+            store = team.TaskStore(root)
+            item = store.create("Isolated task", "Create a module", [], baseline_hashes={})
+            item["status"] = "planned"
+            item["isolate"] = True
+            item["plan"] = (
+                "1. Понимание задачи\\n2. Архитектура\\n"
+                "3. Разрешённые к изменению файлы\\n- `new_feature.py`\\n"
+                "4. Этапы реализации\\n"
+            )
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
+
+            def fake_run_codex(prompt, workspace, sandbox, binary, timeout=10, lock_root=None):
+                self.assertNotEqual(workspace.resolve(), root.resolve())
+                self.assertEqual(lock_root.resolve(), root.resolve())
+                (workspace / "new_feature.py").write_text("VALUE = 1\\n", encoding="utf-8")
+                return "Implemented in isolated worktree"
+
+            with patch.object(team, "run_codex", side_effect=fake_run_codex):
+                self.assertEqual(team.execute_task(args), 0)
+
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "executed")
+            self.assertEqual(saved["worktree"]["state"], "ready")
+            worktree = Path(saved["worktree"]["path"])
+            self.assertEqual((worktree / "new_feature.py").read_text(encoding="utf-8"), "VALUE = 1\\n")
+            self.assertFalse((root / "new_feature.py").exists())
+            self.assertEqual(team.git_status_paths(root), [])
+
+    def test_isolated_quota_resume_preserves_partial_worktree_output(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "README.md").write_text("base\\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+
+            store = team.TaskStore(root)
+            item = store.create("Quota isolated task", "Create a module", [], baseline_hashes={})
+            item["status"] = "planned"
+            item["isolate"] = True
+            item["plan"] = (
+                "1. Понимание задачи\\n2. Архитектура\\n"
+                "3. Разрешённые к изменению файлы\\n- `new_feature.py`\\n"
+                "4. Этапы реализации\\n"
+            )
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
+            calls = []
+
+            def fake_run_codex(prompt, workspace, sandbox, binary, timeout=10, lock_root=None):
+                calls.append(workspace)
+                target = workspace / "new_feature.py"
+                if len(calls) == 1:
+                    target.write_text("PARTIAL = True\\n", encoding="utf-8")
+                    raise team.CodexQuotaBlocked("quota exhausted")
+                self.assertEqual(target.read_text(encoding="utf-8"), "PARTIAL = True\\n")
+                target.write_text("PARTIAL = True\\nCOMPLETE = True\\n", encoding="utf-8")
+                return "Resumed without discarding partial output"
+
+            with patch.object(team, "run_codex", side_effect=fake_run_codex):
+                with self.assertRaises(team.CodexQuotaBlocked):
+                    team.execute_task(args)
+                paused = store.load(item["id"])
+                self.assertEqual(paused["status"], "quota_paused")
+                worktree_path = Path(paused["worktree"]["path"])
+                self.assertEqual((worktree_path / "new_feature.py").read_text(encoding="utf-8"), "PARTIAL = True\\n")
+                resume_args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
+                self.assertEqual(team.resume_task(resume_args), 0)
+
+            resumed = store.load(item["id"])
+            self.assertEqual(resumed["status"], "executed")
+            self.assertEqual(Path(resumed["worktree"]["path"]), worktree_path)
+            self.assertEqual(
+                (worktree_path / "new_feature.py").read_text(encoding="utf-8"),
+                "PARTIAL = True\\nCOMPLETE = True\\n",
+            )
+            self.assertEqual(team.git_status_paths(root), [])
+
+    def test_parallel_dispatcher_leaves_non_isolated_tasks_untouched(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            store = team.TaskStore(root)
+            item = store.create("Legacy task", "Do not touch in parallel mode", [])
+            item["status"] = "planned"
+            item["auto_pipeline"] = True
+            item["isolate"] = False
+            store.save(item)
+            args = SimpleNamespace(poll_seconds=15, codex_bin="codex", timeout=10)
+            outcome, detail = team._dispatch_watch_all_candidate(root, store, item["id"], args)
+            self.assertEqual(outcome, "needs_isolation")
+            self.assertIn("--isolate", detail)
+            self.assertEqual(store.load(item["id"])["status"], "planned")
+
 if __name__ == "__main__":
     unittest.main()
