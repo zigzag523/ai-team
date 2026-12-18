@@ -7,12 +7,12 @@
 3. `llm_router.py` — текстовые вызовы провайдеров. Это не клиент с tool-calling и не замена Codex CLI.
 4. `ai_team/router_policy.py` — локальный allow-list разрешённых пар provider/model.
 5. `ai_team/router_selection.py` — локальная оценка сложности задачи и стабильное ранжирование только Gemini/OpenRouter из уже одобренного набора.
-5. `ai_team/router_budget.py`, `router_cooldowns.py`, `codex_usage.py` — локальные ограничения, backoff и снимок квоты Codex.
-6. `ai_team/router_patch.py` — проверка подготовленных unified diff до применения.
-7. `ai_team/agent_registry.py`, `stats.py` — состояния агентов и статистика.
-8. `ai_team/telegram_controller.py` — необязательная внешняя панель управления, запускаемая только вручную.
-9. `ai_team/execution_guard.py`, `project_paths.py`, `secret_scan.py` — snapshot/verdict-привязка, единый root resolver и общий детектор секретов.
-10. `ai_team/router_routes.py`, `router_limits.py`, `router_errors.py` — единое решение о маршрутах, лимитах и типизированных ошибках Router.
+6. `ai_team/router_budget.py`, `router_cooldowns.py`, `codex_usage.py` — локальные ограничения и backoff.
+7. `ai_team/router_patch.py` — проверка подготовленных unified diff до применения.
+8. `ai_team/agent_registry.py`, `stats.py` — состояния агентов и статистика.
+9. `ai_team/telegram_controller.py` — необязательная внешняя панель управления, запускаемая только вручную.
+10. `ai_team/execution_guard.py`, `project_paths.py`, `secret_scan.py` — snapshot/verdict-привязка, единый root resolver и общий детектор секретов.
+11. `ai_team/router_routes.py`, `router_limits.py`, `router_errors.py` — единое решение о маршрутах, лимитах и типизированных ошибках Router.
 
 ## Потоки
 
