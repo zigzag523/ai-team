@@ -23,7 +23,10 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable
 
-from ai_team.router_errors import RouterConfigError
+from ai_team.router_errors import (
+    RouterAuthError, RouterBillingError, RouterConfigError,
+    RouterRateLimitError, RouterTransientError, classify_router_error,
+)
 from ai_team.router_limits import cap_output_tokens
 from ai_team.router_routes import free_route_decision
 from ai_team.secret_scan import contains_secret_in_payload, contains_secret_like_text
@@ -713,6 +716,7 @@ class ModelRouter:
         retry_attempts = limits["retry_attempts"]
         max_fallbacks = limits["max_fallbacks"]
         failures, attempts = [], 0
+        last_provider_error: ProviderError | None = None
         prompt_estimate = max(1, (len(prompt) + len(system) + 1) // 2)
         selected_routes = routes[:max_fallbacks + 1]
         for route_index, route in enumerate(selected_routes):
@@ -751,11 +755,21 @@ class ModelRouter:
                         reservation, actual, "failed", finish_reason=exc.finish_reason
                     )
                     failures.append(str(exc))
-                    if exc.status in (401, 403):
-                        raise RuntimeError(str(exc) + "; исправь ключ или права доступа") from None
+                    last_provider_error = exc
+                    classified = classify_router_error(exc)
+                    if isinstance(classified, (RouterAuthError, RouterBillingError)):
+                        # Authentication, billing and exhausted-quota signals are not
+                        # ordinary model failures: stop rather than probing more routes.
+                        raise classified from None
                     if exc.transient and retry_index < retry_attempts:
-                        # Respect Retry-After when provided, but cap the wait so retries stay bounded.
+                        # Never repeat a rate-limited route. For other transient errors,
+                        # retry only when doing so cannot violate the provider's
+                        # Retry-After window; longer waits are handed to the caller.
+                        if isinstance(classified, RouterRateLimitError):
+                            break
                         delay = exc.retry_after if exc.retry_after is not None else min(2 ** retry_index, 4)
+                        if exc.retry_after is not None and delay > 5.0:
+                            break
                         time.sleep(min(max(delay, 0.0), 5.0))
                         continue
                     break
@@ -767,6 +781,12 @@ class ModelRouter:
                     raise
             if route_index >= max_fallbacks:
                 break
+        if last_provider_error is not None:
+            classified = classify_router_error(last_provider_error)
+            if isinstance(classified, (RouterRateLimitError, RouterTransientError)):
+                # Preserve status and Retry-After so the task layer can persist a
+                # cooldown and pause until the route is eligible again.
+                raise classified from None
         detail = "; ".join(failures[-6:]) or "нет доступных настроенных провайдеров"
         raise RuntimeError("Все маршруты исчерпаны: " + detail)
 
