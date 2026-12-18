@@ -72,6 +72,36 @@ def contains_secret_like_text(value: str) -> bool:
     return any(pattern.search(value) for pattern in SECRET_PATTERNS)
 
 
+REVIEW_VERDICTS = frozenset({"APPROVE", "CHANGES_REQUIRED", "INCOMPLETE"})
+
+
+def parse_review_verdict(report: str) -> str | None:
+    """Accept only one unambiguous, explicitly labelled final-review verdict."""
+    if not isinstance(report, str):
+        return None
+
+    found: list[str] = []
+    for raw_line in report.splitlines():
+        line = raw_line.strip()
+        line = re.sub(r"^(?:[-*•]\s+|#{1,6}\s*)+", "", line)
+        line = line.replace("**", "").replace("__", "").replace("`", "").strip()
+        if not re.match(r"^(?:вердикт|verdict)\b", line, flags=re.IGNORECASE):
+            continue
+        match = re.fullmatch(
+            r"(?:вердикт|verdict)\s*[:：]\s*(APPROVE|CHANGES_REQUIRED|INCOMPLETE)[.!]?",
+            line,
+            flags=re.IGNORECASE,
+        )
+        if match is None:
+            return None
+        found.append(match.group(1).upper())
+
+    unique = set(found)
+    if len(unique) != 1:
+        return None
+    return next(iter(unique))
+
+
 def project_root(start: Path | None = None) -> Path:
     cwd = (start or Path.cwd()).expanduser().resolve()
     proc = subprocess.run(
@@ -869,7 +899,7 @@ def router_review(root: Path, item: dict, current_paths: list[str], paid: bool =
 DIFF / КОНТЕКСТ ИЗМЕНЕНИЙ:
 {evidence}
 
-Верни: блокирующие замечания с доказательствами, неблокирующие замечания, ограничения анализа и вердикт APPROVE / CHANGES_REQUIRED / INCOMPLETE. Не выдумывай запуск тестов и не выполняй никаких действий.
+Верни: блокирующие замечания с доказательствами, неблокирующие замечания и ограничения анализа. Последняя отдельная строка отчёта должна иметь строго один формат: `Вердикт: APPROVE`, `Вердикт: CHANGES_REQUIRED` или `Вердикт: INCOMPLETE`. Не добавляй к строке вердикта пояснений и не перечисляй альтернативные вердикты. Не выдумывай запуск тестов и не выполняй никаких действий.
 
 В конце добавь PROJECT_MEMORY_PROPOSALS_JSON: и JSON-массив не более чем из 3 подтверждённых долговечных фактов (category, text, evidence); допустимые категории: architecture, decision, api, issue, constraint, workflow, change, general. Не включай секреты, предположения, персональные данные или локальные пути. Если фактов нет, верни []. Предложения не попадут в контекст без подтверждения владельцем.
 """
@@ -1046,7 +1076,7 @@ def build_review_prompt(item: dict, current_paths: list[str]) -> str:
 - Блокирующие замечания (с файлами/строками и доказательствами).
 - Неблокирующие замечания.
 - Проверка тестов: что подтверждено, а что только заявлено исполнителем.
-- Вердикт: APPROVE / CHANGES_REQUIRED / INCOMPLETE.
+- Последняя отдельная строка отчёта должна иметь строго один формат: `Вердикт: APPROVE`, `Вердикт: CHANGES_REQUIRED` или `Вердикт: INCOMPLETE`. Не добавляй пояснений и не перечисляй альтернативные вердикты.
 
 В конце добавь PROJECT_MEMORY_PROPOSALS_JSON: и JSON-массив не более чем из 3 объектов с полями category, text, evidence. Допустимые категории: architecture, decision, api, issue, constraint, workflow, change, general. Только долговечные факты, подтверждённые diff; никаких предположений, секретов, токенов, персональных данных или локальных путей пользователя. Если фактов нет, верни []. Предложения будут pending и не попадут в контекст до подтверждения владельцем.
 """
@@ -1133,7 +1163,8 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
         if item.get("status") != "reviewed":
             return 0
         report = item.get("review_report", "")
-        if re.search(r"\bCHANGES_REQUIRED\b", report, flags=re.IGNORECASE):
+        verdict = parse_review_verdict(report)
+        if verdict == "CHANGES_REQUIRED":
             cycles = int(item.get("repair_cycles", 0))
             if cycles >= MAX_REPAIR_CYCLES:
                 item["status"] = "changes_required"
@@ -1147,9 +1178,9 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
             item["error"] = "Запущен ограниченный цикл исправления по замечаниям ревью."
             store.save(item)
             continue
-        if re.search(r"\bINCOMPLETE\b", report, flags=re.IGNORECASE) or not re.search(r"\bAPPROVE\b", report, flags=re.IGNORECASE):
+        if verdict != "APPROVE":
             item["status"] = "review_incomplete"
-            item["error"] = "Ревью не подтвердило APPROVE; нужна ручная проверка."
+            item["error"] = "Нет единственного явного вердикта APPROVE; нужна ручная проверка."
             store.save(item)
             return 1
         item["auto_pipeline_complete"] = True
