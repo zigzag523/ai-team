@@ -168,7 +168,7 @@ class TaskStore:
                 or re.fullmatch(r"[0-9a-f]{40,64}", worktree["base_commit"]) is None
                 or not isinstance(worktree.get("path"), str)
                 or not Path(worktree["path"]).is_absolute()
-                or "\\x00" in worktree["path"]
+                or chr(0) in worktree["path"]
                 or os.path.normpath(worktree["path"]) != worktree["path"]
                 or not isinstance(worktree.get("updated_at"), str)
                 or not 1 <= len(worktree["updated_at"]) <= 64
