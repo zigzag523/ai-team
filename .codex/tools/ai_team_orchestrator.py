@@ -1556,6 +1556,13 @@ def review_task(args: argparse.Namespace) -> int:
     item = store.load(args.id)
     if item.get("status") != "executed":
         raise RuntimeError("Ревью доступно только после успешного завершения execute.")
+    # Direct review starts from status=executed with no active_stage. Do not
+    # infer the required workspace from transient stage/status metadata.
+    if item.get("isolate") is True and item.get("worktree") is None:
+        raise RuntimeError(
+            "Потеряна обязательная привязка изолированного worktree для этапа review. "
+            "Reviewer и Codex не запускаются; проверь задачу вручную."
+        )
     workspace_root, item = resolve_task_workspace(root, store, item)
     if item.get("worktree") is not None:
         validate_plan_baseline(item, root)
