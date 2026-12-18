@@ -24,7 +24,7 @@ import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Callable, Sequence
 
@@ -407,6 +407,82 @@ def task_lock(root: Path, task_id: str) -> FileLock:
     if not re.fullmatch(r"[a-f0-9]{10}", task_id):
         raise RuntimeError("Некорректный ID задачи.")
     return FileLock(state_dir(root) / f"task-{task_id}.lock", "Эта задача уже выполняется другим процессом AI Team.")
+
+
+class TaskScopeConflictError(RuntimeError):
+    """A different recoverable task already owns an overlapping write scope."""
+
+
+def execution_scope_lock(root: Path) -> FileLock:
+    return FileLock(
+        state_dir(root) / "execution-scope.lock",
+        "Другой процесс проверяет или занимает scope выполнения; повтори запуск.",
+        wait_timeout=5,
+    )
+
+
+def execution_paths_overlap(first: str, second: str) -> bool:
+    """Treat identical and ancestor/descendant paths as conflicting write scopes."""
+    left = PurePosixPath(first).as_posix().rstrip("/")
+    right = PurePosixPath(second).as_posix().rstrip("/")
+    return left == right or left.startswith(right + "/") or right.startswith(left + "/")
+
+
+def _active_execution_paths(item: dict) -> list[str] | None:
+    status = item.get("status")
+    stage = item.get("active_stage") if status == "executing" else (
+        item.get("pause_stage") or item.get("interrupted_stage")
+    )
+    is_active = (
+        (status == "executing" and stage == "execute")
+        or (status in {"interrupted", "quota_paused", "router_paused"} and stage == "execute")
+    )
+    if not is_active:
+        return None
+    paths = item.get("allowed_paths")
+    if not isinstance(paths, list) or not paths or any(not isinstance(path, str) for path in paths):
+        return []
+    return paths
+
+
+def begin_execution_stage(root: Path, store: TaskStore, item: dict, allowed_paths: list[str]) -> None:
+    """Atomically reject overlapping active tasks before recording this task as executing."""
+    with execution_scope_lock(root):
+        other_tasks = store.list()
+        if store.last_list_errors:
+            names = ", ".join(name for name, _error in store.last_list_errors[:5])
+            raise TaskScopeConflictError(
+                "Нельзя безопасно подтвердить отсутствие пересекающихся задач: "
+                f"TaskStore содержит повреждённые записи ({names}). Проверь их вручную."
+            )
+        for other in other_tasks:
+            if other.get("id") == item.get("id"):
+                continue
+            other_paths = _active_execution_paths(other)
+            if other_paths is None:
+                continue
+            if not other_paths:
+                raise TaskScopeConflictError(
+                    f"Активная задача {other.get('id')} не содержит проверяемого списка allowed_paths; "
+                    "новая запись заблокирована до ручной проверки."
+                )
+            overlaps = sorted({
+                current for current in allowed_paths
+                for claimed in other_paths
+                if execution_paths_overlap(current, claimed)
+            })
+            if overlaps:
+                raise TaskScopeConflictError(
+                    f"Задача {other.get('id')} уже выполняется или ожидает recovery "
+                    f"с пересекающимся scope: {', '.join(overlaps[:10])}. "
+                    "Текущая задача остаётся в очереди до освобождения этих файлов."
+                )
+
+        item["status"] = "executing"
+        item["active_stage"] = "execute"
+        item["allowed_paths"] = list(allowed_paths)
+        item["error"] = ""
+        store.save(item)
 
 
 def codex_lock(root: Path, wait_timeout: float = 0) -> FileLock:
