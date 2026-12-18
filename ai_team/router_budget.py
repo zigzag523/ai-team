@@ -14,12 +14,37 @@ from pathlib import Path
 from typing import Any
 
 
-MAX_DAILY_REQUESTS = 30
-MAX_DAILY_TOKENS = 30_000
+# Local guardrails are optional and disabled by default. Provider-side free-tier
+# quotas remain authoritative; HTTP 429/temporary failures are handled by cooldowns.
+MAX_DAILY_REQUESTS = 0
+MAX_DAILY_TOKENS = 0
+MAX_DAILY_REQUESTS_ENV = "AI_TEAM_ROUTER_MAX_DAILY_REQUESTS"
+MAX_DAILY_TOKENS_ENV = "AI_TEAM_ROUTER_MAX_DAILY_TOKENS"
 
 
 class RouterBudgetError(RuntimeError):
     pass
+
+
+def _configured_limit(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise RouterBudgetError(f"Переменная {name} должна быть целым числом >= 0.") from None
+    if value < 0:
+        raise RouterBudgetError(f"Переменная {name} должна быть целым числом >= 0.")
+    return value
+
+
+def _daily_limits() -> tuple[int, int]:
+    """Return optional local ceilings; zero means no AI Team hard cap."""
+    return (
+        _configured_limit(MAX_DAILY_REQUESTS_ENV, MAX_DAILY_REQUESTS),
+        _configured_limit(MAX_DAILY_TOKENS_ENV, MAX_DAILY_TOKENS),
+    )
 
 
 def _base_dir() -> Path:
@@ -86,6 +111,7 @@ def reserve_router_budget(prompt_tokens: int, output_tokens: int, max_attempts: 
     if min(prompt_tokens, output_tokens, max_attempts) < 1:
         raise ValueError("Параметры бюджета Router должны быть положительными.")
     reserved_tokens = (prompt_tokens + output_tokens) * max_attempts
+    request_limit, token_limit = _daily_limits()
     day = datetime.now(timezone.utc).date().isoformat()
     stream, data = _locked_state()
     try:
@@ -95,10 +121,16 @@ def reserve_router_budget(prompt_tokens: int, output_tokens: int, max_attempts: 
             raise RouterBudgetError("Неверная запись дневного бюджета Router.")
         requests = int(today.get("requests", 0))
         tokens = int(today.get("tokens", 0))
-        if requests + max_attempts > MAX_DAILY_REQUESTS:
-            raise RouterBudgetError(f"Достигнут внутренний лимит AI Team Router: {MAX_DAILY_REQUESTS} попыток в сутки.")
-        if tokens + reserved_tokens > MAX_DAILY_TOKENS:
-            raise RouterBudgetError(f"Достигнут внутренний лимит AI Team Router: {MAX_DAILY_TOKENS} токенов в сутки.")
+        if request_limit and requests + max_attempts > request_limit:
+            raise RouterBudgetError(
+                f"Достигнут локальный лимит AI Team Router: {request_limit} попыток в сутки "
+                f"(настройка {MAX_DAILY_REQUESTS_ENV})."
+            )
+        if token_limit and tokens + reserved_tokens > token_limit:
+            raise RouterBudgetError(
+                f"Достигнут локальный лимит AI Team Router: {token_limit} токенов в сутки "
+                f"(настройка {MAX_DAILY_TOKENS_ENV})."
+            )
         today["requests"] = requests + max_attempts
         today["tokens"] = tokens + reserved_tokens
         days[day] = today
@@ -151,15 +183,18 @@ def settle_router_budget(ticket: dict, actual_tokens: int | None, actual_attempt
 
 def router_budget_status() -> str:
     day = datetime.now(timezone.utc).date().isoformat()
+    request_limit, token_limit = _daily_limits()
+    request_label = str(request_limit) if request_limit else "без лимита"
+    token_label = str(token_limit) if token_limit else "без лимита"
     stream, data = _locked_state()
     try:
         record = data.get("days", {}).get(day, {"requests": 0, "tokens": 0})
         requests = int(record.get("requests", 0))
         tokens = int(record.get("tokens", 0))
         return (
-            f"Попытки: {requests}/{MAX_DAILY_REQUESTS}; "
-            f"локальная оценка токенов: {tokens}/{MAX_DAILY_TOKENS}. "
-            "Это внутренний предохранитель AI Team, не остаток квоты провайдера."
+            f"Попытки: {requests}/{request_label}; "
+            f"локальная оценка токенов: {tokens}/{token_label}. "
+            "Это локальная статистика AI Team, не остаток квоты провайдера."
         )
     finally:
         fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
