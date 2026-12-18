@@ -882,7 +882,9 @@ class OrchestratorTests(unittest.TestCase):
             item = store.create("Quota isolated task", "Create a module", [], baseline_hashes={})
             item["status"] = "planned"
             item["isolate"] = True
-            item["plan"] = (
+            item["auto_pipeline"] = True
+            item["reviewer_mode"] = "router"
+            item["plan" = (
                 "1. Понимание задачи\n2. Архитектура\n"
                 "3. Разрешённые к изменению файлы\n- `new_feature.py`\n"
                 "4. Этапы реализации\n"
@@ -901,7 +903,18 @@ class OrchestratorTests(unittest.TestCase):
                 target.write_text("PARTIAL = True\nCOMPLETE = True\n", encoding="utf-8")
                 return "Resumed without discarding partial output"
 
-            with patch.object(team, "run_codex", side_effect=fake_run_codex):
+            def fake_review(review_args):
+                # This lock can only be acquired after resume_task released its stage lock.
+                with team.task_lock(root, item["id"]):
+                    latest = store.load(item["id"])
+                    latest["status"] = "reviewed"
+                    latest["review_report"] = "Verdict: APPROVE"
+                    latest["review_source"] = "test"
+                    store.save(latest)
+                return 0
+
+            with patch.object(team, "run_codex", side_effect=fake_run_codex), \
+                 patch.object(team, "review_task", side_effect=fake_review):
                 with self.assertRaises(team.CodexQuotaBlocked):
                     team.execute_task(args)
                 paused = store.load(item["id"])
@@ -912,7 +925,8 @@ class OrchestratorTests(unittest.TestCase):
                 self.assertEqual(team.resume_task(resume_args), 0)
 
             resumed = store.load(item["id"])
-            self.assertEqual(resumed["status"], "executed")
+            self.assertEqual(resumed["status"], "reviewed")
+            self.assertTrue(resumed["auto_pipeline_complete"])
             self.assertEqual(Path(resumed["worktree"]["path"]), worktree_path)
             self.assertEqual(
                 (worktree_path / "new_feature.py").read_text(encoding="utf-8"),
