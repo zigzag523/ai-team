@@ -338,9 +338,10 @@ class LockBusyError(RuntimeError):
 
 class FileLock:
     """Small non-blocking process lock; the OS releases it after a crash."""
-    def __init__(self, path: Path, message: str):
+    def __init__(self, path: Path, message: str, wait_timeout: float = 0):
         self.path = path
         self.message = message
+        self.wait_timeout = max(0.0, float(wait_timeout))
         self.stream = None
 
     def __enter__(self):
@@ -362,7 +363,22 @@ class FileLock:
             self.stream = os.fdopen(descriptor, "a+", encoding="utf-8")
             descriptor = None
             try:
-                fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if self.wait_timeout:
+                    deadline = time.monotonic() + self.wait_timeout
+                    while True:
+                        try:
+                            fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                raise LockBusyError(self.message) from None
+                            time.sleep(0.1)
+                else:
+                    fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except LockBusyError:
+                self.stream.close()
+                self.stream = None
+                raise
             except BlockingIOError:
                 self.stream.close()
                 self.stream = None
@@ -392,8 +408,12 @@ def task_lock(root: Path, task_id: str) -> FileLock:
     return FileLock(state_dir(root) / f"task-{task_id}.lock", "Эта задача уже выполняется другим процессом AI Team.")
 
 
-def codex_lock(root: Path) -> FileLock:
-    return FileLock(state_dir(root) / "codex-execution.lock", "Другой процесс уже использует Codex; параллельный запуск остановлен.")
+def codex_lock(root: Path, wait_timeout: float = 0) -> FileLock:
+    return FileLock(
+        state_dir(root) / "codex-execution.lock",
+        "Другой процесс уже использует Codex; параллельный запуск остановлен.",
+        wait_timeout=wait_timeout,
+    )
 
 
 def codex_lock_is_free(root: Path) -> bool:
@@ -406,6 +426,8 @@ def codex_lock_is_free(root: Path) -> bool:
 
 def prepare_task_worktree(root: Path, store: TaskStore, item: dict) -> dict:
     """Create and persist one task's isolated workspace from its immutable baseline."""
+    if item.get("worktree") is not None:
+        return item
     baseline_commit = item.get("baseline_commit")
     if not isinstance(baseline_commit, str):
         raise RuntimeError("У задачи нет доверенного baseline commit; worktree не создаётся.")
@@ -474,13 +496,15 @@ def run_codex(
     runner: Callable = subprocess.run,
     timeout: int = 3600,
     usage_reader: Callable | None = None,
+    lock_root: Path | None = None,
 ) -> str:
     resolved = shutil.which(binary) if os.path.sep not in binary else binary
     if not resolved or not Path(resolved).exists():
         raise RuntimeError(f"Не найден Codex CLI: {binary}. Проверь команду codex.")
 
     try:
-        with codex_lock(root):
+        # All worktrees of one project must contend on the same project-level lock.
+        with codex_lock(lock_root or root, wait_timeout=timeout):
             try:
                 usage = (usage_reader or read_codex_usage)(resolved)
             except CodexUsageError as exc:
@@ -516,6 +540,7 @@ def run_codex(
     if len(output) > MAX_OUTPUT_CHARS:
         output = output[:MAX_OUTPUT_CHARS] + "\n\n[Отчёт обрезан по лимиту размера.]"
     return output
+
 
 
 def _router_generate(root: Path, role: str, prompt: str, system: str, max_output_tokens: int) -> tuple[str, str]:
@@ -1269,7 +1294,10 @@ def generate_plan_for_item(root: Path, item: dict, planner_mode: str, codex_bin:
         record_measurement(item, "plan", planner_mode, measurement, outcome)
 
 
-def generate_review_for_item(root: Path, item: dict, current: list[str], reviewer_mode: str, codex_bin: str, timeout: int) -> tuple[str, str]:
+def generate_review_for_item(
+    root: Path, item: dict, current: list[str], reviewer_mode: str,
+    codex_bin: str, timeout: int, lock_root: Path | None = None,
+) -> tuple[str, str]:
     measurement = start_measurement()
     outcome = "failed"
     try:
@@ -1279,7 +1307,10 @@ def generate_review_for_item(root: Path, item: dict, current: list[str], reviewe
             result = (router_review(root, item, current), "router")
         else:
             result = (
-                run_codex(build_review_prompt(item, current), root, "read-only", codex_bin, timeout=timeout),
+                run_codex(
+                    build_review_prompt(item, current), root, "read-only", codex_bin,
+                    timeout=timeout, lock_root=lock_root,
+                ),
                 "codex-explicit",
             )
         outcome = "success"
@@ -1289,6 +1320,7 @@ def generate_review_for_item(root: Path, item: dict, current: list[str], reviewe
         raise
     finally:
         record_measurement(item, "review", reviewer_mode, measurement, outcome)
+
 
 
 def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: int) -> int:
@@ -1301,14 +1333,9 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
         args = SimpleNamespace(
             root=str(root), id=item_id, codex_bin=codex_bin, timeout=timeout,
             reviewer=item.get("reviewer_mode", "auto"),
+            isolate=bool(item.get("isolate", False)),
         )
         if item.get("status") == "planned":
-            if not validate_execution_scope(item, root):
-                item["auto_pipeline_complete"] = True
-                item["error"] = "План read-only; задача завершена после исследования без запуска реализации и ревью."
-                store.save(item)
-                print(f"Задача {item_id}: read-only план сохранён; реализация не запускалась.")
-                return 0
             execute_task(args)
             continue
         if item.get("status") == "executed":
@@ -1344,6 +1371,7 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
         return 0
 
 
+
 def run_full_task(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
@@ -1355,6 +1383,7 @@ def run_full_task(args: argparse.Namespace) -> int:
                         baseline_hashes=hash_dirty_paths(root, baseline_paths))
     item["planner_mode"] = args.planner
     item["reviewer_mode"] = args.reviewer
+    item["isolate"] = bool(getattr(args, "isolate", False))
     item["auto_pipeline"] = True
     item["repair_cycles"] = 0
     store.save(item)
@@ -1394,6 +1423,7 @@ def run_full_task(args: argparse.Namespace) -> int:
         raise
 
 
+
 def create_plan(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
@@ -1411,6 +1441,8 @@ def create_plan(args: argparse.Namespace) -> int:
     planner_mode = "router" if args.allow_router else args.planner
     item["planner_mode"] = planner_mode
     item["reviewer_mode"] = args.reviewer
+    # --isolate records an execution preference; planning itself stays read-only.
+    item["isolate"] = bool(getattr(args, "isolate", False))
     store.save(item)
     try:
         with task_lock(root, item["id"]):
@@ -1426,10 +1458,11 @@ def create_plan(args: argparse.Namespace) -> int:
             print(f"План готов. ID задачи: {item['id']} (источник: {source})")
             print("Репозиторий не изменялся на этапе планирования.")
             print("\n" + plan)
-            if allowed_plan_paths(plan):
-                print(f"\nПосле проверки плана: python3 .codex/tools/ai_team_orchestrator.py execute {item['id']}")
-            else:
-                print("\nЭто read-only план: реализация и команда execute не требуются.")
+            isolate_arg = " --isolate" if item.get("isolate") else ""
+            print(
+                "\nПосле проверки плана: python3 .codex/tools/ai_team_orchestrator.py "
+                f"execute {item['id']}{isolate_arg}"
+            )
             return 0
     except Exception as exc:
         item = store.load(item["id"])
@@ -1454,6 +1487,7 @@ def create_plan(args: argparse.Namespace) -> int:
         raise
 
 
+
 def execute_task(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
@@ -1461,9 +1495,15 @@ def execute_task(args: argparse.Namespace) -> int:
     if item.get("status") != "planned" or not item.get("plan"):
         raise RuntimeError("Выполнять можно только задачу со статусом planned и сохранённым планом.")
     validate_plan_baseline(item, root)
-    allowed_paths = validate_execution_scope(item, root)
-    if not allowed_paths:
-        raise RuntimeError("План явно помечен как read-only; этап execute не запускается.")
+    isolate_requested = bool(getattr(args, "isolate", False) or item.get("isolate", False))
+    if isolate_requested:
+        if item.get("isolate") is not True:
+            item["isolate"] = True
+            store.save(item)
+        item = prepare_task_worktree(root, store, item)
+    workspace_root, item = resolve_task_workspace(root, store, item)
+    validate_plan_baseline(item, root)
+    allowed_paths = validate_execution_scope(item, workspace_root)
     if contains_secret_like_text(item["plan"] + item["request"]):
         raise RuntimeError("В задаче/плане обнаружен текст, похожий на секрет; запуск отменён.")
     item["status"] = "executing"
@@ -1475,21 +1515,21 @@ def execute_task(args: argparse.Namespace) -> int:
     metric_recorded = False
     try:
         report = run_codex(
-            build_execution_prompt(item), root, "workspace-write", args.codex_bin,
-            timeout=args.timeout,
+            build_execution_prompt(item), workspace_root, "workspace-write", args.codex_bin,
+            timeout=args.timeout, lock_root=root,
         )
         if contains_secret_like_text(report):
             raise RuntimeError("В отчёте Codex обнаружен текст, похожий на секрет; отчёт не сохранён.")
         item["execution_report"] = report
         item["status"] = "executed"
-        item["after_paths"] = git_status_paths(root)
-        item["after_hashes"] = hash_dirty_paths(root, item["after_paths"])
+        item["after_paths"] = git_status_paths(workspace_root)
+        item["after_hashes"] = hash_dirty_paths(workspace_root, item["after_paths"])
         baseline = set(item.get("baseline_paths") or [])
         after = set(item["after_paths"])
         item["new_or_changed_paths"] = sorted(after - baseline)
         item["unexpected_paths"] = sorted(set(item["new_or_changed_paths"]) - set(allowed_paths))
         item["disappeared_from_status_paths"] = sorted(baseline - after)
-        after_hashes = hash_dirty_paths(root, list(baseline))
+        after_hashes = hash_dirty_paths(workspace_root, list(baseline))
         before_hashes = item.get("baseline_hashes") or {}
         item["preexisting_paths_modified_during_task"] = sorted(
             rel for rel, old_hash in before_hashes.items()
@@ -1523,8 +1563,8 @@ def execute_task(args: argparse.Namespace) -> int:
             outcome = "paused" if isinstance(exc, CodexQuotaBlocked) else "failed"
             record_measurement(item, "execute", "codex", measurement, outcome)
         item["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
-        item["after_paths"] = git_status_paths(root)
-        item["after_hashes"] = hash_dirty_paths(root, item["after_paths"])
+        item["after_paths"] = git_status_paths(workspace_root)
+        item["after_hashes"] = hash_dirty_paths(workspace_root, item["after_paths"])
         if isinstance(exc, CodexQuotaBlocked):
             item["status"] = "quota_paused"
             item["pause_stage"] = "execute"
@@ -1541,23 +1581,34 @@ def execute_task(args: argparse.Namespace) -> int:
         raise
 
 
+
 def review_task(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
     item = store.load(args.id)
     if item.get("status") != "executed":
         raise RuntimeError("Ревью доступно только после успешного завершения execute.")
+    # Direct review starts from status=executed with no active_stage. Do not
+    # infer the required workspace from transient stage/status metadata.
+    if item.get("isolate") is True and item.get("worktree") is None:
+        raise RuntimeError(
+            "Потеряна обязательная привязка изолированного worktree для этапа review. "
+            "Reviewer и Codex не запускаются; проверь задачу вручную."
+        )
+    workspace_root, item = resolve_task_workspace(root, store, item)
+    if item.get("worktree") is not None:
+        validate_plan_baseline(item, root)
     reviewer_mode = getattr(args, "reviewer", None) or item.get("reviewer_mode", "auto")
     item["reviewer_mode"] = reviewer_mode
     item["status"] = "reviewing"
     item["active_stage"] = "review"
     store.save(item)
     try:
-        current = git_status_paths(root)
-        current_hashes = hash_dirty_paths(root, current)
+        current = git_status_paths(workspace_root)
+        current_hashes = hash_dirty_paths(workspace_root, current)
         if current != item.get("after_paths", []) or current_hashes != item.get("after_hashes", {}):
             raise RuntimeError("Git status/файлы изменились после execute. Сначала проверь новые изменения; ревью остановлено, чтобы не смешать задачи.")
-        report, source = generate_review_for_item(root, item, current, reviewer_mode, args.codex_bin, args.timeout)
+        report, source = generate_review_for_item(workspace_root, item, current, reviewer_mode, args.codex_bin, args.timeout, lock_root=root)
         item["review_source"] = source
         if contains_secret_like_text(report):
             raise RuntimeError("В ревью обнаружен текст, похожий на секрет; отчёт не сохранён.")
@@ -1578,14 +1629,15 @@ def review_task(args: argparse.Namespace) -> int:
         elif isinstance(exc, subprocess.TimeoutExpired):
             item["status"] = "interrupted"
             item["interrupted_stage"] = "review"
-            item["recovery_paths"] = git_status_paths(root)
-            item["recovery_hashes"] = hash_dirty_paths(root, item["recovery_paths"])
+            item["recovery_paths"] = git_status_paths(workspace_root)
+            item["recovery_hashes"] = hash_dirty_paths(workspace_root, item["recovery_paths"])
             item["pause_stage"] = ""
         else:
             item["status"] = "review_failed"
             item["pause_stage"] = ""
         store.save(item)
         raise
+
 
 
 def task_store_warning_lines(store: TaskStore) -> list[str]:
@@ -1658,23 +1710,40 @@ def recover_tasks(args: argparse.Namespace) -> int:
                     continue
                 try:
                     with task_lock(root, item["id"]):
-                        stage = item.get("active_stage") or {"planning": "plan", "executing": "execute", "reviewing": "review"}.get(item.get("status"), "unknown")
-                        current_paths = git_status_paths(root)
+                        stage = item.get("active_stage") or {
+                            "planning": "plan", "executing": "execute", "reviewing": "review",
+                        }.get(item.get("status"), "unknown")
+                        workspace_root = root
+                        if item.get("worktree") is not None or (
+                            item.get("isolate") is True and stage != "plan"
+                        ):
+                            if stage == "plan":
+                                raise RuntimeError("У задачи на этапе plan неожиданно привязан worktree.")
+                            workspace_root, item = resolve_task_workspace(root, store, item)
+                            validate_plan_baseline(item, root)
+                        current_paths = git_status_paths(workspace_root)
                         item["status"] = "interrupted"
                         item["interrupted_stage"] = stage
                         item["recovery_paths"] = current_paths
-                        item["recovery_hashes"] = hash_dirty_paths(root, current_paths)
-                        item["error"] = "Процесс был прерван. Перед resume проверяются частичные изменения и исходное состояние."
+                        item["recovery_hashes"] = hash_dirty_paths(workspace_root, current_paths)
+                        item["error"] = (
+                            "Процесс был прерван. Перед resume проверяются частичные изменения "
+                            "в исходном checkout или подтверждённом task worktree."
+                        )
                         store.save(item)
                         recovered += 1
                 except LockBusyError:
                     skipped += 1
+                except (RuntimeError, OSError) as exc:
+                    skipped += 1
+                    print(f"Задача {item['id']} пропущена при recover: {exc}")
     except RuntimeError as exc:
         print(f"Восстановление не запускалось: {exc}")
         return 2
     print(f"Восстановлено записей прерванных задач: {recovered}; пропущено активных: {skipped}")
     print("Никакие файлы проекта не изменялись. Для продолжения используй resume ID после проверки статуса.")
     return 0
+
 
 
 def resume_task(args: argparse.Namespace) -> int:
@@ -1687,6 +1756,12 @@ def resume_task(args: argparse.Namespace) -> int:
     if stage not in {"plan", "execute", "review"}:
         raise RuntimeError("Не удалось определить этап для продолжения.")
 
+    workspace_root, item = resolve_task_workspace(root, store, item)
+    if item.get("worktree") is not None:
+        if stage == "plan":
+            raise RuntimeError("Нельзя продолжить этап plan внутри уже созданного worktree.")
+        validate_plan_baseline(item, root)
+
     baseline_commit = item.get("baseline_commit")
     if baseline_commit is not None and git_head_commit(root) != baseline_commit:
         raise RuntimeError(
@@ -1694,8 +1769,8 @@ def resume_task(args: argparse.Namespace) -> int:
             "проверь изменения и создай новую задачу."
         )
 
-    current_paths = git_status_paths(root)
-    current_hashes = hash_dirty_paths(root, current_paths)
+    current_paths = git_status_paths(workspace_root)
+    current_hashes = hash_dirty_paths(workspace_root, current_paths)
     if item.get("status") == "interrupted":
         if current_paths != item.get("recovery_paths", []) or current_hashes != item.get("recovery_hashes", {}):
             raise RuntimeError("После recover рабочее состояние изменилось. Автоматическое продолжение остановлено; сначала проверь git status и diff.")
@@ -1729,19 +1804,19 @@ def resume_task(args: argparse.Namespace) -> int:
             item["status"] = "planned"
             item["pause_stage"] = ""
         elif stage == "execute":
-            allowed_paths = validate_execution_scope(item, root)
+            allowed_paths = validate_execution_scope(item, workspace_root)
             baseline = set(item.get("baseline_paths") or [])
             newly_changed = set(current_paths) - baseline
             if not newly_changed.issubset(set(allowed_paths)):
                 raise RuntimeError("После прерывания появились изменения вне разрешённого плана: " + ", ".join(sorted(newly_changed - set(allowed_paths))[:20]))
             prompt = build_execution_prompt(item) + "\n\nПРОДОЛЖЕНИЕ ПОСЛЕ ПРЕРЫВАНИЯ:\nСначала осмотри текущие частичные изменения внутри разрешённых файлов. Не перезаписывай уже корректно выполненную работу. Продолжи с незавершённых пунктов плана, запусти целевые тесты и отчитайся."
-            report = run_codex(prompt, root, "workspace-write", args.codex_bin, timeout=args.timeout)
+            report = run_codex(prompt, workspace_root, "workspace-write", args.codex_bin, timeout=args.timeout, lock_root=root)
             if contains_secret_like_text(report):
                 raise RuntimeError("В отчёте Codex обнаружен текст, похожий на секрет; отчёт не сохранён.")
             item["execution_report"] = report
             item["status"] = "executed"
-            item["after_paths"] = git_status_paths(root)
-            item["after_hashes"] = hash_dirty_paths(root, item["after_paths"])
+            item["after_paths"] = git_status_paths(workspace_root)
+            item["after_hashes"] = hash_dirty_paths(workspace_root, item["after_paths"])
             after = set(item["after_paths"])
             item["new_or_changed_paths"] = sorted(after - baseline)
             item["unexpected_paths"] = sorted(set(item["new_or_changed_paths"]) - set(allowed_paths))
@@ -1755,7 +1830,7 @@ def resume_task(args: argparse.Namespace) -> int:
             if item.get("after_paths", []) != current_paths or item.get("after_hashes", {}) != current_hashes:
                 raise RuntimeError("Рабочее состояние отличается от состояния после execute; ревью остановлено.")
             reviewer_mode = item.get("reviewer_mode", "auto")
-            report, source = generate_review_for_item(root, item, current_paths, reviewer_mode, args.codex_bin, args.timeout)
+            report, source = generate_review_for_item(workspace_root, item, current_paths, reviewer_mode, args.codex_bin, args.timeout, lock_root=root)
             if contains_secret_like_text(report):
                 raise RuntimeError("В ревью обнаружен текст, похожий на секрет; отчёт не сохранён.")
             item["review_report"] = report
@@ -1783,11 +1858,12 @@ def resume_task(args: argparse.Namespace) -> int:
             else:
                 latest["status"] = "interrupted"
                 latest["interrupted_stage"] = active_stage
-                latest["recovery_paths"] = git_status_paths(root)
-                latest["recovery_hashes"] = hash_dirty_paths(root, latest["recovery_paths"])
+                latest["recovery_paths"] = git_status_paths(workspace_root)
+                latest["recovery_hashes"] = hash_dirty_paths(workspace_root, latest["recovery_paths"])
             latest["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
             store.save(latest)
         raise
+
 
 
 def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, timeout: int) -> tuple[float | None, str]:
@@ -1868,10 +1944,19 @@ def watch_task(args: argparse.Namespace) -> int:
             # this watcher owns the task lock now and can safely mark it interrupted.
             if status in {"planning", "executing", "reviewing"}:
                 stage = item.get("active_stage") or {"planning": "plan", "executing": "execute", "reviewing": "review"}[status]
+                # Never fall back to the source checkout when a task is bound to a worktree.
+                workspace_root = root
+                if item.get("worktree") is not None or (
+                    item.get("isolate") is True and stage != "plan"
+                ):
+                    if stage == "plan":
+                        raise RuntimeError("У задачи на этапе plan неожиданно привязан worktree.")
+                    workspace_root, item = resolve_task_workspace(root, store, item)
+                    validate_plan_baseline(item, root)
                 item["status"] = "interrupted"
                 item["interrupted_stage"] = stage
-                item["recovery_paths"] = git_status_paths(root)
-                item["recovery_hashes"] = hash_dirty_paths(root, item["recovery_paths"])
+                item["recovery_paths"] = git_status_paths(workspace_root)
+                item["recovery_hashes"] = hash_dirty_paths(workspace_root, item["recovery_paths"])
                 item["error"] = "Предыдущий процесс завершился во время активного этапа; watcher проверит состояние перед продолжением."
                 store.save(item)
                 status = "interrupted"
@@ -1896,7 +1981,7 @@ def watch_task(args: argparse.Namespace) -> int:
                     return 2
                 if delay > 0:
                     print(f"Задача {args.id}: {reason} Ожидание {int(delay)} сек.")
-                    time.sleep(delay)
+                    _watch_sleep(delay)
                     continue
 
             try:
@@ -1915,10 +2000,11 @@ def watch_task(args: argparse.Namespace) -> int:
                 if latest.get("status") not in {"quota_paused", "router_paused"}:
                     print("Автоматические повторы остановлены: требуется ручная проверка причины.")
                     return 2
-                time.sleep(poll_seconds)
+                _watch_sleep(poll_seconds)
     except KeyboardInterrupt:
         print(f"Watcher остановлен пользователем. Задача {args.id} сохранена; повтори watch {args.id} для продолжения.")
         return 130
+
 
 
 def watch_all_candidates(items: list[dict]) -> list[dict]:
