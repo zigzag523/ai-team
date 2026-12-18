@@ -1,13 +1,14 @@
 """Integration tests for safe task worktree lifecycle."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from ai_team.worktrees import WorktreeError, WorktreeManager
+from ai_team.worktrees import WorktreeError, WorktreeHeadMismatchError, WorktreeManager
 
 
 def git(root: Path, *args: str) -> str:
@@ -43,6 +44,61 @@ class WorktreeManagerTests(unittest.TestCase):
         (tree / "README.md").write_text("task change\n", encoding="utf-8")
         self.assertEqual((self.repo / "README.md").read_text(encoding="utf-8"), "base\n")
         self.assertTrue(self.manager.inspect("0123456789")["dirty"])
+
+    def _create_second_commit(self) -> str:
+        (self.repo / "later.txt").write_text("later commit\\n", encoding="utf-8")
+        git(self.repo, "add", "later.txt")
+        git(self.repo, "commit", "-qm", "later commit")
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def test_inspect_accepts_clean_worktree_with_pinned_head(self):
+        self.manager.create("0123456789", self.commit)
+        inspected = self.manager.inspect("0123456789", expected_commit=self.commit)
+        self.assertEqual(inspected["head_commit"], self.commit)
+        self.assertFalse(inspected["dirty"])
+
+    def test_clean_reset_hard_to_another_commit_is_rejected_and_preserved(self):
+        item = self.manager.create("0123456789", self.commit)
+        tree = Path(item["path"])
+        other_commit = self._create_second_commit()
+        git(tree, "reset", "--hard", other_commit)
+        self.assertEqual(git(tree, "status", "--porcelain=v1"), "")
+
+        with self.assertRaises(WorktreeHeadMismatchError):
+            self.manager.inspect("0123456789", expected_commit=self.commit)
+        with self.assertRaises(WorktreeHeadMismatchError):
+            self.manager.remove("0123456789")
+
+        self.assertTrue(tree.is_dir())
+        self.assertEqual(
+            git(self.repo, "show-ref", "--verify", "refs/heads/ai-team/task-0123456789")
+            != "",
+            True,
+        )
+        self.assertEqual((tree / "later.txt").read_text(encoding="utf-8"), "later commit\\n")
+
+    def test_metadata_and_head_tampering_cannot_override_trusted_commit(self):
+        item = self.manager.create("0123456789", self.commit)
+        tree = Path(item["path"])
+        other_commit = self._create_second_commit()
+        git(tree, "reset", "--hard", other_commit)
+
+        metadata_path = self.manager.directory / "0123456789.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata["base_commit"] = other_commit
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+        with self.assertRaises(WorktreeHeadMismatchError):
+            self.manager.inspect("0123456789", expected_commit=self.commit)
+        self.assertTrue(tree.is_dir())
+
+    def test_branch_change_is_rejected_without_removing_worktree(self):
+        item = self.manager.create("0123456789", self.commit)
+        tree = Path(item["path"])
+        git(tree, "switch", "-c", "unexpected-task-branch")
+        with self.assertRaises(WorktreeError):
+            self.manager.inspect("0123456789", expected_commit=self.commit)
+        self.assertTrue(tree.is_dir())
 
     def test_create_refuses_dirty_source_checkout(self):
         (self.repo / "README.md").write_text("owner edit\n", encoding="utf-8")
