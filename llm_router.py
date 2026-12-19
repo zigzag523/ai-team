@@ -981,60 +981,121 @@ class ModelRouter:
         except ProviderPlatformError:
             dynamic_ids = set()
         if provider not in dynamic_ids:
+            # Built-in Gemini/OpenRouter calls remain governed by the strict
+            # owner policy enforced during route selection.
             return self._call_legacy(provider, model, prompt, system, max_output, timeout)
+
+        authorization_state = {"checked": False, "allowed": False}
+        billing = "unknown"
         try:
-            # Provider and model metadata are deliberately re-read at the last
-            # possible point before dispatch, not trusted from route selection.
             definition = self.provider_registry.provider(provider)
             if definition.get("enabled") is not True:
                 raise ProviderError(provider, "provider is disabled", category="provider_configuration")
             billing = definition.get("billing_type", "unknown")
-            if billing not in {"free", "paid"}:
-                raise ProviderError(provider, "billing type is unknown or unsupported", category="provider_configuration")
-            model_spec = self.provider_registry.model(provider, model)
-            current_config = self._current_config()
-            role_authorized = (
-                isinstance(role, str)
-                and role in current_config.get("paid_roles", [])
-                and allow_paid is True
-            )
-            if billing == "paid" and not (
-                role_authorized and definition.get("allow_paid") is True
-            ):
+            if billing == "paid" and definition.get("allow_paid") is not True:
                 raise ProviderError(
-                    provider, "paid provider approval or current role permission was revoked",
+                    provider, "paid provider approval is not currently enabled",
                     category="permission_denied",
                 )
+            if billing not in {"free", "paid"}:
+                raise ProviderError(
+                    provider, "billing type is unknown or unsupported",
+                    category="provider_configuration",
+                )
+            self.provider_registry.model(provider, model)
             request = ProviderRequest(
                 model=model, prompt=prompt, system=system,
                 max_output_tokens=max_output, timeout_seconds=timeout,
                 required_capabilities=frozenset(required_capabilities),
             )
+
+            def authorize_paid() -> bool:
+                """Re-read and validate role authorization at Registry dispatch time."""
+                authorization_state["checked"] = True
+                authorization_state["allowed"] = False
+                if type(allow_paid) is not bool or allow_paid is not True:
+                    return False
+                if not isinstance(role, str) or role not in ROLES:
+                    return False
+                try:
+                    # Persisted configuration is the only paid authorization
+                    # source. An absent file or corrupt state is a denial.
+                    if not self._config_path.exists() and not self._config_path.is_symlink():
+                        return False
+                    current = self._current_config()
+                    if (
+                        type(current) is not dict
+                        or type(current.get("schema_version")) is not int
+                        or current.get("schema_version") != 1
+                        or type(current.get("roles")) is not dict
+                        or type(current.get("limits")) is not dict
+                    ):
+                        return False
+                    paid_roles = current.get("paid_roles")
+                    if type(paid_roles) is not list or any(
+                        type(item) is not str or item not in ROLES
+                        for item in paid_roles
+                    ):
+                        return False
+                    authorized = role in paid_roles
+                    authorization_state["allowed"] = authorized
+                    return authorized
+                except Exception:
+                    # A missing, unreadable, corrupt or otherwise invalid
+                    # config is a denial, never permission inherited from cache.
+                    return False
+
             complete = self.provider_registry.complete
             try:
-                parameters = inspect.signature(complete).parameters.values()
-                accepts_paid = any(
-                    parameter.name == "allow_paid"
-                    or parameter.kind is inspect.Parameter.VAR_KEYWORD
-                    for parameter in parameters
+                parameters = inspect.signature(complete).parameters
+                accepts_kwargs = any(
+                    parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in parameters.values()
                 )
+
+                def accepts_keyword(name: str) -> bool:
+                    parameter = parameters.get(name)
+                    return accepts_kwargs or (
+                        parameter is not None
+                        and parameter.kind in {
+                            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                            inspect.Parameter.KEYWORD_ONLY,
+                        }
+                    )
+
+                accepts_allow_paid = accepts_keyword("allow_paid")
+                accepts_authorize_paid = accepts_keyword("authorize_paid")
             except (TypeError, ValueError):
-                accepts_paid = False
-            allow_paid_at_dispatch = billing == "paid" and role_authorized
-            if accepts_paid:
-                result = complete(provider, request, allow_paid=allow_paid_at_dispatch)
-            elif billing == "paid":
-                # Older ProviderRegistry implementations do not accept an
-                # authorization argument. Fail closed rather than dispatching
-                # a paid request through an interface that cannot enforce it.
-                raise ProviderError(
-                    provider, "ProviderRegistry does not support paid authorization at dispatch",
-                    category="permission_denied",
+                accepts_allow_paid = False
+                accepts_authorize_paid = False
+
+            if billing == "paid":
+                # A legacy or intermediate Registry cannot enforce the role
+                # callback at the final dispatch boundary and must be denied.
+                if not (accepts_allow_paid and accepts_authorize_paid):
+                    raise ProviderError(
+                        provider,
+                        "ProviderRegistry lacks final paid authorization callback support",
+                        category="permission_denied",
+                    )
+                result = complete(
+                    provider, request,
+                    allow_paid=allow_paid,
+                    authorize_paid=authorize_paid,
                 )
+            elif accepts_allow_paid and accepts_authorize_paid:
+                result = complete(
+                    provider, request,
+                    allow_paid=False,
+                    authorize_paid=authorize_paid,
+                )
+            elif accepts_allow_paid:
+                # Intermediate GPT-1 compatibility is safe for free routes only.
+                result = complete(provider, request, allow_paid=False)
             else:
-                # Compatibility for pre-authorization registries: free calls
-                # remain available until GPT-1's allow_paid=False API lands.
+                # The original Registry remains usable for free routes only.
                 result = complete(provider, request)
+
             return result.text, result.input_tokens, result.output_tokens, result.total_tokens
         except AdapterError as exc:
             raise ProviderError(
@@ -1042,7 +1103,22 @@ class ModelRouter:
                 exc.category, uncertain_result=exc.uncertain_result,
             ) from None
         except ProviderPlatformError as exc:
-            raise ProviderError(provider, str(exc), False, category="provider_configuration") from None
+            category = (
+                "permission_denied"
+                if billing == "paid"
+                and authorization_state["checked"]
+                and not authorization_state["allowed"]
+                else "provider_configuration"
+            )
+            raise ProviderError(provider, str(exc), False, category=category) from None
+        except TypeError:
+            # A wrapper that advertises keyword support but drops the arguments
+            # into an old complete() implementation fails closed.
+            category = "permission_denied" if billing == "paid" else "provider_configuration"
+            raise ProviderError(
+                provider, "ProviderRegistry authorization interface failed closed",
+                False, category=category,
+            ) from None
 
     def generate(self, role: str, prompt: str, system: str = "", max_output_tokens: int | None = None,
                  *, required_capabilities: Iterable[str] = ("chat",), allow_paid: bool = False,
@@ -1230,7 +1306,7 @@ class ModelRouter:
                 try:
                     text, inp, out, total = self._call(
                         provider, model, prompt, system, route_output, timeout, required,
-                        role=role, allow_paid=role_paid_allowed,
+                        role=role, allow_paid=allow_paid,
                     )
                     if not text.strip():
                         raise ProviderError(
