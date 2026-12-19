@@ -1048,20 +1048,14 @@ class ModelRouter:
             complete = self.provider_registry.complete
             try:
                 parameters = inspect.signature(complete).parameters
-                accepts_kwargs = any(
-                    parameter.kind is inspect.Parameter.VAR_KEYWORD
-                    for parameter in parameters.values()
-                )
-
                 def accepts_keyword(name: str) -> bool:
                     parameter = parameters.get(name)
-                    return accepts_kwargs or (
-                        parameter is not None
-                        and parameter.kind in {
-                            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                            inspect.Parameter.KEYWORD_ONLY,
-                        }
-                    )
+                    # Require the agreed, explicit API. A catch-all **kwargs
+                    # wrapper alone does not prove it forwards authorization.
+                    return parameter is not None and parameter.kind in {
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    }
 
                 accepts_allow_paid = accepts_keyword("allow_paid")
                 accepts_authorize_paid = accepts_keyword("authorize_paid")

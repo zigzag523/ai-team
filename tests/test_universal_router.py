@@ -808,6 +808,31 @@ class UniversalRouterTests(unittest.TestCase):
             )
         self.assertEqual(calls, [])
 
+
+    def test_registry_with_kwargs_only_signature_is_not_paid_aware(self):
+        config = self._config(("paid-kwargs", "model-a"), max_fallbacks=0)
+        config["paid_roles"] = ["planner"]
+        llm_router.save_config(config, llm_router.config_path())
+
+        class KwargsOnlyRegistry(_DispatchGuardRegistry):
+            def complete(self, provider_id, request, **kwargs):
+                raise AssertionError("kwargs-only Registry must not be dispatched as paid-aware")
+
+        registry = KwargsOnlyRegistry({
+            "paid-kwargs": {"billing_type": "paid", "allow_paid": True},
+        })
+        router = llm_router.ModelRouter(
+            config=config, provider_registry=registry,
+            ledger=llm_router.BudgetLedger(self.usage_path),
+        )
+        with self.assertRaises(RouterAuthError):
+            router.generate(
+                "planner", "kwargs-only is not the agreed dispatch interface",
+                allow_paid=True,
+            )
+        self.assertEqual(registry.post_attempts, [])
+        self.assertEqual(registry.complete_calls, [])
+
     def test_new_dispatch_guard_registry_accepts_currently_authorized_paid(self):
         config = self._config(("paid-new", "model-a"), max_fallbacks=0)
         config["paid_roles"] = ["planner"]
