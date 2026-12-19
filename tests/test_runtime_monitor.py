@@ -120,7 +120,7 @@ class RuntimeMonitorTests(unittest.TestCase):
         )
         runtime = monitor.read_runtime()
         runtime["heartbeat_at"] = "2020-01-01T00:00:00+00:00"
-        (self.directory / "dispatcher-runtime.json").write_text(
+        (monitor.runtime_directory / "dispatcher-runtime.json").write_text(
             __import__("json").dumps(runtime), encoding="utf-8",
         )
         snapshot = monitor.snapshot([])
@@ -217,7 +217,7 @@ class RuntimeMonitorTests(unittest.TestCase):
             item["status"] = "planned"
             item["active_stage"] = ""
             store.save(item)
-            events = EventStore(store.directory).tail(20)
+            events = EventStore(store.directory / "runtime").tail(20)
             kinds = [event["type"] for event in events]
             self.assertIn("task.created", kinds)
             self.assertIn("task.started", kinds)
@@ -246,6 +246,20 @@ class RuntimeMonitorTests(unittest.TestCase):
         self.assertEqual("987654", payload["pid_start_token"])
         self.assertEqual("[секрет скрыт]", payload["api_token"])
 
+    def test_runtime_files_do_not_pollute_task_store_listing(self) -> None:
+        root = self.directory / "project-list"
+        root.mkdir()
+        store = TaskStore(root)
+        monitor = RuntimeMonitor(store.directory)
+        monitor.update_control(workers=3, paused=True)
+        monitor.update_runtime(state="running", pid=os.getpid(), worker_count=1)
+        task = store.create("One real task", "Keep listing clean", [])
+        listed = store.list()
+        self.assertEqual([task["id"]], [item["id"] for item in listed])
+        self.assertEqual([], store.last_list_errors)
+        self.assertTrue((monitor.runtime_directory / "dispatcher-control.json").is_file())
+        self.assertTrue((monitor.runtime_directory / "dispatcher-runtime.json").is_file())
+
     def test_read_only_auto_pipeline_completion_is_recorded(self) -> None:
         old_state = os.environ.get("XDG_STATE_HOME")
         os.environ["XDG_STATE_HOME"] = str(self.directory / "xdg")
@@ -259,7 +273,7 @@ class RuntimeMonitorTests(unittest.TestCase):
             item["status"] = "planned"
             item["auto_pipeline_complete"] = True
             store.save(item)
-            events = EventStore(store.directory).tail(20)
+            events = EventStore(store.directory / "runtime").tail(20)
             self.assertIn("task.completed", [event["type"] for event in events])
         finally:
             if old_state is None:

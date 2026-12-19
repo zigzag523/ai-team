@@ -283,11 +283,13 @@ class RuntimeMonitor:
 
     def __init__(self, directory: Path):
         self.directory = _ensure_directory(Path(directory))
-        self.events = EventStore(self.directory)
-        self.control_path = self.directory / "dispatcher-control.json"
-        self.control_lock = self.directory / "dispatcher-control.lock"
-        self.runtime_path = self.directory / "dispatcher-runtime.json"
-        self.runtime_lock = self.directory / "dispatcher-runtime.lock"
+        # Keep runtime JSON outside TaskStore's top-level *.json task scan.
+        self.runtime_directory = _ensure_directory(self.directory / "runtime")
+        self.events = EventStore(self.runtime_directory)
+        self.control_path = self.runtime_directory / "dispatcher-control.json"
+        self.control_lock = self.runtime_directory / "dispatcher-control.lock"
+        self.runtime_path = self.runtime_directory / "dispatcher-runtime.json"
+        self.runtime_lock = self.runtime_directory / "dispatcher-runtime.lock"
 
     def read_control(self) -> dict[str, Any]:
         with _file_lock(self.control_lock, shared=True):

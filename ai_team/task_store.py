@@ -294,7 +294,7 @@ class TaskStore:
         try:
             from ai_team.runtime_monitor import EventStore
 
-            journal = EventStore(self.directory)
+            journal = EventStore(self.directory / "runtime")
             task_id = str(current.get("id", ""))
             before = str((previous or {}).get("status", ""))
             after = str(current.get("status", ""))

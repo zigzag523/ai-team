@@ -571,7 +571,7 @@ class Controller:
         self.monitor = RuntimeMonitor(TaskStore(root).directory)
         self.events = self.monitor.events
         self.event_cursor = self.events.load_cursor()
-        if not (self.monitor.directory / "telegram-events.cursor").exists():
+        if not (self.monitor.runtime_directory / "telegram-events.cursor").exists():
             latest = self.events.tail(1)
             if latest:
                 self.event_cursor = int(latest[-1].get("id", 0) or 0)
@@ -1182,7 +1182,7 @@ class Controller:
         if not script.is_file():
             raise RuntimeError("Файл оркестратора не найден; dispatcher не запущен.")
         control = self.monitor.update_control(enabled=True, paused=False, stop_requested=False)
-        log_path = self.monitor.directory / "watch-all.log"
+        log_path = self.monitor.runtime_directory / "watch-all.log"
         if log_path.is_symlink():
             raise RuntimeError("Файл журнала dispatcher не должен быть symlink.")
         descriptor = os.open(
@@ -1257,7 +1257,7 @@ class Controller:
         self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": rows})
 
     def _show_system_log(self, chat_id: int, message_id: int | None = None) -> None:
-        path = self.monitor.directory / "watch-all.log"
+        path = self.monitor.runtime_directory / "watch-all.log"
         if path.is_symlink():
             raise RuntimeError("Журнал dispatcher не должен быть symlink.")
         if not path.is_file():

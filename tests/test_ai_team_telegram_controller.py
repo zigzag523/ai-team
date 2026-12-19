@@ -663,7 +663,7 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         self.assertTrue(captured["start_new_session"])
         self.assertEqual(captured["stdin"], MODULE.subprocess.DEVNULL)
         self.assertIn("watch-all", captured["command"])
-        self.assertTrue((controller.monitor.directory / "watch-all.log").is_file())
+        self.assertTrue((controller.monitor.runtime_directory / "watch-all.log").is_file())
         self.assertTrue(controller.monitor.read_control()["enabled"])
 
 
