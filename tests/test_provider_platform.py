@@ -442,6 +442,25 @@ class ProviderPlatformTests(unittest.TestCase):
                 "UNIT_OPENAI_API_KEY",
             )
 
+    def test_secret_resolver_exception_is_sanitized_without_leaking_backend_details(self):
+        private_detail = "resolver-backend-private-secret-value"
+
+        class BrokenResolver:
+            def resolve(self, _secret_name):
+                raise RuntimeError(private_detail)
+
+        registry = self._registry(secret_resolver=BrokenResolver())
+        with MockProviderServer() as server:
+            self._add_provider(registry, server)
+
+        with self.assertRaises(ProviderPlatformError) as caught:
+            registry.complete(
+                "unit-openai",
+                ProviderRequest(model="mock-chat-model", prompt="resolver failure"),
+            )
+        self.assertIn("UNIT_OPENAI_API_KEY", str(caught.exception))
+        self.assertNotIn(private_detail, str(caught.exception))
+
     def test_catalog_write_uses_private_atomic_replace_and_cleans_failed_temp_file(self):
         registry = self._registry()
         real_replace = os.replace
