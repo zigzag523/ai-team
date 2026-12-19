@@ -1001,6 +1001,84 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
         self.assertEqual(opener_calls, [])
         self.assertNotIn("http_opener", events)
 
+
+
+    def test_builtin_openai_adapter_revalidates_provider_after_final_role_callback(self):
+        events = []
+        opener_calls = []
+        secret_seen = False
+        callback_calls = 0
+
+        def resolve(_name):
+            nonlocal secret_seen
+            secret_seen = True
+            events.append("secret_resolution")
+            return _SECRET
+
+        registry = ProviderRegistry(
+            catalog_path=self.catalog_path,
+            secret_resolver=CallableSecretResolver(resolve),
+            opener=lambda request, timeout: (
+                events.append("http_opener"),
+                opener_calls.append(request),
+                _MockResponse(json.dumps(_COMPLETION).encode("utf-8")),
+            )[-1],
+            load_entry_points=False,
+        )
+        registry.add_provider(
+            "paid-openai-race", "Paid OpenAI Race",
+            protocol="openai-compatible",
+            base_url="https://paid-openai-race.example/v1",
+            api_key_env="PAID_OPENAI_RACE_API_KEY",
+            billing_type="paid",
+            allow_paid=True,
+        )
+        registry.add_model(
+            "paid-openai-race", "model-a", display_name="Paid OpenAI Race Model",
+        )
+
+        original_provider = registry.provider
+
+        def tracked_provider(provider_id):
+            value = original_provider(provider_id)
+            if secret_seen:
+                events.append("final_provider_validation")
+            return value
+
+        registry.provider = tracked_provider
+        events.append("router_authorization")
+
+        def authorize_paid():
+            nonlocal callback_calls
+            callback_calls += 1
+            if secret_seen:
+                events.append("final_role_validation")
+                # Revoke provider permission at the last role-validation hook.
+                registry.update_provider("paid-openai-race", allow_paid=False)
+            else:
+                events.append("pre_secret_role_validation")
+            return True
+
+        error = None
+        try:
+            registry.complete(
+                "paid-openai-race", self._request(),
+                allow_paid=True, authorize_paid=authorize_paid,
+            )
+        except Exception as exc:
+            error = exc
+
+        self.assertGreaterEqual(callback_calls, 2)
+        self.assertIn("secret_resolution", events)
+        self.assertIn("final_role_validation", events)
+        self.assertGreater(
+            events.index("final_role_validation"),
+            events.index("secret_resolution"),
+        )
+        self.assertIsInstance(error, ProviderPlatformError)
+        self.assertEqual(opener_calls, [])
+        self.assertNotIn("http_opener", events)
+
     def test_paid_adapter_without_dispatch_guard_is_rejected_before_adapter_call(self):
         adapter = _LegacyPaidAdapter()
         registry = ProviderRegistry(
