@@ -125,8 +125,11 @@ class TaskStore:
         planner_mode = value.get("planner_mode", "auto")
         reviewer_mode = value.get("reviewer_mode", "auto")
         repair_cycles = value.get("repair_cycles", 0)
+        pause_requested = value.get("pause_requested", False)
         if type(pipeline_complete) is not bool or type(auto_pipeline) is not bool or type(isolate) is not bool:
             raise TaskCorruptError("В записи задачи некорректные флаги автопроцесса/изоляции.")
+        if type(pause_requested) is not bool:
+            raise TaskCorruptError("В записи задачи некорректный флаг запроса паузы.")
         if (
             not isinstance(planner_mode, str) or planner_mode not in TASK_MODES
             or not isinstance(reviewer_mode, str) or reviewer_mode not in TASK_MODES
@@ -214,6 +217,7 @@ class TaskStore:
         result["revision"] = revision
         result["history"] = list(history)
         result["auto_pipeline_complete"] = pipeline_complete
+        result["pause_requested"] = pause_requested
         result["auto_pipeline"] = auto_pipeline
         result["isolate"] = isolate
         result["planner_mode"] = planner_mode
@@ -325,7 +329,109 @@ class TaskStore:
             item.clear()
             item.update(normalized)
 
-    def delete(self, task_id: str, *, expected_revision: int) -> dict[str, Any]:
+    def save_checkpoint(
+        self,
+        item: dict[str, Any],
+        *,
+        checkpoint: dict[str, Any],
+    ) -> None:
+        """Commit a stage result, merging only a concurrent cooperative pause request."""
+        task_id = item.get("id") if isinstance(item, dict) else None
+        if not _valid_id(task_id) or checkpoint.get("id") != task_id:
+            raise TaskStoreError("Некорректная привязка checkpoint к задаче.")
+        validated_input = self._validate(item, task_id)
+        validated_checkpoint = self._validate(checkpoint, task_id)
+        path = self.task_path(task_id)
+        ignored = {"revision", "history", "updated_at", "pause_requested"}
+
+        with self._write_lock(task_id):
+            existing = self._read_path(path, task_id)
+            checkpoint_revision = validated_checkpoint["revision"]
+            if existing["revision"] != checkpoint_revision:
+                current_comparison = {key: value for key, value in existing.items() if key not in ignored}
+                checkpoint_comparison = {
+                    key: value for key, value in validated_checkpoint.items() if key not in ignored
+                }
+                pause_only = (
+                    current_comparison == checkpoint_comparison
+                    and existing.get("pause_requested") is True
+                    and validated_checkpoint.get("pause_requested", False) is False
+                    and existing["revision"] > checkpoint_revision
+                )
+                if not pause_only:
+                    raise TaskConflictError(
+                        f"Задача {task_id} изменилась во время этапа "
+                        f"(checkpoint {checkpoint_revision}, текущая ревизия {existing['revision']}). "
+                        "Результат этапа не перезаписал чужие изменения."
+                    )
+                validated_input["pause_requested"] = True
+                validated_input["revision"] = existing["revision"]
+                validated_input["history"] = list(existing["history"])
+                validated_input["updated_at"] = existing["updated_at"]
+            elif validated_input["revision"] != checkpoint_revision:
+                raise TaskConflictError(
+                    f"В памяти задачи {task_id} обнаружена неожиданная ревизия "
+                    f"{validated_input['revision']} для checkpoint {checkpoint_revision}."
+                )
+
+            if (
+                existing.get("baseline_commit") is not None
+                and validated_input.get("baseline_commit") != existing["baseline_commit"]
+            ):
+                raise TaskStoreError(
+                    "Baseline commit задачи неизменяем; создай новую задачу для другого состояния проекта."
+                )
+            actual = existing["revision"]
+            payload = dict(validated_input)
+            previous = existing.get("status")
+            current = payload.get("status")
+            next_revision = actual + 1
+            history = list(existing.get("history", []))
+            if previous != current:
+                history.append({
+                    "revision": next_revision,
+                    "from": previous,
+                    "to": current,
+                    "at": _now(),
+                })
+            payload["revision"] = next_revision
+            payload["history"] = history[-MAX_HISTORY_EVENTS:]
+            payload["updated_at"] = _now()
+            normalized = self._validate(payload, task_id)
+            self._atomic_save(path, normalized)
+            item.clear()
+            item.update(normalized)
+
+    def set_pause_requested(
+        self,
+        task_id: str,
+        requested: bool,
+        *,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """Set or clear a safe-boundary pause request with normal revision checks."""
+        if type(requested) is not bool:
+            raise TaskStoreError("Флаг запроса паузы должен быть bool.")
+        item = self.load(task_id)
+        if expected_revision is not None and item["revision"] != expected_revision:
+            raise TaskConflictError(
+                f"Задача {task_id} уже обновлена другим процессом "
+                f"(ожидалась ревизия {expected_revision}, текущая {item['revision']})."
+            )
+        if item.get("pause_requested", False) == requested:
+            return item
+        if requested and (
+            item.get("status") not in {
+                "planning", "planned", "executing", "executed", "reviewing", "reviewed",
+            }
+            or item.get("auto_pipeline_complete") is True
+        ):
+            raise TaskStoreError("Пауза недоступна для задачи в текущем состоянии.")
+        item["pause_requested"] = requested
+        self.save(item)
+        return item
+
+    def delete(self, task_id: str, *, expected_revision: int) -> dict[str, Any):
         """Delete a task only when the caller still owns the revision it reviewed."""
         if type(expected_revision) is not int or expected_revision < 0:
             raise TaskStoreError("Для удаления задачи нужна корректная ожидаемая ревизия.")
@@ -416,6 +522,7 @@ class TaskStore:
             "reviewer_mode": reviewer_mode,
             "isolate": isolate,
             "repair_cycles": 0,
+            "pause_requested": False,
         }
         self.save(item)
         return item

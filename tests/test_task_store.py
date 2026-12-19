@@ -296,5 +296,65 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(deleted["id"], created["id"])
         self.assertFalse(self.store.task_path(created["id"]).exists())
 
+
+    def test_pause_request_uses_revision_checks_and_preserves_stage_status(self):
+        created = self._create()
+        active = self.store.load(created["id"])
+        active["status"] = "executing"
+        self.store.save(active)
+        paused = self.store.set_pause_requested(
+            created["id"], True, expected_revision=active["revision"],
+        )
+        self.assertTrue(paused["pause_requested"])
+        self.assertEqual(paused["status"], "executing")
+        self.assertEqual(paused["revision"], active["revision"] + 1)
+
+        cleared = self.store.set_pause_requested(
+            created["id"], False, expected_revision=paused["revision"],
+        )
+        self.assertFalse(cleared["pause_requested"])
+        self.assertEqual(cleared["status"], "executing")
+
+    def test_save_checkpoint_merges_only_a_concurrent_pause_flag(self):
+        created = self._create()
+        active = self.store.load(created["id"])
+        active["status"] = "executing"
+        active["active_stage"] = "execute"
+        self.store.save(active)
+        checkpoint = self.store.load(created["id"])
+        result = dict(checkpoint)
+        result["status"] = "executed"
+        result["active_stage"] = ""
+        result["execution_report"] = "completed"
+        self.store.set_pause_requested(
+            created["id"], True, expected_revision=checkpoint["revision"],
+        )
+
+        self.store.save_checkpoint(result, checkpoint=checkpoint)
+        saved = self.store.load(created["id"])
+        self.assertEqual(saved["status"], "executed")
+        self.assertEqual(saved["execution_report"], "completed")
+        self.assertTrue(saved["pause_requested"])
+        self.assertEqual((saved["history"][-1]["from"], saved["history"][-1]["to"]),
+                         ("executing", "executed"))
+
+    def test_save_checkpoint_rejects_unrelated_concurrent_update(self):
+        created = self._create()
+        active = self.store.load(created["id"])
+        active["status"] = "executing"
+        self.store.save(active)
+        checkpoint = self.store.load(created["id"])
+        result = dict(checkpoint)
+        result["status"] = "executed"
+        other_writer = self.store.load(created["id"])
+        other_writer["title"] = "Changed by another writer"
+        self.store.save(other_writer)
+
+        with self.assertRaises(TaskConflictError):
+            self.store.save_checkpoint(result, checkpoint=checkpoint)
+        saved = self.store.load(created["id"])
+        self.assertEqual(saved["title"], "Changed by another writer")
+        self.assertEqual(saved["status"], "executing")
+
 if __name__ == "__main__":
     unittest.main()
