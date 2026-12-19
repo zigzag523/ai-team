@@ -344,5 +344,68 @@ class TestPersistentTelegramQueue(unittest.TestCase):
         self.assertTrue(any("Прервано после перезапуска" in msg[1] for msg in self.api.messages))
 
 
+
+class TestTelegramTaskBrowser(unittest.TestCase):
+    def _task(self, task_id, title, status, **extra):
+        return {"id": task_id, "title": title, "status": status, **extra}
+
+    def test_task_list_filters_and_paginates(self):
+        items = [
+            self._task(f"{index:010x}", f"Task {index}", "planning" if index < 9 else "planned")
+            for index in range(18)
+        ]
+        text, keyboard = MODULE._render_tasks(items, status_filter="all", page=1)
+        self.assertIn("Страница 2/3", text)
+        actions = [button["callback_data"] for row in keyboard["inline_keyboard"] for button in row]
+        self.assertIn("tasks:page:0", actions)
+        self.assertNotIn("0000000000", text)
+        active_text, _ = MODULE._render_tasks(items, status_filter="active")
+        self.assertIn("Task 0", active_text)
+        self.assertNotIn("Task 17", active_text)
+
+    def test_task_search_matches_title_request_and_error(self):
+        items = [
+            self._task("0123456789", "Fix router", "plan_failed", error="429 rate limit"),
+            self._task("1123456789", "Add tests", "planned", request="telegram dashboard"),
+        ]
+        by_error, _ = MODULE._render_tasks(items, query="429")
+        by_request, _ = MODULE._render_tasks(items, query="telegram")
+        by_id, _ = MODULE._render_tasks(items, query="1123456789")
+        self.assertIn("Fix router", by_error)
+        self.assertIn("Add tests", by_request)
+        self.assertIn("Add tests", by_id)
+        self.assertNotIn("Fix router", by_request)
+
+    def test_task_detail_includes_recent_status_history(self):
+        text = MODULE.task_summary({
+            "id": "0123456789", "title": "Demo", "status": "interrupted",
+            "active_stage": "execute", "repair_cycles": 1,
+            "history": [
+                {"from": "created", "to": "planning", "at": "2026-12-19T08:00:00+00:00", "revision": 1},
+                {"from": "planning", "to": "planned", "at": "2026-12-19T08:01:00+00:00", "revision": 2},
+            ],
+        })
+        self.assertIn("Текущий/прерванный этап: execute", text)
+        self.assertIn("created → planning", text)
+        self.assertIn("Циклы исправления: 1", text)
+
+    def test_cancel_marks_safe_task_cancelled(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Demo", "Test cancellation", [])
+        item["status"] = "planned"
+        store.save(item)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller._cancel_task(12345, None, item["id"])
+        self.assertEqual(store.load(item["id"])["status"], "cancelled")
+
+    def test_cancel_refuses_active_task_state(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Demo", "Do not interrupt", [])
+        item["status"] = "executing"
+        store.save(item)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        with self.assertRaisesRegex(RuntimeError, "отменить"):
+            controller._cancel_task(12345, None, item["id"])
+
 if __name__ == "__main__":
     unittest.main()

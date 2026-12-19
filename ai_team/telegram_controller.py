@@ -30,6 +30,7 @@ from ai_team.agent_registry import (
     record_agent_result, is_agent_paused, active_task_for_role,
 )
 from ai_team.stats import format_task_stats
+from ai_team.task_store import TaskStore
 
 TEAM_ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "AI Team Control"
@@ -41,6 +42,28 @@ JOB_SCHEMA_VERSION = 1
 MAX_QUEUE_RECORDS = 100
 MAX_PENDING_JOBS = 50
 MAX_QUEUED_PLAN_CHARS = 50_000
+TASK_PAGE_SIZE = 8
+TASK_FILTER_STATUSES = {
+    "all": None,
+    "active": frozenset({"created", "planning", "executing", "reviewing"}),
+    "action": frozenset({
+        "planned", "patch_ready", "executed", "changes_required", "review_incomplete",
+        "interrupted", "quota_paused", "router_paused", "plan_failed",
+        "execution_failed", "review_failed",
+    }),
+    "finished": frozenset({"reviewed", "cancelled"}),
+}
+TASK_FILTER_LABELS = {
+    "all": "Все",
+    "active": "Активные",
+    "action": "Нужна реакция",
+    "finished": "Завершённые",
+}
+TASK_CANCELLABLE_STATUSES = frozenset({
+    "created", "planned", "patch_ready", "executed", "changes_required",
+    "review_incomplete", "interrupted", "quota_paused", "router_paused",
+    "plan_failed", "execution_failed", "review_failed",
+})
 BOT_TOKEN_RE = re.compile(r"^\d{6,}:[A-Za-z0-9_-]{20,}$")
 
 
@@ -206,6 +229,8 @@ def task_keyboard(item: dict[str, Any]) -> dict[str, Any]:
         rows.append([{"text": "⚠️ Подготовить применение diff", "callback_data": f"ask:apply:{task_id}"}])
     elif status == "executed":
         rows.append([{"text": "🔎 Ревью бесплатным Router", "callback_data": f"do:review:{task_id}"}])
+    if status in TASK_CANCELLABLE_STATUSES:
+        rows.append([{"text": "⛔ Отменить задачу", "callback_data": f"ask:cancel:{task_id}"}])
     if status in {"interrupted", "quota_paused", "router_paused"}:
         rows.append([{"text": "▶️ Продолжить задачу", "callback_data": f"resume:{task_id}"}])
     elif status == "plan_failed":
@@ -244,6 +269,7 @@ def confirm_keyboard(action: str, task_id: str) -> dict[str, Any]:
         "exec": "Да, запустить Codex",
         "apply": "Да, применить проверенный diff",
         "delete": "Да, удалить задачу",
+        "cancel": "Да, отменить задачу",
     }
     return {"inline_keyboard": [
         [{"text": labels[action], "callback_data": f"yes:{action}:{task_id}"}],
@@ -269,6 +295,23 @@ def task_summary(item: dict[str, Any]) -> str:
         lines.extend(["", "Отчёт:", str(item["execution_report"])[:1000]])
     if item.get("review_report"):
         lines.extend(["", "Ревью:", str(item["review_report"])[:1000]])
+    if item.get("repair_cycles") is not None:
+        lines.append(f"Циклы исправления: {item.get('repair_cycles', 0)}")
+    if item.get("auto_pipeline"):
+        lines.append("Автопроцесс: включён" + (" · изолированный worktree" if item.get("isolate") else ""))
+    stage = item.get("active_stage") or item.get("interrupted_stage") or item.get("pause_stage")
+    if stage:
+        lines.append(f"Текущий/прерванный этап: {str(stage)[:80]}")
+    history = item.get("history")
+    if isinstance(history, list) and history:
+        lines.extend(["", "📍 История переходов:"])
+        for event in history[-6:]:
+            if not isinstance(event, dict):
+                continue
+            previous = event.get("from") or "—"
+            following = event.get("to") or "?"
+            stamp = str(event.get("at") or "")[:19].replace("T", " ")
+            lines.append(f"• {previous} → {following}" + (f" · {stamp}" if stamp else ""))
     return "\n".join(lines)
 
 
@@ -379,21 +422,78 @@ def _redact_secrets(value: str) -> str:
     return value
 
 
-def _render_tasks(items: list[dict[str, Any]]) -> tuple[str, dict[str, Any] | None]:
-    if not items:
-        return "📋 Задачи AI Team\n\nЗадач пока нет. Нажми «Новая задача», чтобы отправить запрос планировщику.", main_keyboard()
-    lines = ["📋 Задачи AI Team", ""]
-    rows: list[list[dict[str, str]]] = []
-    for item in items[:20]:
-        task_id = str(item["id"])
-        title = str(item.get("title") or "Без названия")[:48]
-        status = str(item.get("status", "?"))[:28]
-        lines.append(f"• {title}\n  {task_id} · {status}")
-        rows.append([{"text": f"{title[:30]} · {status[:16]}", "callback_data": f"task:{task_id}"}])
-    rows.append([{"text": "➕ Новая задача", "callback_data": "home:new"},
-                 {"text": "🏠 Главное меню", "callback_data": "home:menu"}])
-    return "\n".join(lines), {"inline_keyboard": rows}
+def _render_tasks(
+    items: list[dict[str, Any]],
+    status_filter: str = "all",
+    page: int = 0,
+    query: str = "",
+) -> tuple[str, dict[str, Any] | None]:
+    """Render a searchable, filterable task page with bounded Telegram buttons."""
+    if status_filter not in TASK_FILTER_STATUSES:
+        status_filter = "all"
+    statuses = TASK_FILTER_STATUSES[status_filter]
+    filtered = [
+        item for item in items
+        if (statuses is None or item.get("status") in statuses)
+        and (
+            not query
+            or query.casefold() in " ".join(
+                str(item.get(key) or "")
+                for key in ("id", "title", "request", "status", "error")
+            ).casefold()
+        )
+    ]
+    page_count = max(1, (len(filtered) + TASK_PAGE_SIZE - 1) // TASK_PAGE_SIZE)
+    try:
+        page = max(0, min(int(page), page_count - 1))
+    except (TypeError, ValueError):
+        page = 0
+    visible = filtered[page * TASK_PAGE_SIZE:(page + 1) * TASK_PAGE_SIZE]
+    lines = [
+        "📋 Задачи AI Team",
+        f"Фильтр: {TASK_FILTER_LABELS[status_filter]}",
+        f"Найдено: {len(filtered)}",
+    ]
+    if query:
+        lines.append(f"Поиск: {query[:100]}")
+    if visible:
+        lines.extend(["Страница " + str(page + 1) + "/" + str(page_count), ""])
+        for item in visible:
+            title = str(item.get("title") or "Без названия")[:48]
+            lines.append(f"• {title}\n  {item.get('id')} · {str(item.get('status', '?'))[:28]}")
+    else:
+        lines.extend(["", "По этому фильтру ничего не найдено."])
 
+    rows: list[list[dict[str, str]]] = []
+    filter_buttons = []
+    for key in ("all", "active", "action", "finished"):
+        label = TASK_FILTER_LABELS[key]
+        if key == status_filter:
+            label = "✓ " + label
+        filter_buttons.append({"text": label, "callback_data": f"tasks:filter:{key}"})
+    rows.extend([filter_buttons[:2], filter_buttons[2:]])
+    for item in visible:
+        task_id = str(item["id"])
+        title = str(item.get("title") or "Без названия")[:28]
+        status = str(item.get("status", "?"))[:12]
+        rows.append([{"text": f"{title} · {status}", "callback_data": f"task:{task_id}"}])
+    search_row = [{"text": "🔎 Поиск", "callback_data": "tasks:search"}]
+    if query:
+        search_row.append({"text": "✖️ Сбросить поиск", "callback_data": "tasks:clear"})
+    rows.append(search_row)
+    if page_count > 1:
+        navigation = []
+        if page > 0:
+            navigation.append({"text": "◀️ Назад", "callback_data": f"tasks:page:{page - 1}"})
+        if page + 1 < page_count:
+            navigation.append({"text": "Вперёд ▶️", "callback_data": f"tasks:page:{page + 1}"})
+        if navigation:
+            rows.append(navigation)
+    rows.append([
+        {"text": "➕ Новая задача", "callback_data": "home:new"},
+        {"text": "🏠 Главное меню", "callback_data": "home:menu"},
+    ])
+    return "\n".join(lines), {"inline_keyboard": rows}
 
 class Controller:
     def __init__(self, root: Path, api: TelegramAPI, owner_id: int):
@@ -401,6 +501,12 @@ class Controller:
         self.api = api
         self.owner_id = owner_id
         self.pending_new_task = False
+        self.pending_task_search = False
+        self.task_filter = "all"
+        self.task_page = 0
+        self.task_search = ""
+        self.task_view_message_id: int | None = None
+        self.task_view_chat_id: int | None = None
         self.offset_path = state_base() / "ai-team" / "telegram-controller" / "offset.json"
         self.offset = self._load_offset()
         self.queue_path = job_queue_path(root)
@@ -807,9 +913,27 @@ class Controller:
         text += "\n\nCodex не запускался при просмотре этой сводки."
         self._reply(chat_id, message_id, text, main_keyboard())
 
-    def _show_tasks(self, chat_id: int, message_id: int | None = None) -> None:
-        text, keyboard = _render_tasks(list_tasks(self.root))
-        self._reply(chat_id, message_id, text, keyboard)
+    def _show_tasks(
+        self, chat_id: int, message_id: int | None = None, *, reset: bool = False,
+    ) -> None:
+        if reset:
+            self.task_filter, self.task_page, self.task_search = "all", 0, ""
+        if message_id is not None:
+            self.task_view_message_id, self.task_view_chat_id = message_id, chat_id
+        elif self.task_view_chat_id != chat_id:
+            self.task_view_message_id, self.task_view_chat_id = None, chat_id
+        items = list_tasks(self.root)
+        statuses = TASK_FILTER_STATUSES[self.task_filter]
+        count = sum(
+            1 for item in items
+            if (statuses is None or item.get("status") in statuses)
+            and (not self.task_search or self.task_search.casefold() in " ".join(
+                str(item.get(key) or "") for key in ("id", "title", "request", "status", "error")
+            ).casefold())
+        )
+        self.task_page = min(self.task_page, max(0, (count - 1) // TASK_PAGE_SIZE))
+        text, keyboard = _render_tasks(items, self.task_filter, self.task_page, self.task_search)
+        self._reply(chat_id, self.task_view_message_id, text, keyboard)
 
     def _show_task(self, chat_id: int, message_id: int | None, task_id: str) -> None:
         item = load_task(self.root, task_id)
@@ -917,7 +1041,8 @@ class Controller:
             return
         if text.startswith("/cancel"):
             self.pending_new_task = False
-            self.api.send(chat_id, "Ввод задачи отменён.", main_keyboard())
+            self.pending_task_search = False
+            self.api.send(chat_id, "Текущий ввод отменён.", main_keyboard())
             return
         if text.startswith("/"):
             command = text.split()[0].split("@", 1)[0].lower()
@@ -927,7 +1052,20 @@ class Controller:
             elif command == "/status":
                 self._show_status(chat_id)
             elif command == "/tasks":
-                self._show_tasks(chat_id)
+                self.pending_new_task = False
+                self.pending_task_search = False
+                self._show_tasks(chat_id, reset=True)
+            elif command == "/search":
+                query = text.partition(" ")[2].strip()
+                if not query:
+                    self.pending_task_search = True
+                    self.api.send(chat_id, "🔎 Поиск задач\n\nОтправь название, ID, статус или фрагмент ошибки. /cancel — отмена.")
+                else:
+                    self.pending_new_task = False
+                    self.pending_task_search = False
+                    self.task_search = query[:100]
+                    self.task_page = 0
+                    self._show_tasks(chat_id)
             elif command == "/agents":
                 self._show_agents(chat_id)
             elif command == "/stats":
@@ -947,7 +1085,12 @@ class Controller:
             else:
                 self.api.send(chat_id, "Команды: /start, /status, /tasks, /agents, /stats, /queue, /routes, /routercheck, /quota, /doctor, /new, /cancel")
             return
-        if self.pending_new_task:
+        if self.pending_task_search:
+            self.pending_task_search = False
+            self.task_search = text.strip()[:100]
+            self.task_page = 0
+            self._show_tasks(chat_id, self.task_view_message_id if self.task_view_chat_id == chat_id else None)
+        elif self.pending_new_task:
             self.pending_new_task = False
             try:
                 self._create_plan(chat_id, text)
@@ -999,6 +1142,27 @@ class Controller:
         try:
             if data == "home:menu":
                 self._home(chat_id, message_id)
+            elif data == "tasks:search":
+                self.pending_task_search = True
+                self.task_view_message_id, self.task_view_chat_id = message_id, chat_id
+                self.api.send(chat_id, "🔎 Поиск задач\n\nОтправь название, ID, статус или фрагмент ошибки. /cancel — отмена.")
+            elif data == "tasks:clear":
+                self.task_search, self.task_page = "", 0
+                self._show_tasks(chat_id, message_id)
+            elif len(parts) == 3 and parts[0] == "tasks" and parts[1] == "filter":
+                if parts[2] not in TASK_FILTER_STATUSES:
+                    raise RuntimeError("Неизвестный фильтр задач.")
+                self.task_filter, self.task_page = parts[2], 0
+                self._show_tasks(chat_id, message_id)
+            elif len(parts) == 3 and parts[0] == "tasks" and parts[1] == "page":
+                try:
+                    page = int(parts[2])
+                except ValueError:
+                    raise RuntimeError("Некорректный номер страницы.") from None
+                if page < 0 or page > 10_000:
+                    raise RuntimeError("Некорректный номер страницы.")
+                self.task_page = page
+                self._show_tasks(chat_id, message_id)
             elif data == "home:status":
                 self._show_status(chat_id, message_id)
             elif data == "home:tasks":
@@ -1031,6 +1195,15 @@ class Controller:
                 self._resume_task(chat_id, message_id, parts[1])
             elif len(parts) == 2 and parts[0] == "retry":
                 self._retry_task(chat_id, message_id, parts[1])
+            elif len(parts) == 3 and parts[0] == "ask" and parts[1] == "cancel":
+                item = load_task(self.root, parts[2])
+                if item.get("status") not in TASK_CANCELLABLE_STATUSES:
+                    raise RuntimeError("Эту задачу нельзя отменить в текущем состоянии.")
+                self.api.edit(chat_id, message_id,
+                              f"⛔ Отменить задачу {parts[2]}? Активные этапы не прерываются этой кнопкой; отмена доступна после завершения этапа.",
+                              confirm_keyboard("cancel", parts[2]))
+            elif len(parts) == 3 and parts[0] == "yes" and parts[1] == "cancel":
+                self._cancel_task(chat_id, message_id, parts[2])
             elif len(parts) == 3 and parts[0] == "ask" and parts[1] == "delete":
                 item = load_task(self.root, parts[2])
                 if item.get("status") in {"created", "planning", "executing", "reviewing"}:
@@ -1121,6 +1294,54 @@ class Controller:
             save_task(self.root, item)
             self.api.send(chat_id, f"🔁 Повторное планирование добавлено в очередь (ID {job_id[:8]}). Исходная запись помечена cancelled.", main_keyboard())
 
+    def _cancel_task(self, chat_id: int, message_id: int | None, task_id: str) -> None:
+        if not TASK_ID_RE.fullmatch(task_id):
+            raise RuntimeError("Некорректный ID задачи.")
+        store = TaskStore(self.root)
+        lock_path = store.directory / f"task-{task_id}.lock"
+        lock_stream = None
+        try:
+            with self._queue_lock:
+                pending = any(
+                    job.get("status") in {"queued", "running"}
+                    and job.get("kind") == "cli"
+                    and job.get("payload", {}).get("task_id") == task_id
+                    for job in self._jobs
+                )
+                if pending:
+                    raise RuntimeError("Для этой задачи ещё выполняется операция Telegram; отмена запрещена.")
+                if lock_path.is_symlink():
+                    raise RuntimeError("Файл блокировки задачи не должен быть symlink.")
+                descriptor = os.open(
+                    lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600,
+                )
+                os.fchmod(descriptor, 0o600)
+                lock_stream = os.fdopen(descriptor, "a+")
+                try:
+                    fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise RuntimeError("Задача сейчас выполняется оркестратором; отмена запрещена.") from None
+                item = store.load(task_id)
+                if item.get("status") not in TASK_CANCELLABLE_STATUSES:
+                    raise RuntimeError("Статус задачи изменился; отмена больше недоступна.")
+                item["status"] = "cancelled"
+                item["error"] = "Отменена владельцем через Telegram."
+                store.save(item)
+        except OSError as exc:
+            raise RuntimeError(f"Не удалось безопасно отменить задачу ({type(exc).__name__}).") from None
+        finally:
+            if lock_stream is not None:
+                try:
+                    fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_stream.close()
+        latest = store.load(task_id)
+        self._reply(
+            chat_id, message_id,
+            f"⛔ Задача {task_id} отменена. Существующие файлы и worktree не удалялись.",
+            task_keyboard(latest),
+        )
+
     def _delete_task(self, chat_id: int, task_id: str) -> None:
         if not TASK_ID_RE.fullmatch(task_id):
             raise RuntimeError("Некорректный ID задачи.")
@@ -1180,7 +1401,8 @@ class Controller:
         self.api.call("setMyCommands", {"commands": [
             {"command": "start", "description": "Открыть панель управления"},
             {"command": "status", "description": "Сводка AI Team"},
-            {"command": "tasks", "description": "Список задач"},
+            {"command": "tasks", "description": "Список задач с фильтрами"},
+            {"command": "search", "description": "Поиск задачи по тексту, ID или ошибке"},
             {"command": "agents", "description": "Состояние и управление агентами"},
             {"command": "stats", "description": "Статистика AI Team"},
             {"command": "queue", "description": "Очередь операций"},
