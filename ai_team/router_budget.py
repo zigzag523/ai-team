@@ -149,6 +149,31 @@ def settle_router_budget(ticket: dict, actual_tokens: int | None, actual_attempt
         raise
 
 
+def release_router_budget(ticket: dict, reason: str = "not_sent") -> None:
+    """Release a reservation when no provider call was actually attempted."""
+    if not isinstance(ticket, dict) or not isinstance(ticket.get("day"), str):
+        raise ValueError("Некорректный ticket бюджета Router.")
+    reserved = int(ticket.get("reserved_tokens", 0))
+    max_attempts = int(ticket.get("reserved_attempts", 0))
+    if reserved <= 0 or max_attempts <= 0:
+        return
+    stream, data = _locked_state()
+    try:
+        record = data.get("days", {}).get(ticket["day"])
+        if not isinstance(record, dict):
+            return
+        record["tokens"] = max(0, int(record.get("tokens", 0)) - reserved)
+        record["requests"] = max(0, int(record.get("requests", 0)) - max_attempts)
+        _save_and_unlock(stream, data)
+    except Exception:
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            stream.close()
+        except Exception:
+            pass
+        raise
+
+
 def router_budget_status() -> str:
     day = datetime.now(timezone.utc).date().isoformat()
     stream, data = _locked_state()

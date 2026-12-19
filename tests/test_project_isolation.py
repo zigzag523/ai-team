@@ -38,6 +38,7 @@ class ProjectIsolationTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("doctor", result.stdout)
+        self.assertIn("inspect", result.stdout)
 
 
 if __name__ == "__main__":

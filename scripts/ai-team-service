@@ -1,0 +1,7 @@
+#!/usr/bin/env sh
+set -eu
+AI_TEAM_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+TARGET_ROOT="${AI_TEAM_PROJECT_ROOT:-$PWD}"
+PYTHON_BIN="${PYTHON:-python3}"
+export PYTHONPATH="$AI_TEAM_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PYTHON_BIN" -m ai_team.service --project-root "$TARGET_ROOT" "$@"

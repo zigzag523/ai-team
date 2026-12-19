@@ -20,6 +20,22 @@ class RouterCooldownTests(unittest.TestCase):
             second = mark_route_failed("gemini", "flash-free", 503)
             self.assertEqual(second, 1120)
 
+    def test_retry_after_extends_cooldown_and_is_bounded_to_one_day(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}), \
+             patch("ai_team.router_cooldowns.time.time", return_value=1000):
+            retry_at = mark_route_failed("gemini", "flash", 429, retry_after=900)
+            self.assertEqual(retry_at, 1900)
+            long_retry_at = mark_route_failed(
+                "openrouter", "model-a", 503, retry_after=10**9
+            )
+            self.assertEqual(long_retry_at, 1000 + 24 * 60 * 60)
+
+    def test_retry_after_rejects_invalid_values(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+            for value in (-1, float("nan"), float("inf"), True):
+                with self.subTest(retry_after=value), self.assertRaises(ValueError):
+                    mark_route_failed("gemini", "flash", 429, retry_after=value)
+
     def test_success_clears_cooldown(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}), \
              patch("ai_team.router_cooldowns.time.time", return_value=1000):
