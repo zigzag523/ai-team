@@ -280,5 +280,21 @@ class TaskStoreTests(unittest.TestCase):
         self.assertNotIn("stage_metrics", persisted)
 
 
+
+    def test_delete_requires_the_current_revision(self):
+        created = self._create()
+        current = self.store.load(created["id"])
+        current["title"] = "Updated title"
+        self.store.save(current)
+        with self.assertRaises(TaskConflictError):
+            self.store.delete(created["id"], expected_revision=created["revision"])
+        self.assertEqual(self.store.load(created["id"])["title"], "Updated title")
+
+    def test_delete_removes_only_the_record_and_returns_the_deleted_snapshot(self):
+        created = self._create()
+        deleted = self.store.delete(created["id"], expected_revision=created["revision"])
+        self.assertEqual(deleted["id"], created["id"])
+        self.assertFalse(self.store.task_path(created["id"]).exists())
+
 if __name__ == "__main__":
     unittest.main()

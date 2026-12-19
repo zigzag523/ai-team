@@ -30,7 +30,7 @@ from ai_team.agent_registry import (
     record_agent_result, is_agent_paused, active_task_for_role,
 )
 from ai_team.stats import format_task_stats
-from ai_team.task_store import TaskStore
+from ai_team.task_store import TaskConflictError, TaskStore
 
 TEAM_ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "AI Team Control"
@@ -118,11 +118,8 @@ def load_config(path: Path | None = None) -> tuple[str, int]:
 
 
 def task_state_dir(root: Path) -> Path:
-    digest = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:20]
-    path = state_base() / "ai-team" / "orchestrator" / digest
-    if path.is_symlink():
-        raise RuntimeError("Каталог задач AI Team не должен быть symlink.")
-    return path
+    """Return the authoritative TaskStore directory (kept for inbox compatibility)."""
+    return TaskStore(root).directory
 
 
 def job_queue_path(root: Path) -> Path:
@@ -131,61 +128,18 @@ def job_queue_path(root: Path) -> Path:
 
 
 def list_tasks(root: Path) -> list[dict[str, Any]]:
-    directory = task_state_dir(root)
-    if not directory.exists():
-        return []
-    if not directory.is_dir():
-        raise RuntimeError("Каталог состояния задач недоступен.")
-    result: list[dict[str, Any]] = []
-    for file in directory.glob("*.json"):
-        if file.is_symlink() or not file.is_file() or file.stat().st_size > 2 * 1024 * 1024:
-            continue
-        try:
-            item = json.loads(file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if (isinstance(item, dict) and item.get("schema_version") == 1
-                and isinstance(item.get("id"), str) and TASK_ID_RE.fullmatch(item["id"])):
-            result.append(item)
-    return sorted(result, key=lambda x: str(x.get("created_at", "")), reverse=True)
+    """Read validated task records through the shared revision-aware store."""
+    return TaskStore(root).list()
 
 
 def load_task(root: Path, task_id: str) -> dict[str, Any]:
-    if not TASK_ID_RE.fullmatch(task_id):
-        raise RuntimeError("Некорректный ID задачи.")
-    path = task_state_dir(root) / f"{task_id}.json"
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
-        raise RuntimeError("Задача не найдена или её файл недоступен.")
-    try:
-        item = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        raise RuntimeError("Файл задачи повреждён или недоступен.") from None
-    if not isinstance(item, dict) or item.get("schema_version") != 1 or item.get("id") != task_id:
-        raise RuntimeError("Неизвестная схема файла задачи.")
-    return item
+    """Load one validated task through TaskStore; never read task JSON directly."""
+    return TaskStore(root).load(task_id)
 
 
 def save_task(root: Path, item: dict[str, Any]) -> None:
-    task_id = str(item.get("id", ""))
-    if not TASK_ID_RE.fullmatch(task_id):
-        raise RuntimeError("Некорректный ID задачи.")
-    directory = task_state_dir(root)
-    path = directory / f"{task_id}.json"
-    if path.is_symlink() or not path.is_file():
-        raise RuntimeError("Файл задачи недоступен для безопасного обновления.")
-    fd, temporary = tempfile.mkstemp(prefix=f".{task_id}-", dir=directory)
-    try:
-        os.fchmod(fd, 0o600)
-        item["updated_at"] = datetime.now(timezone.utc).isoformat()
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(item, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    """Persist a task using TaskStore revision checks and its per-record write lock."""
+    TaskStore(root).save(item)
 
 
 def chunks(text: str, limit: int = MAX_TELEGRAM_TEXT) -> list[str]:
@@ -1269,6 +1223,14 @@ class Controller:
                                   "apply-router-patch", parts[2], timeout=300, task_id=parts[2], agent_role="coder")
             else:
                 raise RuntimeError("Кнопка устарела. Открой /start заново.")
+        except TaskConflictError as exc:
+            self.api.send(
+                chat_id,
+                "⚠️ Задача была изменена параллельно другим процессом AI Team. "
+                "Действие не применено; открой карточку заново, чтобы загрузить актуальную ревизию.\n\n"
+                + str(exc)[:300],
+                main_keyboard(),
+            )
         except Exception as exc:  # noqa: BLE001
             self.api.send(chat_id, f"⚠️ {type(exc).__name__}: {str(exc)[:500]}", main_keyboard())
 
@@ -1294,10 +1256,12 @@ class Controller:
         request = str(item.get("request") or "").strip()
         job_id = self._create_plan(chat_id, request, from_user=False)
         if job_id:
-            item["status"] = "cancelled"
-            item["error"] = "Повторное планирование создано как новая задача из Telegram."
-            save_task(self.root, item)
-            self.api.send(chat_id, f"🔁 Повторное планирование добавлено в очередь (ID {job_id[:8]}). Исходная запись помечена cancelled.", main_keyboard())
+            self.api.send(
+                chat_id,
+                f"🔁 Повторное планирование добавлено в очередь (ID {job_id[:8]}). "
+                "Исходная запись сохранена со статусом plan_failed для истории.",
+                main_keyboard(),
+            )
 
     def _cancel_task(self, chat_id: int, message_id: int | None, task_id: str) -> None:
         if not TASK_ID_RE.fullmatch(task_id):
@@ -1350,12 +1314,11 @@ class Controller:
     def _delete_task(self, chat_id: int, task_id: str) -> None:
         if not TASK_ID_RE.fullmatch(task_id):
             raise RuntimeError("Некорректный ID задачи.")
-        directory = task_state_dir(self.root)
-        lock_path = directory / f"task-{task_id}.lock"
-        task_path = directory / f"{task_id}.json"
+        store = TaskStore(self.root)
+        lock_path = store.directory / f"task-{task_id}.lock"
         lock_stream = None
-        # Keep the in-process queue lock until deletion is complete so a new
-        # operation for this task cannot be enqueued concurrently.
+        # Keep the in-process queue lock until TaskStore has completed the
+        # revision-checked delete, so a new operation cannot race this action.
         with self._queue_lock:
             pending = any(
                 job.get("status") in {"queued", "running"}
@@ -1364,8 +1327,8 @@ class Controller:
             )
             if pending:
                 raise RuntimeError("Для этой задачи ещё есть операция в очереди или в работе.")
-            if lock_path.is_symlink() or task_path.is_symlink():
-                raise RuntimeError("Файл задачи или блокировки не должен быть symlink.")
+            if lock_path.is_symlink():
+                raise RuntimeError("Файл блокировки задачи не должен быть symlink.")
             try:
                 flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
                 descriptor = os.open(lock_path, flags, 0o600)
@@ -1375,15 +1338,11 @@ class Controller:
                     fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     raise RuntimeError("Задача сейчас выполняется другим процессом; удаление запрещено.") from None
-                # Re-read only after acquiring the same OS lock used by the orchestrator.
-                item = load_task(self.root, task_id)
+                # Read only after acquiring the same process lock used by the orchestrator.
+                item = store.load(task_id)
                 if item.get("status") in {"created", "planning", "executing", "reviewing"}:
                     raise RuntimeError("Нельзя удалить задачу в активном состоянии.")
-                if not task_path.is_file() or task_path.is_symlink():
-                    raise RuntimeError("Файл задачи недоступен для удаления.")
-                task_path.unlink()
-                lock_path.unlink(missing_ok=True)
-                self.api.send(chat_id, f"🗑 Задача {task_id} удалена. Изменения в файлах проекта не откатывались.", main_keyboard())
+                store.delete(task_id, expected_revision=item["revision"])
             except OSError as exc:
                 raise RuntimeError(f"Не удалось безопасно удалить задачу ({type(exc).__name__}).") from None
             finally:
@@ -1392,6 +1351,13 @@ class Controller:
                         fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
                     finally:
                         lock_stream.close()
+        # The per-task lock file is intentionally retained: unlinking a flocked
+        # inode could let another process create a new, unlocked inode.
+        self.api.send(
+            chat_id,
+            f"🗑 Задача {task_id} удалена через TaskStore. Изменения в файлах проекта не откатывались.",
+            main_keyboard(),
+        )
 
     def process_update(self, update: dict[str, Any]) -> None:
         ok, chat_id = self.authorized(update)

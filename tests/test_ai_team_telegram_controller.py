@@ -117,14 +117,21 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             MODULE.load_task(self.root, "../secrets")
 
-    def test_load_task_reads_only_valid_schema(self):
+    def test_load_task_reads_through_task_store_validation(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Test", "A complete valid task record", [])
+        loaded = MODULE.load_task(self.root, item["id"])
+        self.assertEqual(loaded["title"], "Test")
+        self.assertEqual(loaded["revision"], item["revision"])
+
+    def test_load_task_rejects_a_record_that_only_looks_like_a_task_json(self):
         directory = MODULE.task_state_dir(self.root)
-        directory.mkdir(parents=True, exist_ok=True)
         task_id = "0123456789"
         (directory / f"{task_id}.json").write_text(json.dumps({
             "schema_version": 1, "id": task_id, "status": "planned", "title": "Test"
         }), encoding="utf-8")
-        self.assertEqual(MODULE.load_task(self.root, task_id)["title"], "Test")
+        with self.assertRaises(MODULE.TaskStoreError):
+            MODULE.load_task(self.root, task_id)
 
     def test_chunks_respect_telegram_message_limit(self):
         parts = MODULE.chunks("я" * 9000, limit=3900)
@@ -421,6 +428,46 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "отменить"):
             controller._cancel_task(12345, None, item["id"])
 
+
+
+    def test_telegram_cancel_does_not_overwrite_a_concurrent_orchestrator_update(self):
+        store = MODULE.TaskStore(self.root)
+        task = store.create("Demo", "Parallel writer test", [])
+        task["status"] = "planned"
+        store.save(task)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        original_save = MODULE.TaskStore.save
+        raced = {"done": False}
+
+        def orchestrator_wins(store_instance, item):
+            if not raced["done"]:
+                raced["done"] = True
+                orchestrator_store = MODULE.TaskStore(self.root)
+                latest = orchestrator_store.load(task["id"])
+                latest["title"] = "Updated by orchestrator"
+                original_save(orchestrator_store, latest)
+            return original_save(store_instance, item)
+
+        with unittest.mock.patch.object(MODULE.TaskStore, "save", new=orchestrator_wins):
+            controller.handle_callback(
+                {"id": "callback", "data": f"yes:cancel:{task['id']}", "message": {"message_id": 77}},
+                12345,
+            )
+
+        latest = store.load(task["id"])
+        self.assertEqual(latest["title"], "Updated by orchestrator")
+        self.assertEqual(latest["status"], "planned")
+        self.assertTrue(any("изменена параллельно" in msg[1].lower() for msg in controller.api.messages))
+
+    def test_task_delete_uses_revision_checked_task_store_api(self):
+        store = MODULE.TaskStore(self.root)
+        task = store.create("Demo", "Safe delete test", [])
+        task["status"] = "planned"
+        store.save(task)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller._delete_task(12345, task["id"])
+        with self.assertRaises(MODULE.TaskStoreError):
+            store.load(task["id"])
 
     def test_search_prompt_does_not_consume_the_next_message_as_a_new_task(self):
         controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)

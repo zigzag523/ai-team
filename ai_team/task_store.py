@@ -325,6 +325,37 @@ class TaskStore:
             item.clear()
             item.update(normalized)
 
+    def delete(self, task_id: str, *, expected_revision: int) -> dict[str, Any]:
+        """Delete a task only when the caller still owns the revision it reviewed."""
+        if type(expected_revision) is not int or expected_revision < 0:
+            raise TaskStoreError("Для удаления задачи нужна корректная ожидаемая ревизия.")
+        path = self.task_path(task_id)
+        with self._write_lock(task_id):
+            current = self._read_path(path, task_id)
+            actual = current["revision"]
+            if actual != expected_revision:
+                raise TaskConflictError(
+                    f"Задача {task_id} уже обновлена другим процессом "
+                    f"(ожидалась ревизия {expected_revision}, текущая {actual}). "
+                    "Повторно открой задачу перед удалением."
+                )
+            if path.is_symlink():
+                raise TaskStoreError("Отказ от удаления задачи через symlink.")
+            try:
+                path.unlink()
+                try:
+                    directory_fd = os.open(self.directory, os.O_RDONLY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
+                except OSError:
+                    # Some Android filesystems do not support directory fsync.
+                    pass
+            except OSError:
+                raise TaskStoreError("Не удалось удалить запись задачи.") from None
+        return current
+
     def create(
         self,
         title: str,
