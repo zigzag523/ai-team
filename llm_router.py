@@ -1070,13 +1070,16 @@ def recent_route_audit(limit: int = 10) -> list[dict]:
 def _normalize_route(role: str, provider: str, model: str) -> dict[str, str]:
     if role not in ROLES:
         raise RuntimeError(f"Роль должна быть одной из: {', '.join(ROLES)}")
-    if provider not in PROVIDERS:
-        raise RuntimeError("Разрешены только Gemini и OpenRouter.")
     model = model.strip()
     if provider == "gemini" and model.startswith("models/"):
         model = model[len("models/"):]
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}", model):
         raise RuntimeError("Недопустимый ID модели")
+    if provider not in PROVIDERS:
+        try:
+            ProviderRegistry().model(provider, model)
+        except ProviderPlatformError:
+            raise RuntimeError("Неизвестный provider или модель отсутствует в каталоге провайдеров.") from None
     return {"provider": provider, "model": model}
 
 def add_route(role: str, provider: str, model: str, path: Path | None = None) -> None:
@@ -1343,11 +1346,11 @@ def main() -> int:
     sub.add_parser("discover", help="получить список моделей по сохранённым ключам (GET)")
     add = sub.add_parser("set-route", help="добавить приоритетный маршрут для роли")
     add.add_argument("--role", required=True, choices=ROLES)
-    add.add_argument("--provider", required=True, choices=tuple(PROVIDERS))
+    add.add_argument("--provider", required=True, help="ID встроенного или зарегистрированного провайдера")
     add.add_argument("--model", required=True)
     primary = sub.add_parser("set-primary", help="назначить основную модель роли, сохранив fallback")
     primary.add_argument("--role", required=True, choices=ROLES)
-    primary.add_argument("--provider", required=True, choices=tuple(PROVIDERS))
+    primary.add_argument("--provider", required=True, help="ID встроенного или зарегистрированного провайдера")
     primary.add_argument("--model", required=True)
     sub.add_parser("show-routes", help="показать назначения ролей и fallback-порядок")
     audit = sub.add_parser("audit-log", help="показать последние локальные изменения маршрутов")
@@ -1371,11 +1374,119 @@ def main() -> int:
     src.add_argument("--prompt-file")
     ask.add_argument("--system", default="")
     ask.add_argument("--max-output-tokens", type=int)
+    ask.add_argument("--allow-paid", action="store_true", help="разрешить платные маршруты, только если они отдельно одобрены в каталоге провайдеров")
+    ask.add_argument("--require-capability", action="append", default=[], choices=("chat", "streaming", "structured_output", "tools", "vision", "json_mode", "reasoning", "fast"))
+    ask.add_argument("--project-id")
+    ask.add_argument("--task-id")
+    add_provider = sub.add_parser("add-provider", help="зарегистрировать новый API-провайдер")
+    add_provider.add_argument("--id", required=True)
+    add_provider.add_argument("--label", required=True)
+    add_provider.add_argument("--protocol", default="openai-compatible")
+    add_provider.add_argument("--base-url", required=True)
+    add_provider.add_argument("--api-key-env", required=True)
+    add_provider.add_argument("--billing-type", choices=("free", "paid", "unknown"), default="unknown")
+    add_provider.add_argument("--allow-paid", action="store_true", help="явно разрешить платные вызовы этого провайдера")
+
+    add_model = sub.add_parser("add-model", help="добавить модель в каталог провайдера")
+    add_model.add_argument("--provider", required=True)
+    add_model.add_argument("--model", required=True)
+    add_model.add_argument("--name")
+    add_model.add_argument("--capabilities", default="chat", help="через запятую: chat,reasoning,fast,structured_output,tools,vision,streaming")
+    add_model.add_argument("--context-window", type=int)
+    add_model.add_argument("--max-output-tokens", type=int)
+    add_model.add_argument("--input-price-per-million", type=float)
+    add_model.add_argument("--output-price-per-million", type=float)
+
+    check_provider = sub.add_parser("check-provider", help="проверить подключение провайдера через его API")
+    check_provider.add_argument("--provider", required=True)
+    discover_provider = sub.add_parser("discover-provider", help="получить список model IDs без автоматического добавления характеристик")
+    discover_provider.add_argument("--provider", required=True)
+    for command_name, help_text in (("disable-provider", "отключить провайдера"), ("enable-provider", "включить провайдера")):
+        command = sub.add_parser(command_name, help=help_text)
+        command.add_argument("--provider", required=True)
+    models = sub.add_parser("models", help="показать каталог моделей и проверенные характеристики")
+    models.add_argument("--provider")
+    budget = sub.add_parser("set-budget", help="установить общий дневной бюджет Router в USD; 0 отключает ограничение")
+    budget.add_argument("--usd", required=True, type=float)
+
     args = parser.parse_args()
     if args.cmd == "providers":
         for slug, item in PROVIDERS.items():
-            print(f"{slug}: {item['label']} ({item['key']}) — {item['kind']}")
-        print("Все маршруты предназначены для текстовых Chat/GenerateContent запросов; инструменты Codex через этот клиент не передаются.")
+            print(f"{slug}: {item['label']} ({item['key']}) — legacy/{item['kind']}")
+        registry = ProviderRegistry(keys=available_keys())
+        for item in registry.providers():
+            key_present = bool(registry.secret_resolver.resolve(item["api_key_env"]))
+            print(
+                f"{item['id']}: {item['label']} — {item['protocol']}; "
+                f"billing={item['billing_type']}; enabled={item['enabled']}; "
+                f"key={'configured' if key_present else 'missing'}; "
+                f"connection={item.get('connection_state', 'configured')}"
+            )
+        print("Ключи и prompts не выводятся. Платный провайдер требует allow_paid в каталоге и --allow-paid при вызове.")
+        return 0
+    if args.cmd == "models":
+        registry = ProviderRegistry(keys=available_keys())
+        listed = registry.models(args.provider)
+        for model in listed:
+            caps = ",".join(sorted(model.capabilities))
+            if model.input_price_per_million is not None and model.output_price_per_million is not None:
+                prices = f"input rate={model.input_price_per_million:g}/M output rate={model.output_price_per_million:g}/M USD"
+            else:
+                prices = "pricing=unknown"
+            context = model.context_window if model.context_window is not None else "unknown"
+            output = model.max_output_tokens if model.max_output_tokens is not None else "unknown"
+            print(f"{model.provider}/{model.model_id} — {model.display_name}; protocol={model.protocol}; capabilities={caps}; context={context}; max_output={output}; {prices}; state={model.connection_state}")
+        if not listed:
+            print("В каталоге пока нет моделей.")
+        return 0
+    if args.cmd == "add-provider":
+        registry = ProviderRegistry(keys=available_keys())
+        item = registry.add_provider(
+            args.id, args.label, protocol=args.protocol, base_url=args.base_url,
+            api_key_env=args.api_key_env, billing_type=args.billing_type,
+            allow_paid=args.allow_paid,
+        )
+        print(f"Провайдер {item['id']} зарегистрирован. Секрет хранится вне каталога: {item['api_key_env']}.")
+        return 0
+    if args.cmd == "add-model":
+        registry = ProviderRegistry(keys=available_keys())
+        capabilities = [value.strip() for value in args.capabilities.split(",") if value.strip()]
+        model = registry.add_model(
+            args.provider, args.model, display_name=args.name,
+            capabilities=capabilities, context_window=args.context_window,
+            max_output_tokens=args.max_output_tokens,
+            input_price_per_million=args.input_price_per_million,
+            output_price_per_million=args.output_price_per_million,
+        )
+        print(f"Модель {model['provider']}/{model['model_id']} добавлена. Указывай только проверенные характеристики и цены.")
+        return 0
+    if args.cmd == "check-provider":
+        registry = ProviderRegistry(keys=available_keys())
+        registry.health_check(args.provider)
+        print(f"Подключение {args.provider}: успешно.")
+        return 0
+    if args.cmd == "discover-provider":
+        registry = ProviderRegistry(keys=available_keys())
+        for model_id in registry.discover_models(args.provider):
+            print(model_id)
+        print("Обнаружение не назначает capabilities, context window или цены.")
+        return 0
+    if args.cmd in {"enable-provider", "disable-provider"}:
+        registry = ProviderRegistry(keys=available_keys())
+        registry.set_provider_enabled(args.provider, args.cmd == "enable-provider")
+        print(f"Провайдер {args.provider}: {'включён' if args.cmd == 'enable-provider' else 'отключён'}.")
+        return 0
+    if args.cmd == "set-budget":
+        if args.usd < 0 or args.usd > 1_000_000:
+            raise RuntimeError("Бюджет должен быть от 0 до 1000000 USD.")
+        def mutate_budget(cfg: dict) -> dict:
+            candidate = dict(cfg)
+            limits = dict(cfg.get("limits", {}))
+            limits["daily_budget_usd"] = float(args.usd)
+            candidate["limits"] = limits
+            return candidate
+        _locked_config_update(None, mutate_budget)
+        print(f"Дневной бюджет Router установлен: {args.usd:.4f} USD.")
         return 0
     if args.cmd == "discover": return discover_models()
     if args.cmd == "set-route":
@@ -1414,15 +1525,36 @@ def main() -> int:
         return 0
     if args.cmd == "usage": return show_usage()
     if args.cmd == "ask":
-        from ai_team.router_policy import load_policy
+        from ai_team.router_policy import load_policy, RouterPolicyError
         prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else args.prompt
         config = load_config()
-        decision = free_route_decision(
-            args.role, "ask", config=config, policy=load_policy()
-        )
-        safe_config = decision["config"]
-        result = ModelRouter(config=safe_config).generate(
-            args.role, prompt, args.system, args.max_output_tokens
+        registry = ProviderRegistry(keys=available_keys())
+        try:
+            safe_config = free_route_decision(
+                args.role, "ask", config=config, policy=load_policy()
+            )["config"]
+        except RouterPolicyError:
+            safe_config = dict(config)
+            safe_config["roles"] = dict(config.get("roles", {}))
+            safe_config["roles"][args.role] = []
+        custom_routes = []
+        for route in config.get("roles", {}).get(args.role, []):
+            if route.get("provider") not in registry.provider_ids:
+                continue
+            definition = registry.provider(route["provider"])
+            if definition.get("billing_type") == "free" and definition.get("enabled") is True:
+                custom_routes.append(dict(route))
+            elif (
+                args.allow_paid and definition.get("billing_type") == "paid"
+                and definition.get("allow_paid") is True
+            ):
+                custom_routes.append(dict(route))
+        safe_config["roles"] = dict(safe_config.get("roles", {}))
+        safe_config["roles"][args.role] = list(safe_config["roles"].get(args.role, [])) + custom_routes
+        result = ModelRouter(config=safe_config, provider_registry=registry).generate(
+            args.role, prompt, args.system, args.max_output_tokens,
+            required_capabilities=set(args.require_capability) | {"chat"},
+            allow_paid=args.allow_paid, project_id=args.project_id, task_id=args.task_id,
         )
         print(result.text)
         print(f"\n[route={result.provider}/{result.model}; attempts={result.attempts}; tokens={result.total_tokens if result.total_tokens is not None else 'n/a'}]", file=sys.stderr)

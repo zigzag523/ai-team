@@ -75,8 +75,11 @@ class ModelSpec:
     capabilities: frozenset[str] = frozenset({"chat"})
     context_window: int | None = None
     max_output_tokens: int | None = None
+    requests_per_minute: int | None = None
+    tokens_per_minute: int | None = None
     available: bool = True
     connection_state: str = "configured"
+    pricing_source: str | None = None
     input_price_per_million: float | None = None
     output_price_per_million: float | None = None
     streaming: bool = False
@@ -152,6 +155,7 @@ class ProviderAdapter(ABC):
     """
 
     protocol: str
+    supported_request_capabilities: frozenset[str] = frozenset({"chat"})
 
     @abstractmethod
     def complete(
@@ -238,7 +242,7 @@ def _safe_base_url(value: str) -> str:
     if not isinstance(value, str) or len(value) > 500:
         raise ProviderPlatformError("base_url must be a URL shorter than 500 characters.")
     parsed = urllib.parse.urlsplit(value.strip())
-    if parsed.scheme not in {"https", "http"} or not parsed.hostname:
+    if contains_secret_like_text(value) or parsed.scheme not in {"https", "http"} or not parsed.hostname:
         raise ProviderPlatformError("base_url must be an absolute HTTP(S) URL.")
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ProviderPlatformError("base_url must not contain credentials, query parameters or fragments.")
@@ -268,6 +272,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 
     protocol = "openai-compatible"
     supports_cancellation = False
+    supported_request_capabilities = frozenset({"chat", "structured_output", "json_mode"})
 
     @staticmethod
     def _request(
@@ -461,7 +466,14 @@ class ProviderRegistry:
         _validate_provider_id(provider_id)
         if not isinstance(item, dict) or item.get("id") != provider_id:
             raise ProviderPlatformError("Provider definition ID mismatch.")
-        protocol = item.get("protocol")
+        allowed_fields = {
+            "id", "label", "protocol", "base_url", "api_key_env",
+            "billing_type", "allow_paid", "enabled", "models",
+            "connection_state", "last_checked_at",
+        }
+        if set(item) - allowed_fields:
+            raise ProviderPlatformError("Provider catalogue contains unsupported fields; secrets must never be stored there.")
+        protocol = item.get("protocol")        protocol = item.get("protocol")
         if not isinstance(protocol, str) or protocol not in self.adapters:
             raise ProviderPlatformError(f"No adapter is registered for protocol '{protocol}'.")
         base_url = _safe_base_url(item.get("base_url", ""))
@@ -492,7 +504,14 @@ class ProviderRegistry:
     def _validate_model(self, provider_id: str, protocol: str, value: Any) -> dict[str, Any]:
         if not isinstance(value, dict):
             raise ProviderPlatformError("Model definition must be an object.")
-        model_id = value.get("model_id")
+        allowed_fields = {
+            "provider", "model_id", "display_name", "protocol", "capabilities",
+            "context_window", "max_output_tokens", "requests_per_minute", "tokens_per_minute",
+            "input_price_per_million", "output_price_per_million", "enabled", "pricing_source",
+        }
+        if set(value) - allowed_fields:
+            raise ProviderPlatformError("Model catalogue contains unsupported fields.")
+        model_id = value.get("model_id")        model_id = value.get("model_id")
         if not isinstance(model_id, str) or not MODEL_ID_RE.fullmatch(model_id):
             raise ProviderPlatformError("Invalid model_id.")
         if value.get("provider") != provider_id or value.get("protocol") != protocol:
@@ -501,7 +520,7 @@ class ProviderRegistry:
         if not isinstance(name, str) or not 1 <= len(name) <= 120:
             raise ProviderPlatformError("Model display_name must contain 1–120 characters.")
         caps = _validate_capabilities(value.get("capabilities", ["chat"]))
-        for field_name in ("context_window", "max_output_tokens"):
+        for field_name in ("context_window", "max_output_tokens", "requests_per_minute", "tokens_per_minute"):
             number = value.get(field_name)
             if number is not None and (type(number) is not int or not 1 <= number <= 10_000_000):
                 raise ProviderPlatformError(f"{field_name} must be a positive integer when specified.")
@@ -512,6 +531,13 @@ class ProviderRegistry:
                 or price < 0 or price > 1_000_000
             ):
                 raise ProviderPlatformError(f"{field_name} must be a non-negative configured number.")
+        source = value.get("pricing_source")
+        has_price = value.get("input_price_per_million") is not None or value.get("output_price_per_million") is not None
+        if has_price and (
+            not isinstance(source, str) or not 1 <= len(source.strip()) <= 240
+            or contains_secret_like_text(source)
+        ):
+            raise ProviderPlatformError("Pricing requires a non-secret verification source (URL or owner-verified reference).")
         if type(value.get("enabled", True)) is not bool:
             raise ProviderPlatformError("Model enabled must be boolean.")
         return value
@@ -595,8 +621,10 @@ class ProviderRegistry:
         provider_id = _validate_provider_id(provider_id)
         if protocol not in self.adapters:
             raise ProviderPlatformError(f"No adapter is registered for protocol '{protocol}'.")
-        if _has_invalid := (not isinstance(allow_paid, bool)):
+        if not isinstance(allow_paid, bool):
             raise ProviderPlatformError("allow_paid must be boolean.")
+        if billing_type not in BILLING_TYPES:
+            raise ProviderPlatformError("billing_type must be free, paid or unknown.")
         if billing_type == "paid" and allow_paid is not True:
             raise ProviderPlatformError("Paid provider requires explicit allow_paid=True.")
         if billing_type != "paid" and allow_paid:
@@ -623,6 +651,8 @@ class ProviderRegistry:
         capabilities: Iterable[str] = ("chat",), context_window: int | None = None,
         max_output_tokens: int | None = None, input_price_per_million: float | None = None,
         output_price_per_million: float | None = None, available: bool = True,
+        pricing_source: str | None = None, requests_per_minute: int | None = None,
+        tokens_per_minute: int | None = None,
     ) -> dict[str, Any]:
         with _catalog_lock(self.path):
             data = self._read()
@@ -638,8 +668,11 @@ class ProviderRegistry:
                 "capabilities": _validate_capabilities(capabilities),
                 "context_window": context_window,
                 "max_output_tokens": max_output_tokens,
+                "requests_per_minute": requests_per_minute,
+                "tokens_per_minute": tokens_per_minute,
                 "input_price_per_million": input_price_per_million,
                 "output_price_per_million": output_price_per_million,
+                "pricing_source": pricing_source,
                 "enabled": bool(available),
             }
             self._validate_model(provider_id, provider["protocol"], model)
@@ -697,8 +730,11 @@ class ProviderRegistry:
             display_name=model["display_name"], protocol=model["protocol"],
             capabilities=caps, context_window=model.get("context_window"),
             max_output_tokens=model.get("max_output_tokens"),
+            requests_per_minute=model.get("requests_per_minute"),
+            tokens_per_minute=model.get("tokens_per_minute"),
             available=bool(model.get("enabled", True)),
             connection_state=str(provider.get("connection_state", "configured")),
+            pricing_source=model.get("pricing_source"),
             input_price_per_million=model.get("input_price_per_million"),
             output_price_per_million=model.get("output_price_per_million"),
             streaming="streaming" in caps,
@@ -864,7 +900,7 @@ ProviderRegistry._write_locked = _provider_registry_write_locked  # type: ignore
 
 def configured_provider_ids(path: Path | None = None) -> set[str]:
     try:
-        registry = ProviderRegistry(catalog_path=path, load_entry_points=False)
+        registry = ProviderRegistry(catalog_path=path)
         return registry.provider_ids
     except ProviderPlatformError:
         return set()
@@ -872,7 +908,7 @@ def configured_provider_ids(path: Path | None = None) -> set[str]:
 
 def configured_key_names(path: Path | None = None) -> set[str]:
     try:
-        registry = ProviderRegistry(catalog_path=path, load_entry_points=False)
+        registry = ProviderRegistry(catalog_path=path)
         return {item["api_key_env"] for item in registry.providers()}
     except ProviderPlatformError:
         return set()
