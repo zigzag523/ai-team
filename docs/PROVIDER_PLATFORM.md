@@ -197,8 +197,27 @@ Provider errors are normalized. Raw response bodies, API keys, prompts and autho
     python llm_router.py usage
     python llm_router.py errors
 
+## Tool calling (requesting only)
+
+`ProviderRequest` carries an optional unified `messages` tuple
+(system/developer/user/assistant/tool) and `tools` JSON-Schema definitions;
+when `messages` is empty the legacy prompt/system text mode is used unchanged.
+`ProviderResponse.tool_calls` returns one normalized shape
+(`id`, `name`, `arguments` dict, `raw_arguments`) and `raw` preserves the
+original provider message fragment. The OpenAI-compatible adapter declares the
+`tools` request capability, forwards `tools`/`messages`, and accepts empty
+content only when tool calls are present.
+
+`ModelRouter.generate(..., messages=..., tools=...)` requires the `tools`
+capability on every candidate route; routes without verified support are
+rejected with explicit reasons — there is no silent text-model fallback.
+Capabilities come only from provider documentation, compatible-API checks or
+owner configuration, never from model names. Execution of requested calls
+happens in the Agent Tool Runtime (`ai_team/tool_runtime.py`), not in the
+Router — see docs/AGENT_TOOLS.md.
+
 ## Current scope
 
-The OpenAI-compatible adapter currently implements non-streaming chat completion and model discovery. Provider-specific protocols may implement their own capabilities and cancellation. \`ModelRouter.generate()\` is a text completion API. Streaming is declared only when both the model and adapter support it; the built-in OpenAI-compatible completion path does not claim streaming support.
+The OpenAI-compatible adapter currently implements non-streaming chat completion and model discovery. Provider-specific protocols may implement their own capabilities and cancellation. \`ModelRouter.generate()\` is a completion API (text messages, optionally tools). Streaming is declared only when both the model and adapter support it; the built-in OpenAI-compatible completion path does not claim streaming support.
 
-The legacy Gemini and OpenRouter request implementations remain intact. Existing policies and configured free routes continue to work. The platform adds no third-party runtime dependency and does not make paid API calls during tests.
+The legacy Gemini and OpenRouter request implementations remain intact (text-only; they never receive tools). Existing policies and configured free routes continue to work. The platform adds no third-party runtime dependency and does not make paid API calls during tests.
