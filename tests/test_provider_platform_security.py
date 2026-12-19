@@ -174,6 +174,23 @@ class ProviderPlatformSecurityTests(unittest.TestCase):
             )
         opener.assert_not_called()
 
+    def test_model_disabled_while_secret_is_resolved_blocks_dispatch(self):
+        self._add_paid_provider()
+        registry = self.registry
+        class DisablingResolver:
+            def resolve(self, _secret_name):
+                registry.set_model_enabled("paid-provider", "m", False)
+                return "test-secret"
+        self.registry.secret_resolver = DisablingResolver()
+        opener = Mock()
+        self.registry.opener = opener
+        with self.assertRaises(ProviderPlatformError):
+            self.registry.complete(
+                "paid-provider", ProviderRequest(model="m", prompt="p"),
+                allow_paid=True, authorize_paid=lambda: True,
+            )
+        opener.assert_not_called()
+
     def test_role_approval_revoked_while_secret_is_resolved_blocks_dispatch(self):
         self._add_paid_provider()
         role = {"approved": True}
@@ -211,6 +228,11 @@ class ProviderPlatformSecurityTests(unittest.TestCase):
             self.registry.complete(
                 "paid-provider", ProviderRequest(model="m", prompt="p"),
                 allow_paid=True, authorize_paid=lambda: False,
+            )
+        with self.assertRaises(ProviderPlatformError):
+            self.registry.complete(
+                "paid-provider", ProviderRequest(model="m", prompt="p"),
+                allow_paid=True, authorize_paid=lambda: 1,
             )
         def broken_authorization():
             raise RuntimeError("private role backend diagnostic")

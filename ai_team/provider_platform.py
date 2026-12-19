@@ -188,7 +188,8 @@ class ProviderAdapter(ABC):
     @abstractmethod
     def complete(
         self, provider: Mapping[str, Any], api_key: str, request: ProviderRequest,
-        opener: Callable, model: ModelSpec,
+        opener: Callable, model: ModelSpec, *,
+        dispatch_guard: Callable[[], None] | None = None,
     ) -> ProviderResponse:
         raise NotImplementedError
 
