@@ -114,7 +114,8 @@ class PaidFallbackIsolationTests(unittest.TestCase):
                 def __init__(self, config=None, **_kwargs):
                     self.config = config
 
-                def generate(self, role, prompt, system=None, max_output_tokens=None, *, allow_paid=False):
+                def generate(self, role, prompt, system=None, max_output_tokens=None,
+                             *, allow_paid=False, messages=None, tools=None):
                     route = self.config["roles"][role][0]
                     calls.append(route)
                     if route["provider"] == "tookenclub":

@@ -98,6 +98,19 @@ token-бюджет, отсутствие capabilities у маршрута (яв�
 побеги путей (`../`, `/etc`, `.git`), ветки с `;`/`-`, push без grant.
 Все вызовы LLM и `gh` в тестах замоканы; **платных запросов нет**.
 
+## Подключение к оркестратору
+
+Команда `ai-team tools --task "…" [--role planner|general|coder|reviewer|tester]
+[--max-iterations N] [--max-tool-calls N] [--deadline-seconds N]` запускает
+tool-цикл роли: Router запрашивает (`_router_generate_ex`), runtime исполняет;
+история каждой итерации пишется в
+`XDG_STATE_HOME/ai-team/orchestrator/<digest>/runtime/tool-history.jsonl`,
+аудит — в `tool-audit.jsonl` (права `600`). Grant `CONTROLLED_GIT`
+выдаётся только если корень задачи совпадает с установкой AI TEAM.
+Выход `0` — цикл дошёл до финального ответа, `1` — лимит/ошибка/отмена.
+Автоматическое включение инструментов в stages `plan/run` — следующий шаг
+(см. docs/AUTONOMOUS_DEVELOPMENT_STATUS.md, O3).
+
 ## Ограничения
 
 - Stage F включает push/PR, но всегда требует явного grant-корня и команды

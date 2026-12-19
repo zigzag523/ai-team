@@ -653,7 +653,8 @@ class OrchestratorTests(unittest.TestCase):
             ]}, "limits": {"max_output_tokens": 1200, "timeout_seconds": 60}}
             class FakeRouter:
                 def __init__(self, config): self.config = config
-                def generate(self, role, prompt, system=None, max_output_tokens=None, *, allow_paid=False):
+                def generate(self, role, prompt, system=None, max_output_tokens=None,
+                             *, allow_paid=False, messages=None, tools=None):
                     route = self.config["roles"][role][0]
                     if route["provider"] == "gemini":
                         raise RouterRateLimitError(provider="gemini", retry_after=35.0, status=429)
@@ -1241,6 +1242,104 @@ class OrchestratorTests(unittest.TestCase):
             self.assertEqual(saved["interrupted_stage"], "plan")
             self.assertEqual(saved["recovery_paths"], [])
             self.assertEqual(saved["recovery_hashes"], {})
+
+
+class ToolLoopCommandTests(unittest.TestCase):
+    """`ai-team tools`: role loop through the Agent Tool Runtime (Phase D)."""
+
+    def _run_tools(self, root: Path, role: str, task: str, scripted):
+        args = SimpleNamespace(
+            root=str(root), task=task, role=role,
+            max_iterations=4, max_tool_calls=6, deadline_seconds=60,
+        )
+        with patch.object(team, "_router_generate_ex",
+                          side_effect=scripted) as router_call, \
+                patch("sys.stdout",
+                      new_callable=__import__("io").StringIO) as output:
+            result = team.tools_command(args)
+        return result, output.getvalue(), router_call
+
+    def _temp_project(self, td: str) -> Path:
+        root = Path(td) / "project"
+        root.mkdir()
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        (root / "note.md").write_text("содержимое заметки\n", encoding="utf-8")
+        return root
+
+    def test_tools_command_executes_tool_then_final_and_persists_history(self):
+        with tempfile.TemporaryDirectory() as td, \
+                patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+            root = self._temp_project(td)
+            call = {"id": "t1", "name": "repo_read_file",
+                    "arguments": {"path": "note.md"}}
+            scripted = [
+                ("", "mock/model", (call,), 5, 2),
+                ("Заметка прочитана.", "mock/model", (), 5, 2),
+            ]
+            result, output, router_call = self._run_tools(
+                root, "planner", "Прочитай note.md", scripted)
+            self.assertEqual(result, 0, output)
+            self.assertIn("status=final", output)
+            self.assertIn("Заметка прочитана", output)
+            # Router received unified messages and tool schemas.
+            first_kwargs = router_call.call_args_list[0].kwargs
+            self.assertTrue(first_kwargs["tools"])
+            self.assertEqual(first_kwargs["messages"][0]["role"], "user")
+            # Locate history regardless of digest scheme.
+            candidates = list(Path(td).rglob("tool-history.jsonl"))
+            self.assertTrue(candidates, "history file was not persisted")
+            entries = [json.loads(line) for line in
+                       candidates[0].read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([e["event"] for e in entries],
+                             ["tool_calls", "final"])
+            audits = list(Path(td).rglob("tool-audit.jsonl"))
+            self.assertTrue(audits)
+            audit_entries = [json.loads(line) for line in
+                             audits[0].read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(audit_entries[0]["tool"], "repo_read_file")
+            self.assertTrue(audit_entries[0]["ok"])
+
+    def test_tools_command_reports_forbidden_tool_without_executing(self):
+        with tempfile.TemporaryDirectory() as td, \
+                patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+            root = self._temp_project(td)
+            call = {"id": "t1", "name": "write_file",
+                    "arguments": {"path": "evil.py", "content": "x = 1"}}
+            scripted = [
+                ("", "mock/model", (call,), 5, 2),
+                ("Готово.", "mock/model", (), 5, 2),
+            ]
+            result, output, _ = self._run_tools(
+                root, "reviewer", "Измени файл", scripted)
+            self.assertEqual(result, 0, output)
+            self.assertFalse((root / "evil.py").exists())
+            history = [json.loads(line) for line in
+                       next(Path(td).rglob("tool-history.jsonl"))
+                       .read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(history[0]["calls"][0]["error_kind"], "forbidden")
+
+    def test_tools_command_nonzero_on_provider_error(self):
+        with tempfile.TemporaryDirectory() as td, \
+                patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+            root = self._temp_project(td)
+
+            def broken(*args, **kwargs):
+                raise RuntimeError("provider down")
+            result, output, _ = self._run_tools(
+                root, "planner", "Задача", [broken])
+            self.assertEqual(result, 1, output)
+            self.assertIn("status=provider_error", output)
+
+    def test_tools_parser_requires_task_and_defaults(self):
+        parser = team.build_parser()
+        parsed = parser.parse_args(
+            ["tools", "--task", "проверь", "--role", "tester"])
+        self.assertEqual(parsed.func, team.tools_command)
+        self.assertEqual(parsed.role, "tester")
+        self.assertEqual(parsed.max_iterations, 6)
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["tools"])
+
 
 if __name__ == "__main__":
     unittest.main()

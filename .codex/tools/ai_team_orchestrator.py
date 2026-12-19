@@ -641,6 +641,23 @@ def _router_generate(
     root: Path, role: str, prompt: str, system: str,
     max_output_tokens: int, task_id: str | None = None,
 ) -> tuple[str, str]:
+    """Text-mode wrapper kept for existing plan/patch/review callers."""
+    text, identity, _tool_calls, _in_tokens, _out_tokens = _router_generate_ex(
+        root, role, prompt, system, max_output_tokens, task_id=task_id)
+    return text, identity
+
+
+def _router_generate_ex(
+    root: Path, role: str, prompt: str, system: str,
+    max_output_tokens: int, task_id: str | None = None,
+    messages: list[dict[str, Any]] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+) -> tuple[str, str, tuple, int | None, int | None]:
+    """Router call that can also return normalized tool calls (Phase D).
+
+    The Router only *requests* tool calls; execution belongs to the Agent
+    Tool Runtime. Paid routes and Codex fallback rules are unchanged.
+    """
     from ai_team.router_budget import reserve_router_budget, settle_router_budget
     from ai_team.router_cooldowns import RouterCooldownError, format_retry_time, mark_route_failed, mark_route_success, route_retry_at
     from ai_team.router_errors import (
@@ -696,6 +713,7 @@ def _router_generate(
                 result = ModelRouter(config=one).generate(
                     role, prompt, system=system, max_output_tokens=max_output_tokens,
                     allow_paid=role_paid_enabled,
+                    messages=messages, tools=tools,
                 )
             except Exception as exc:
                 classified = classify_router_error(exc)
@@ -719,7 +737,9 @@ def _router_generate(
                 settle_router_budget(ticket, None, attempts)
                 settled = True
                 raise RouterPausedError(f"Router остановлен ({exc.__class__.__name__}); Codex fallback запрещён.") from None
-            if not isinstance(result.text, str) or not result.text.strip() or contains_secret_like_text(result.text):
+            tool_calls = tuple(getattr(result, "tool_calls", ()) or ())
+            if ((not isinstance(result.text, str) or not result.text.strip())
+                    and not tool_calls) or contains_secret_like_text(result.text or ""):
                 settle_router_budget(ticket, None, attempts)
                 settled = True
                 raise RouterPausedError("Router вернул пустой ответ или текст, похожий на секрет.")
@@ -736,7 +756,12 @@ def _router_generate(
                 attempts=attempts,
                 total_tokens=result.total_tokens if isinstance(result.total_tokens, int) else None,
             )
-            return result.text.strip(), identity
+            in_tokens = getattr(result, "input_tokens", None)
+            out_tokens = getattr(result, "output_tokens", None)
+            return (result.text.strip() if isinstance(result.text, str) else "",
+                    identity, tool_calls,
+                    in_tokens if isinstance(in_tokens, int) else None,
+                    out_tokens if isinstance(out_tokens, int) else None)
         raise RouterCooldownError("; ".join(failures) or "Все разрешённые бесплатные модели временно недоступны.")
     except RouterPausedError as exc:
         emit_router_event("router.failed", str(exc))
@@ -2509,6 +2534,73 @@ def project_memory_command(args: argparse.Namespace) -> int:
     return int(memory_main(memory_args))
 
 
+def tools_command(args: argparse.Namespace) -> int:
+    """Role tool loop (Phase D): Router requests, Tool Runtime executes."""
+    import time as _time
+    from ai_team.tool_runtime import (
+        ToolAudit, ToolContext, Turn, run_tool_loop,
+    )
+    from ai_team.tool_sets import build_default_registry, policy_for_role
+
+    root = project_root(Path(args.root) if args.root else None)
+    role = str(args.role)
+    max_iterations = max(1, min(int(args.max_iterations), 50))
+    max_tool_calls = max(1, min(int(args.max_tool_calls), 100))
+    deadline_seconds = max(10, min(int(args.deadline_seconds), 3600))
+    runtime_dir = TaskStore(root).directory / "runtime"
+    audit = ToolAudit(runtime_dir / "tool-audit.jsonl")
+    history_path = runtime_dir / "tool-history.jsonl"
+
+    def _append_history(entry: dict[str, Any]) -> None:
+        runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(history_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, (json.dumps(entry, ensure_ascii=False, default=str)
+                          + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+
+    # CONTROLLED_GIT grant is scoped to the AI TEAM repository only.
+    grant = (str(_SCRIPT_ROOT),) if Path(root).resolve() == Path(_SCRIPT_ROOT).resolve() else ()
+    registry = build_default_registry()
+    policy = policy_for_role(role, root, controlled_git_roots=grant)
+    context = ToolContext(
+        root=root, role=role, deadline=_time.monotonic() + deadline_seconds)
+
+    def request_fn(messages, tools_schemas):
+        msgs = [dict(item) for item in messages]
+        system_text = ""
+        if msgs and msgs[0].get("role") == "system":
+            system_text = str(msgs.pop(0).get("content") or "")
+        if not msgs:
+            raise RuntimeError("Пустой диалог для tool-цикла.")
+        text, identity, tool_calls, in_tokens, out_tokens = _router_generate_ex(
+            root, role, "", system_text, 1200,
+            messages=msgs, tools=list(tools_schemas),
+        )
+        return Turn(text=text, tool_calls=tool_calls,
+                    input_tokens=in_tokens, output_tokens=out_tokens)
+
+    outcome = run_tool_loop(
+        request_fn,
+        system="Ты — агент AI TEAM. Работай через доступные инструменты; "
+               "безопасные ответы давай по результатам вызовов.",
+        task=str(args.task),
+        registry=registry, policy=policy, context=context,
+        audit=audit, history_sink=_append_history,
+        max_iterations=max_iterations, max_tool_calls=max_tool_calls,
+        deadline_seconds=deadline_seconds,
+    )
+    print(f"status={outcome.status} iterations={outcome.iterations} "
+          f"tool_calls={outcome.tool_calls_made} "
+          f"tokens={outcome.input_tokens + outcome.output_tokens}"
+          + (f" stop={outcome.stop_reason}" if outcome.stop_reason else ""))
+    if outcome.text:
+        print(outcome.text[:3000])
+    print(f"history={history_path}")
+    return 0 if outcome.status == "final" else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Универсальная AI Team: Router для текста, Codex для работы с репозиторием")
     parser.add_argument("--root", help="Git-репозиторий (по умолчанию текущий)")
@@ -2604,6 +2696,17 @@ def build_parser() -> argparse.ArgumentParser:
     check = sub.add_parser("doctor", help="проверить наличие Codex, Router и пяти агентов без сети")
     check.add_argument("--codex-bin", default="codex")
     check.set_defaults(func=doctor)
+
+    tools_cmd = sub.add_parser(
+        "tools",
+        help="выполнить задачу роли через tool-цикл (инструменты A–G, Router запрашивает — runtime исполняет)")
+    tools_cmd.add_argument("--task", required=True, help="задача обычным языком в кавычках")
+    tools_cmd.add_argument("--role", default="planner",
+                           choices=("general", "planner", "coder", "reviewer", "tester"))
+    tools_cmd.add_argument("--max-iterations", type=int, default=6)
+    tools_cmd.add_argument("--max-tool-calls", type=int, default=12)
+    tools_cmd.add_argument("--deadline-seconds", type=int, default=300)
+    tools_cmd.set_defaults(func=tools_command)
 
     ls = sub.add_parser("list", help="список сохранённых задач")
     ls.set_defaults(func=list_tasks)
