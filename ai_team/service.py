@@ -398,14 +398,27 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_project_root(explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    env_root = os.environ.get("AI_TEAM_PROJECT_ROOT")
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    # Fall back to the active project of the registry (Telegram «📁 Репозитории»).
+    try:
+        from ai_team.project_registry import active_project
+        record = active_project()
+        if record and record.get("local_path"):
+            return Path(record["local_path"]).expanduser().resolve()
+    except Exception:  # noqa: BLE001
+        pass
+    return Path(os.getcwd()).resolve()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    project_root = Path(
-        args.project_root
-        or os.environ.get("AI_TEAM_PROJECT_ROOT")
-        or os.getcwd()
-    ).expanduser().resolve()
+    project_root = _resolve_project_root(args.project_root)
     if args.cmd == "start":
         return start(project_root)
     if args.cmd == "stop":

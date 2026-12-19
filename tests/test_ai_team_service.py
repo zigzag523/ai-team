@@ -184,6 +184,23 @@ class ServiceAutostartTests(ServiceTestBase):
         self.assertTrue(script.is_file())
 
 
+class ServiceProjectRootTests(ServiceTestBase):
+    def test_root_resolution_prefers_explicit_then_env_then_registry(self):
+        from ai_team.project_registry import add_project
+        record = add_project("https://github.com/a/b", self.project)
+        # Explicit wins.
+        explicit = Path(self.temp.name) / "explicit"
+        self.assertEqual(service._resolve_project_root(str(explicit)),
+                         explicit.resolve())
+        # Registry active project is the fallback when nothing is explicit.
+        resolved = service._resolve_project_root(None)
+        self.assertEqual(resolved, Path(record["local_path"]).resolve())
+        # Environment beats the registry.
+        with patch.dict(os.environ, {"AI_TEAM_PROJECT_ROOT": str(self.project)}):
+            self.assertEqual(service._resolve_project_root(None),
+                             self.project.resolve())
+
+
 class TelegramStopFlagTests(ServiceTestBase):
     def test_run_consumes_service_stop_flag_and_exits(self):
         from ai_team.telegram_controller import Controller

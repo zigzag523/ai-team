@@ -1035,5 +1035,212 @@ class TestDurableInbox(unittest.TestCase):
         self.assertIn("inbox:retry:707", callbacks)
 
 
+class TestRepositoryUI(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        self.old_config = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.temp.name) / "config")
+        self.addCleanup(self._restore_env)
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir()
+        self.api = FakeAPI()
+        from ai_team.telegram_controller import Controller
+        self.controller = Controller(self.root, self.api, owner_id=77)
+
+    def _restore_env(self):
+        if self.old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state
+        if self.old_config is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self.old_config
+
+    def _callback(self, data: str):
+        self.controller.handle_callback(
+            {"id": "cb1", "data": data, "message": {"message_id": 5}}, 77)
+
+    def _texts(self):
+        return [item[1] for item in self.api.messages]
+
+    def _add_repo(self, remote="https://github.com/zigzag523/ai-team"):
+        from ai_team.project_registry import add_project, slug_for
+        local = Path(self.temp.name) / "ws" / slug_for(remote)
+        return add_project(remote, local)
+
+    def test_main_keyboard_has_repositories_button(self):
+        from ai_team.telegram_controller import main_keyboard
+        callbacks = [button["callback_data"]
+                     for row in main_keyboard()["inline_keyboard"]
+                     for button in row]
+        self.assertIn("home:repos", callbacks)
+
+    def test_repos_menu_empty_state(self):
+        self._callback("home:repos")
+        text = self._texts()[-1]
+        self.assertIn("Пока не подключено", text)
+        keyboard = self.api.messages[-1][2]
+        callbacks = [b["callback_data"] for r in keyboard["inline_keyboard"] for b in r]
+        self.assertIn("repos:add", callbacks)
+        self.assertIn("home:menu", callbacks)
+
+    def test_repo_add_flow_enqueues_clone_job(self):
+        self._callback("repos:add")
+        self.assertTrue(self.controller.pending_repo_add)
+        self.assertIn("gh auth login", self._texts()[-1])
+        self.controller.handle_message({"text": "zigzag523/ai-team"}, 77)
+        self.assertFalse(self.controller.pending_repo_add)
+        with self.controller._queue_lock:
+            jobs = [dict(item) for item in self.controller._jobs]
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["kind"], "repo")
+        self.assertEqual(jobs[0]["payload"]["remote"],
+                         "https://github.com/zigzag523/ai-team")
+        # Round-trip through the on-disk validator.
+        with self.controller._queue_lock:
+            self.controller._save_job_queue_locked()
+        from ai_team.telegram_controller import Controller
+        reloaded = Controller(self.root, FakeAPI(), owner_id=77)
+        self.assertEqual(len(reloaded._jobs), 1)
+
+    def test_connect_repo_reports_missing_gh_auth(self):
+        from ai_team import github_host
+        with unittest.mock.patch.object(
+                github_host, "auth_status",
+                return_value={"available": True, "authorized": False, "login": None}):
+            code = self.controller._connect_repo_sync(
+                77, {"action": "clone", "remote": "https://github.com/a/b"})
+        self.assertEqual(code, 1)
+        self.assertIn("не авторизован", self._texts()[-1])
+        from ai_team.project_registry import list_projects
+        self.assertEqual(list_projects(), [])
+
+    def test_connect_repo_success_registers_project(self):
+        from ai_team import github_host
+        from ai_team.project_registry import active_project, list_projects
+        with unittest.mock.patch.object(
+                github_host, "auth_status",
+                return_value={"available": True, "authorized": True, "login": "u"}), \
+                unittest.mock.patch.object(github_host, "clone_repository") as clone, \
+                unittest.mock.patch.object(
+                    github_host, "repository_state",
+                    return_value={"branch": "main", "dirty_count": 0,
+                                  "dirty_files": [], "ahead": 0, "behind": 0,
+                                  "last_commit": "abc fix"}):
+            code = self.controller._connect_repo_sync(
+                77, {"action": "clone",
+                     "remote": "https://github.com/zigzag523/ai-team"})
+        self.assertEqual(code, 0)
+        clone.assert_called_once()
+        projects = list_projects()
+        self.assertEqual(len(projects), 1)
+        self.assertEqual(projects[0]["owner"], "zigzag523")
+        self.assertEqual(active_project()["id"], projects[0]["id"])
+        self.assertIn("Подключено", self._texts()[-1])
+
+    def test_select_repo_refused_while_tasks_active(self):
+        first = self._add_repo("https://github.com/a/one")
+        second = self._add_repo("https://github.com/a/two")
+        from ai_team import telegram_controller as module
+        with unittest.mock.patch.object(
+                module, "list_tasks",
+                return_value=[{"status": "executing", "id": "t-1"}]):
+            self._callback(f"repos:select:{second['id']}")
+        self.assertIn("Сейчас идёт выполнение", self._texts()[-1])
+        from ai_team.project_registry import active_project
+        self.assertEqual(active_project()["id"], first["id"])
+
+    def test_select_repo_switches_active(self):
+        first = self._add_repo("https://github.com/a/one")
+        second = self._add_repo("https://github.com/a/two")
+        from ai_team import service as service_module
+        with unittest.mock.patch.object(service_module, "component_pid",
+                                        return_value=None):
+            self._callback(f"repos:select:{second['id']}")
+        from ai_team.project_registry import active_project
+        self.assertEqual(active_project()["id"], second["id"])
+        text = self._texts()[-1]
+        self.assertIn("Активный проект", text)
+        self.assertIn("При следующем запуске", text)
+
+    def test_select_repo_offers_service_restart_when_running(self):
+        first = self._add_repo("https://github.com/a/one")
+        second = self._add_repo("https://github.com/a/two")
+        from ai_team import service as service_module
+        with unittest.mock.patch.object(service_module, "component_pid",
+                                        return_value=12345):
+            self._callback(f"repos:select:{second['id']}")
+        keyboard = self.api.messages[-1][2]
+        callbacks = [b["callback_data"] for r in keyboard["inline_keyboard"] for b in r]
+        self.assertIn(f"repos:restart:{second['id']}", callbacks)
+
+    def test_restart_service_spawns_wrapper_detached(self):
+        record = self._add_repo("https://github.com/a/one")
+        from ai_team import service as service_module
+        with unittest.mock.patch.object(service_module, "component_pid",
+                                        return_value=12345), \
+                unittest.mock.patch.object(
+                    ai_team_telegram_module_subprocess(), "Popen") as popen:
+            self._callback(f"repos:restart:{record['id']}")
+        args = popen.call_args[0][0]
+        self.assertIn("restart", args)
+        self.assertIn(record["local_path"], args)
+        self.assertTrue(popen.call_args[1].get("start_new_session"))
+        self.assertIn("Перезапускаю сервис", self._texts()[-1])
+
+    def test_repo_state_view_renders(self):
+        record = self._add_repo("https://github.com/a/one")
+        from ai_team import github_host
+        with unittest.mock.patch.object(
+                github_host, "repository_state",
+                return_value={"branch": "feature/x", "dirty_count": 1,
+                              "dirty_files": ["M ai_team/core.py"], "ahead": 2,
+                              "behind": 0, "last_commit": "abc123 fix"}):
+            self._callback(f"repos:state:{record['id']}")
+        text = self._texts()[-1]
+        self.assertIn("feature/x", text)
+        self.assertIn("ai_team/core.py", text)
+        self.assertIn("Впереди origin: 2", text)
+
+    def test_repo_prs_view_renders(self):
+        record = self._add_repo("https://github.com/a/one")
+        from ai_team import github_host
+        with unittest.mock.patch.object(
+                github_host, "open_pull_requests",
+                return_value=[{"number": 5, "title": "Fix bug",
+                               "branch": "fix", "url": "https://github.com/a/one/pull/5"}]):
+            self._callback(f"repos:prs:{record['id']}")
+        text = self._texts()[-1]
+        self.assertIn("#5 Fix bug", text)
+        self.assertIn("https://github.com/a/one/pull/5", text)
+
+    def test_disable_repo_keeps_files_and_clears_active(self):
+        record = self._add_repo("https://github.com/a/one")
+        local = Path(record["local_path"])
+        local.mkdir(parents=True, exist_ok=True)
+        (local / "keep.txt").write_text("data", encoding="utf-8")
+        self._callback(f"repos:disable:{record['id']}")
+        self.assertIn("отключён", self._texts()[-1])
+        self.assertTrue((local / "keep.txt").is_file())
+        from ai_team.project_registry import active_project, get_project
+        self.assertIsNone(active_project())
+        self.assertEqual(get_project(record["id"])["status"], "disconnected")
+
+    def test_all_repo_callbacks_fit_telegram_budget(self):
+        record = self._add_repo("https://github.com/a/very-long-owner-name-x")
+        for prefix in ("repos:select:", "repos:state:", "repos:prs:",
+                       "repos:disable:", "repos:restart:"):
+            self.assertLessEqual(len(prefix + record["id"]), 64)
+
+
+def ai_team_telegram_module_subprocess():
+    import ai_team.telegram_controller as module
+    return module.subprocess
+
+
 if __name__ == "__main__":
     unittest.main()

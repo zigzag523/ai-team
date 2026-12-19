@@ -228,8 +228,21 @@ def main_keyboard() -> dict[str, Any]:
          {"text": "🧭 Проверка Router", "callback_data": "home:router-check"}],
         [{"text": "🩺 Диагностика", "callback_data": "home:doctor"},
          {"text": "📉 Квоты Codex", "callback_data": "home:quota"}],
-        [{"text": "📥 Очередь операций", "callback_data": "home:queue"}],
+        [{"text": "📥 Очередь операций", "callback_data": "home:queue"},
+         {"text": "📁 Репозитории", "callback_data": "home:repos"}],
     ]}
+
+
+def _repos_back_keyboard(project_id: str | None = None) -> dict[str, Any]:
+    rows: list[list[dict[str, Any]]] = []
+    if project_id:
+        rows.append([
+            {"text": "🔍 Состояние", "callback_data": f"repos:state:{project_id}"},
+            {"text": "🔀 PR", "callback_data": f"repos:prs:{project_id}"},
+        ])
+    rows.append([{"text": "📁 К списку репозиториев", "callback_data": "home:repos"}])
+    rows.append([{"text": "🏠 Главное меню", "callback_data": "home:menu"}])
+    return {"inline_keyboard": rows}
 
 
 def autonomy_keyboard(control: dict[str, Any], state: str) -> dict[str, Any]:
@@ -615,6 +628,7 @@ class Controller:
         self.owner_id = owner_id
         self.pending_new_task = False
         self.pending_task_search = False
+        self.pending_repo_add = False
         self.task_filter = "all"
         self.task_page = 0
         self.task_search = ""
@@ -663,7 +677,7 @@ class Controller:
         jobs = data.get("jobs")
         if not isinstance(jobs, list) or len(jobs) > MAX_QUEUE_RECORDS:
             raise RuntimeError("Некорректный список операций в очереди Telegram.")
-        allowed_kinds = {"cli", "plan", "routes", "router-diagnose"}
+        allowed_kinds = {"cli", "plan", "routes", "router-diagnose", "repo"}
         allowed_statuses = {"queued", "running", "completed", "failed", "interrupted"}
         validated: list[dict[str, Any]] = []
         for item in jobs:
@@ -701,6 +715,14 @@ class Controller:
                     raise RuntimeError("Некорректный текст задачи в очереди Telegram.")
             elif kind in {"routes", "router-diagnose"} and payload:
                 raise RuntimeError("Некорректная запись локальной проверки Router в очереди Telegram.")
+            elif kind == "repo":
+                from ai_team.project_registry import REMOTE_RE
+                remote = payload.get("remote")
+                if (set(payload) - {"action", "remote"}
+                        or payload.get("action") != "clone"
+                        or not isinstance(remote, str) or len(remote) > 300
+                        or not REMOTE_RE.fullmatch(remote.strip())):
+                    raise RuntimeError("Некорректная запись подключения репозитория в очереди Telegram.")
             validated.append(dict(item))
         return validated
 
@@ -890,6 +912,8 @@ class Controller:
             return self._show_routes_sync(chat_id, message_id)
         if kind == "router-diagnose":
             return self._show_router_diagnostics_sync(chat_id, message_id)
+        if kind == "repo":
+            return self._connect_repo_sync(chat_id, payload)
         raise RuntimeError("Неизвестный тип операции в очереди.")
 
     def _show_queue(self, chat_id: int, message_id: int | None = None) -> None:
@@ -1756,6 +1780,7 @@ class Controller:
         if text.startswith("/cancel"):
             self.pending_new_task = False
             self.pending_task_search = False
+            self.pending_repo_add = False
             self.api.send(chat_id, "Текущий ввод отменён.", main_keyboard())
             return
         if text.startswith("/"):
@@ -1763,6 +1788,8 @@ class Controller:
             if command not in {"/search", "/new"}:
                 self.pending_new_task = False
                 self.pending_task_search = False
+                if command not in {"/repoadd"}:
+                    self.pending_repo_add = False
             if command in {"/start", "/menu"}:
                 self._home(chat_id)
             elif command == "/help":
@@ -1810,7 +1837,26 @@ class Controller:
             else:
                 self.api.send(chat_id, "Команды: /start, /help, /dashboard, /status, /events, /autonomy, /tasks, /list, /models, /agents, /stats, /queue, /routes, /routercheck, /quota, /doctor, /new, /cancel")
             return
-        if self.pending_task_search:
+        if self.pending_repo_add:
+            self.pending_repo_add = False
+            from ai_team.project_registry import SLUG_RE
+            remote = text.strip()[:300]
+            if SLUG_RE.fullmatch(remote):
+                remote = f"https://github.com/{remote}"
+            try:
+                self._enqueue_job(
+                    "repo", chat_id, None, f"Подключение репозитория {remote[:100]}",
+                    {"action": "clone", "remote": remote},
+                )
+                self.api.send(
+                    chat_id,
+                    "⏳ Клонирую репозиторий через GitHub CLI. Результат придёт отдельным "
+                    "сообщением; проверить очередь можно через /queue.",
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.api.send(chat_id, f"Не удалось поставить клонирование в очередь: "
+                                       f"{type(exc).__name__}: {str(exc)[:300]}")
+        elif self.pending_task_search:
             self.pending_task_search = False
             self.task_search = text.strip()[:100]
             self.task_page = 0
@@ -2391,6 +2437,257 @@ class Controller:
         ]
         self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": rows})
 
+    # ── Репозитории: подключение и переключение проектов ──────────────
+
+    def _workspaces_root(self) -> Path:
+        base = Path(os.environ.get(
+            "XDG_STATE_HOME", str(Path.home() / ".local" / "state"))).expanduser()
+        return base / "ai-team" / "workspaces"
+
+    def _show_repos(self, chat_id: int, message_id: int | None = None) -> None:
+        from ai_team import project_registry
+        projects = project_registry.list_projects()
+        active_id = project_registry.load().get("active_id")
+        lines = ["📁 Репозитории", ""]
+        if not projects:
+            lines.append("Пока не подключено. Нажми «➕ Подключить» и пришли owner/repo "
+                         "или ссылку на GitHub-репозиторий.")
+        else:
+            for item in projects[:20]:
+                marker = "🟢" if item["id"] == active_id else "⚪"
+                state = item["status"]
+                if state == "disconnected":
+                    state_text = "отключён"
+                elif state == "error":
+                    state_text = "⚠️ ошибка"
+                else:
+                    state_text = "подключён"
+                branch = item.get("branch") or item.get("default_branch") or "—"
+                lines.append(f"{marker} <b>{item['name']}</b> · {state_text} · {branch}")
+            lines.append("")
+            lines.append("🟢 — активный проект. Данные задач, память и очередь "
+                         "переключаются вместе с ним.")
+        keyboard: list[list[dict[str, Any]]] = []
+        for item in projects[:20]:
+            rows = [[
+                {"text": f"🔍 {item['name'][:24]}", "callback_data": f"repos:state:{item['id']}"},
+                {"text": "PR", "callback_data": f"repos:prs:{item['id']}"},
+            ]]
+            if item["id"] != active_id and item["status"] != "disconnected":
+                rows[0].append({"text": "✅ Выбрать",
+                                "callback_data": f"repos:select:{item['id']}"})
+            if item["status"] != "disconnected":
+                rows.append([{"text": "⏏️ Отключить",
+                              "callback_data": f"repos:disable:{item['id']}"}])
+            keyboard.extend(rows)
+        keyboard.append([{"text": "➕ Подключить", "callback_data": "repos:add"}])
+        keyboard.append([{"text": "🏠 Главное меню", "callback_data": "home:menu"}])
+        self.api.send(chat_id, "\n".join(lines)[:MAX_TELEGRAM_TEXT],
+                      keyboard={"inline_keyboard": keyboard})
+
+    def _ask_repo_add(self, chat_id: int, message_id: int | None = None) -> None:
+        self.pending_repo_add = True
+        self.pending_new_task = False
+        self.pending_task_search = False
+        self.api.send(
+            chat_id,
+            "➕ Подключение репозитория\n\nПришли одно из:\n"
+            "• owner/repo\n• https://github.com/owner/repo\n• git@github.com:owner/repo\n\n"
+            "Нужен авторизованный GitHub CLI (gh auth login). Токены в чат не отправляй — "
+            "gh использует своё хранилище. /cancel — отмена.",
+        )
+
+    def _connect_repo_sync(self, chat_id: int, payload: dict[str, Any]) -> int:
+        from ai_team import github_host, project_registry
+        remote = str(payload.get("remote", "")).strip()
+        try:
+            auth = github_host.auth_status()
+            if not auth["authorized"]:
+                self.api.send(
+                    chat_id,
+                    "❌ GitHub CLI не авторизован. Выполни <code>gh auth login</code> "
+                    "в терминале устройства и повтори подключение.",
+                )
+                return 1
+            match = project_registry.REMOTE_RE.fullmatch(remote)
+            if match is None:
+                self.api.send(chat_id, "❌ Некорректный адрес репозитория.")
+                return 1
+            owner_repo = f"{match.group(1)}/{match.group(2)}"
+            slug = project_registry.slug_for(remote)
+            dest = self._workspaces_root() / slug
+            github_host.clone_repository(owner_repo, dest)
+            state = github_host.repository_state(dest)
+            record = project_registry.add_project(
+                remote, dest,
+                branch=state.get("branch"),
+                default_branch=state.get("branch"),
+                status="connected",
+            )
+            project_registry.update_project(
+                record["id"],
+                last_sync_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                checkout_state=json.dumps({
+                    "branch": state.get("branch"),
+                    "dirty_count": state.get("dirty_count"),
+                }, ensure_ascii=False)[:2000],
+            )
+            self.api.send(
+                chat_id,
+                f"✅ Подключено: <b>{owner_repo}</b>\n"
+                f"Ветка: {state.get('branch') or '—'}\n"
+                f"Путь: <code>{dest}</code>",
+                keyboard=_repos_back_keyboard(),
+            )
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            self.api.send(
+                chat_id,
+                f"❌ Не удалось подключить репозиторий: {type(exc).__name__}: {str(exc)[:400]}",
+                keyboard=_repos_back_keyboard(),
+            )
+            return 1
+
+    def _require_project_record(self, project_id: str) -> dict[str, Any]:
+        from ai_team import project_registry
+        try:
+            return project_registry.get_project(project_id)
+        except project_registry.ProjectRegistryError as exc:
+            raise RuntimeError(str(exc)) from exc
+
+    def _show_repo_state(self, chat_id: int, message_id: int | None, project_id: str) -> None:
+        from ai_team import github_host
+        record = self._require_project_record(project_id)
+        try:
+            state = github_host.repository_state(Path(record["local_path"]))
+        except Exception as exc:  # noqa: BLE001
+            self.api.send(chat_id, f"❌ Состояние репозитория недоступно: "
+                                   f"{type(exc).__name__}: {str(exc)[:300]}",
+                          keyboard=_repos_back_keyboard())
+            return
+        dirty = state.get("dirty_count") or 0
+        lines = [
+            f"🔍 {record['name']}",
+            f"Ветка: {state.get('branch') or '—'}",
+            f"Изменений локально: {dirty}",
+        ]
+        if state.get("ahead") is not None:
+            lines.append(f"Впереди origin: {state['ahead']}, позади: {state.get('behind')}")
+        if state.get("last_commit"):
+            lines.append(f"Последний коммит: {state['last_commit']}")
+        if state.get("dirty_files"):
+            lines.append("Файлы:")
+            lines.extend(f"• {name}" for name in state["dirty_files"][:15])
+        lines.append("")
+        lines.append("Реестр: " + record["remote"])
+        self.api.send(chat_id, "\n".join(lines)[:MAX_TELEGRAM_TEXT],
+                      keyboard=_repos_back_keyboard(project_id))
+
+    def _show_repo_prs(self, chat_id: int, message_id: int | None, project_id: str) -> None:
+        from ai_team import github_host
+        record = self._require_project_record(project_id)
+        slug = f"{record['owner']}/{record['repo']}"
+        try:
+            pulls = github_host.open_pull_requests(slug)
+        except Exception as exc:  # noqa: BLE001
+            self.api.send(chat_id, f"❌ Список PR недоступен: {type(exc).__name__}: "
+                                   f"{str(exc)[:300]}", keyboard=_repos_back_keyboard(project_id))
+            return
+        if not pulls:
+            self.api.send(chat_id, f"Открытых PR в {slug} нет.",
+                          keyboard=_repos_back_keyboard(project_id))
+            return
+        lines = [f"🔀 Открытые PR · {slug}", ""]
+        for item in pulls[:20]:
+            lines.append(f"#{item['number']} {item['title']}")
+            if item.get("url"):
+                lines.append(item["url"])
+        self.api.send(chat_id, "\n".join(lines)[:MAX_TELEGRAM_TEXT],
+                      keyboard=_repos_back_keyboard(project_id))
+
+    def _select_repo(self, chat_id: int, message_id: int | None, project_id: str) -> None:
+        from ai_team import project_registry
+        record = self._require_project_record(project_id)
+        active_statuses = {"created", "planning", "executing", "reviewing",
+                           "interrupted", "quota_paused", "router_paused"}
+        busy = [item for item in list_tasks(self.root)
+                if item.get("status") in active_statuses]
+        if busy:
+            self.api.send(
+                chat_id,
+                f"⛔ Сейчас идёт выполнение ({len(busy)} активных задач). "
+                "Переключение откладывается до завершения или паузы.",
+            )
+            return
+        try:
+            project_registry.set_active(project_id)
+        except project_registry.ProjectRegistryError as exc:
+            self.api.send(chat_id, f"❌ {str(exc)[:300]}")
+            return
+        from ai_team import service as service_module
+        under_service = service_module.component_pid("telegram") is not None or \
+            service_module.component_pid("dispatcher") is not None
+        keyboard = None
+        text = f"✅ Активный проект: <b>{record['name']}</b>"
+        if under_service:
+            text += ("\n\nСервис ещё работает со старым проектом. Нажми кнопку ниже, "
+                     "чтобы перезапустить его с новым.")
+            keyboard = {"inline_keyboard": [
+                [{"text": "🔄 Перезапустить сервис",
+                  "callback_data": f"repos:restart:{project_id}"}],
+                [{"text": "🏠 Главное меню", "callback_data": "home:menu"}],
+            ]}
+        else:
+            text += "\nПри следующем запуске сервиса подхватится этот проект."
+        self.api.send(chat_id, text, keyboard=keyboard)
+
+    def _restart_service_for_repo(self, chat_id: int, message_id: int | None,
+                                  project_id: str) -> None:
+        record = self._require_project_record(project_id)
+        from ai_team import service as service_module
+        running = (service_module.component_pid("telegram") is not None
+                   or service_module.component_pid("dispatcher") is not None)
+        if not running:
+            self.api.send(
+                chat_id,
+                "Сервис не запущен через service manager. Запусти в терминале:\n"
+                f"<code>ai-team service start --project-root {record['local_path']}</code>",
+            )
+            return
+        wrapper = Path(self.root).parent / "scripts" / "ai-team-service"
+        if not wrapper.is_file():
+            wrapper = Path(__file__).resolve().parents[1] / "scripts" / "ai-team-service"
+        try:
+            subprocess.Popen(
+                ["sh", str(wrapper), "restart", "--project-root", record["local_path"]],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        except OSError as exc:
+            self.api.send(chat_id, f"❌ Не удалось запустить перезапуск: {type(exc).__name__}")
+            return
+        self.api.send(
+            chat_id,
+            f"⏳ Перезапускаю сервис с проектом <b>{record['name']}</b>. "
+            "Контрольная панель вернётся через несколько секунд — отправь /start, "
+            "если сообщение не появится.",
+        )
+
+    def _disable_repo(self, chat_id: int, message_id: int | None, project_id: str) -> None:
+        from ai_team import project_registry
+        record = self._require_project_record(project_id)
+        try:
+            project_registry.disconnect(project_id)
+        except project_registry.ProjectRegistryError as exc:
+            self.api.send(chat_id, f"❌ {str(exc)[:300]}")
+            return
+        self.api.send(
+            chat_id,
+            f"⏏️ Проект <b>{record['name']}</b> отключён из реестра. "
+            "Локальные файлы не удалены; подключить снова можно командой «➕ Подключить».",
+            keyboard=_repos_back_keyboard(),
+        )
+
     def handle_callback(self, callback: dict[str, Any], chat_id: int) -> None:
         callback_id = str(callback.get("id", ""))
         data = str(callback.get("data", ""))
@@ -2459,6 +2756,20 @@ class Controller:
                 self._remove_model_route(chat_id, message_id, parts[2])
             elif data == "home:settings":
                 self._show_settings(chat_id, message_id)
+            elif data == "home:repos":
+                self._show_repos(chat_id, message_id)
+            elif data == "repos:add":
+                self._ask_repo_add(chat_id, message_id)
+            elif len(parts) == 3 and parts[0] == "repos" and parts[1] == "select":
+                self._select_repo(chat_id, message_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "repos" and parts[1] == "state":
+                self._show_repo_state(chat_id, message_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "repos" and parts[1] == "prs":
+                self._show_repo_prs(chat_id, message_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "repos" and parts[1] == "disable":
+                self._disable_repo(chat_id, message_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "repos" and parts[1] == "restart":
+                self._restart_service_for_repo(chat_id, message_id, parts[2])
             elif data == "home:results":
                 self.task_filter, self.task_page, self.task_search = "finished", 0, ""
                 self._show_tasks(chat_id, message_id)
