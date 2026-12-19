@@ -190,7 +190,9 @@ class UniversalRouterTests(unittest.TestCase):
         cooldown_text = __import__("ai_team.router_cooldowns", fromlist=["cooldown_status"]).cooldown_status()
         self.assertIn("first-api/model-a", cooldown_text)
 
-    def test_auth_failure_skips_other_models_of_same_provider_and_uses_next_provider(self):
+    def test_auth_failure_stops_entire_request_without_retry_or_fallback(self):
+        from ai_team.router_errors import RouterAuthError
+
         calls = []
 
         def opener(request, timeout):
@@ -200,7 +202,7 @@ class UniversalRouterTests(unittest.TestCase):
                     request.full_url, 401, "Unauthorized", {}, MockResponse(b'{"error":{"message":"invalid api key"}}')
                 )
             return MockResponse(
-                b'{"choices":[{"message":{"content":"alternate provider"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}'
+                b'{"choices":[{"message":{"content":"must not be requested"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}'
             )
 
         registry = ProviderRegistry(
@@ -210,8 +212,8 @@ class UniversalRouterTests(unittest.TestCase):
         )
         self._provider(registry, "first-api", "https://first.example/v1", key_name="FIRST_API_KEY")
         self._provider(registry, "second-api", "https://second.example/v1", key_name="SECOND_API_KEY")
-        # Same failing provider appears twice to confirm the router does not retry
-        # alternate models with the same invalid credential.
+        # Both another model on the rejected provider and another provider are
+        # configured, but a credential failure must terminate the whole request.
         registry.add_model("first-api", "model-b", capabilities=("chat", "reasoning"))
         router = llm_router.ModelRouter(
             config=self._config(
@@ -220,10 +222,11 @@ class UniversalRouterTests(unittest.TestCase):
             provider_registry=registry,
             ledger=llm_router.BudgetLedger(self.usage_path),
         )
-        result = router.generate("planner", "Plan the API integration")
-        self.assertEqual(result.provider, "second-api")
-        self.assertEqual(len(calls), 2)
-        self.assertTrue(all("first.example" in url for url in calls[:1]))
+        with self.assertRaises(RouterAuthError) as caught:
+            router.generate("planner", "Plan the API integration")
+        self.assertEqual(caught.exception.status, 401)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("first.example", calls[0])
 
     def test_paid_provider_requires_per_call_consent_and_accounts_cost(self):
         requests = []
