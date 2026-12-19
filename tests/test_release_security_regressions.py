@@ -113,6 +113,7 @@ class _DispatchGuardAdapter(ProviderAdapter):
 
     protocol = "dispatch-guard"
     supported_request_capabilities = frozenset({"chat"})
+    supports_dispatch_guard = True
 
     def __init__(self, events, before_guard=None):
         self.events = events
@@ -122,7 +123,7 @@ class _DispatchGuardAdapter(ProviderAdapter):
     def complete(
         self, provider, api_key, request, opener, model, *, dispatch_guard=None,
     ):
-        self.events.append("adapter_dispatch")
+        self.events.append("adapter_enter")
         if self.before_guard is not None:
             self.before_guard()
         if not callable(dispatch_guard):
@@ -131,6 +132,7 @@ class _DispatchGuardAdapter(ProviderAdapter):
         allowed = dispatch_guard()
         if allowed is False:
             raise ProviderPlatformError("Dispatch guard denied the request.")
+        self.events.append("adapter_dispatch")
         http_request = urllib.request.Request(
             f"{provider['base_url']}/chat/completions",
             data=b"{}",
@@ -755,13 +757,15 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
             i for i, event in enumerate(events) if event == "final_role_validation"
         )
         provider_validation_after_role = next(
-            i for i, event in enumerate(events)
-            if event == "final_provider_validation" and i > last_role_validation
+            (i for i, event in enumerate(events)
+             if event == "final_provider_validation" and i > last_role_validation),
+            None,
         )
         adapter_dispatch = events.index("adapter_dispatch")
         http_opener = events.index("http_opener")
         self.assertLess(router_auth, last_secret)
         self.assertLess(last_secret, last_role_validation)
+        self.assertIsNotNone(provider_validation_after_role, events)
         self.assertLess(last_role_validation, provider_validation_after_role)
         self.assertLess(provider_validation_after_role, adapter_dispatch)
         self.assertLess(adapter_dispatch, http_opener)
@@ -873,7 +877,8 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
                 allow_paid=True, authorize_paid=authorize_paid,
             )
         self.assertEqual(adapter.guard_invocations, 1)
-        self.assertIn("adapter_dispatch", events)
+        self.assertIn("adapter_enter", events)
+        self.assertNotIn("adapter_dispatch", events)
         self.assertEqual(opener_calls, [])
         self.assertNotIn("http_opener", events)
 
