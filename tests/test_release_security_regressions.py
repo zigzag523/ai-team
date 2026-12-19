@@ -937,6 +937,70 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
         self.assertEqual(opener_calls, [])
         self.assertNotIn("http_opener", events)
 
+
+
+    def test_final_role_callback_provider_revocation_blocks_http_opener(self):
+        events = []
+        opener_calls = []
+        secret_seen = False
+        authorizer_calls = 0
+        adapter = _DispatchGuardAdapter(events)
+
+        def resolve(_name):
+            nonlocal secret_seen
+            secret_seen = True
+            events.append("secret_resolution")
+            return _SECRET
+
+        registry = ProviderRegistry(
+            catalog_path=self.catalog_path,
+            secret_resolver=CallableSecretResolver(resolve),
+            adapters={adapter.protocol: adapter},
+            opener=lambda request, timeout: (
+                events.append("http_opener"),
+                opener_calls.append(request),
+                _MockResponse(b"{}"),
+            )[-1],
+            load_entry_points=False,
+        )
+        registry.add_provider(
+            "paid-final-provider-revoke", "Paid Final Provider Revoke",
+            protocol=adapter.protocol,
+            base_url="https://paid-final-provider-revoke.example/v1",
+            api_key_env="PAID_FINAL_PROVIDER_REVOKE_API_KEY",
+            billing_type="paid",
+            allow_paid=True,
+        )
+        registry.add_model(
+            "paid-final-provider-revoke", "model-a",
+            display_name="Paid Final Provider Revoke Model",
+        )
+
+        def authorize_paid():
+            nonlocal authorizer_calls
+            authorizer_calls += 1
+            events.append("final_role_validation")
+            if secret_seen:
+                # Simulate a concurrent provider-policy revocation after the
+                # callback starts its final role check but before HTTP dispatch.
+                registry.update_provider(
+                    "paid-final-provider-revoke", allow_paid=False,
+                )
+            return True
+
+        with self.assertRaises(ProviderPlatformError):
+            registry.complete(
+                "paid-final-provider-revoke", self._request(),
+                allow_paid=True, authorize_paid=authorize_paid,
+            )
+        self.assertGreaterEqual(authorizer_calls, 1)
+        self.assertIn("secret_resolution", events)
+        self.assertEqual(adapter.guard_invocations, 1)
+        self.assertIn("adapter_enter", events)
+        self.assertNotIn("adapter_dispatch", events)
+        self.assertEqual(opener_calls, [])
+        self.assertNotIn("http_opener", events)
+
     def test_paid_adapter_without_dispatch_guard_is_rejected_before_adapter_call(self):
         adapter = _LegacyPaidAdapter()
         registry = ProviderRegistry(
