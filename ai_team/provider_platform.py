@@ -578,7 +578,7 @@ class ProviderRegistry:
             price = value.get(field_name)
             if price is not None and (
                 isinstance(price, bool) or not isinstance(price, (int, float))
-                or not math.isfinite(price) or price < 0 or price > 1_000_000
+                or price < 0 or price > 1_000_000 or not math.isfinite(price)
             ):
                 raise ProviderPlatformError(f"{field_name} must be a non-negative configured number.")
         source = value.get("pricing_source")
