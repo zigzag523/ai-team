@@ -308,9 +308,13 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
             "openrouter", "openai/gpt-4o",
             json.dumps(_COMPLETION).encode("utf-8"),
         )
-        with self.assertRaises(RuntimeError):
+        error = None
+        try:
             router.generate("planner", "safe local test prompt")
+        except Exception as exc:
+            error = exc
         self.assertEqual(calls, [])
+        self.assertIsInstance(error, RuntimeError)
 
     def test_approved_free_legacy_gemini_route_still_works(self):
         model = "gemini-3.5-flash-lite"
@@ -407,13 +411,17 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
             return _MockResponse(b'{"incomplete":')
 
         router, paid_id, free_id = self._paid_router("malformed", opener)
+        caught = None
         with patch("llm_router.time.sleep", lambda _seconds: None):
-            with self.assertRaises(llm_router.ProviderError) as caught:
+            try:
                 router.generate("planner", "synthetic paid-route test", allow_paid=True)
-        self.assertTrue(caught.exception.uncertain_result)
+            except Exception as exc:
+                caught = exc
         self.assertEqual(len(calls), 1)
         self.assertIn(paid_id, calls[0])
         self.assertNotIn(free_id, " ".join(calls))
+        self.assertIsInstance(caught, llm_router.ProviderError)
+        self.assertTrue(caught.uncertain_result)
 
     def test_paid_post_invalid_completion_never_retry_or_fallback(self):
         calls = []
@@ -423,13 +431,17 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
             return _MockResponse(b'{"choices":[{"message":{"content":42}}]}')
 
         router, paid_id, free_id = self._paid_router("invalid-completion", opener)
+        caught = None
         with patch("llm_router.time.sleep", lambda _seconds: None):
-            with self.assertRaises(llm_router.ProviderError) as caught:
+            try:
                 router.generate("planner", "synthetic paid-route test", allow_paid=True)
-        self.assertTrue(caught.exception.uncertain_result)
+            except Exception as exc:
+                caught = exc
         self.assertEqual(len(calls), 1)
         self.assertIn(paid_id, calls[0])
         self.assertNotIn(free_id, " ".join(calls))
+        self.assertIsInstance(caught, llm_router.ProviderError)
+        self.assertTrue(caught.uncertain_result)
 
     def test_paid_post_oversized_response_never_retry_or_fallback(self):
         calls = []
@@ -439,13 +451,17 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
             return _MockResponse(b"x" * (8 * 1024 * 1024 + 1))
 
         router, paid_id, free_id = self._paid_router("oversized", opener)
+        caught = None
         with patch("llm_router.time.sleep", lambda _seconds: None):
-            with self.assertRaises(llm_router.ProviderError) as caught:
+            try:
                 router.generate("planner", "synthetic paid-route test", allow_paid=True)
-        self.assertTrue(caught.exception.uncertain_result)
+            except Exception as exc:
+                caught = exc
         self.assertEqual(len(calls), 1)
         self.assertIn(paid_id, calls[0])
         self.assertNotIn(free_id, " ".join(calls))
+        self.assertIsInstance(caught, llm_router.ProviderError)
+        self.assertTrue(caught.uncertain_result)
 
     # Billing authorization boundary: both the Router and Registry must
     # re-check the current owner approval before any adapter/network dispatch.
@@ -488,10 +504,14 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
             registry, "paid-approval", billing_type="paid", allow_paid=True,
         )
         holder["registry"] = registry
-        with self.assertRaises(ProviderPlatformError):
+        error = None
+        try:
             registry.complete("paid-approval", self._request(), allow_paid=True)
-        self.assertEqual(len(revoked), 1)
+        except Exception as exc:
+            error = exc
         self.assertEqual(calls, [])
+        self.assertEqual(len(revoked), 1)
+        self.assertIsInstance(error, ProviderPlatformError)
 
     def test_role_paid_permission_revoked_before_dispatch_is_rejected(self):
         calls = []
