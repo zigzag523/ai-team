@@ -86,7 +86,12 @@ def route_retry_at(provider: str, model: str, now: float | None = None) -> float
         entry = data["routes"].get(route_key(provider, model))
         retry_at = entry.get("retry_at") if isinstance(entry, dict) else None
         current = time.time() if now is None else now
-        if isinstance(retry_at, (int, float)) and retry_at > current:
+        if (
+            isinstance(current, (int, float)) and not isinstance(current, bool)
+            and math.isfinite(float(current))
+            and isinstance(retry_at, (int, float)) and not isinstance(retry_at, bool)
+            and math.isfinite(float(retry_at)) and retry_at > current
+        ):
             return float(retry_at)
         return None
     finally:
@@ -94,10 +99,10 @@ def route_retry_at(provider: str, model: str, now: float | None = None) -> float
         stream.close()
 
 
-def mark_route_failed(provider: str, model: str, status: int,
-                      retry_after: float | None = None) -> float:
-    if status not in {408, 409, 425, 429, 500, 502, 503, 504}:
-        raise ValueError("Для cooldown допустима только временная HTTP-ошибка.")
+def _mark_route_failed(
+    provider: str, model: str, status: int | str,
+    retry_after: float | None = None,
+) -> float:
     if retry_after is not None:
         if (isinstance(retry_after, bool)
                 or not isinstance(retry_after, (int, float))
@@ -109,14 +114,24 @@ def mark_route_failed(provider: str, model: str, status: int,
     try:
         key = route_key(provider, model)
         old = data["routes"].get(key, {})
-        failures = min(int(old.get("failures", 0)) + 1, 16) if isinstance(old, dict) else 1
+        try:
+            previous_failures = int(old.get("failures", 0)) if isinstance(old, dict) else 0
+        except (TypeError, ValueError, OverflowError):
+            previous_failures = 0
+        failures = min(max(previous_failures, 0) + 1, 16)
         delay = min(INITIAL_BACKOFF_SECONDS * (2 ** (failures - 1)), MAX_BACKOFF_SECONDS)
         if retry_after is not None:
             delay = min(max(delay, retry_after), MAX_BACKOFF_SECONDS)
-        retry_at = time.time() + delay
+        # time.time() may be mocked or corrupted by the host; cap the persisted
+        # duration so retry_at is never an unbounded/infinite wait.
+        now = time.time()
+        if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(float(now)):
+            raise RouterCooldownError("Clock is invalid; cooldown was not written.")
+        retry_at = float(now) + min(float(delay), float(MAX_BACKOFF_SECONDS))
+        if not math.isfinite(retry_at):
+            raise RouterCooldownError("Cooldown timestamp is invalid.")
         # Keep a bounded registry; expired entries are the first to go.
         if len(data["routes"]) >= MAX_COOLDOWN_ENTRIES:
-            now = time.time()
             expired = [
                 name for name, entry in data["routes"].items()
                 if isinstance(entry, dict)
@@ -141,6 +156,19 @@ def mark_route_failed(provider: str, model: str, status: int,
         except Exception:
             pass
         raise
+
+
+def mark_route_failed(
+    provider: str, model: str, status: int, retry_after: float | None = None,
+) -> float:
+    if status not in {408, 409, 425, 429, 500, 502, 503, 504}:
+        raise ValueError("Для cooldown допустима только временная HTTP-ошибка.")
+    return _mark_route_failed(provider, model, status, retry_after)
+
+
+def mark_route_network_failed(provider: str, model: str) -> float:
+    """Apply bounded per-route backoff after a transient network failure."""
+    return _mark_route_failed(provider, model, "network")
 
 
 def mark_route_success(provider: str, model: str) -> None:
@@ -171,9 +199,14 @@ def cooldown_status() -> str:
             if not isinstance(value, dict):
                 continue
             retry_at = value.get("retry_at")
-            if isinstance(retry_at, (int, float)) and retry_at > now:
+            if (
+                isinstance(retry_at, (int, float)) and not isinstance(retry_at, bool)
+                and math.isfinite(float(retry_at)) and retry_at > now
+            ):
+                status = value.get("status", "?")
+                label = "network error" if status == "network" else f"HTTP {status}"
                 entries.append(
-                    f"- {key}: HTTP {value.get('status', '?')}; повтор после {format_retry_time(float(retry_at))} UTC"
+                    f"- {key}: {label}; повтор после {format_retry_time(float(retry_at))} UTC"
                 )
         return "\n".join(entries) if entries else "Нет активных cooldown Router."
     finally:

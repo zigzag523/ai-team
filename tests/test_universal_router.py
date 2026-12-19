@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import io
+import json
 import os
 import tempfile
+import urllib.error
 import unittest
 import urllib.error
 from pathlib import Path
@@ -12,6 +15,7 @@ from ai_team.provider_platform import (
     MappingSecretResolver,
     ProviderRegistry,
 )
+from ai_team.router_errors import RouterAuthError
 
 
 class MockResponse:
@@ -23,10 +27,19 @@ class MockResponse:
         return self
 
     def __exit__(self, *_args):
+        self.close()
         return False
 
     def read(self, _limit=-1):
+        if getattr(self, "closed", False):
+            return b""
         return self.body
+
+    def close(self):
+        # urllib.error.HTTPError closes its fp; model that ownership contract
+        # rather than leaving a temporary response object open.
+        self.closed = True
+        self.body = b""
 
 
 class UniversalRouterTests(unittest.TestCase):
@@ -97,6 +110,26 @@ class UniversalRouterTests(unittest.TestCase):
         })
         return config
 
+    def _write_policy(self, role: str, routes: list[tuple[str, str]]) -> None:
+        path = self.root / "config" / "ai-team" / "ai-team-policy.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "schema_version": 1,
+            "router_free_routes": {
+                role: [{"provider": provider, "model": model} for provider, model in routes]
+            },
+        }), encoding="utf-8")
+
+    @staticmethod
+    def _enable_paid_dispatch(registry: ProviderRegistry, seen: list[bool]) -> None:
+        original = registry.complete
+
+        def complete(provider_id, request, *, allow_paid=False):
+            seen.append(allow_paid)
+            return original(provider_id, request)
+
+        registry.complete = complete
+
     def test_router_uses_custom_provider_for_planner_and_logs_scope(self):
         requests = []
 
@@ -154,6 +187,193 @@ class UniversalRouterTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             router.generate("planner", "Explain the architecture", required_capabilities={"chat", "reasoning"})
         self.assertEqual(calls, [])
+
+    def test_unapproved_gemini_legacy_model_is_rejected_before_http(self):
+        calls = []
+        config = self._config(("gemini", "gemini-2.0-pro"))
+        router = llm_router.ModelRouter(
+            config=config,
+            keys={"GEMINI_API_KEY": "mock-key"},
+            opener=lambda *args, **kwargs: calls.append(args) or MockResponse(b"{}"),
+            ledger=llm_router.BudgetLedger(self.usage_path),
+        )
+        with self.assertRaises(RuntimeError):
+            router.generate("planner", "Do not call an unapproved Gemini model")
+        self.assertEqual(calls, [])
+
+    def test_unapproved_openrouter_legacy_model_is_rejected_before_http(self):
+        calls = []
+        config = self._config(("openrouter", "vendor/paid-model"))
+        router = llm_router.ModelRouter(
+            config=config,
+            keys={"OPENROUTER_API_KEY": "mock-key"},
+            opener=lambda *args, **kwargs: calls.append(args) or MockResponse(b"{}"),
+            ledger=llm_router.BudgetLedger(self.usage_path),
+        )
+        with self.assertRaises(RuntimeError):
+            router.generate("planner", "Do not call an unapproved OpenRouter model")
+        self.assertEqual(calls, [])
+
+    def test_exactly_approved_legacy_free_models_still_work(self):
+        cases = (
+            ("gemini", "gemini-3.5-flash-lite", "GEMINI_API_KEY",
+             b'{"candidates":[{"content":{"parts":[{"text":"gemini approved"}]}}]}'),
+            ("openrouter", "openrouter/free", "OPENROUTER_API_KEY",
+             b'{"choices":[{"message":{"content":"openrouter approved"},"finish_reason":"stop"}]}'),
+        )
+        for provider, model, key_name, payload in cases:
+            with self.subTest(provider=provider):
+                self._write_policy("planner", [(provider, model)])
+                calls = []
+                router = llm_router.ModelRouter(
+                    config=self._config((provider, model)),
+                    keys={key_name: "mock-key"},
+                    opener=lambda *args, **kwargs: calls.append(args) or MockResponse(payload),
+                    ledger=llm_router.BudgetLedger(self.usage_path),
+                )
+                result = router.generate("planner", "Use an explicitly approved free model")
+                self.assertIn("approved", result.text)
+                self.assertEqual(len(calls), 1)
+
+    def test_unknown_dynamic_provider_is_skipped_for_approved_free_fallback(self):
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request.full_url)
+            return MockResponse(
+                b'{"choices":[{"message":{"content":"free fallback"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":2,"total_tokens":4}}'
+            )
+
+        registry = ProviderRegistry(
+            catalog_path=self.catalog,
+            secret_resolver=MappingSecretResolver({"UNKNOWN_API_KEY": "u", "FREE_API_KEY": "f"}),
+            opener=opener, load_entry_points=False,
+        )
+        self._provider(registry, "unknown-api", "https://unknown.example/v1",
+                       key_name="UNKNOWN_API_KEY", billing_type="unknown")
+        self._provider(registry, "free-api", "https://free.example/v1",
+                       key_name="FREE_API_KEY", billing_type="free")
+        router = llm_router.ModelRouter(
+            config=self._config(("unknown-api", "model-a"), ("free-api", "model-a")),
+            provider_registry=registry,
+            ledger=llm_router.BudgetLedger(self.usage_path),
+        )
+        result = router.generate("planner", "Use an explicitly configured free fallback")
+        self.assertEqual(result.provider, "free-api")
+        self.assertEqual(result.text, "free fallback")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("free.example", calls[0])
+
+    def test_unknown_dynamic_provider_alone_is_never_called(self):
+        calls = []
+        registry = ProviderRegistry(
+            catalog_path=self.catalog,
+            secret_resolver=MappingSecretResolver({"UNKNOWN_API_KEY": "u"}),
+            opener=lambda request, timeout: calls.append(request.full_url) or MockResponse(b"{}"),
+            load_entry_points=False,
+        )
+        self._provider(registry, "unknown-api", "https://unknown.example/v1",
+                       key_name="UNKNOWN_API_KEY", billing_type="unknown")
+        router = llm_router.ModelRouter(
+            config=self._config(("unknown-api", "model-a")),
+            provider_registry=registry,
+            ledger=llm_router.BudgetLedger(self.usage_path),
+        )
+        with self.assertRaises(RuntimeError):
+            router.generate("planner", "Unknown billing cannot be used automatically")
+        self.assertEqual(calls, [])
+
+    def test_free_dispatch_passes_explicit_false_to_paid_aware_registry(self):
+        registry = ProviderRegistry(
+            catalog_path=self.catalog,
+            secret_resolver=MappingSecretResolver({"FREE_API_KEY": "f"}),
+            opener=lambda request, timeout: MockResponse(
+                b'{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}'
+            ),
+            load_entry_points=False,
+        )
+        self._provider(registry, "free-api", "https://free.example/v1",
+                       key_name="FREE_API_KEY", billing_type="free")
+        allow_values = []
+        self._enable_paid_dispatch(registry, allow_values)
+        router = llm_router.ModelRouter(
+            config=self._config(("free-api", "model-a")),
+            provider_registry=registry,
+            ledger=llm_router.BudgetLedger(self.usage_path),
+        )
+        router.generate("planner", "Free route is still functional")
+        self.assertEqual(allow_values, [False])
+
+    def test_temporary_http_error_cools_down_route_and_uses_configured_fallback(self):
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request.full_url)
+            if "first.example" in request.full_url:
+                raise urllib.error.HTTPError(
+                    request.full_url, 503, "Unavailable", {}, io.BytesIO(b'{"error":"temporary"}')
+                )
+            return MockResponse(
+                b'{"choices":[{"message":{"content":"temporary fallback"},"finish_reason":"stop"}]}'
+            )
+
+        registry = ProviderRegistry(
+            catalog_path=self.catalog,
+            secret_resolver=MappingSecretResolver({"FIRST_API_KEY": "1", "SECOND_API_KEY": "2"}),
+            opener=opener, load_entry_points=False,
+        )
+        self._provider(registry, "first-api", "https://first.example/v1", key_name="FIRST_API_KEY")
+        self._provider(registry, "second-api", "https://second.example/v1", key_name="SECOND_API_KEY")
+        router = llm_router.ModelRouter(
+            config=self._config(("first-api", "model-a"), ("second-api", "model-a")),
+            provider_registry=registry,
+            ledger=llm_router.BudgetLedger(self.usage_path),
+        )
+        result = router.generate("planner", "Try an explicitly configured transient fallback")
+        self.assertEqual(result.provider, "second-api")
+        self.assertEqual(result.text, "temporary fallback")
+        self.assertEqual(len(calls), 2)
+        state = __import__("ai_team.router_cooldowns", fromlist=["cooldown_status"]).cooldown_status()
+        self.assertIn("first-api/model-a", state)
+
+    def test_network_error_establishes_bounded_route_cooldown_and_uses_fallback(self):
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request.full_url)
+            if "network.example" in request.full_url:
+                raise urllib.error.URLError("temporary DNS failure")
+            return MockResponse(
+                b'{"choices":[{"message":{"content":"network fallback"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}'
+            )
+
+        registry = ProviderRegistry(
+            catalog_path=self.catalog,
+            secret_resolver=MappingSecretResolver({"NETWORK_API_KEY": "n", "FALLBACK_API_KEY": "f"}),
+            opener=opener, load_entry_points=False,
+        )
+        self._provider(registry, "network-api", "https://network.example/v1",
+                       key_name="NETWORK_API_KEY", billing_type="free")
+        self._provider(registry, "fallback-api", "https://fallback.example/v1",
+                       key_name="FALLBACK_API_KEY", billing_type="free")
+        router = llm_router.ModelRouter(
+            config=self._config(
+                ("network-api", "model-a"), ("fallback-api", "model-a"),
+                max_fallbacks=1,
+            ),
+            provider_registry=registry,
+            ledger=llm_router.BudgetLedger(self.usage_path),
+        )
+        result = router.generate("planner", "A temporary network failure must cool down this route")
+        self.assertEqual(result.provider, "fallback-api")
+        self.assertEqual(result.text, "network fallback")
+        self.assertEqual(len(calls), 2)
+        from ai_team.router_cooldowns import route_retry_at, cooldown_status
+        retry_at = route_retry_at("network-api", "model-a")
+        self.assertIsNotNone(retry_at)
+        self.assertGreater(retry_at, __import__("time").time())
+        self.assertLessEqual(retry_at - __import__("time").time(), 24 * 60 * 60)
+        self.assertIn("network error", cooldown_status())
 
     def test_free_provider_rate_limit_falls_back_to_another_registered_provider(self):
         calls = []
@@ -248,10 +468,13 @@ class UniversalRouterTests(unittest.TestCase):
             input_price=1.0, output_price=2.0,
         )
         config = self._config(("paid-api", "model-a"))
+        config["paid_roles"] = ["planner"]
+        allow_values = []
+        self._enable_paid_dispatch(registry, allow_values)
         ledger = llm_router.BudgetLedger(self.usage_path)
         router = llm_router.ModelRouter(config=config, provider_registry=registry, ledger=ledger)
         with self.assertRaises(RuntimeError):
-            router.generate("planner", "Paid calls need explicit consent")
+            router.generate("planner", "Paid calls need explicit role permission and dispatch approval")
         self.assertEqual(requests, [])
         result = router.generate("planner", "Owner explicitly approved this paid request", allow_paid=True)
         self.assertEqual(result.provider, "paid-api")
@@ -259,6 +482,7 @@ class UniversalRouterTests(unittest.TestCase):
         self.assertEqual(event["status"], "success")
         self.assertEqual(event["cost_usd"], 0.002)
         self.assertAlmostEqual(ledger.summary()["used_cost_usd"], 0.002)
+        self.assertEqual(allow_values, [True])
 
     def test_paid_timeout_with_uncertain_result_is_never_retried_or_fallback(self):
         calls = []
@@ -278,8 +502,12 @@ class UniversalRouterTests(unittest.TestCase):
             input_price=1.0, output_price=1.0,
         )
         self._provider(registry, "free-api", "https://free.example/v1", key_name="FREE_API_KEY")
+        config = self._config(("paid-api", "model-a"), ("free-api", "model-a"))
+        config["paid_roles"] = ["planner"]
+        allow_values = []
+        self._enable_paid_dispatch(registry, allow_values)
         router = llm_router.ModelRouter(
-            config=self._config(("paid-api", "model-a"), ("free-api", "model-a")),
+            config=config,
             provider_registry=registry,
             ledger=llm_router.BudgetLedger(self.usage_path),
         )
@@ -289,6 +517,7 @@ class UniversalRouterTests(unittest.TestCase):
         self.assertTrue(caught.exception.uncertain_result)
         self.assertEqual(len(calls), 1)
         self.assertIn("paid.example", calls[0])
+        self.assertEqual(allow_values, [True])
 
     def test_paid_role_requires_explicit_role_level_approval(self):
         requests = []
@@ -315,13 +544,18 @@ class UniversalRouterTests(unittest.TestCase):
             router.generate("planner", "Owner has not enabled paid access for Planner")
         self.assertEqual(requests, [])
         config["paid_roles"] = ["planner"]
+        allow_values = []
+        self._enable_paid_dispatch(registry, allow_values)
         router = llm_router.ModelRouter(
             config=config, provider_registry=registry,
             ledger=llm_router.BudgetLedger(self.usage_path),
         )
-        result = router.generate("planner", "Owner enabled paid access specifically for Planner")
+        result = router.generate(
+            "planner", "Owner enabled paid access specifically for Planner", allow_paid=True,
+        )
         self.assertEqual(result.provider, "paid-role-api")
         self.assertEqual(len(requests), 1)
+        self.assertEqual(allow_values, [True])
 
     def test_paid_role_policy_requires_both_provider_and_role_approval(self):
         from ai_team.router_policy import (
@@ -407,6 +641,120 @@ class UniversalRouterTests(unittest.TestCase):
             router.generate("planner", "y" * 100)
         self.assertEqual(len(calls), 1)
 
+    def test_paid_permission_revoked_before_dispatch_stops_without_request(self):
+        requests = []
+
+        def opener(request, timeout):
+            requests.append(request.full_url)
+            return MockResponse(b'{"choices":[{"message":{"content":"should not reach provider"}}]}')
+
+        registry = ProviderRegistry(
+            catalog_path=self.catalog,
+            secret_resolver=MappingSecretResolver({"PAID_API_KEY": "paid-secret"}),
+            opener=opener, load_entry_points=False,
+        )
+        self._provider(
+            registry, "paid-api", "https://paid.example/v1",
+            billing_type="paid", allow_paid=True, key_name="PAID_API_KEY",
+        )
+        config_path = llm_router.config_path()
+        config = self._config(("paid-api", "model-a"))
+        config["paid_roles"] = ["planner"]
+        llm_router.save_config(config, config_path)
+        real_ledger = llm_router.BudgetLedger(self.usage_path)
+
+        class RevokingLedger:
+            def reserve(self, *args, **kwargs):
+                ticket = real_ledger.reserve(*args, **kwargs)
+                latest = llm_router.load_config(config_path)
+                latest["paid_roles"] = []
+                llm_router.save_config(latest, config_path)
+                return ticket
+            def settle(self, *args, **kwargs):
+                return real_ledger.settle(*args, **kwargs)
+
+        allow_values = []
+        self._enable_paid_dispatch(registry, allow_values)
+        router = llm_router.ModelRouter(
+            config=config, provider_registry=registry, ledger=RevokingLedger(),
+        )
+        with self.assertRaises(RouterAuthError):
+            router.generate("planner", "Role permission revoked before provider dispatch", allow_paid=True)
+        self.assertEqual(requests, [])
+        self.assertEqual(allow_values, [])
+
+    def test_provider_paid_approval_revoked_before_complete_stops_dispatch(self):
+        requests = []
+        registry = ProviderRegistry(
+            catalog_path=self.catalog,
+            secret_resolver=MappingSecretResolver({"PAID_API_KEY": "paid-secret"}),
+            opener=lambda request, timeout: requests.append(request.full_url) or MockResponse(b"{}"),
+            load_entry_points=False,
+        )
+        self._provider(
+            registry, "paid-api", "https://paid.example/v1",
+            billing_type="paid", allow_paid=True, key_name="PAID_API_KEY",
+        )
+        config = self._config(("paid-api", "model-a"))
+        config["paid_roles"] = ["planner"]
+        original_provider = registry.provider
+        provider_reads = {"count": 0}
+
+        def revoked_provider(provider_id):
+            provider_reads["count"] += 1
+            definition = dict(original_provider(provider_id))
+            if provider_reads["count"] >= 3:
+                definition["allow_paid"] = False
+            return definition
+
+        registry.provider = revoked_provider
+        allow_values = []
+        self._enable_paid_dispatch(registry, allow_values)
+        router = llm_router.ModelRouter(
+            config=config, provider_registry=registry,
+            ledger=llm_router.BudgetLedger(self.usage_path),
+        )
+        with self.assertRaises(RouterAuthError):
+            router.generate("planner", "Provider paid approval revoked before dispatch", allow_paid=True)
+        self.assertEqual(requests, [])
+        self.assertEqual(allow_values, [])
+
+    def test_provider_billing_changed_to_unknown_before_complete_stops_dispatch(self):
+        requests = []
+        registry = ProviderRegistry(
+            catalog_path=self.catalog,
+            secret_resolver=MappingSecretResolver({"PAID_API_KEY": "paid-secret"}),
+            opener=lambda request, timeout: requests.append(request.full_url) or MockResponse(b"{}"),
+            load_entry_points=False,
+        )
+        self._provider(
+            registry, "paid-api", "https://paid.example/v1",
+            billing_type="paid", allow_paid=True, key_name="PAID_API_KEY",
+        )
+        config = self._config(("paid-api", "model-a"))
+        config["paid_roles"] = ["planner"]
+        original_provider = registry.provider
+        provider_reads = {"count": 0}
+
+        def unknown_billing(provider_id):
+            provider_reads["count"] += 1
+            definition = dict(original_provider(provider_id))
+            if provider_reads["count"] >= 3:
+                definition["billing_type"] = "unknown"
+            return definition
+
+        registry.provider = unknown_billing
+        allow_values = []
+        self._enable_paid_dispatch(registry, allow_values)
+        router = llm_router.ModelRouter(
+            config=config, provider_registry=registry,
+            ledger=llm_router.BudgetLedger(self.usage_path),
+        )
+        with self.assertRaises(RuntimeError):
+            router.generate("planner", "Stop if billing changes to unknown", allow_paid=True)
+        self.assertEqual(requests, [])
+        self.assertEqual(allow_values, [])
+
     def test_daily_budget_blocks_paid_calls_without_verified_price_or_over_limit_cost(self):
         registry = ProviderRegistry(
             catalog_path=self.catalog,
@@ -425,7 +773,9 @@ class UniversalRouterTests(unittest.TestCase):
             pricing_source="https://provider.example/pricing",
         )
         config = self._config(("paid-api", "model-a"))
+        config["paid_roles"] = ["planner"]
         config["limits"]["daily_budget_usd"] = 0.001
+        self._enable_paid_dispatch(registry, [])
         router = llm_router.ModelRouter(
             config=config, provider_registry=registry,
             ledger=llm_router.BudgetLedger(self.usage_path),
