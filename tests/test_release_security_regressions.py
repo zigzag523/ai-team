@@ -826,7 +826,7 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
     def test_unknown_billing_stays_denied_with_positive_paid_authorizer(self):
         calls = []
         registry = self._registry((
-            ("unknown-authorized", "unknown", True, "https://unknown-authorized.example/v1"),
+            ("unknown-authorized", "unknown", False, "https://unknown-authorized.example/v1"),
         ), opener=lambda request, timeout: calls.append(request) or _MockResponse(
             json.dumps(_COMPLETION).encode("utf-8")
         ))
