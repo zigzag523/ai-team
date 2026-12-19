@@ -838,6 +838,46 @@ class OrchestratorTests(unittest.TestCase):
 
 
 
+    def test_watch_all_persists_heartbeat_and_shutdown_events(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            args = SimpleNamespace(
+                root=str(root), poll_seconds=15, max_wait_hours=0,
+                workers=2, codex_bin="codex", timeout=10,
+            )
+            with patch.object(team.time, "sleep", side_effect=KeyboardInterrupt):
+                result = team.watch_all_task(args)
+            self.assertEqual(130, result)
+            store = team.TaskStore(root)
+            monitor = team.RuntimeMonitor(store.directory)
+            runtime = monitor.read_runtime()
+            self.assertEqual("stopped", runtime["state"])
+            self.assertIsNotNone(runtime.get("heartbeat_at"))
+            kinds = [event["type"] for event in monitor.events.tail(20)]
+            self.assertIn("agent.started", kinds)
+            self.assertIn("worker.heartbeat", kinds)
+            self.assertIn("agent.stopped", kinds)
+
+    def test_watch_all_refuses_second_live_dispatcher(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            store = team.TaskStore(root)
+            args = SimpleNamespace(
+                root=str(root), poll_seconds=15, max_wait_hours=0,
+                workers=2, codex_bin="codex", timeout=10,
+            )
+            lease = team.InstanceLease(store.directory / "watch-all.instance.lock")
+            with lease:
+                self.assertEqual(2, team.watch_all_task(args))
+
+
+
     def test_read_only_plan_uses_explicit_empty_file_sentinel(self):
         plan = (
             "1. Понимание задачи\n"

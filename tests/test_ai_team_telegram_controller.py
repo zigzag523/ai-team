@@ -570,5 +570,102 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         self.assertNotIn("sk-12345678901234567890", controller.api.messages[-1][1])
         self.assertIn("[секрет скрыт]", controller.api.messages[-1][1])
 
+
+    def test_dashboard_uses_live_dispatcher_snapshot_and_task_stage(self):
+        from ai_team.runtime_monitor import _process_start_token
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        store = MODULE.TaskStore(self.root)
+        item = store.create(
+            "Live task", "Show actual worker stage", [],
+            auto_pipeline=True, isolate=True,
+        )
+        item["status"] = "executing"
+        item["active_stage"] = "execute"
+        store.save(item)
+        pid = os.getpid()
+        controller.monitor.update_runtime(
+            state="running",
+            pid=pid,
+            pid_start_token=_process_start_token(pid),
+            worker_count=1,
+            active_task_ids=[item["id"]],
+        )
+
+        controller._show_dashboard(12345)
+        text = controller.api.messages[-1][1]
+        self.assertIn("Автономная система: 🟢 работает", text)
+        self.assertIn("Workers: 1 / 2", text)
+        self.assertIn("coder/execute", text)
+        self.assertIn(item["id"], text)
+
+    def test_autonomy_callback_changes_shared_dispatcher_control(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller.handle_callback(
+            {"id": "callback", "data": "autonomy:workers:4",
+             "message": {"message_id": 88}},
+            12345,
+        )
+        self.assertEqual(controller.monitor.read_control()["workers"], 4)
+        self.assertTrue(any("4 настроено" in message[1] for message in controller.api.messages))
+
+    def test_event_notifications_are_grouped_and_cursor_prevents_duplicates(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller.events.emit(
+            "task.failed", task_id="0123456789",
+            payload={"title": "Broken task", "error": "network unavailable"},
+        )
+        controller.events.emit(
+            "task.completed", task_id="1123456789",
+            payload={"title": "Finished task"},
+        )
+        controller._poll_system_events()
+        self.assertEqual(len(controller.api.messages), 1)
+        text = controller.api.messages[0][1]
+        self.assertIn("Broken task", text)
+        self.assertIn("Finished task", text)
+        saved_cursor = controller.events.load_cursor()
+        self.assertGreater(saved_cursor, 0)
+
+        controller._poll_system_events()
+        self.assertEqual(len(controller.api.messages), 1)
+        self.assertEqual(controller.events.load_cursor(), saved_cursor)
+
+    def test_event_history_view_filters_by_task(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller.events.emit(
+            "task.stage_started", task_id="0123456789",
+            payload={"title": "Task one", "stage": "execute"},
+        )
+        controller.events.emit(
+            "task.failed", task_id="1123456789",
+            payload={"title": "Task two", "error": "failed"},
+        )
+        controller._show_events(12345, task_id="0123456789")
+        text = controller.api.messages[-1][1]
+        self.assertIn("task.stage_started", text)
+        self.assertNotIn("task.failed", text)
+
+    def test_start_dispatcher_rechecks_runtime_and_uses_detached_process(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        captured = {}
+
+        class Process:
+            pid = 43210
+
+        def fake_popen(command, **kwargs):
+            captured["command"] = command
+            captured.update(kwargs)
+            return Process()
+
+        with unittest.mock.patch.object(MODULE.subprocess, "Popen", side_effect=fake_popen):
+            pid = controller._start_dispatcher()
+        self.assertEqual(pid, 43210)
+        self.assertTrue(captured["start_new_session"])
+        self.assertEqual(captured["stdin"], MODULE.subprocess.DEVNULL)
+        self.assertIn("watch-all", captured["command"])
+        self.assertTrue((controller.monitor.directory / "watch-all.log").is_file())
+        self.assertTrue(controller.monitor.read_control()["enabled"])
+
+
 if __name__ == "__main__":
     unittest.main()

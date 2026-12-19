@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,7 @@ from ai_team.agent_registry import (
 )
 from ai_team.stats import format_task_stats
 from ai_team.task_store import TaskConflictError, TaskStore, TaskStoreError
+from ai_team.runtime_monitor import RuntimeMonitor, event_metrics, format_duration, redact
 
 TEAM_ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "AI Team Control"
@@ -175,17 +177,56 @@ def chunks(text: str, limit: int = MAX_TELEGRAM_TEXT) -> list[str]:
 
 def main_keyboard() -> dict[str, Any]:
     return {"inline_keyboard": [
-        [{"text": "📊 Сводка", "callback_data": "home:status"},
+        [{"text": "📊 Сводка", "callback_data": "home:dashboard"},
          {"text": "📋 Задачи", "callback_data": "home:tasks"}],
+        [{"text": "➕ Новая задача", "callback_data": "home:new"},
+         {"text": "⚙️ Автономность", "callback_data": "home:autonomy"}],
+        [{"text": "🤖 Агенты", "callback_data": "home:agents"},
+         {"text": "🧠 Память проекта", "callback_data": "home:memory"}],
+        [{"text": "🎛 Модели и API", "callback_data": "home:models"},
+         {"text": "📦 Результаты", "callback_data": "home:results"}],
+        [{"text": "📈 Аналитика", "callback_data": "home:stats"},
+         {"text": "⚙️ Настройки", "callback_data": "home:settings"}],
+        [{"text": "🛰 События системы", "callback_data": "home:events"},
+         {"text": "📜 Логи dispatcher", "callback_data": "home:syslogs"}],
         [{"text": "🧠 Маршруты", "callback_data": "home:routes"},
          {"text": "🧭 Проверка Router", "callback_data": "home:router-check"}],
         [{"text": "🩺 Диагностика", "callback_data": "home:doctor"},
          {"text": "📉 Квоты Codex", "callback_data": "home:quota"}],
-        [{"text": "➕ Новая задача", "callback_data": "home:new"}],
-        [{"text": "🤖 Агенты", "callback_data": "home:agents"},
-         {"text": "📈 Статистика", "callback_data": "home:stats"}],
         [{"text": "📥 Очередь операций", "callback_data": "home:queue"}],
     ]}
+
+
+def autonomy_keyboard(control: dict[str, Any], state: str) -> dict[str, Any]:
+    enabled = bool(control.get("enabled", True))
+    paused = bool(control.get("paused", False))
+    notifications = bool(control.get("notifications", True))
+    rows: list[list[dict[str, str]]] = [
+        [
+            {"text": "▶️ Запустить", "callback_data": "autonomy:ask:start"},
+            {"text": "⏹ Остановить", "callback_data": "autonomy:ask:stop"},
+        ],
+        [
+            {"text": ("✅ Автообработка: вкл." if enabled else "⛔ Автообработка: выкл."),
+             "callback_data": f"autonomy:set:enabled:{0 if enabled else 1}"},
+            {"text": ("⏸ Очередь: пауза" if paused else "▶️ Очередь: активна"),
+             "callback_data": f"autonomy:set:paused:{0 if paused else 1}"},
+        ],
+    ]
+    rows.append([{
+        "text": (f"✓ {count} workers" if count == control.get("workers") else f"{count} workers"),
+        "callback_data": f"autonomy:workers:{count}",
+    } for count in (1, 2, 3, 4)])
+    rows.append([{
+        "text": ("🔔 Уведомления: вкл." if notifications else "🔕 Уведомления: выкл."),
+        "callback_data": f"autonomy:set:notifications:{0 if notifications else 1}",
+    }])
+    rows.extend([
+        [{"text": "🛰 События", "callback_data": "home:events"},
+         {"text": "📊 Dashboard", "callback_data": "home:dashboard"}],
+        [{"text": "🏠 Главное меню", "callback_data": "home:menu"}],
+    ])
+    return {"inline_keyboard": rows}
 
 
 def task_keyboard(item: dict[str, Any]) -> dict[str, Any]:
@@ -217,6 +258,7 @@ def task_keyboard(item: dict[str, Any]) -> dict[str, Any]:
     if status not in {"created", "planning", "executing", "reviewing"}:
         rows.append([{"text": "🗑 Удалить задачу", "callback_data": f"ask:delete:{task_id}"}])
     rows.append([{"text": "📜 Логи и отчёты этапов", "callback_data": f"logs:{task_id}:history:0"}])
+    rows.append([{"text": "🛰 Хронология событий", "callback_data": f"events:task:{task_id}:0"}])
     rows.append([{"text": "🔄 Обновить задачу", "callback_data": f"task:{task_id}"}])
     rows.append([{"text": "⬅️ К списку задач", "callback_data": "home:tasks"},
                  {"text": "🏠 Главное меню", "callback_data": "home:menu"}])
@@ -526,6 +568,14 @@ class Controller:
         self.task_view_chat_id: int | None = None
         self.offset_path = state_base() / "ai-team" / "telegram-controller" / "offset.json"
         self.offset = self._load_offset()
+        self.monitor = RuntimeMonitor(TaskStore(root).directory)
+        self.events = self.monitor.events
+        self.event_cursor = self.events.load_cursor()
+        if not (self.monitor.directory / "telegram-events.cursor").exists():
+            latest = self.events.tail(1)
+            if latest:
+                self.event_cursor = int(latest[-1].get("id", 0) or 0)
+                self.events.save_cursor(self.event_cursor)
         self.queue_path = job_queue_path(root)
         self._queue_lock = threading.RLock()
         self._worker_thread: threading.Thread | None = None
@@ -908,17 +958,67 @@ class Controller:
 
     def _show_stats(self, chat_id: int, message_id: int | None = None) -> None:
         items = list_tasks(self.root)
-        lines = ["📈 Статистика AI Team", "", format_task_stats(items), "", "По агентам:"]
+        lines = ["📈 АНАЛИТИКА AI TEAM", "", format_task_stats(items), "", "По агентам:"]
         for summary in list_agent_summaries():
             state = "⏸ пауза" if summary["paused"] else "активен"
-            lines.append(f"• {summary['label']}: {state}; успехи {summary['successes']}; ошибки {summary['failures']}")
-        self._reply(chat_id, message_id, "\n".join(lines), main_keyboard())
+            lines.append(
+                f"• {summary['label']}: {state}; успехи {summary['successes']}; ошибки {summary['failures']}"
+            )
+        metrics = event_metrics(self.events.tail(1000))
+        lines.extend([
+            "", "Измерения по журналу событий:",
+            f"Успешно завершено: {metrics['tasks_completed']}",
+            f"Ошибки: {metrics['tasks_failed']}",
+            f"Повторные попытки: {metrics['retries']}",
+            f"Router запросы/ошибки: {metrics['router_requests']}/{metrics['router_failures']}",
+        ])
+        if metrics["stage_durations"]:
+            lines.append("Среднее время этапов:")
+            for stage, values in sorted(metrics["stage_durations"].items()):
+                lines.append(
+                    f"• {stage}: {format_duration(values['average_seconds'])} "
+                    f"({values['count']} замеров)"
+                )
+        else:
+            lines.append("Времена этапов пока не измерены: недостаточно пар start/completed.")
+        if metrics["average_task_seconds"] is not None:
+            lines.append(f"Среднее время задачи: {format_duration(metrics['average_task_seconds'])}")
+        else:
+            lines.append("Среднее время задачи: пока нет завершённых замеров в журнале.")
+        if metrics["average_queue_wait_seconds"] is not None:
+            lines.append(f"Среднее ожидание перед запуском: {format_duration(metrics['average_queue_wait_seconds'])}")
+        else:
+            lines.append("Время ожидания в очереди: пока нет замеров.")
+        if metrics["average_router_latency_seconds"] is not None:
+            lines.append(f"Средняя задержка Router: {format_duration(metrics['average_router_latency_seconds'])}")
+        if metrics["measured_router_tokens"] is not None:
+            lines.append(f"Фактически полученные Router tokens: {metrics['measured_router_tokens']}")
+        if metrics["worker_performance"]:
+            lines.append("Производительность по ролям:")
+            for role, values in sorted(metrics["worker_performance"].items()):
+                lines.append(
+                    f"• {role}: {values['completed_stages']} этапов; "
+                    f"среднее {format_duration(values['average_stage_seconds'])}"
+                )
+        if metrics["router_models"]:
+            lines.append("Router модели (только собранные данные):")
+            for model, values in sorted(metrics["router_models"].items()):
+                lines.append(
+                    f"• {model}: {values['calls']} вызовов; {values['tokens']} tokens"
+                )
+        lines.append("Стоимость не показывается: достоверная цена провайдера не измеряется.")
+        self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": [
+            [{"text": "🔄 Обновить", "callback_data": "home:stats"},
+             {"text": "📊 Dashboard", "callback_data": "home:dashboard"}],
+            [{"text": "🏠 Меню", "callback_data": "home:menu"}],
+        ]})
+
 
     def _home(self, chat_id: int, message_id: int | None = None) -> None:
         text = (
-            "🤖 AI TEAM · ПАНЕЛЬ УПРАВЛЕНИЯ\n\n"
-            "Здесь можно смотреть задачи и квоты, проверять маршруты, создавать планы через бесплатный Router "
-            "и отдельно подтверждать действия, которые меняют проект или расходуют Codex-квоту.\n\n"
+            "🤖 AI TEAM · CONTROL CENTER\n\n"
+            "Управление задачами, автономным dispatcher и наблюдение за реальными событиями проекта.\n"
+            "Неподключённые разделы отмечаются отдельно и не показывают фиктивные данные.\n\n"
             "Выбери раздел:"
         )
         if message_id is None:
@@ -927,15 +1027,310 @@ class Controller:
             self.api.edit(chat_id, message_id, text, main_keyboard())
 
     def _show_status(self, chat_id: int, message_id: int | None = None) -> None:
+        self._show_dashboard(chat_id, message_id)
+
+    def _show_dashboard(self, chat_id: int, message_id: int | None = None) -> None:
         items = list_tasks(self.root)
-        text = "📊 Состояние AI Team\n\n" + _task_counts(items)
-        text += "\n\n" + "\n".join(_read_router_guards(self.root))
-        text += "\n\nАгенты:\n" + "\n".join(
-            f"• {item['label']}: {'пауза' if item['paused'] else 'активен'}"
-            for item in list_agent_summaries()
+        snapshot = self.monitor.snapshot(items)
+        events = self.events.tail(100)
+        active = [item for item in items if item.get("status") in TASK_ACTIVE_STATUSES]
+        completed = sum(1 for item in items if item.get("status") == "reviewed" and (
+            item.get("auto_pipeline") is not True or item.get("auto_pipeline_complete") is True
+        ))
+        errors = sum(1 for item in items if item.get("status") in TASK_RETRYABLE_STATUSES)
+        state_labels = {
+            "running": "🟢 работает", "paused": "⏸ очередь на паузе",
+            "disabled": "⛔ автообработка выключена", "stopping": "🟠 останавливается",
+            "starting": "🟠 запускается", "stale": "⚠️ heartbeat устарел",
+            "stopped": "⚫ остановлен", "never_started": "⚫ не запускался",
+        }
+        lines = [
+            "📊 AI TEAM · DASHBOARD", "",
+            f"Проект: {self.root.name}",
+            f"Путь: {self.root}",
+            f"Автономная система: {state_labels.get(snapshot['state'], snapshot['state'])}",
+            f"Workers: {snapshot['workers']} / {snapshot['configured_workers']}",
+            f"Ожидают запуска: {snapshot['queued']}",
+            f"Активные задачи: {len(active)}",
+            f"Завершённые: {completed}",
+            f"Ошибки: {errors}",
+        ]
+        heartbeat = snapshot.get("heartbeat_at")
+        if heartbeat:
+            lines.append(
+                f"Heartbeat: {str(heartbeat)[:19].replace('T', ' ')} "
+                f"({format_duration(snapshot.get('heartbeat_age_seconds'))} назад)"
+            )
+        if snapshot.get("last_error"):
+            lines.extend(["", "Последняя ошибка dispatcher:", snapshot["last_error"][:350]])
+        lines.extend(["", "Текущая работа:"])
+        for item in active[:5]:
+            stage = str(item.get("active_stage") or item.get("status"))
+            role = {"plan": "planner", "execute": "coder", "review": "reviewer"}.get(stage, "agent")
+            stage_events = [
+                event for event in events
+                if event.get("task_id") == item.get("id")
+                and event.get("type") == "task.stage_started"
+                and (event.get("payload") or {}).get("stage") == stage
+            ]
+            elapsed = None
+            if stage_events:
+                try:
+                    began = datetime.fromisoformat(str(stage_events[-1]["at"]).replace("Z", "+00:00"))
+                    elapsed = max(0, (datetime.now(timezone.utc) - began).total_seconds())
+                except (KeyError, TypeError, ValueError):
+                    pass
+            if elapsed is None:
+                try:
+                    updated = datetime.fromisoformat(str(item.get("updated_at")).replace("Z", "+00:00"))
+                    elapsed = max(0, (datetime.now(timezone.utc) - updated).total_seconds())
+                except (TypeError, ValueError):
+                    elapsed = None
+            lines.append(
+                f"• {str(item.get('title') or item.get('id'))[:70]} · {role}/{stage} · "
+                f"{format_duration(elapsed)} · {item.get('id')}"
+            )
+        if not active:
+            lines.append("• Нет выполняющихся TaskStore этапов.")
+        if snapshot.get("long_running_tasks"):
+            lines.extend(["", "⚠️ Долгие этапы (более 15 минут):"])
+            lines.extend(
+                f"• {item['id']} · {item['stage']} · {format_duration(item['age_seconds'])} · "
+                f"{'lock удерживается' if item['lock_held'] else 'lock свободен — возможно зависание'}"
+                for item in snapshot["long_running_tasks"][:5]
+            )
+        router_events = [event for event in events if str(event.get("type", "")).startswith("router.")]
+        router_failures = sum(1 for event in router_events if event.get("type") == "router.failed")
+        router_installed = (TEAM_ROOT / "llm_router.py").is_file()
+        last_router = router_events[-1] if router_events else None
+        if not router_installed:
+            router_state = "модуль не найден"
+        elif last_router and last_router.get("type") == "router.failed":
+            router_state = "последний запрос завершился ошибкой"
+        elif last_router and last_router.get("type") == "router.completed":
+            router_state = "последний запрос успешно завершён"
+        else:
+            router_state = "нет измеренных запросов в текущей истории"
+        router_detail = ""
+        if last_router:
+            router_payload = last_router.get("payload") if isinstance(last_router.get("payload"), dict) else {}
+            router_detail = str(
+                router_payload.get("error")
+                or (str(router_payload.get("provider") or "") + "/" + str(router_payload.get("model") or "")).strip("/")
+            )
+        lines.extend([
+            "",
+            f"Router: {router_state}; ошибки в последних событиях: {router_failures}",
+            f"Последний результат Router: {router_detail[:140] or '—'}",
+            "Доступность удалённых provider endpoint в данный момент не проверяется сетевым probe.",
+        ])
+        latest = events[-1] if events else None
+        if latest:
+            payload = latest.get("payload") if isinstance(latest.get("payload"), dict) else {}
+            summary = payload.get("error") or payload.get("title") or payload.get("stage") or payload.get("agent") or ""
+            lines.extend(["", f"Последнее событие: #{latest.get('id')} {latest.get('type')} · {str(summary)[:120]}"])
+        else:
+            lines.extend(["", "Системных событий пока нет."])
+        keyboard = {"inline_keyboard": [
+            [{"text": "🔄 Обновить", "callback_data": "home:dashboard"},
+             {"text": "🛰 События", "callback_data": "home:events"}],
+            [{"text": "⚙️ Автономность", "callback_data": "home:autonomy"},
+             {"text": "⚠️ Зависшие", "callback_data": "home:stale"}],
+            [{"text": "📋 Задачи", "callback_data": "home:tasks"},
+             {"text": "🏠 Меню", "callback_data": "home:menu"}],
+        ]}
+        self._reply(chat_id, message_id, "\n".join(lines), keyboard)
+
+    def _show_autonomy(self, chat_id: int, message_id: int | None = None) -> None:
+        snapshot = self.monitor.snapshot(list_tasks(self.root))
+        control = snapshot["control"]
+        lines = [
+            "⚙️ УПРАВЛЕНИЕ АВТОНОМНОСТЬЮ", "",
+            f"Dispatcher: {snapshot['state']}",
+            f"PID: {snapshot.get('pid') or '—'}",
+            f"Последний heartbeat: {str(snapshot.get('heartbeat_at') or 'нет данных')[:19]}",
+            f"Workers: {snapshot['workers']} работают / {control['workers']} настроено",
+            f"Автообработка: {'включена' if control['enabled'] else 'отключена'}",
+            f"Очередь: {'приостановлена' if control['paused'] else 'активна'}",
+            f"Уведомления: {'включены' if control['notifications'] else 'отключены'}", "",
+            "Пауза очереди прекращает запуск новых задач; уже работающие этапы не убиваются.",
+            "Остановка dispatcher — graceful: процесс дождётся завершения уже запущенных workers.",
+            "Количество workers применяется динамически, допустимый диапазон 1–4.",
+        ]
+        self._reply(chat_id, message_id, "\n".join(lines), autonomy_keyboard(control, snapshot["state"]))
+
+    def _confirm_autonomy(self, chat_id: int, message_id: int | None, action: str) -> None:
+        snapshot = self.monitor.snapshot(list_tasks(self.root))
+        if action == "start" and snapshot["state"] in {"running", "paused", "disabled", "stopping", "starting"}:
+            raise RuntimeError("Dispatcher уже существует или ещё завершает работу. Обнови панель.")
+        if action == "stop" and not snapshot.get("pid"):
+            raise RuntimeError("Нет подтверждённого живого процесса dispatcher для остановки.")
+        label = "запустить один экземпляр watch-all" if action == "start" else "graceful-остановку watch-all"
+        keyboard = {"inline_keyboard": [
+            [{"text": "✅ Подтвердить", "callback_data": f"autonomy:confirm:{action}"}],
+            [{"text": "Отмена", "callback_data": "home:autonomy"}],
+        ]}
+        self._reply(chat_id, message_id,
+                    f"⚠️ Подтверждение владельца\n\nПодтверди {label} для проекта {self.root.name}.",
+                    keyboard)
+
+    def _start_dispatcher(self) -> int:
+        snapshot = self.monitor.snapshot(list_tasks(self.root))
+        if snapshot.get("pid") or snapshot["state"] in {"running", "paused", "disabled", "stopping", "starting"}:
+            raise RuntimeError("Нельзя запустить второй экземпляр dispatcher для этого проекта.")
+        script = TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py"
+        if not script.is_file():
+            raise RuntimeError("Файл оркестратора не найден; dispatcher не запущен.")
+        control = self.monitor.update_control(enabled=True, paused=False, stop_requested=False)
+        log_path = self.monitor.directory / "watch-all.log"
+        if log_path.is_symlink():
+            raise RuntimeError("Файл журнала dispatcher не должен быть symlink.")
+        descriptor = os.open(
+            log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600,
         )
-        text += "\n\nCodex не запускался при просмотре этой сводки."
-        self._reply(chat_id, message_id, text, main_keyboard())
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "ab", closefd=True) as log_stream:
+                process = subprocess.Popen(
+                    [sys.executable, str(script), "--root", str(self.root),
+                     "watch-all", "--workers", str(control["workers"])],
+                    cwd=str(self.root), stdin=subprocess.DEVNULL,
+                    stdout=log_stream, stderr=subprocess.STDOUT,
+                    close_fds=True, start_new_session=True,
+                )
+        except Exception:
+            self.monitor.update_control(enabled=False)
+            raise
+        self.events.emit("dispatcher.start_requested", payload={"pid": process.pid})
+        return int(process.pid)
+
+    def _stop_dispatcher(self) -> None:
+        snapshot = self.monitor.snapshot(list_tasks(self.root))
+        if not snapshot.get("pid"):
+            raise RuntimeError("Dispatcher уже остановлен или процесс не подтверждён.")
+        self.monitor.update_control(stop_requested=True)
+        self.events.emit("dispatcher.stop_requested", payload={"pid": snapshot["pid"]})
+
+    def _show_events(
+        self, chat_id: int, message_id: int | None = None, page: int = 0,
+        task_id: str | None = None,
+    ) -> None:
+        items = self.events.tail(250)
+        if task_id:
+            items = [event for event in items if event.get("task_id") == task_id]
+        items.reverse()
+        page_size = 8
+        total_pages = max(1, (len(items) + page_size - 1) // page_size)
+        page = max(0, min(page, total_pages - 1))
+        selected = items[page * page_size:(page + 1) * page_size]
+        title = f"🛰 СОБЫТИЯ ЗАДАЧИ {task_id}" if task_id else "🛰 СИСТЕМНЫЕ СОБЫТИЯ"
+        lines = [title, f"Страница {page + 1}/{total_pages}", ""]
+        if not selected:
+            lines.append("Событий для этого фильтра нет.")
+        for event in selected:
+            payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+            detail = (
+                payload.get("error") or payload.get("title") or payload.get("stage")
+                or payload.get("agent") or payload.get("reason") or payload.get("state") or ""
+            )
+            stamp = str(event.get("at") or "")[:19].replace("T", " ")
+            lines.append(
+                f"#{event.get('id')} · {stamp}\n{event.get('type')} · "
+                f"{str(detail)[:180]} · task {event.get('task_id') or '—'}"
+            )
+        if task_id:
+            rows = [[
+                {"text": "⬅️ Назад", "callback_data": f"task:{task_id}"},
+                {"text": "🔄 Обновить", "callback_data": f"events:task:{task_id}:{page}"},
+            ]]
+        else:
+            rows = [[
+                {"text": "⬅️", "callback_data": f"events:page:{max(0, page - 1)}"},
+                {"text": f"{page + 1}/{total_pages}", "callback_data": f"events:page:{page}"},
+                {"text": "➡️", "callback_data": f"events:page:{min(total_pages - 1, page + 1)}"},
+            ]]
+        rows.extend([
+            [{"text": "🔄 Обновить", "callback_data": "home:events"},
+             {"text": "📊 Dashboard", "callback_data": "home:dashboard"}],
+            [{"text": "🏠 Меню", "callback_data": "home:menu"}],
+        ])
+        self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": rows})
+
+    def _show_system_log(self, chat_id: int, message_id: int | None = None) -> None:
+        path = self.monitor.directory / "watch-all.log"
+        if path.is_symlink():
+            raise RuntimeError("Журнал dispatcher не должен быть symlink.")
+        if not path.is_file():
+            content = "Файл watch-all.log ещё не создан. Запусти dispatcher из раздела автономности."
+        else:
+            with path.open("r", encoding="utf-8", errors="replace") as stream:
+                stream.seek(max(0, path.stat().st_size - 9000))
+                content = stream.read()[-7000:]
+            content = redact(content)
+            if not content.strip():
+                content = "Журнал пока пуст."
+        self._reply(chat_id, message_id, "📜 ПОСЛЕДНИЙ ВЫВОД WATCH-ALL\n\n" + content[-3200:],
+                    {"inline_keyboard": [
+                        [{"text": "🔄 Обновить", "callback_data": "home:syslogs"},
+                         {"text": "🛰 События", "callback_data": "home:events"}],
+                        [{"text": "🏠 Меню", "callback_data": "home:menu"}],
+                    ]})
+
+    def _show_stale_tasks(self, chat_id: int, message_id: int | None = None) -> None:
+        snapshot = self.monitor.snapshot(list_tasks(self.root))
+        lines = ["⚠️ ПРОВЕРКА ЗАВИСШИХ ЗАДАЧ", ""]
+        for item in snapshot["long_running_tasks"]:
+            note = "lock удерживается; возможно медленный или зависший этап" if item["lock_held"] else "lock свободен; вероятна остановка процесса"
+            lines.append(
+                f"• {item['id']} · {item['stage']} · {format_duration(item['age_seconds'])} назад · {note}"
+            )
+        if not snapshot["long_running_tasks"]:
+            lines.append("Этапов старше 15 минут не обнаружено.")
+        lines.append("Статус основан на TaskStore, heartbeat и проверке межпроцессной блокировки.")
+        self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": [
+            [{"text": "🔄 Обновить", "callback_data": "home:stale"},
+             {"text": "📊 Dashboard", "callback_data": "home:dashboard"}],
+            [{"text": "🏠 Меню", "callback_data": "home:menu"}],
+        ]})
+
+    def _show_placeholder(self, chat_id: int, message_id: int | None, section: str) -> None:
+        labels = {"memory": "🧠 Память проекта", "models": "🎛 Модели и API", "settings": "⚙️ Настройки"}
+        self._reply(
+            chat_id, message_id,
+            f"{labels.get(section, section)}\n\nРаздел в разработке. Здесь пока нет подключённого интерфейса; данные не имитируются.",
+            {"inline_keyboard": [[{"text": "🏠 Главное меню", "callback_data": "home:menu"}]]},
+        )
+
+    def _poll_system_events(self) -> None:
+        control = self.monitor.read_control()
+        events = self.events.read_events(self.event_cursor, limit=100)
+        if not events:
+            return
+        last_cursor = int(events[-1].get("id", self.event_cursor) or self.event_cursor)
+        if control.get("notifications"):
+            important = [
+                event for event in events
+                if event.get("type") in {"task.failed", "task.completed", "task.paused", "router.failed"}
+            ]
+            if important:
+                lines = ["🔔 AI TEAM · СОБЫТИЯ"]
+                for event in important:
+                    payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+                    kind = str(event.get("type"))
+                    icon = (
+                        "❌" if kind in {"task.failed", "router.failed"}
+                        else "✅" if kind == "task.completed"
+                        else "⏸"
+                    )
+                    title = str(payload.get("title") or event.get("task_id") or "Задача")
+                    detail = str(payload.get("error") or payload.get("reason") or payload.get("stage") or "")
+                    lines.append(f"{icon} {title[:100]} · {kind}")
+                    if detail:
+                        lines.append(detail[:220])
+                lines.append(f"Открой «Системные события» для полной хронологии до #{last_cursor}.")
+                self.api.send(self.owner_id, "\n".join(lines), main_keyboard())
+        self.events.save_cursor(last_cursor)
+        self.event_cursor = last_cursor
 
     def _show_tasks(
         self, chat_id: int, message_id: int | None = None, *, reset: bool = False,
@@ -1119,8 +1514,12 @@ class Controller:
                 self.pending_task_search = False
             if command in {"/start", "/menu", "/help"}:
                 self._home(chat_id)
-            elif command == "/status":
-                self._show_status(chat_id)
+            elif command in {"/dashboard", "/status"}:
+                self._show_dashboard(chat_id)
+            elif command == "/events":
+                self._show_events(chat_id)
+            elif command == "/autonomy":
+                self._show_autonomy(chat_id)
             elif command == "/tasks":
                 self.pending_new_task = False
                 self.pending_task_search = False
@@ -1154,7 +1553,7 @@ class Controller:
             elif command == "/new":
                 self._new_task(chat_id)
             else:
-                self.api.send(chat_id, "Команды: /start, /status, /tasks, /agents, /stats, /queue, /routes, /routercheck, /quota, /doctor, /new, /cancel")
+                self.api.send(chat_id, "Команды: /start, /dashboard, /status, /events, /autonomy, /tasks, /agents, /stats, /queue, /routes, /routercheck, /quota, /doctor, /new, /cancel")
             return
         if self.pending_task_search:
             self.pending_task_search = False
@@ -1235,8 +1634,55 @@ class Controller:
                     raise RuntimeError("Некорректный номер страницы.")
                 self.task_page = page
                 self._show_tasks(chat_id, message_id)
-            elif data == "home:status":
-                self._show_status(chat_id, message_id)
+            elif data in {"home:dashboard", "home:status"}:
+                self._show_dashboard(chat_id, message_id)
+            elif data == "home:autonomy":
+                self._show_autonomy(chat_id, message_id)
+            elif data == "home:events":
+                self._show_events(chat_id, message_id)
+            elif data == "home:stale":
+                self._show_stale_tasks(chat_id, message_id)
+            elif data == "home:syslogs":
+                self._show_system_log(chat_id, message_id)
+            elif data == "home:memory":
+                self._show_placeholder(chat_id, message_id, "memory")
+            elif data == "home:models":
+                self._show_placeholder(chat_id, message_id, "models")
+            elif data == "home:settings":
+                self._show_placeholder(chat_id, message_id, "settings")
+            elif data == "home:results":
+                self.task_filter, self.task_page, self.task_search = "finished", 0, ""
+                self._show_tasks(chat_id, message_id)
+            elif len(parts) == 3 and parts[0] == "events" and parts[1] == "page":
+                self._show_events(chat_id, message_id, int(parts[2]))
+            elif len(parts) == 4 and parts[0] == "events" and parts[1] == "task":
+                self._show_events(chat_id, message_id, int(parts[3]), parts[2])
+            elif len(parts) == 3 and parts[0] == "autonomy" and parts[1] == "ask":
+                if parts[2] not in {"start", "stop"}:
+                    raise RuntimeError("Неизвестная операция dispatcher.")
+                self._confirm_autonomy(chat_id, message_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "autonomy" and parts[1] == "confirm":
+                if parts[2] == "start":
+                    pid = self._start_dispatcher()
+                    self._reply(chat_id, message_id, f"▶️ Dispatcher запускается, PID {pid}. Heartbeat появится после старта процесса.", autonomy_keyboard(self.monitor.read_control(), "starting"))
+                elif parts[2] == "stop":
+                    self._stop_dispatcher()
+                    self._reply(chat_id, message_id, "⏹ Запрошена graceful-остановка. Уже запущенные workers завершат работу; новые задачи запускаться не будут.", main_keyboard())
+                else:
+                    raise RuntimeError("Неизвестное подтверждение dispatcher.")
+            elif len(parts) == 4 and parts[0] == "autonomy" and parts[1] == "set":
+                key = parts[2]
+                if key not in {"enabled", "paused", "notifications"} or parts[3] not in {"0", "1"}:
+                    raise RuntimeError("Некорректный параметр автономности.")
+                value = parts[3] == "1"
+                self.monitor.update_control(**{key: value})
+                self.events.emit("dispatcher.control_changed", payload={"setting": key, "value": value})
+                self._show_autonomy(chat_id, message_id)
+            elif len(parts) == 3 and parts[0] == "autonomy" and parts[1] == "workers":
+                count = int(parts[2])
+                self.monitor.update_control(workers=count)
+                self.events.emit("dispatcher.workers_changed", payload={"workers": count})
+                self._show_autonomy(chat_id, message_id)
             elif data == "home:tasks":
                 self._show_tasks(chat_id, message_id)
             elif data == "home:queue":
@@ -1534,6 +1980,9 @@ class Controller:
     def run(self) -> None:
         self.api.call("setMyCommands", {"commands": [
             {"command": "start", "description": "Открыть панель управления"},
+            {"command": "dashboard", "description": "Реальное состояние автономной системы"},
+            {"command": "events", "description": "История событий проекта"},
+            {"command": "autonomy", "description": "Управление dispatcher"},
             {"command": "status", "description": "Сводка AI Team"},
             {"command": "tasks", "description": "Список задач с фильтрами"},
             {"command": "search", "description": "Поиск задачи по тексту, ID или ошибке"},
@@ -1562,6 +2011,7 @@ class Controller:
                     # accidentally repeating a Codex execution after a restart.
                     self._save_offset(next_offset)
                     self.process_update(update)
+                self._poll_system_events()
             except KeyboardInterrupt:
                 print("AI Team Telegram controller остановлен.")
                 return
