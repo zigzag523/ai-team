@@ -7,6 +7,7 @@ AI TEAM объединяет оркестратор задач, LLM Router, пр
 ## Возможности
 
 - **Оркестратор**: планирование, выполнение, независимое ревью, повторное продолжение и восстановление задач.
+- **Project Memory**: отдельная долговременная память проекта с подтверждением владельца, поиском, защитой секретов и контекстом для Planner.
 - **LLM Router**: автоматические вызовы только по точному бесплатному allow-list Gemini/OpenRouter; платные и неподтверждённые модели отклоняются до отправки запроса.
 - **Политика маршрутов**: fail-closed allow-list для моделей, которые владелец отдельно проверил на бесплатный тариф.
 - **Защитные механизмы**: явное подтверждение выполнения, проверка защищённых путей, фиксация исходного Git-состояния, безопасная обработка diff.
@@ -160,6 +161,22 @@ python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py watch-all --wor
 ```
 
 После закрытия/перезапуска Termux повторно запускай ту же команду. Частичные изменения остаются в worktree задачи. Вызовы общего Codex CLI сериализованы блокировкой проекта; Router-этапы и подготовка независимых задач могут работать параллельно. Пересекающиеся file scopes ожидают освобождения; dispatcher не объединяет ветки автоматически.
+
+## Project Memory
+
+Project Memory хранит долговременные сведения отдельно для каждого проекта. AI-предложения сначала попадают в pending и не используются Planner до подтверждения владельцем. Доступны поиск, архивирование устаревших записей и фильтрация секретов.
+
+Команды из каталога целевого Git-проекта:
+
+```bash
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py memory pending
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py memory list
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py memory search "платёжный адаптер"
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py memory approve ID_ЗАПИСИ
+python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py memory cleanup --older-than-days 180
+```
+
+Подробности API, безопасности и жизненного цикла: [docs/PROJECT_MEMORY.md](docs/PROJECT_MEMORY.md).
 
 ## Необязательный Telegram-пульт
 
