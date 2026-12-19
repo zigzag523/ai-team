@@ -407,5 +407,24 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "отменить"):
             controller._cancel_task(12345, None, item["id"])
 
+
+    def test_search_prompt_does_not_consume_the_next_message_as_a_new_task(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller._new_task(12345)
+        self.assertTrue(controller.pending_new_task)
+        controller.handle_message({"text": "/search"}, 12345)
+        self.assertFalse(controller.pending_new_task)
+        self.assertTrue(controller.pending_task_search)
+        controller.handle_message({"text": "some search term"}, 12345)
+        self.assertFalse(controller.pending_task_search)
+        self.assertEqual(controller.task_search, "some search term")
+
+    def test_opening_new_task_clears_pending_search(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller.pending_task_search = True
+        controller._new_task(12345)
+        self.assertFalse(controller.pending_task_search)
+        self.assertTrue(controller.pending_new_task)
+
 if __name__ == "__main__":
     unittest.main()

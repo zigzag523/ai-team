@@ -975,6 +975,7 @@ class Controller:
         return code
 
     def _new_task(self, chat_id: int) -> None:
+        self.pending_task_search = False
         if is_agent_paused("planner"):
             self.api.send(chat_id, "⏸ Planner приостановлен. Возобнови агента в разделе «🤖 Агенты».", main_keyboard())
             return
@@ -1046,8 +1047,10 @@ class Controller:
             return
         if text.startswith("/"):
             command = text.split()[0].split("@", 1)[0].lower()
-            if command in {"/start", "/menu", "/help"}:
+            if command not in {"/search", "/new"}:
                 self.pending_new_task = False
+                self.pending_task_search = False
+            if command in {"/start", "/menu", "/help"}:
                 self._home(chat_id)
             elif command == "/status":
                 self._show_status(chat_id)
@@ -1058,6 +1061,7 @@ class Controller:
             elif command == "/search":
                 query = text.partition(" ")[2].strip()
                 if not query:
+                    self.pending_new_task = False
                     self.pending_task_search = True
                     self.api.send(chat_id, "🔎 Поиск задач\n\nОтправь название, ID, статус или фрагмент ошибки. /cancel — отмена.")
                 else:
@@ -1143,6 +1147,7 @@ class Controller:
             if data == "home:menu":
                 self._home(chat_id, message_id)
             elif data == "tasks:search":
+                self.pending_new_task = False
                 self.pending_task_search = True
                 self.task_view_message_id, self.task_view_chat_id = message_id, chat_id
                 self.api.send(chat_id, "🔎 Поиск задач\n\nОтправь название, ID, статус или фрагмент ошибки. /cancel — отмена.")
