@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import io
 import json
 import os
@@ -826,6 +827,100 @@ class UniversalRouterTests(unittest.TestCase):
         self.assertEqual(registry.post_attempts, ["paid-new"])
         self.assertIs(registry.complete_calls[0]["allow_paid"], True)
         self.assertTrue(callable(registry.complete_calls[0]["authorize_paid"]))
+
+
+    def test_real_provider_registry_paid_completion_uses_final_dispatch_guard(self):
+        calls = []
+        config = self._config(("real-paid", "model-a"), max_fallbacks=0)
+        config["paid_roles"] = ["planner"]
+        llm_router.save_config(config, llm_router.config_path())
+        registry = ProviderRegistry(
+            catalog_path=self.catalog,
+            secret_resolver=MappingSecretResolver({"REAL_PAID_API_KEY": "synthetic-secret"}),
+            opener=lambda request, timeout: calls.append(request.full_url) or MockResponse(
+                b'{"choices":[{"message":{"content":"real registry paid response"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":3,"total_tokens":7}}'
+            ),
+            load_entry_points=False,
+        )
+        self._provider(
+            registry, "real-paid", "https://real-paid.example/v1",
+            billing_type="paid", allow_paid=True, key_name="REAL_PAID_API_KEY",
+        )
+        has_final_callback = {
+            "allow_paid", "authorize_paid",
+        }.issubset(inspect.signature(registry.complete).parameters)
+        router = llm_router.ModelRouter(
+            config=config, provider_registry=registry,
+            ledger=llm_router.BudgetLedger(self.usage_path),
+        )
+
+        if has_final_callback:
+            result = router.generate(
+                "planner", "mocked paid request through the real Registry",
+                allow_paid=True,
+            )
+            self.assertEqual(result.provider, "real-paid")
+            self.assertEqual(result.text, "real registry paid response")
+            self.assertEqual(len(calls), 1)
+        else:
+            # The PR #26 base has the old Registry API. It must deny rather
+            # than silently route a paid request through a legacy completion.
+            with self.assertRaises(RouterAuthError):
+                router.generate(
+                    "planner", "old Registry must fail closed", allow_paid=True,
+                )
+            self.assertEqual(calls, [])
+
+    def test_real_provider_registry_rechecks_role_after_secret_resolution(self):
+        calls = []
+        resolutions = []
+        config_path = llm_router.config_path()
+        config = self._config(("real-paid-race", "model-a"), max_fallbacks=0)
+        config["paid_roles"] = ["planner"]
+        llm_router.save_config(config, config_path)
+
+        resolver = MappingSecretResolver({"REAL_PAID_RACE_KEY": "synthetic-secret"})
+        original_resolve = resolver.resolve
+
+        def revoke_during_resolution(secret_name):
+            resolutions.append(secret_name)
+            if len(resolutions) == 2:
+                latest = llm_router.load_config(config_path)
+                latest["paid_roles"] = []
+                llm_router.save_config(latest, config_path)
+            return original_resolve(secret_name)
+
+        resolver.resolve = revoke_during_resolution
+        registry = ProviderRegistry(
+            catalog_path=self.catalog,
+            secret_resolver=resolver,
+            opener=lambda request, timeout: calls.append(request.full_url) or MockResponse(
+                b'{"choices":[{"message":{"content":"must not dispatch"}}]}'
+            ),
+            load_entry_points=False,
+        )
+        self._provider(
+            registry, "real-paid-race", "https://real-paid-race.example/v1",
+            billing_type="paid", allow_paid=True, key_name="REAL_PAID_RACE_KEY",
+        )
+        has_final_callback = {
+            "allow_paid", "authorize_paid",
+        }.issubset(inspect.signature(registry.complete).parameters)
+        router = llm_router.ModelRouter(
+            config=config, provider_registry=registry,
+            ledger=llm_router.BudgetLedger(self.usage_path),
+        )
+
+        with self.assertRaises(RouterAuthError):
+            router.generate(
+                "planner", "mocked role revocation during Registry secret resolution",
+                allow_paid=True,
+            )
+        self.assertEqual(calls, [])
+        # New GPT-1 ProviderRegistry resolves once during Router's availability
+        # check and once inside complete(), then must deny at dispatch_guard.
+        # The older base fails closed before entering complete().
+        self.assertEqual(len(resolutions), 2 if has_final_callback else 1)
 
     def test_paid_role_policy_requires_both_provider_and_role_approval(self):
         from ai_team.router_policy import (
