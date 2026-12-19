@@ -770,15 +770,15 @@ class UniversalRouterTests(unittest.TestCase):
             ledger=llm_router.BudgetLedger(self.usage_path),
         )
 
-        def unreadable_config():
-            raise OSError("synthetic config read failure")
-
-        router._current_config = unreadable_config
-        with self.assertRaises(llm_router.ProviderError):
-            router._call(
-                "paid-callback-error", "model-a", "synthetic prompt", "", 64, 2,
-                role="planner", allow_paid=True,
-            )
+        with patch.object(
+            llm_router, "load_config",
+            side_effect=OSError("synthetic config read failure"),
+        ):
+            with self.assertRaises(llm_router.ProviderError):
+                router._call(
+                    "paid-callback-error", "model-a", "synthetic prompt", "", 64, 2,
+                    role="planner", allow_paid=True,
+                )
         self.assertEqual(registry.post_attempts, [])
 
     def test_old_registry_without_authorize_paid_interface_blocks_paid(self):

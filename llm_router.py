@@ -1022,7 +1022,7 @@ class ModelRouter:
                     # source. An absent file or corrupt state is a denial.
                     if not self._config_path.exists() and not self._config_path.is_symlink():
                         return False
-                    current = self._current_config()
+                    current = load_config(self._config_path)
                     if (
                         type(current) is not dict
                         or type(current.get("schema_version")) is not int
@@ -1104,10 +1104,7 @@ class ModelRouter:
             ) from None
         except ProviderPlatformError as exc:
             category = (
-                "permission_denied"
-                if billing == "paid"
-                and authorization_state["checked"]
-                and not authorization_state["allowed"]
+                "permission_denied" if billing == "paid"
                 else "provider_configuration"
             )
             raise ProviderError(provider, str(exc), False, category=category) from None
