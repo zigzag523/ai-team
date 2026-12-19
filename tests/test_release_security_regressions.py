@@ -544,6 +544,51 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
         self.assertGreaterEqual(len(reads), 2)
         self.assertIsInstance(error, llm_router.ProviderError)
 
+    def test_role_paid_permission_revoked_during_secret_resolution_is_rejected(self):
+        calls = []
+        resolutions = []
+
+        def resolve(_name):
+            resolutions.append(True)
+            # The first resolution is Router's pre-dispatch key availability
+            # check. Revoke the role after Router's final permission read,
+            # during Registry's own credential resolution and before HTTP.
+            if len(resolutions) == 2:
+                current = llm_router.load_config(self.router_config_path)
+                current["paid_roles"] = []
+                llm_router.save_config(current, self.router_config_path)
+            return _SECRET
+
+        opener = lambda request, timeout: calls.append(request) or _MockResponse(
+            json.dumps(_COMPLETION).encode("utf-8")
+        )
+        registry = ProviderRegistry(
+            catalog_path=self.catalog_path,
+            secret_resolver=CallableSecretResolver(resolve),
+            opener=opener,
+            load_entry_points=False,
+        )
+        self._add_provider(
+            registry, "paid-role-race", billing_type="paid", allow_paid=True,
+        )
+        config = self._config(
+            [("paid-role-race", "model-a")],
+            paid_roles=("planner",), max_fallbacks=0,
+        )
+        router = self._router(config, registry, opener)
+
+        error = None
+        try:
+            router.generate(
+                "planner", "synthetic role revocation during key resolution",
+                allow_paid=True,
+            )
+        except Exception as exc:
+            error = exc
+        self.assertEqual(len(resolutions), 2)
+        self.assertEqual(calls, [])
+        self.assertIsInstance(error, llm_router.ProviderError)
+
     def test_direct_registry_paid_completion_defaults_to_deny(self):
         calls = []
         registry = self._registry((
