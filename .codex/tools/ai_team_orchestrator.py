@@ -2191,9 +2191,11 @@ def watch_all_task(args: argparse.Namespace) -> int:
                 "started_at": started_at,
                 "project_root": str(root),
                 "max_workers": 4,
-                "last_error": "",
             }
-            monitor.update_runtime(**runtime_base, state="starting", worker_count=0, active_task_ids=[])
+            monitor.update_runtime(
+                **runtime_base, state="starting", worker_count=0,
+                active_task_ids=[], last_error="",
+            )
             monitor.events.emit("agent.started", payload={"agent": "dispatcher", "pid": pid})
             print("AI TEAM dispatcher запущен. Статус, heartbeat и управление сохраняются между процессами.")
             print("Автоматически запускаются только задачи с auto_pipeline=true и isolate=true.")
