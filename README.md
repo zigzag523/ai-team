@@ -79,69 +79,38 @@ python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py watch-all --hel
 
 ## Настройка LLM Router
 
-Ключи берутся из переменных окружения. Поддерживаемые имена:
+Встроенные Gemini/OpenRouter маршруты сохранены. Дополнительно Router поддерживает расширяемый каталог API-провайдеров, capability-based маршрутизацию, резервные модели и явное управление платными вызовами.
 
-- `OPENROUTER_API_KEY`
-- `GEMINI_API_KEY`
+Ключи legacy-провайдеров и пользовательские API-ключи читаются из переменных окружения. В каталогах хранятся только имена переменных, но не секреты:
 
-Скопируй пример и заполни только используемые ключи:
+    cp .env.example .env
+    # заполнить только используемые переменные
+    export ACME_API_KEY='...'
 
-```bash
-cp .env.example .env
-nano .env
-set -a
-. ./.env
-set +a
-```
+Для нового OpenAI-compatible API:
 
-Файл `.env` исключён из Git. Не вставляй ключи в команды, скриншоты, задачи или исходный код. Можно не создавать `.env`, а экспортировать переменные непосредственно в текущей сессии оболочки.
+    python llm_router.py add-provider --id acme --label "Acme AI" --protocol openai-compatible --base-url https://api.acme.example/v1 --api-key-env ACME_API_KEY --billing-type free
+    python llm_router.py add-model --provider acme --model acme-chat-latest --capabilities chat,reasoning --context-window 32000 --requests-per-minute 60
+    python llm_router.py check-provider --provider acme
+    python llm_router.py set-route --role planner --provider acme --model acme-chat-latest
+    python llm_router.py show-routes
 
-Посмотреть провайдеры и настроить маршруты (в этом ядре будут только Gemini и OpenRouter):
+Для платного провайдера требуется provider-level approval и отдельное разрешение роли:
 
-```bash
-python /путь/к/ai-team/llm_router.py providers
-python /путь/к/ai-team/llm_router.py diagnose
-python /путь/к/ai-team/llm_router.py set-route --role planner --provider gemini --model ИМЯ_МОДЕЛИ
-python /путь/к/ai-team/llm_router.py show-routes
-```
+    python llm_router.py add-provider --id paid-acme --label "Paid Acme" --protocol openai-compatible --base-url https://api.acme.example/v1 --api-key-env PAID_ACME_API_KEY --billing-type paid --allow-paid
+    python llm_router.py set-route --role reviewer --provider paid-acme --model acme-review
+    python llm_router.py set-paid-role --role reviewer --allow
+    python llm_router.py set-budget --usd 2.50
 
-Автоматический Router разрешает только точные пары:
-- Gemini: `gemini-3.5-flash-lite`.
-- OpenRouter: `openrouter/free` или модель OpenRouter с суффиксом `:free`.
+При наличии verified pricing source можно задать цену модели; неизвестные характеристики и цены не придумываются. По умолчанию платный доступ отключён. Ошибки авторизации не повторяются бесконечно, 429/временные сбои учитываются cooldown, а paid timeout с неопределённым результатом не запускается повторно.
 
-Создай локальную policy (не добавляй этот файл в Git):
-```bash
-mkdir -p ~/.config/ai-team
-cat > ~/.config/ai-team/ai-team-policy.json <<'EOF'
-{
-  "schema_version": 1,
-  "router_free_routes": {
-    "planner": [
-      {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
-      {"provider": "openrouter", "model": "openrouter/free"}
-    ],
-    "reviewer": [
-      {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
-      {"provider": "openrouter", "model": "openrouter/free"}
-    ]
-  }
-}
-EOF
-chmod 600 ~/.config/ai-team/ai-team-policy.json
-```
+Дополнительные команды: \`providers\`, \`models\`, \`configure-provider\`, \`configure-model\`, \`discover-provider\`, \`disable-provider\`, \`disable-model\`, \`usage\`, \`errors\`, \`set-route\`, \`set-primary\`, \`move-route\`, \`remove-route\`.
 
-Добавь те же точные пары в локальный `router.json`:
-```bash
-python /путь/к/ai-team/llm_router.py set-route --role planner --provider gemini --model gemini-3.5-flash-lite
-python /путь/к/ai-team/llm_router.py set-route --role planner --provider openrouter --model openrouter/free
-python /путь/к/ai-team/llm_router.py set-route --role reviewer --provider gemini --model gemini-3.5-flash-lite
-python /путь/к/ai-team/llm_router.py set-route --role reviewer --provider openrouter --model openrouter/free
-python /путь/к/ai-team/llm_router.py diagnose
-```
+Для добавления собственного протокола используется Python entry point \`ai_team.providers\` и контракт \`ProviderAdapter\`. Подробности: [docs/PROVIDER_PLATFORM.md](docs/PROVIDER_PLATFORM.md).
 
-Policy проверяется перед каждым автоматическим вызовом. Ключ сам по себе не подтверждает бесплатный тариф. Доступ Gemini Free Tier зависит от eligibility аккаунта/проекта; HTTP 401/403/402 останавливает задачу и требует ручного исправления. Автоматического платного fallback нет.
+Политика бесплатных маршрутов остаётся точной и явной: пользовательские free-модели должны быть объявлены в каталоге как \`billing_type=free\` и добавлены в локальную free policy. Провайдеры с \`billing_type=unknown\` никогда не используются автоматически.
 
-**Хранилище ключей:** этот релиз использует только переменные окружения. Он не импортирует `api_manager.py` из рабочих каталогов или других установок и не обещает зашифрованное сохранение ключей. Команда `discover` получает список моделей по API провайдера, передавая ключ только в заголовке запроса.
+**Секреты:** встроенный CLI использует переменные окружения. Для встраивания существующего SecretStore предоставлен \`CallableSecretResolver\`; новая система хранения ключей не создаётся.
 
 ## Автономный цикл и восстановление
 

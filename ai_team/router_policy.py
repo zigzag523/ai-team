@@ -89,10 +89,89 @@ def approved_routes(role: str, path: Path | None = None) -> list[dict[str, str]]
         raise RouterPolicyError(f"Для роли {role} нет явно разрешённых бесплатных моделей. Настрой точные бесплатные пары в {policy_path()}.")
     return [dict(route) for route in routes]
 
-def restrict_router_config(config: dict[str, Any], role: str, allowlist: list[dict[str, str]]) -> dict[str, Any]:
+
+def approved_paid_routes(role: str, config: dict[str, Any] | None = None) -> list[dict[str, str]]:
+    """Paid models require provider-level and role-level owner approval."""
+    if role not in {"general", "planner", "coder", "reviewer", "tester"}:
+        raise RouterPolicyError("Unknown router role.")
+    if config is None:
+        from llm_router import load_config
+        config = load_config()
+    if role not in config.get("paid_roles", []):
+        return []
+    try:
+        from ai_team.provider_platform import ProviderPlatformError, ProviderRegistry
+        registry = ProviderRegistry()
+        approved: list[dict[str, str]] = []
+        for route in config.get("roles", {}).get(role, []):
+            if not isinstance(route, dict):
+                continue
+            provider_id, model_id = route.get("provider"), route.get("model")
+            if not isinstance(provider_id, str) or not isinstance(model_id, str):
+                continue
+            try:
+                provider = registry.provider(provider_id)
+                if (
+                    provider.get("enabled") is True
+                    and provider.get("billing_type") == "paid"
+                    and provider.get("allow_paid") is True
+                ):
+                    registry.model(provider_id, model_id)
+                    approved.append({"provider": provider_id, "model": model_id})
+            except ProviderPlatformError:
+                continue
+        return approved
+    except Exception:
+        return []
+
+
+def approved_routes_for_role(
+    role: str, config: dict[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """Combine the free policy allow-list with explicitly approved paid role routes."""
+    routes: list[dict[str, str]] = []
+    try:
+        routes.extend(approved_routes(role))
+    except RouterPolicyError:
+        pass
+    routes.extend(approved_paid_routes(role, config))
+    result: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for route in routes:
+        pair = (route["provider"], route["model"])
+        if pair not in seen:
+            result.append(dict(route))
+            seen.add(pair)
+    if not result:
+        raise RouterPolicyError(
+            f"Для роли {role} нет разрешённых маршрутов: настрой бесплатную policy "
+            "или отдельно разреши платный доступ этой роли."
+        )
+    return result
+
+
+def restrict_router_config(
+    config: dict[str, Any], role: str, allowlist: list[dict[str, str]], *,
+    allow_paid: bool = False,
+) -> dict[str, Any]:
     allowed = {(item["provider"], item["model"]) for item in allowlist}
-    if not allowed or any(not _is_confirmed_free(provider, model) for provider, model in allowed):
-        raise RouterPolicyError("Router разрешает только подтверждённые бесплатные пары Gemini/OpenRouter.")
+    if not allowed:
+        raise RouterPolicyError("Для роли не настроены разрешённые модели.")
+    paid_allowed = {
+        (item["provider"], item["model"])
+        for item in approved_paid_routes(role, config)
+    } if allow_paid else set()
+    invalid = [
+        f"{provider}/{model}"
+        for provider, model in allowed
+        if not _is_confirmed_free(provider, model)
+        and (provider, model) not in paid_allowed
+    ]
+    if invalid:
+        raise RouterPolicyError(
+            "Маршруты не подтверждены бесплатной policy или явным разрешением платной роли: "
+            + ", ".join(invalid)
+        )
     routes = config.get("roles", {}).get(role, [])
     filtered = [
         {"provider": route["provider"], "model": route["model"]}
@@ -100,7 +179,7 @@ def restrict_router_config(config: dict[str, Any], role: str, allowlist: list[di
         if isinstance(route, dict) and (route.get("provider"), route.get("model")) in allowed
     ]
     if not filtered:
-        raise RouterPolicyError(f"В router.json нет маршрутов роли {role}, совпадающих с бесплатной policy. Запрос не отправлен.")
+        raise RouterPolicyError(f"В router.json нет маршрутов роли {role}, совпадающих с разрешённой policy. Запрос не отправлен.")
     result = dict(config)
     result["roles"] = dict(config.get("roles", {}))
     result["roles"][role] = filtered

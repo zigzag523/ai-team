@@ -643,7 +643,7 @@ def _router_generate(root: Path, role: str, prompt: str, system: str,
         RouterAuthError, RouterBillingError, RouterRateLimitError, RouterSafetyError,
         RouterTransientError, classify_router_error, router_error_record, safe_error_summary,
     )
-    from ai_team.router_policy import approved_routes, restrict_router_config
+    from ai_team.router_policy import approved_routes_for_role, restrict_router_config
     from llm_router import ModelRouter, load_config
     root_text = str(_SCRIPT_ROOT)
     if root_text in sys.path: sys.path.remove(root_text)
@@ -653,8 +653,12 @@ def _router_generate(root: Path, role: str, prompt: str, system: str,
     settled = False
     failures: list[str] = []
     try:
-        allowed = approved_routes(role)
-        config = restrict_router_config(load_config(), role, allowed)
+        base_config = load_config()
+        allowed = approved_routes_for_role(role, base_config)
+        role_paid_enabled = role in base_config.get("paid_roles", [])
+        config = restrict_router_config(
+            base_config, role, allowed, allow_paid=role_paid_enabled,
+        )
         ready, waiting = [], []
         for route in config["roles"][role]:
             retry_at = route_retry_at(route["provider"], route["model"])
@@ -671,7 +675,10 @@ def _router_generate(root: Path, role: str, prompt: str, system: str,
             one["roles"] = dict(config["roles"])
             one["roles"][role] = [route]
             try:
-                result = ModelRouter(config=one).generate(role, prompt, system=system, max_output_tokens=max_output_tokens)
+                result = ModelRouter(config=one).generate(
+                    role, prompt, system=system, max_output_tokens=max_output_tokens,
+                    allow_paid=role_paid_enabled,
+                )
             except Exception as exc:
                 classified = classify_router_error(exc)
                 # 429/transient failures may try a different already-approved free route.
@@ -1019,9 +1026,9 @@ def use_router_mode(mode: str, role: str) -> bool:
         raise RuntimeError(f"Некорректный режим {role}: {mode}")
     if mode == "codex":
         return False
-    from ai_team.router_policy import approved_routes
+    from ai_team.router_policy import approved_routes_for_role
     try:
-        approved_routes(role)
+        approved_routes_for_role(role)
     except Exception as exc:
         # `auto` is deliberately Router-first and never silently spends Codex quota.
         raise RouterPausedError(

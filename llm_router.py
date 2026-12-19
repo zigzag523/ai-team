@@ -65,6 +65,7 @@ def default_config() -> dict:
     return {
         "schema_version": 1,
         "roles": {role: [] for role in ROLES},
+        "paid_roles": [],
         "limits": {
             "max_output_tokens": 1200,
             "timeout_seconds": 60,
@@ -117,6 +118,12 @@ def load_config(path: Path | None = None) -> dict:
     if not isinstance(raw_roles, dict) or not isinstance(raw_limits, dict):
         raise RuntimeError("Неверная структура настроек маршрутизации")
     known_providers = set(PROVIDERS) | configured_provider_ids()
+    raw_paid_roles = data.get("paid_roles", [])
+    if not isinstance(raw_paid_roles, list) or any(
+        not isinstance(role, str) or role not in ROLES for role in raw_paid_roles
+    ):
+        raise RuntimeError("paid_roles должен содержать только известные роли.")
+    cfg["paid_roles"] = sorted(set(raw_paid_roles))
     for role in ROLES:
         routes = raw_roles.get(role, [])
         if not isinstance(routes, list):
@@ -253,6 +260,14 @@ def today_key() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
+class CostBudgetExceeded(RuntimeError):
+    """A paid route estimate exceeds the configured daily USD budget."""
+
+
+class ProviderRateLimitExceeded(RuntimeError):
+    """A local provider/model RPM or TPM limit has been reached."""
+
+
 class BudgetLedger:
     """Atomic per-UTC-day request/token reservations; prompts are never logged."""
     def __init__(self, path: Path | None = None):
@@ -266,7 +281,9 @@ class BudgetLedger:
                 provider: str | None = None, model: str | None = None, *,
                 role: str | None = None, project_id: str | None = None,
                 task_id: str | None = None, cost_estimate_usd: float | None = None,
-                daily_budget_usd: float = 0.0, catalog_provider: bool = False) -> str:
+                daily_budget_usd: float = 0.0, catalog_provider: bool = False,
+                requests_per_minute: int | None = None,
+                tokens_per_minute: int | None = None) -> str:
         reservation = f"{os.getpid()}-{time.time_ns()}"
         with self._locked() as data:
             day = data.setdefault(today_key(), {"requests": 0, "used_tokens": 0, "reserved_tokens": 0, "used_cost_usd": 0.0, "reserved_cost_usd": 0.0, "events": []})
@@ -279,7 +296,37 @@ class BudgetLedger:
                 raise RuntimeError(f"Запрос превысит дневной лимит токенов: {token_limit}")
             if daily_budget_usd and cost_estimate_usd is not None:
                 if day["used_cost_usd"] + day["reserved_cost_usd"] + cost_estimate_usd > daily_budget_usd:
-                    raise RuntimeError(f"Запрос превысит дневной бюджет Router: ${daily_budget_usd:.4f}")
+                    raise CostBudgetExceeded(f"Запрос превысит дневной бюджет Router: ${daily_budget_usd:.4f}")
+            if requests_per_minute or tokens_per_minute:
+                now = datetime.now(timezone.utc)
+                recent: list[dict[str, Any]] = []
+                for previous in day.get("events", []):
+                    if (
+                        not isinstance(previous, dict)
+                        or previous.get("provider") != provider
+                        or previous.get("model") != model
+                        or previous.get("status") == "released"
+                    ):
+                        continue
+                    try:
+                        stamp = datetime.fromisoformat(str(previous.get("at", "")).replace("Z", "+00:00"))
+                        if stamp.tzinfo is None or (now - stamp).total_seconds() > 60:
+                            continue
+                        recent.append(previous)
+                    except (TypeError, ValueError):
+                        continue
+                if requests_per_minute and len(recent) >= requests_per_minute:
+                    raise ProviderRateLimitExceeded(
+                        f"{provider}/{model} достиг локального лимита {requests_per_minute} запросов в минуту."
+                    )
+                recent_tokens = sum(
+                    int(item.get("tokens") if isinstance(item.get("tokens"), int) else item.get("reserved_tokens", 0))
+                    for item in recent
+                )
+                if tokens_per_minute and recent_tokens + estimate_tokens > tokens_per_minute:
+                    raise ProviderRateLimitExceeded(
+                        f"{provider}/{model} достиг локального лимита {tokens_per_minute} токенов в минуту."
+                    )
             event = {
                 "id": reservation, "status": "reserved",
                 "reserved_tokens": estimate_tokens, "day": today_key(),
@@ -303,7 +350,8 @@ class BudgetLedger:
         return reservation
 
     def settle(self, reservation: str, actual_tokens: int | None, status: str,
-               finish_reason: str | None = None, *, actual_cost_usd: float | None = None) -> None:
+               finish_reason: str | None = None, *, actual_cost_usd: float | None = None,
+               error_category: str | None = None, error_status: int | None = None) -> None:
         with self._locked() as data:
             event = None
             day = None
@@ -319,6 +367,10 @@ class BudgetLedger:
                 return
             event["status"] = status
             event["tokens"] = None if actual_tokens is None else max(0, int(actual_tokens))
+            if isinstance(error_category, str) and re.fullmatch(r"[a-z_]{1,40}", error_category):
+                event["error_category"] = error_category
+            if isinstance(error_status, int) and not isinstance(error_status, bool) and 100 <= error_status <= 599:
+                event["error_status"] = error_status
             reason = _safe_finish_reason(finish_reason)
             if reason:
                 event["finish_reason"] = reason
@@ -365,8 +417,16 @@ class BudgetLedger:
         with self._locked() as data:
             day = dict(data.get(today_key(), {}))
         if not day:
-            return {"requests": 0, "used_tokens": 0, "reserved_tokens": 0, "events": [], "by_route": {}}
-        by_route: dict[str, dict[str, int]] = {}
+            return {
+                "requests": 0, "used_tokens": 0, "reserved_tokens": 0,
+                "used_cost_usd": 0.0, "reserved_cost_usd": 0.0,
+                "events": [], "by_route": {}, "by_role": {},
+                "by_project": {}, "by_task": {}, "errors": [],
+            }
+        by_route: dict[str, dict[str, Any]] = {}
+        grouped: dict[str, dict[str, dict[str, Any]]] = {
+            "by_role": {}, "by_project": {}, "by_task": {},
+        }
         for event in day.get("events", []):
             if not isinstance(event, dict):
                 continue
@@ -389,7 +449,43 @@ class BudgetLedger:
                 item["unknown_usage"] += 1
             if isinstance(event.get("cost_usd"), (int, float)) and not isinstance(event.get("cost_usd"), bool):
                 item["cost_usd"] += float(event["cost_usd"])
+            for field_name, destination in (
+                ("role", "by_role"), ("project_id", "by_project"), ("task_id", "by_task"),
+            ):
+                label = event.get(field_name)
+                if (
+                    not isinstance(label, str) or not 0 < len(label) <= 160
+                    or event.get("status") in {"reserved", "released"}
+                ):
+                    continue
+                group = grouped[destination].setdefault(label, {
+                    "requests": 0, "success": 0, "failed": 0, "tokens": 0, "cost_usd": 0.0,
+                })
+                group["requests"] += 1
+                if event.get("status") == "success":
+                    group["success"] += 1
+                else:
+                    group["failed"] += 1
+                if type(event.get("tokens")) is int and event["tokens"] >= 0:
+                    group["tokens"] += event["tokens"]
+                if isinstance(event.get("cost_usd"), (int, float)) and not isinstance(event.get("cost_usd"), bool):
+                    group["cost_usd"] += float(event["cost_usd"])
         day["by_route"] = by_route
+        day.update(grouped)
+        day["errors"] = [
+            {
+                "at": event.get("at"),
+                "provider": event.get("provider"),
+                "model": event.get("model"),
+                "role": event.get("role"),
+                "project_id": event.get("project_id"),
+                "task_id": event.get("task_id"),
+                "category": event.get("error_category", "provider_error"),
+                "status": event.get("error_status"),
+            }
+            for event in day.get("events", [])
+            if isinstance(event, dict) and event.get("status") not in {"reserved", "released", "success"}
+        ][-100:]
         return day
 
 
@@ -767,7 +863,8 @@ class ModelRouter:
         return text, inp, out, total
 
     def _call(self, provider: str, model: str, prompt: str, system: str,
-              max_output: int, timeout: int) -> tuple[str, int | None, int | None, int | None]:
+              max_output: int, timeout: int,
+              required_capabilities: Iterable[str] = ("chat",)) -> tuple[str, int | None, int | None, int | None]:
         try:
             dynamic_ids = self.provider_registry.provider_ids
         except ProviderPlatformError:
@@ -778,7 +875,7 @@ class ModelRouter:
             result = self.provider_registry.complete(provider, ProviderRequest(
                 model=model, prompt=prompt, system=system,
                 max_output_tokens=max_output, timeout_seconds=timeout,
-                required_capabilities=frozenset({"chat"}),
+                required_capabilities=frozenset(required_capabilities),
             ))
             return result.text, result.input_tokens, result.output_tokens, result.total_tokens
         except AdapterError as exc:
@@ -798,6 +895,7 @@ class ModelRouter:
             raise ValueError("prompt не должен быть пустым")
         if type(allow_paid) is not bool:
             raise ValueError("allow_paid must be boolean")
+        role_paid_allowed = allow_paid or role in self.config.get("paid_roles", [])
         if contains_secret_like_text(prompt + "\n" + system):
             raise ValueError("В финальном prompt обнаружен текст, похожий на секрет; запрос не отправлен")
         try:
@@ -847,7 +945,7 @@ class ModelRouter:
                 if billing == "unknown":
                     rejection_reasons.append(f"{provider}: billing type is unknown")
                     continue
-                if billing == "paid" and not (allow_paid and definition.get("allow_paid") is True):
+                if billing == "paid" and not (role_paid_allowed and definition.get("allow_paid") is True):
                     rejection_reasons.append(f"{provider}: paid route requires provider approval and allow_paid=True")
                     continue
                 spec = self.provider_registry.model(provider, model)
@@ -855,6 +953,11 @@ class ModelRouter:
                 if missing:
                     rejection_reasons.append(
                         f"{provider}/{model}: missing capabilities {','.join(sorted(missing))}"
+                    )
+                    continue
+                if not self.provider_registry.supports_request_capabilities(provider, required):
+                    rejection_reasons.append(
+                        f"{provider}/{model}: adapter protocol cannot execute all requested capabilities"
                     )
                     continue
                 if spec.context_window is not None and prompt_estimate + max_output > spec.context_window:
@@ -891,8 +994,29 @@ class ModelRouter:
         failures: list[str] = []
         attempts = 0
         last_provider_error: ProviderError | None = None
+        blocked_providers: set[str] = set()
+        try:
+            from ai_team.router_cooldowns import route_retry_at, mark_route_failed, mark_route_success
+        except Exception:
+            route_retry_at = mark_route_failed = mark_route_success = None
         for route_index, route in enumerate(selected_routes):
             provider, model = route["provider"], route["model"]
+            if provider in blocked_providers:
+                failures.append(f"{provider}: skipped after provider authentication failure")
+                continue
+            if callable(route_retry_at):
+                try:
+                    retry_at = route_retry_at(provider, model)
+                except Exception:
+                    retry_at = None
+                if retry_at is not None:
+                    retry_delay = max(0.0, retry_at - time.time())
+                    failures.append(f"{provider}/{model}: active cooldown ({retry_delay:.0f}s)")
+                    last_provider_error = ProviderError(
+                        provider, "route is in cooldown", True, 429,
+                        retry_delay, "rate_limit",
+                    )
+                    continue
             spec = dynamic_specs.get((provider, model))
             if provider in dynamic_ids:
                 try:
@@ -915,17 +1039,24 @@ class ModelRouter:
             )
             final_retries = retry_attempts + 1
             for retry_index in range(final_retries):
-                reservation = self.ledger.reserve(
-                    prompt_estimate + route_output, limits, provider=provider, model=model,
-                    role=role, project_id=project_id, task_id=task_id,
-                    cost_estimate_usd=estimated_cost,
-                    daily_budget_usd=float(limits.get("daily_budget_usd", 0.0)),
-                    catalog_provider=provider in dynamic_ids,
-                )
+                try:
+                    reservation = self.ledger.reserve(
+                        prompt_estimate + route_output, limits, provider=provider, model=model,
+                        role=role, project_id=project_id, task_id=task_id,
+                        cost_estimate_usd=estimated_cost,
+                        daily_budget_usd=float(limits.get("daily_budget_usd", 0.0)),
+                        catalog_provider=provider in dynamic_ids,
+                        requests_per_minute=spec.requests_per_minute if spec is not None else None,
+                        tokens_per_minute=spec.tokens_per_minute if spec is not None else None,
+                    )
+                except (CostBudgetExceeded, ProviderRateLimitExceeded) as exc:
+                    failures.append(f"{provider}/{model}: {exc}")
+                    # Another explicitly approved fallback may fit the budget.
+                    break
                 attempts += 1
                 try:
                     text, inp, out, total = self._call(
-                        provider, model, prompt, system, route_output, timeout
+                        provider, model, prompt, system, route_output, timeout, required
                     )
                     if not text.strip():
                         raise ProviderError(
@@ -946,13 +1077,19 @@ class ModelRouter:
                     self.ledger.settle(
                         reservation, actual, "success", actual_cost_usd=actual_cost
                     )
+                    if callable(mark_route_success):
+                        try:
+                            mark_route_success(provider, model)
+                        except Exception:
+                            pass
                     return Result(text, provider, model, inp, out, total, attempts)
                 except ProviderError as exc:
                     actual = _reported_usage_total(
                         exc.input_tokens, exc.output_tokens, exc.total_tokens
                     )
                     self.ledger.settle(
-                        reservation, actual, "failed", finish_reason=exc.finish_reason
+                        reservation, actual, "failed", finish_reason=exc.finish_reason,
+                        error_category=exc.category, error_status=exc.status,
                     )
                     failures.append(f"{provider}: {exc}")
                     last_provider_error = exc
@@ -968,19 +1105,29 @@ class ModelRouter:
                         ) from None
                     classified = classify_router_error(exc)
                     if isinstance(classified, (RouterAuthError, RouterBillingError)):
-                        # Do not retry this provider. A separately configured,
-                        # explicitly eligible fallback may still serve the request.
-                        if provider in dynamic_ids and route_index < len(selected_routes) - 1:
+                        # Authentication/permission failures are provider-scoped.
+                        # Never retry another model using the same rejected key.
+                        blocked_providers.add(provider)
+                        if route_index < len(selected_routes) - 1:
                             break
                         raise classified from None
-                    if exc.transient and retry_index < retry_attempts:
+                    if exc.transient:
+                        if (
+                            callable(mark_route_failed)
+                            and exc.status in {408, 409, 425, 429, 500, 502, 503, 504}
+                        ):
+                            try:
+                                mark_route_failed(provider, model, exc.status, exc.retry_after)
+                            except Exception:
+                                pass
                         if isinstance(classified, RouterRateLimitError):
                             break
-                        delay = exc.retry_after if exc.retry_after is not None else min(2 ** retry_index, 4)
-                        if exc.retry_after is not None and delay > 5.0:
-                            break
-                        time.sleep(min(max(delay, 0.0), 5.0))
-                        continue
+                        if retry_index < retry_attempts:
+                            delay = exc.retry_after if exc.retry_after is not None else min(2 ** retry_index, 4)
+                            if exc.retry_after is not None and delay > 5.0:
+                                break
+                            time.sleep(min(max(delay, 0.0), 5.0))
+                            continue
                     break
                 except RuntimeError:
                     self.ledger.settle(reservation, None, "failed")
@@ -1279,6 +1426,10 @@ def render_diagnostics(config: dict | None = None, keys: dict[str, str] | None =
         lines.append("AI Team policy прочитана.")
     available = {name for name, value in key_map.items() if isinstance(value, str) and value.strip()}
     lines.append("Наличие ключей: " + ", ".join(sorted(available)) if available else "API-ключи не найдены.")
+    try:
+        registry = ProviderRegistry(keys=key_map)
+    except Exception:
+        registry = None
     for role in ROLES:
         entries = approved.get(role, []) if isinstance(approved, dict) else []
         configured = cfg.get("roles", {}).get(role, [])
@@ -1288,8 +1439,19 @@ def render_diagnostics(config: dict | None = None, keys: dict[str, str] | None =
         if not matches:
             lines.append("  нет совпадающего разрешённого бесплатного маршрута")
         for route in matches:
-            key = PROVIDERS[route["provider"]]["key"]
-            lines.append(f"  {'готов' if key in available else 'нет ключа'}: {route['provider']}/{route['model']}")
+            provider = route["provider"]
+            if provider in PROVIDERS:
+                key = PROVIDERS[provider]["key"]
+            elif registry is not None:
+                try:
+                    key = registry.provider(provider)["api_key_env"]
+                except ProviderPlatformError:
+                    lines.append(f"  каталог недоступен: {provider}/{route['model']}")
+                    continue
+            else:
+                lines.append(f"  каталог недоступен: {provider}/{route['model']}")
+                continue
+            lines.append(f"  {'готов' if key in available else 'нет ключа'}: {provider}/{route['model']}")
     lines.extend(["", "Проверка локальная; API-запросы не выполнялись.",
                   "Ключ и allow-list не подтверждают доступность free tier конкретного аккаунта."])
     return "\\n".join(lines)
@@ -1326,16 +1488,50 @@ def show_usage() -> int:
     print(f"API attempts: {usage.get('requests', 0)}")
     print(f"Tokens used: {usage.get('used_tokens', 0)}")
     print(f"Tokens reserved now: {usage.get('reserved_tokens', 0)}")
+    print(f"Cost used today: {usage.get('used_cost_usd', 0.0):.6f} USD")
+    print(f"Cost reserved now: {usage.get('reserved_cost_usd', 0.0):.6f} USD")
     by_route = usage.get("by_route", {})
     if by_route:
-        print("Recent usage by approved free route (bounded event history):")
+        print("\nUsage by provider/model:")
         for route, item in sorted(by_route.items()):
             print(
                 f"  {route}: requests={item['requests']}, success={item['success']}, "
                 f"failed={item['failed']}, tokens={item['tokens']}, "
+                f"cost={item.get('cost_usd', 0.0):.6f} USD, "
                 f"unknown_usage={item['unknown_usage']}"
             )
+    for group_name, title in (("by_role", "role"), ("by_project", "project"), ("by_task", "task")):
+        group = usage.get(group_name, {})
+        if group:
+            print(f"\nUsage by {title}:")
+            for key, item in sorted(group.items()):
+                print(
+                    f"  {key}: requests={item['requests']}, success={item['success']}, "
+                    f"failed={item['failed']}, tokens={item['tokens']}, "
+                    f"cost={item.get('cost_usd', 0.0):.6f} USD"
+                )
     print("Prompts and API keys are not stored in the usage log.")
+    return 0
+
+
+def show_errors() -> int:
+    errors = BudgetLedger().summary().get("errors", [])
+    if not errors:
+        print("No recorded provider errors for the current UTC day.")
+        return 0
+    for item in errors[-30:]:
+        scope = "/".join(
+            value for value in (item.get("role"), item.get("project_id"), item.get("task_id"))
+            if isinstance(value, str) and value
+        )
+        provider = item.get("provider") or "unknown-provider"
+        model = item.get("model") or "unknown-model"
+        status = f" HTTP {item['status']}" if item.get("status") else ""
+        print(
+            f"{item.get('at', '?')}  {provider}/{model}{status} "
+            f"[{item.get('category', 'provider_error')}] {scope}"
+        )
+    print("Only bounded metadata is shown; provider response bodies, prompts and API keys are never stored.")
     return 0
 
 
@@ -1366,7 +1562,8 @@ def main() -> int:
     limit = sub.add_parser("set-limit", help="изменить безопасный лимит маршрутизатора")
     limit.add_argument("--name", required=True, choices=("max_output_tokens", "timeout_seconds", "retry_attempts", "max_fallbacks", "daily_request_limit", "daily_token_limit"))
     limit.add_argument("--value", required=True, type=int)
-    sub.add_parser("usage", help="показать счётчик запросов и токенов за UTC-сутки")
+    sub.add_parser("usage", help="показать счётчик запросов, токенов и расходов за UTC-сутки")
+    sub.add_parser("errors", help="показать безопасную историю ошибок провайдеров")
     ask = sub.add_parser("ask", help="выполнить один текстовый запрос по разрешённым бесплатным маршрутам с fallback")
     ask.add_argument("--role", choices=ROLES, default="general")
     src = ask.add_mutually_exclusive_group(required=True)
@@ -1396,6 +1593,9 @@ def main() -> int:
     add_model.add_argument("--max-output-tokens", type=int)
     add_model.add_argument("--input-price-per-million", type=float)
     add_model.add_argument("--output-price-per-million", type=float)
+    add_model.add_argument("--pricing-source", help="URL or owner-verified reference; required when prices are configured")
+    add_model.add_argument("--requests-per-minute", type=int)
+    add_model.add_argument("--tokens-per-minute", type=int)
 
     check_provider = sub.add_parser("check-provider", help="проверить подключение провайдера через его API")
     check_provider.add_argument("--provider", required=True)
@@ -1408,6 +1608,43 @@ def main() -> int:
     models.add_argument("--provider")
     budget = sub.add_parser("set-budget", help="установить общий дневной бюджет Router в USD; 0 отключает ограничение")
     budget.add_argument("--usd", required=True, type=float)
+    configure_provider = sub.add_parser("configure-provider", help="изменить настройки существующего провайдера")
+    configure_provider.add_argument("--provider", required=True)
+    configure_provider.add_argument("--label")
+    configure_provider.add_argument("--base-url")
+    configure_provider.add_argument("--api-key-env")
+    configure_provider.add_argument("--protocol")
+    configure_provider.add_argument("--billing-type", choices=("free", "paid", "unknown"))
+    provider_paid = configure_provider.add_mutually_exclusive_group()
+    provider_paid.add_argument("--allow-paid", action="store_true")
+    provider_paid.add_argument("--disallow-paid", action="store_true")
+
+    configure_model = sub.add_parser("configure-model", help="обновить характеристики модели")
+    configure_model.add_argument("--provider", required=True)
+    configure_model.add_argument("--model", required=True)
+    configure_model.add_argument("--name")
+    configure_model.add_argument("--capabilities", help="через запятую")
+    configure_model.add_argument("--context-window", type=int)
+    configure_model.add_argument("--max-output-tokens", type=int)
+    configure_model.add_argument("--requests-per-minute", type=int)
+    configure_model.add_argument("--tokens-per-minute", type=int)
+    configure_model.add_argument("--input-price-per-million", type=float)
+    configure_model.add_argument("--output-price-per-million", type=float)
+    configure_model.add_argument("--pricing-source")
+
+    for command_name, help_text in (
+        ("enable-model", "включить модель"),
+        ("disable-model", "отключить модель"),
+    ):
+        command = sub.add_parser(command_name, help=help_text)
+        command.add_argument("--provider", required=True)
+        command.add_argument("--model", required=True)
+
+    paid_role = sub.add_parser("set-paid-role", help="явно разрешить или запретить платные маршруты для роли")
+    paid_role.add_argument("--role", required=True, choices=ROLES)
+    paid_mode = paid_role.add_mutually_exclusive_group(required=True)
+    paid_mode.add_argument("--allow", action="store_true", help="разрешить платные маршруты этой роли")
+    paid_mode.add_argument("--revoke", action="store_true", help="запретить платные маршруты этой роли")
 
     args = parser.parse_args()
     if args.cmd == "providers":
@@ -1420,9 +1657,10 @@ def main() -> int:
                 f"{item['id']}: {item['label']} — {item['protocol']}; "
                 f"billing={item['billing_type']}; enabled={item['enabled']}; "
                 f"key={'configured' if key_present else 'missing'}; "
+                f"adapter={'available' if item.get('adapter_available') else 'unavailable'}; "
                 f"connection={item.get('connection_state', 'configured')}"
             )
-        print("Ключи и prompts не выводятся. Платный провайдер требует allow_paid в каталоге и --allow-paid при вызове.")
+        print("Ключи и prompts не выводятся. Платный вызов требует разрешения провайдера и paid_roles для роли либо разового --allow-paid.")
         return 0
     if args.cmd == "models":
         registry = ProviderRegistry(keys=available_keys())
@@ -1433,9 +1671,12 @@ def main() -> int:
                 prices = f"input rate={model.input_price_per_million:g}/M output rate={model.output_price_per_million:g}/M USD"
             else:
                 prices = "pricing=unknown"
+            if model.pricing_source:
+                prices += f"; source={model.pricing_source}"
+            api_limits = f"rpm={model.requests_per_minute or 'unknown'} tpm={model.tokens_per_minute or 'unknown'}"
             context = model.context_window if model.context_window is not None else "unknown"
             output = model.max_output_tokens if model.max_output_tokens is not None else "unknown"
-            print(f"{model.provider}/{model.model_id} — {model.display_name}; protocol={model.protocol}; capabilities={caps}; context={context}; max_output={output}; {prices}; state={model.connection_state}")
+            print(f"{model.provider}/{model.model_id} — {model.display_name}; protocol={model.protocol}; capabilities={caps}; context={context}; max_output={output}; {api_limits}; {prices}; state={model.connection_state}")
         if not listed:
             print("В каталоге пока нет моделей.")
         return 0
@@ -1448,6 +1689,37 @@ def main() -> int:
         )
         print(f"Провайдер {item['id']} зарегистрирован. Секрет хранится вне каталога: {item['api_key_env']}.")
         return 0
+    if args.cmd == "configure-provider":
+        registry = ProviderRegistry(keys=available_keys())
+        allow_paid = True if args.allow_paid else False if args.disallow_paid else None
+        item = registry.update_provider(
+            args.provider, label=args.label, base_url=args.base_url,
+            api_key_env=args.api_key_env, protocol=args.protocol,
+            billing_type=args.billing_type, allow_paid=allow_paid,
+        )
+        print(f"Настройки провайдера {item['id']} обновлены. Значения секретов не отображаются.")
+        return 0
+    if args.cmd == "configure-model":
+        registry = ProviderRegistry(keys=available_keys())
+        caps = None if args.capabilities is None else [
+            value.strip() for value in args.capabilities.split(",") if value.strip()
+        ]
+        model = registry.update_model(
+            args.provider, args.model, display_name=args.name, capabilities=caps,
+            context_window=args.context_window, max_output_tokens=args.max_output_tokens,
+            requests_per_minute=args.requests_per_minute,
+            tokens_per_minute=args.tokens_per_minute,
+            input_price_per_million=args.input_price_per_million,
+            output_price_per_million=args.output_price_per_million,
+            pricing_source=args.pricing_source,
+        )
+        print(f"Характеристики {model['provider']}/{model['model_id']} обновлены.")
+        return 0
+    if args.cmd in {"enable-model", "disable-model"}:
+        registry = ProviderRegistry(keys=available_keys())
+        registry.set_model_enabled(args.provider, args.model, args.cmd == "enable-model")
+        print(f"Модель {args.provider}/{args.model}: {'включена' if args.cmd == 'enable-model' else 'отключена'}.")
+        return 0
     if args.cmd == "add-model":
         registry = ProviderRegistry(keys=available_keys())
         capabilities = [value.strip() for value in args.capabilities.split(",") if value.strip()]
@@ -1457,6 +1729,9 @@ def main() -> int:
             max_output_tokens=args.max_output_tokens,
             input_price_per_million=args.input_price_per_million,
             output_price_per_million=args.output_price_per_million,
+            pricing_source=args.pricing_source,
+            requests_per_minute=args.requests_per_minute,
+            tokens_per_minute=args.tokens_per_minute,
         )
         print(f"Модель {model['provider']}/{model['model_id']} добавлена. Указывай только проверенные характеристики и цены.")
         return 0
@@ -1475,6 +1750,19 @@ def main() -> int:
         registry = ProviderRegistry(keys=available_keys())
         registry.set_provider_enabled(args.provider, args.cmd == "enable-provider")
         print(f"Провайдер {args.provider}: {'включён' if args.cmd == 'enable-provider' else 'отключён'}.")
+        return 0
+    if args.cmd == "set-paid-role":
+        def mutate_paid_roles(cfg: dict) -> dict:
+            candidate = dict(cfg)
+            paid_roles = set(cfg.get("paid_roles", []))
+            if args.allow:
+                paid_roles.add(args.role)
+            else:
+                paid_roles.discard(args.role)
+            candidate["paid_roles"] = sorted(paid_roles)
+            return candidate
+        _locked_config_update(None, mutate_paid_roles)
+        print(f"Платные маршруты для роли {args.role}: {'разрешены' if args.allow else 'запрещены'}.")
         return 0
     if args.cmd == "set-budget":
         if args.usd < 0 or args.usd > 1_000_000:
@@ -1524,6 +1812,7 @@ def main() -> int:
         set_limit(args.name, args.value)
         return 0
     if args.cmd == "usage": return show_usage()
+    if args.cmd == "errors": return show_errors()
     if args.cmd == "ask":
         from ai_team.router_policy import load_policy, RouterPolicyError
         prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else args.prompt
