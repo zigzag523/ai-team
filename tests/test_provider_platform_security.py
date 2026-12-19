@@ -191,7 +191,7 @@ class ProviderPlatformSecurityTests(unittest.TestCase):
             )
         opener.assert_not_called()
 
-    def test_role_approval_revoked_while_secret_is_resolved_blocks_dispatch(self):
+    def test_role_paid_permission_revoked_during_secret_resolution_is_rejected(self):
         self._add_paid_provider()
         role = {"approved": True}
         class RevokingResolver:
