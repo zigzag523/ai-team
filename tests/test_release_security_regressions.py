@@ -766,7 +766,9 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
         ), opener=opener)
         config = self._config([(provider_id, "model-a")], max_fallbacks=0)
         router = self._router(config, registry, opener)
-        with patch("ai_team.router_cooldowns.time.time", return_value=1000.0):
+        with patch("llm_router.time.sleep", lambda _seconds: None), patch(
+            "ai_team.router_cooldowns.time.time", return_value=1000.0,
+        ):
             with self.assertRaises(Exception):
                 router.generate("planner", "synthetic transient network failure")
             retry_at = router_cooldowns.route_retry_at(provider_id, "model-a", now=1000.0)
