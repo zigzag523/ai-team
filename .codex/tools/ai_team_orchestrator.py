@@ -1176,7 +1176,7 @@ def build_review_prompt(item: dict, current_paths: list[str]) -> str:
 
 Перед последней строкой с вердиктом можно добавить необязательный раздел предложений долговременной памяти:
 PROJECT_MEMORY_PROPOSALS_JSON:
-[{"category":"architecture|decisions|constraints|conventions|known_issues|verified_facts","content":"Краткий проверяемый факт","confidence":0.0}]
+[{{"category":"architecture|decisions|constraints|conventions|known_issues|verified_facts","content":"Краткий проверяемый факт","confidence":0.0}}]
 Добавляй не более пяти предложений, только если они подтверждаются изученными файлами, тестами или явными решениями владельца. Не включай предположения и секреты. Если предложений нет, полностью опусти этот раздел. Все предложения будут сохранены как pending и не станут контекстом до подтверждения владельцем.
 
 Формат отчёта:
