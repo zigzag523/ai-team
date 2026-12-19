@@ -215,18 +215,20 @@ class TestRouterUsageAccounting(unittest.TestCase):
                 ledger=MODULE.BudgetLedger(Path(directory) / "usage.json"),
             )
             rate_limit = MODULE.ProviderError(
-                "OpenRouter", "rate limited", True, 429, 120, "rate_limited"
+                "Gemini", "rate limited", True, 429, 120, "rate_limited"
             )
             with patch.object(
                 router, "_call",
                 side_effect=[rate_limit, ("fallback response", 5, 2, 7)],
             ) as call:
                 result = router.generate("general", "test")
-            self.assertEqual(result.provider, "gemini")
+            # For a simple task, the legacy complexity ranking prefers the
+            # lightweight Gemini model even though OpenRouter was configured first.
+            self.assertEqual(result.provider, "openrouter")
             self.assertEqual(result.text, "fallback response")
             self.assertEqual(call.call_count, 2)
-            self.assertEqual(call.call_args_list[0].args[0], "openrouter")
-            self.assertEqual(call.call_args_list[1].args[0], "gemini")
+            self.assertEqual(call.call_args_list[0].args[0], "gemini")
+            self.assertEqual(call.call_args_list[1].args[0], "openrouter")
 
     def test_usage_summary_attributes_tokens_to_free_provider_and_model(self):
         with tempfile.TemporaryDirectory() as directory:
