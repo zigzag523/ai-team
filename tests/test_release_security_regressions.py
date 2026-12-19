@@ -775,8 +775,12 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
         events = []
         opener_calls = []
 
+        secret_seen = False
+
         def resolve(_name):
+            nonlocal secret_seen
             events.append("secret_resolution")
+            secret_seen = True
             return _SECRET
 
         adapter = _DispatchGuardAdapter(events)
@@ -801,7 +805,9 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
 
         def broken_authorizer():
             events.append("final_role_validation")
-            raise RuntimeError("synthetic authorization backend failure")
+            if secret_seen:
+                raise RuntimeError("synthetic authorization backend failure after key resolution")
+            return True
 
         with self.assertRaises(ProviderPlatformError):
             registry.complete(
@@ -810,6 +816,10 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
             )
         self.assertIn("secret_resolution", events)
         self.assertIn("final_role_validation", events)
+        self.assertGreater(
+            max(i for i, event in enumerate(events) if event == "final_role_validation"),
+            max(i for i, event in enumerate(events) if event == "secret_resolution"),
+        )
         self.assertNotIn("adapter_dispatch", events)
         self.assertEqual(opener_calls, [])
 
@@ -922,7 +932,8 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
                 allow_paid=True, authorize_paid=lambda: True,
             )
         self.assertEqual(adapter.guard_invocations, 1)
-        self.assertIn("adapter_dispatch", events)
+        self.assertIn("adapter_enter", events)
+        self.assertNotIn("adapter_dispatch", events)
         self.assertEqual(opener_calls, [])
         self.assertNotIn("http_opener", events)
 
