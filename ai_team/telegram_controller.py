@@ -1328,7 +1328,7 @@ class Controller:
                     raise RuntimeError("Задача сейчас выполняется оркестратором; отмена запрещена.") from None
                 item = store.load(task_id)
                 if item.get("status") not in TASK_CANCELLABLE_STATUSES:
-                    raise RuntimeError("Статус задачи изменился; отмена больше недоступна.")
+                    raise RuntimeError("Нельзя отменить задачу: статус изменился или уже завершён.")
                 item["status"] = "cancelled"
                 item["error"] = "Отменена владельцем через Telegram."
                 store.save(item)
