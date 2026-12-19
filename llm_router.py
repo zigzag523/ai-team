@@ -694,6 +694,8 @@ class Result:
     output_tokens: int | None
     total_tokens: int | None
     attempts: int
+    # Normalized tool calls requested by the model (empty in text mode).
+    tool_calls: tuple = ()
 
 
 def _content_to_text(value) -> str:
@@ -917,24 +919,33 @@ class ModelRouter:
               required_capabilities: Iterable[str] = ("chat",),
               *, allow_paid: bool = False,
               authorize_paid: Callable[[], bool] | None = None,
-              ) -> tuple[str, int | None, int | None, int | None]:
+              messages: Sequence[Mapping[str, Any]] | None = None,
+              tools: Sequence[Mapping[str, Any]] | None = None,
+              ) -> tuple[str, int | None, int | None, int | None, tuple]:
         try:
             dynamic_ids = self.provider_registry.provider_ids
         except ProviderPlatformError:
             dynamic_ids = set()
         if provider not in dynamic_ids:
-            return self._call_legacy(provider, model, prompt, system, max_output, timeout)
+            text, inp, out, total = self._call_legacy(
+                provider, model, prompt, system, max_output, timeout)
+            # Legacy providers never receive tools (routing rejects them
+            # earlier); no hidden text-model fallback exists.
+            return text, inp, out, total, ()
         try:
             result = self.provider_registry.complete(
                 provider, ProviderRequest(
                     model=model, prompt=prompt, system=system,
                     max_output_tokens=max_output, timeout_seconds=timeout,
                     required_capabilities=frozenset(required_capabilities),
+                    messages=tuple(messages) if messages else (),
+                    tools=tuple(tools) if tools else (),
                 ),
                 allow_paid=allow_paid,
                 authorize_paid=authorize_paid,
             )
-            return result.text, result.input_tokens, result.output_tokens, result.total_tokens
+            return (result.text, result.input_tokens, result.output_tokens,
+                    result.total_tokens, tuple(result.tool_calls))
         except AdapterError as exc:
             raise ProviderError(
                 provider, str(exc), exc.transient, exc.status, exc.retry_after,
@@ -945,17 +956,46 @@ class ModelRouter:
 
     def generate(self, role: str, prompt: str, system: str = "", max_output_tokens: int | None = None,
                  *, required_capabilities: Iterable[str] = ("chat",), allow_paid: bool = False,
-                 project_id: str | None = None, task_id: str | None = None) -> Result:
+                 project_id: str | None = None, task_id: str | None = None,
+                 messages: Sequence[Mapping[str, Any]] | None = None,
+                 tools: Sequence[Mapping[str, Any]] | None = None) -> Result:
         if role not in ROLES:
             raise ValueError(f"Неизвестная роль {role}; выбери: {', '.join(ROLES)}")
-        if not prompt or not prompt.strip():
+        if (not prompt or not str(prompt).strip()) and not messages:
             raise ValueError("prompt не должен быть пустым")
         if type(allow_paid) is not bool:
             raise ValueError("allow_paid must be boolean")
+        if messages is not None:
+            if not isinstance(messages, (list, tuple)) or not messages:
+                raise ValueError("messages must be a non-empty sequence of message dicts")
+            for item in messages:
+                if (not isinstance(item, dict) or not isinstance(item.get("role"), str)
+                        or item["role"] not in {"system", "developer", "user", "assistant", "tool"}):
+                    raise ValueError("Нарушена контрактная схема сообщений (роли system/developer/user/assistant/tool)")
+        if tools is not None:
+            if not isinstance(tools, (list, tuple)) or not tools:
+                raise ValueError("tools must be a non-empty sequence of tool schemas")
+            for item in tools:
+                if (not isinstance(item, dict) or item.get("type") != "function"
+                        or not isinstance(item.get("function"), dict)
+                        or not isinstance(item["function"].get("name"), str)
+                        or not isinstance(item["function"].get("parameters"), dict)):
+                    raise ValueError("Некорректная схема инструмента (ожидается JSON Schema function)")
+        scan_text = prompt or ""
+        if messages:
+            parts = []
+            for item in messages:
+                content = item.get("content")
+                if isinstance(content, str):
+                    parts.append(content)
+                elif isinstance(content, list):
+                    parts.extend(str(part.get("text", "")) for part in content
+                                 if isinstance(part, dict))
+            scan_text = "\n".join(parts)
         initial_config = self._current_config()
         role_level_paid = role in initial_config.get("paid_roles", [])
         role_paid_allowed = allow_paid or role_level_paid
-        if contains_secret_like_text(prompt + "\n" + system):
+        if contains_secret_like_text(scan_text + "\n" + system):
             raise ValueError("В финальном prompt обнаружен текст, похожий на секрет; запрос не отправлен")
         try:
             required = frozenset(required_capabilities)
@@ -967,15 +1007,20 @@ class ModelRouter:
         } for value in required):
             raise ValueError("Unknown required model capability")
         required = required | {"chat"}
+        if tools:
+            # Tool turns always require the tools capability; routes/models
+            # without verified support are rejected above with explicit
+            # reasons — there is no silent text-model fallback.
+            required = required | {"tools"}
         configured_routes = self.config["roles"].get(role, [])
         limits = self.config["limits"]
-        complexity = classify_task_complexity(role, prompt, system)
+        complexity = classify_task_complexity(role, scan_text or prompt, system)
         requested = max_output_tokens if max_output_tokens is not None else limits["max_output_tokens"]
         max_output = cap_output_tokens(role, requested, configured=limits.get("max_output_tokens"))
         timeout = limits["timeout_seconds"]
         retry_attempts = limits["retry_attempts"]
         max_fallbacks = limits["max_fallbacks"]
-        prompt_estimate = max(1, (len(prompt) + len(system) + 1) // 2)
+        prompt_estimate = max(1, (len(scan_text) + len(system) + 1) // 2)
 
         try:
             dynamic_ids = self.provider_registry.provider_ids
@@ -1145,12 +1190,14 @@ class ModelRouter:
                     break
                 attempts += 1
                 try:
-                    text, inp, out, total = self._call(
+                    text, inp, out, total, tool_calls = self._call(
                         provider, model, prompt, system, route_output, timeout, required,
                         allow_paid=(billing == "paid"),
                         authorize_paid=authorize_paid,
+                        messages=messages,
+                        tools=tools,
                     )
-                    if not text.strip():
+                    if not text.strip() and not tool_calls:
                         raise ProviderError(
                             PROVIDERS.get(provider, {}).get("label", provider),
                             "пустой ответ модели",
@@ -1174,7 +1221,8 @@ class ModelRouter:
                             mark_route_success(provider, model)
                         except Exception:
                             pass
-                    return Result(text, provider, model, inp, out, total, attempts)
+                    return Result(text, provider, model, inp, out, total, attempts,
+                                  tool_calls=tool_calls)
                 except ProviderError as exc:
                     actual = _reported_usage_total(
                         exc.input_tokens, exc.output_tokens, exc.total_tokens

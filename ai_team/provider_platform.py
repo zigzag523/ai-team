@@ -111,6 +111,12 @@ class ProviderRequest:
     timeout_seconds: int = 60
     required_capabilities: frozenset[str] = frozenset({"chat"})
     metadata: Mapping[str, str] = field(default_factory=dict)
+    # Unified message contract (system/developer/user/assistant/tool). When
+    # non-empty it replaces prompt/system; text mode leaves it empty.
+    messages: tuple[Mapping[str, Any], ...] = ()
+    # JSON-Schema tool definitions the model may request. The Router only
+    # requests calls; execution happens in the Agent Tool Runtime.
+    tools: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -121,6 +127,10 @@ class ProviderResponse:
     total_tokens: int | None = None
     finish_reason: str | None = None
     request_id: str | None = None
+    # Normalized tool calls: {id, name, arguments(dict), raw_arguments(str)}.
+    tool_calls: tuple[Mapping[str, Any], ...] = ()
+    # Original provider message fragment, preserved for debugging (capped).
+    raw: Mapping[str, Any] | None = None
 
 
 class SecretResolver(ABC):
@@ -297,7 +307,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
     protocol = "openai-compatible"
     supports_cancellation = False
     supports_dispatch_guard = True
-    supported_request_capabilities = frozenset({"chat", "structured_output", "json_mode"})
+    supported_request_capabilities = frozenset(
+        {"chat", "structured_output", "json_mode", "tools"}
+    )
 
     @staticmethod
     def _request(
@@ -379,14 +391,24 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 raise AdapterError("Paid dispatch guard failed; request blocked.", category="dispatch_denied") from None
             if allowed is False:
                 raise AdapterError("Dispatch guard denied the request.", category="dispatch_denied")
-        messages = []
-        if request.system:
-            messages.append({"role": "system", "content": request.system})
-        messages.append({"role": "user", "content": request.prompt})
+        messages: list[dict[str, Any]] = []
+        if request.messages:
+            # Unified contract: caller supplies the full role sequence.
+            for item in request.messages:
+                if not isinstance(item, dict) or not isinstance(item.get("role"), str):
+                    raise AdapterError("Invalid message in unified message contract.",
+                                       category="invalid_request")
+                messages.append(dict(item))
+        else:
+            if request.system:
+                messages.append({"role": "system", "content": request.system})
+            messages.append({"role": "user", "content": request.prompt})
         payload: dict[str, Any] = {
             "model": request.model, "messages": messages,
             "max_tokens": request.max_output_tokens, "stream": False,
         }
+        if request.tools:
+            payload["tools"] = [dict(tool) for tool in request.tools]
         if {"structured_output", "json_mode"} & set(request.required_capabilities):
             payload["response_format"] = {"type": "json_object"}
         response = self._request(
@@ -403,7 +425,10 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 part.get("text", "") for part in content
                 if isinstance(part, dict) and isinstance(part.get("text"), str)
             )
-        if not isinstance(content, str) or not content.strip():
+        if not isinstance(content, str):
+            content = ""
+        tool_calls = self._normalize_tool_calls(message)
+        if not tool_calls and not content.strip():
             raise AdapterError("Provider returned an empty completion.", category="empty_response")
         usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
         inp, out, total = usage.get("prompt_tokens"), usage.get("completion_tokens"), usage.get("total_tokens")
@@ -417,7 +442,61 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         finish = choices[0].get("finish_reason")
         if not isinstance(finish, str):
             finish = None
-        return ProviderResponse(content, token_count(inp), token_count(out), token_count(total), finish, request_id)
+        raw_message: Mapping[str, Any] | None = None
+        if tool_calls and isinstance(message, dict):
+            raw_message = {
+                key: message.get(key)
+                for key in ("role", "content", "tool_calls", "refusal")
+                if key in message
+            }
+        return ProviderResponse(
+            content, token_count(inp), token_count(out), token_count(total),
+            finish, request_id, tool_calls=tool_calls, raw=raw_message,
+        )
+
+    @staticmethod
+    def _normalize_tool_calls(message: Any) -> tuple[Mapping[str, Any], ...]:
+        """One internal tool-call format; the provider original is preserved."""
+        if not isinstance(message, dict):
+            return ()
+        calls = message.get("tool_calls")
+        if not isinstance(calls, list):
+            return ()
+        normalized: list[Mapping[str, Any]] = []
+        for index, item in enumerate(calls[:32]):
+            if not isinstance(item, dict):
+                continue
+            function = item.get("function")
+            function = function if isinstance(function, dict) else {}
+            name = function.get("name")
+            if not isinstance(name, str) or not name.strip() or len(name) > 128:
+                continue
+            raw_arguments = function.get("arguments", "")
+            if isinstance(raw_arguments, dict):
+                arguments: Any = raw_arguments
+                raw_text = json.dumps(raw_arguments, ensure_ascii=False)
+            elif isinstance(raw_arguments, str):
+                raw_text = raw_arguments[:4000]
+                try:
+                    parsed = json.loads(raw_arguments) if raw_arguments.strip() else {}
+                except json.JSONDecodeError:
+                    parsed = None
+                arguments = parsed if isinstance(parsed, dict) else {
+                    "__unparsed__": raw_text,
+                }
+            else:
+                raw_text = ""
+                arguments = {"__unparsed__": ""}
+            call_id = item.get("id")
+            if not isinstance(call_id, str) or not call_id or len(call_id) > 128:
+                call_id = f"call_{index}"
+            normalized.append({
+                "id": call_id,
+                "name": name,
+                "arguments": arguments if isinstance(arguments, dict) else {"__unparsed__": str(arguments)[:500]},
+                "raw_arguments": raw_text,
+            })
+        return tuple(normalized)
 
 
 class ProviderRegistry:

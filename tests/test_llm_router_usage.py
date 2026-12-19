@@ -209,7 +209,7 @@ class TestRouterUsageAccounting(unittest.TestCase):
             )
             with patch.object(
                 router, "_call",
-                side_effect=[rate_limit, ("fallback response", 5, 2, 7)],
+                side_effect=[rate_limit, ("fallback response", 5, 2, 7, ())],
             ) as call:
                 # A complex prompt keeps the configured route order stable in
                 # the deterministic ranking: openrouter primary, gemini fallback.
