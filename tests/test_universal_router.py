@@ -49,6 +49,7 @@ class _SyntheticModel:
     def __init__(self, input_price=None, output_price=None):
         self.capabilities = frozenset({"chat", "reasoning", "structured_output"})
         self.context_window = 8192
+        self.max_output_tokens = 1024
         self.requests_per_minute = None
         self.tokens_per_minute = None
         self.input_price_per_million = input_price
