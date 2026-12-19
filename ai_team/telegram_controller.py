@@ -30,7 +30,7 @@ from ai_team.agent_registry import (
     record_agent_result, is_agent_paused, active_task_for_role,
 )
 from ai_team.stats import format_task_stats
-from ai_team.task_store import TaskConflictError, TaskStore
+from ai_team.task_store import TaskConflictError, TaskStore, TaskStoreError
 
 TEAM_ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "AI Team Control"
