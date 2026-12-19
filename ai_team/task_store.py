@@ -431,7 +431,7 @@ class TaskStore:
         self.save(item)
         return item
 
-    def delete(self, task_id: str, *, expected_revision: int) -> dict[str, Any):
+    def delete(self, task_id: str, *, expected_revision: int) -> dict[str, Any]:
         """Delete a task only when the caller still owns the revision it reviewed."""
         if type(expected_revision) is not int or expected_revision < 0:
             raise TaskStoreError("Для удаления задачи нужна корректная ожидаемая ревизия.")
