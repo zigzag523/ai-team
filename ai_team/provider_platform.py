@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 import re
 import tempfile
@@ -58,7 +59,11 @@ class AdapterError(ProviderPlatformError):
         retry_after: float | None = None,
         uncertain_result: bool = False,
     ) -> None:
-        super().__init__(message)
+        safe_message = (
+            "Provider operation failed with a redacted diagnostic."
+            if contains_secret_like_text(message) else message
+        )
+        super().__init__(safe_message)
         self.category = category
         self.status = status
         self.transient = transient
@@ -307,20 +312,28 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             with opener(request, timeout=timeout) as response:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
-                raise AdapterError("Provider response exceeded 8 MiB.", category="response_too_large")
+                raise AdapterError("Provider response exceeded 8 MiB.", category="response_too_large", uncertain_result=sent)
             parsed = json.loads(raw.decode("utf-8"))
             if not isinstance(parsed, dict):
-                raise AdapterError("Provider returned an invalid JSON object.", category="invalid_response")
+                raise AdapterError("Provider returned an invalid JSON object.", category="invalid_response", uncertain_result=sent)
             return parsed
         except urllib.error.HTTPError as exc:
             try:
                 raw_error = exc.read(16_384)
+                status, headers_obj = exc.code, exc.headers
             except Exception:
                 raw_error = b""
-            category, message, transient = _classify_http(exc.code, raw_error)
+                status, headers_obj = exc.code, exc.headers
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            category, message, transient = _classify_http(status, raw_error)
+            uncertain = sent and (status == 408 or status in {500, 502, 503, 504})
             raise AdapterError(
-                message, category=category, status=exc.code, transient=transient,
-                retry_after=_retry_after(exc.headers), uncertain_result=False,
+                message, category=category, status=status, transient=transient,
+                retry_after=_retry_after(headers_obj), uncertain_result=uncertain,
             ) from None
         except (TimeoutError, urllib.error.URLError, OSError) as exc:
             reason = getattr(exc, "reason", None)
@@ -332,7 +345,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 category=category, transient=True, uncertain_result=sent,
             ) from None
         except (UnicodeDecodeError, json.JSONDecodeError):
-            raise AdapterError("Provider returned malformed JSON.", category="invalid_response") from None
+            raise AdapterError("Provider returned malformed JSON.", category="invalid_response", uncertain_result=sent) from None
 
     def _headers(self, api_key: str) -> dict[str, str]:
         return {
@@ -381,16 +394,19 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         )
         choices = response.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise AdapterError("Provider response did not contain a completion choice.", category="invalid_response")
+            raise AdapterError("Provider response did not contain a completion choice.", category="invalid_response", uncertain_result=True)
         message = choices[0].get("message")
-        content = message.get("content") if isinstance(message, dict) else ""
+        if not isinstance(message, dict) or "content" not in message:
+            raise AdapterError("Provider completion message had an invalid structure.", category="invalid_response", uncertain_result=True)
+        content = message.get("content")
         if isinstance(content, list):
-            content = "".join(
-                part.get("text", "") for part in content
-                if isinstance(part, dict) and isinstance(part.get("text"), str)
-            )
-        if not isinstance(content, str) or not content.strip():
-            raise AdapterError("Provider returned an empty completion.", category="empty_response")
+            if any(not isinstance(part, dict) or ("text" in part and not isinstance(part.get("text"), str)) for part in content):
+                raise AdapterError("Provider completion content had an invalid structure.", category="invalid_response", uncertain_result=True)
+            content = "".join(part.get("text", "") for part in content)
+        if not isinstance(content, str):
+            raise AdapterError("Provider completion content had an invalid structure.", category="invalid_response", uncertain_result=True)
+        if not content.strip():
+            raise AdapterError("Provider returned an empty completion.", category="empty_response", uncertain_result=True)
         usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
         inp, out, total = usage.get("prompt_tokens"), usage.get("completion_tokens"), usage.get("total_tokens")
 
@@ -485,8 +501,8 @@ class ProviderRegistry:
             raise
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             raise ProviderPlatformError("Provider catalogue is invalid; original file was preserved.") from None
-        if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
-            raise ProviderPlatformError("Unsupported provider catalogue schema.")
+        if not isinstance(data, dict) or set(data) != {"schema_version", "providers"} or data.get("schema_version") != SCHEMA_VERSION:
+            raise ProviderPlatformError("Unsupported provider catalogue schema or top-level fields.")
         providers = data.get("providers")
         if not isinstance(providers, dict) or len(providers) > MAX_PROVIDERS:
             raise ProviderPlatformError("Invalid provider catalogue.")
@@ -496,6 +512,8 @@ class ProviderRegistry:
 
     def _validate_definition(self, provider_id: str, item: Any) -> dict[str, Any]:
         _validate_provider_id(provider_id)
+        if provider_id in {"gemini", "openrouter"}:
+            raise ProviderPlatformError(f"Provider ID '{provider_id}' is reserved for the built-in legacy provider.")
         if not isinstance(item, dict) or item.get("id") != provider_id:
             raise ProviderPlatformError("Provider definition ID mismatch.")
         allowed_fields = {
@@ -518,8 +536,8 @@ class ProviderRegistry:
         if type(item.get("enabled")) is not bool or type(item.get("allow_paid")) is not bool:
             raise ProviderPlatformError("Provider enabled and allow_paid must be booleans.")
         label = item.get("label")
-        if not isinstance(label, str) or not 1 <= len(label.strip()) <= 80:
-            raise ProviderPlatformError("Provider label must contain 1–80 characters.")
+        if not isinstance(label, str) or not 1 <= len(label.strip()) <= 80 or contains_secret_like_text(label):
+            raise ProviderPlatformError("Provider label must contain 1–80 non-secret characters.")
         models = item.get("models", [])
         if not isinstance(models, list) or len(models) > MAX_MODELS_PER_PROVIDER:
             raise ProviderPlatformError("Invalid provider model list.")
@@ -544,13 +562,13 @@ class ProviderRegistry:
         if set(value) - allowed_fields:
             raise ProviderPlatformError("Model catalogue contains unsupported fields.")
         model_id = value.get("model_id")
-        if not isinstance(model_id, str) or not MODEL_ID_RE.fullmatch(model_id):
+        if not isinstance(model_id, str) or not MODEL_ID_RE.fullmatch(model_id) or contains_secret_like_text(model_id):
             raise ProviderPlatformError("Invalid model_id.")
         if value.get("provider") != provider_id or value.get("protocol") != protocol:
             raise ProviderPlatformError("Model provider/protocol does not match its provider.")
         name = value.get("display_name")
-        if not isinstance(name, str) or not 1 <= len(name) <= 120:
-            raise ProviderPlatformError("Model display_name must contain 1–120 characters.")
+        if not isinstance(name, str) or not 1 <= len(name) <= 120 or contains_secret_like_text(name):
+            raise ProviderPlatformError("Model display_name must contain 1–120 non-secret characters.")
         caps = _validate_capabilities(value.get("capabilities", ["chat"]))
         for field_name in ("context_window", "max_output_tokens", "requests_per_minute", "tokens_per_minute"):
             number = value.get(field_name)
@@ -560,7 +578,7 @@ class ProviderRegistry:
             price = value.get(field_name)
             if price is not None and (
                 isinstance(price, bool) or not isinstance(price, (int, float))
-                or price < 0 or price > 1_000_000
+                or not math.isfinite(price) or price < 0 or price > 1_000_000
             ):
                 raise ProviderPlatformError(f"{field_name} must be a non-negative configured number.")
         source = value.get("pricing_source")
@@ -908,7 +926,11 @@ class ProviderRegistry:
             raise ProviderPlatformError(f"Provider adapter '{provider['protocol']}' is unavailable.")
         return adapter
 
-    def complete(self, provider_id: str, request: ProviderRequest) -> ProviderResponse:
+    def complete(
+        self, provider_id: str, request: ProviderRequest, *, allow_paid: bool = False,
+    ) -> ProviderResponse:
+        if type(allow_paid) is not bool:
+            raise ProviderPlatformError("allow_paid authorization must be a boolean.")
         provider = self.provider(provider_id)
         if not provider["enabled"]:
             raise ProviderPlatformError(f"Provider '{provider_id}' is disabled.")
@@ -929,6 +951,27 @@ class ProviderRegistry:
             )
         if not 1 <= request.timeout_seconds <= 3600 or not 1 <= request.max_output_tokens <= 1_000_000:
             raise ProviderPlatformError("Invalid request timeout or max_output_tokens.")
+        # Re-read current metadata at the final authorization boundary.
+        provider = self.provider(provider_id)
+        if provider.get("enabled") is not True:
+            raise ProviderPlatformError(f"Provider '{provider_id}' is disabled.")
+        billing = provider.get("billing_type")
+        if billing == "unknown":
+            raise ProviderPlatformError("Provider billing is unknown; automatic completion is blocked.")
+        if billing == "paid":
+            if provider.get("allow_paid") is not True or allow_paid is not True:
+                raise ProviderPlatformError("Paid completion requires current provider approval and per-call authorization.")
+        elif billing != "free":
+            raise ProviderPlatformError("Provider billing configuration is invalid.")
+        current_model = next(
+            (self._to_model_spec(provider, item) for item in provider.get("models", [])
+             if item.get("model_id") == request.model and item.get("enabled", True) is True),
+            None,
+        )
+        if current_model is None:
+            raise ProviderPlatformError("Selected provider model is no longer enabled or configured.")
+        model = current_model
+        adapter = self._adapter(provider)
         key = self._api_key(provider)
         opener = self.opener or _safe_provider_opener()
         try:
@@ -968,8 +1011,11 @@ class ProviderRegistry:
         except (AdapterError, ProviderPlatformError, OSError):
             self._record_health(provider_id, "unavailable")
             raise
+        if not ok:
+            self._record_health(provider_id, "unavailable")
+            return False
         self._record_health(provider_id, "available")
-        return bool(ok)
+        return True
 
     def _record_health(self, provider_id: str, state: str) -> None:
         with _catalog_lock(self.path):
