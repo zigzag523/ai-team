@@ -68,6 +68,14 @@ TASK_RETRYABLE_STATUSES = {
     "execution_failed": "coder",
     "review_failed": "reviewer",
 }
+TASK_LOG_SECTIONS = {
+    "history": "История",
+    "plan": "Планировщик",
+    "execution": "Исполнитель",
+    "review": "Ревьюер",
+    "error": "Ошибки",
+}
+TASK_LOG_PAGE_CHARS = 2600
 TASK_CANCELLABLE_STATUSES = frozenset({
     "created", "planned", "patch_ready", "executed", "changes_required",
     "review_incomplete", "interrupted", "quota_paused", "router_paused",
@@ -208,6 +216,7 @@ def task_keyboard(item: dict[str, Any]) -> dict[str, Any]:
         rows.append([{"text": "🔁 Повторить упавший этап", "callback_data": f"retry:{task_id}"}])
     if status not in {"created", "planning", "executing", "reviewing"}:
         rows.append([{"text": "🗑 Удалить задачу", "callback_data": f"ask:delete:{task_id}"}])
+    rows.append([{"text": "📜 Логи и отчёты этапов", "callback_data": f"logs:{task_id}:history:0"}])
     rows.append([{"text": "🔄 Обновить задачу", "callback_data": f"task:{task_id}"}])
     rows.append([{"text": "⬅️ К списку задач", "callback_data": "home:tasks"},
                  {"text": "🏠 Главное меню", "callback_data": "home:menu"}])
@@ -286,6 +295,41 @@ def task_summary(item: dict[str, Any]) -> str:
             stamp = str(event.get("at") or "")[:19].replace("T", " ")
             lines.append(f"• {previous} → {following}" + (f" · {stamp}" if stamp else ""))
     return "\n".join(lines)
+
+
+def task_logs_keyboard(
+    task_id: str,
+    section: str,
+    page: int,
+    page_count: int,
+) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = []
+    section_buttons = []
+    for key, label in TASK_LOG_SECTIONS.items():
+        text = ("✓ " if key == section else "") + label
+        section_buttons.append({
+            "text": text,
+            "callback_data": f"logs:{task_id}:{key}:0",
+        })
+    rows.extend([section_buttons[:3], section_buttons[3:]])
+    navigation = []
+    if page > 0:
+        navigation.append({
+            "text": "◀️ Назад",
+            "callback_data": f"logs:{task_id}:{section}:{page - 1}",
+        })
+    if page + 1 < page_count:
+        navigation.append({
+            "text": "Вперёд ▶️",
+            "callback_data": f"logs:{task_id}:{section}:{page + 1}",
+        })
+    if navigation:
+        rows.append(navigation)
+    rows.append([
+        {"text": "⬅️ К задаче", "callback_data": f"task:{task_id}"},
+        {"text": "🏠 Меню", "callback_data": "home:menu"},
+    ])
+    return {"inline_keyboard": rows}
 
 
 class TelegramAPI:
@@ -824,6 +868,10 @@ class Controller:
             active = active_task_for_role(items, role)
             if active:
                 lines.append(f"  Задача: {str(active.get('title') or active.get('id'))[:90]} ({active.get('status')})")
+                stage = active.get("active_stage") or active.get("interrupted_stage") or active.get("pause_stage")
+                if stage:
+                    lines.append(f"  Этап: {str(stage)[:60]}")
+                lines.append(f"  Обновлено: {str(active.get('updated_at') or '')[:19].replace('T', ' ')}")
             lines.append(f"  Успехи: {summary['successes']} · Ошибки: {summary['failures']}")
         self._reply(chat_id, message_id, "\n".join(lines), agent_list_keyboard(summaries))
 
@@ -841,6 +889,9 @@ class Controller:
             lines.extend(["", "Последняя ошибка:", summary['last_error'][:400]])
         if active:
             lines.extend(["", "Связанная задача:", task_summary(active)[:1000]])
+            stage = active.get("active_stage") or active.get("interrupted_stage") or active.get("pause_stage")
+            if stage:
+                lines.append(f"Текущий этап: {str(stage)[:80]}")
         self._reply(chat_id, message_id, "\n".join(lines), agent_detail_keyboard(role, summary["paused"]))
 
     def _pause_agent(self, chat_id: int, message_id: int | None, role: str) -> None:
@@ -911,6 +962,49 @@ class Controller:
     def _show_task(self, chat_id: int, message_id: int | None, task_id: str) -> None:
         item = load_task(self.root, task_id)
         self._reply(chat_id, message_id, task_summary(item), task_keyboard(item))
+
+    def _show_task_logs(
+        self,
+        chat_id: int,
+        message_id: int | None,
+        task_id: str,
+        section: str,
+        page: int = 0,
+    ) -> None:
+        if section not in TASK_LOG_SECTIONS:
+            raise RuntimeError("Неизвестный раздел журналов задачи.")
+        item = load_task(self.root, task_id)
+        if section == "history":
+            events = item.get("history", [])
+            content = "\n".join(
+                f"{event.get('revision', '?')} · {event.get('from') or '—'} → "
+                f"{event.get('to', '?')} · {str(event.get('at') or '')[:19]}"
+                for event in events if isinstance(event, dict)
+            )
+        elif section == "plan":
+            content = str(item.get("plan") or "")
+        elif section == "execution":
+            content = str(item.get("execution_report") or "")
+        elif section == "review":
+            content = str(item.get("review_report") or "")
+        else:
+            content = str(item.get("error") or "")
+        content = _redact_secrets(content.strip())
+        if not content:
+            content = "Для этого этапа пока нет сохранённого содержимого."
+        page_count = max(1, (len(content) + TASK_LOG_PAGE_CHARS - 1) // TASK_LOG_PAGE_CHARS)
+        page = max(0, min(int(page), page_count - 1))
+        excerpt = content[page * TASK_LOG_PAGE_CHARS:(page + 1) * TASK_LOG_PAGE_CHARS]
+        updated = str(item.get("updated_at") or "")[:19].replace("T", " ")
+        header = (
+            f"📜 {TASK_LOG_SECTIONS[section]} · {str(item.get('title') or task_id)[:100]}\n"
+            f"ID: {task_id} · Статус: {item.get('status', '?')}\n"
+            f"Обновлено: {updated or '—'} · Страница {page + 1}/{page_count}\n\n"
+        )
+        self._reply(
+            chat_id, message_id, header + excerpt,
+            task_logs_keyboard(task_id, section, page, page_count),
+        )
 
     def _reply(self, chat_id: int, message_id: int | None, text: str,
                keyboard: dict[str, Any] | None) -> None:
@@ -1169,6 +1263,14 @@ class Controller:
                 self._resume_agent(chat_id, message_id, parts[2])
             elif len(parts) == 2 and parts[0] == "task":
                 self._show_task(chat_id, message_id, parts[1])
+            elif len(parts) == 4 and parts[0] == "logs":
+                try:
+                    page = int(parts[3])
+                except ValueError:
+                    raise RuntimeError("Некорректный номер страницы журнала.") from None
+                if page < 0 or page > 1000:
+                    raise RuntimeError("Некорректный номер страницы журнала.")
+                self._show_task_logs(chat_id, message_id, parts[1], parts[2], page)
             elif len(parts) == 2 and parts[0] == "pause":
                 self._pause_task(chat_id, message_id, parts[1])
             elif len(parts) == 2 and parts[0] == "resume":

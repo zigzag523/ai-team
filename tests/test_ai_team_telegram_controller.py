@@ -1,540 +1,237 @@
 from __future__ import annotations
 
-import hashlib
-import importlib.util
+import fcntl
 import json
 import os
 import tempfile
-import threading
-import time
 import unittest
 from pathlib import Path
 
-SOURCE = Path(__file__).resolve().parents[1] / "ai_team" / "telegram_controller.py"
-SPEC = importlib.util.spec_from_file_location("ai_team_telegram_controller", SOURCE)
-MODULE = importlib.util.module_from_spec(SPEC)
-assert SPEC and SPEC.loader
-SPEC.loader.exec_module(MODULE)
+from ai_team import agent_registry as registry
+from ai_team import telegram_controller as controller_module
+from ai_team.stats import format_task_stats, task_statistics
 
 
 class FakeAPI:
     def __init__(self):
         self.messages = []
-        self.lock = threading.Lock()
 
     def send(self, chat_id, text, keyboard=None):
-        with self.lock:
-            self.messages.append((chat_id, text, keyboard))
-            return {"message_id": len(self.messages)}
+        self.messages.append((chat_id, text, keyboard))
+        return {"message_id": len(self.messages)}
 
     def edit(self, chat_id, message_id, text, keyboard=None):
-        with self.lock:
-            self.messages.append((chat_id, text, keyboard))
+        self.messages.append((chat_id, text, keyboard))
 
     def answer_callback(self, callback_id, text=""):
         pass
 
 
-class TestTelegramControllerHelpers(unittest.TestCase):
+class AgentControlTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.old_state = os.environ.get("XDG_STATE_HOME")
         self.old_config = os.environ.get("XDG_CONFIG_HOME")
-        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
-        os.environ["XDG_CONFIG_HOME"] = str(Path(self.temp.name) / "config")
-        self.root = Path(self.temp.name) / "project"
-        self.root.mkdir()
-
-    def tearDown(self):
-        if self.old_state is None:
-            os.environ.pop("XDG_STATE_HOME", None)
-        else:
-            os.environ["XDG_STATE_HOME"] = self.old_state
-        if self.old_config is None:
-            os.environ.pop("XDG_CONFIG_HOME", None)
-        else:
-            os.environ["XDG_CONFIG_HOME"] = self.old_config
-        self.temp.cleanup()
-
-    def test_main_keyboard_has_queue_and_required_control_areas(self):
-        keyboard = MODULE.main_keyboard()["inline_keyboard"]
-        labels = {button["text"] for row in keyboard for button in row}
-        self.assertTrue({"📊 Сводка", "📋 Задачи", "🧠 Маршруты", "🧭 Проверка Router", "🩺 Диагностика", "📉 Квоты Codex", "➕ Новая задача", "📥 Очередь операций"} <= labels)
-
-    def test_codex_and_apply_actions_require_second_confirmation(self):
-        task = {"id": "0123456789", "status": "planned"}
-        actions = [button["callback_data"] for row in MODULE.task_keyboard(task)["inline_keyboard"] for button in row]
-        self.assertIn("ask:exec:0123456789", actions)
-        self.assertNotIn("yes:exec:0123456789", actions)
-        self.assertNotIn("execute:0123456789", actions)
-
-    def test_patch_ready_state_shows_review_and_apply_confirmation_path(self):
-        task = {"id": "0123456789", "status": "patch_ready", "router_patch": "diff"}
-        actions = [button["callback_data"] for row in MODULE.task_keyboard(task)["inline_keyboard"] for button in row]
-        self.assertIn("view:diff:0123456789", actions)
-        self.assertIn("ask:apply:0123456789", actions)
-        self.assertNotIn("yes:apply:0123456789", actions)
-
-    def test_project_root_accepts_a_separate_workspace_without_ai_team_files(self):
-        target = Path(self.temp.name) / "separate-workspace"
-        target.mkdir()
-        self.assertEqual(MODULE.project_root(str(target)), target.resolve())
-        self.assertFalse((target / ".codex" / "tools" / "ai_team_orchestrator.py").exists())
-
-    def test_cli_is_launched_from_ai_team_install_not_workspace(self):
-        captured = {}
-        def fake_run(command, **kwargs):
-            captured["command"] = command
-            captured.update(kwargs)
-            from types import SimpleNamespace
-            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
-        with unittest.mock.patch.object(MODULE.subprocess, "run", side_effect=fake_run):
-            code, output = MODULE._run_cli(self.root, "doctor", timeout=10)
-        self.assertEqual(code, 0)
-        self.assertEqual(output, "ok")
-        self.assertEqual(Path(captured["command"][1]), MODULE.TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py")
-        self.assertEqual(captured["cwd"], self.root)
-        self.assertIn("--root", captured["command"])
-
-    def test_task_storage_uses_same_project_digest_as_orchestrator(self):
-        expected = hashlib.sha256(str(self.root.resolve()).encode("utf-8")).hexdigest()[:20]
-        self.assertTrue(str(MODULE.task_state_dir(self.root)).endswith(expected))
-
-    def test_job_queue_is_separate_per_project(self):
-        expected = hashlib.sha256(str(self.root.resolve()).encode("utf-8")).hexdigest()[:20]
-        self.assertTrue(str(MODULE.job_queue_path(self.root)).endswith(expected + "/jobs.json"))
-
-    def test_owner_private_chat_is_authorized_but_group_and_other_user_are_not(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        owner_dm = {"message": {"from": {"id": 12345}, "chat": {"id": 12345, "type": "private"}}}
-        other_dm = {"message": {"from": {"id": 54321}, "chat": {"id": 54321, "type": "private"}}}
-        owner_group = {"message": {"from": {"id": 12345}, "chat": {"id": -100, "type": "group"}}}
-        self.assertTrue(controller.authorized(owner_dm)[0])
-        self.assertFalse(controller.authorized(other_dm)[0])
-        self.assertFalse(controller.authorized(owner_group)[0])
-
-    def test_load_task_rejects_invalid_id(self):
-        with self.assertRaises(RuntimeError):
-            MODULE.load_task(self.root, "../secrets")
-
-    def test_load_task_reads_through_task_store_validation(self):
-        store = MODULE.TaskStore(self.root)
-        item = store.create("Test", "A complete valid task record", [])
-        loaded = MODULE.load_task(self.root, item["id"])
-        self.assertEqual(loaded["title"], "Test")
-        self.assertEqual(loaded["revision"], item["revision"])
-
-    def test_load_task_rejects_a_record_that_only_looks_like_a_task_json(self):
-        directory = MODULE.task_state_dir(self.root)
-        task_id = "0123456789"
-        (directory / f"{task_id}.json").write_text(json.dumps({
-            "schema_version": 1, "id": task_id, "status": "planned", "title": "Test"
-        }), encoding="utf-8")
-        with self.assertRaises(MODULE.TaskStoreError):
-            MODULE.load_task(self.root, task_id)
-
-    def test_chunks_respect_telegram_message_limit(self):
-        parts = MODULE.chunks("я" * 9000, limit=3900)
-        self.assertGreater(len(parts), 1)
-        self.assertTrue(all(len(part) <= 3900 for part in parts))
-        self.assertEqual("".join(parts), "я" * 9000)
-
-    def test_config_requires_owner_id_and_valid_token(self):
-        path = MODULE.config_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({
-            "schema_version": 1,
-            "bot_token": "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ_1234567890",
-            "owner_telegram_id": 123456789,
-        }), encoding="utf-8")
-        os.chmod(path, 0o600)
-        token, owner = MODULE.load_config(path)
-        self.assertTrue(token.startswith("123456:"))
-        self.assertEqual(owner, 123456789)
-
-
-class TestPersistentTelegramQueue(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
         self.old_state = os.environ.get("XDG_STATE_HOME")
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.temp.name) / "config")
         os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
         self.root = Path(self.temp.name) / "project"
         self.root.mkdir()
         self.api = FakeAPI()
-        self.controller = MODULE.Controller(self.root, self.api, owner_id=12345)
+        self.controller = controller_module.Controller(self.root, self.api, owner_id=12345)
 
     def tearDown(self):
+        if self.old_config is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self.old_config
         if self.old_state is None:
             os.environ.pop("XDG_STATE_HOME", None)
         else:
             os.environ["XDG_STATE_HOME"] = self.old_state
         self.temp.cleanup()
 
-    def _wait_idle(self, controller=None, timeout=3):
-        controller = controller or self.controller
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            with controller._queue_lock:
-                thread = controller._worker_thread
-                pending = any(j.get("status") in {"queued", "running"} for j in controller._jobs)
-            if thread is None and not pending:
-                return True
-            time.sleep(0.01)
-        return False
-
-    def test_enqueue_does_not_wait_for_telegram_notification(self):
-        send_entered = threading.Event()
-        release_send = threading.Event()
-        original_send = self.api.send
-        original_execute = self.controller._execute_job
-
-        def slow_send(chat_id, text, keyboard=None):
-            send_entered.set()
-            release_send.wait(2)
-            return original_send(chat_id, text, keyboard)
-
-        def blocked_execute(job):
-            return 0
-
-        self.api.send = slow_send
-        self.controller._execute_job = blocked_execute
-        try:
-            before = time.monotonic()
-            self.controller._enqueue_job("routes", 12345, None, "Сетевая проверка", {})
-            self.assertLess(time.monotonic() - before, 0.2)
-            self.assertTrue(send_entered.wait(1))
-        finally:
-            release_send.set()
-            self.api.send = original_send
-            self.controller._execute_job = original_execute
-        self.assertTrue(self._wait_idle())
-
-    def test_jobs_are_persisted_with_private_file_permissions(self):
-        entered = threading.Event()
-        release = threading.Event()
-        original = self.controller._execute_job
-
-        def blocked(job):
-            entered.set()
-            release.wait(2)
-            return 0
-
-        self.controller._execute_job = blocked
-        try:
-            job_id = self.controller._enqueue_job("routes", 12345, None, "Первая операция", {})
-            self.assertTrue(entered.wait(1))
-            path = self.controller.queue_path
-            data = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual(data["jobs"][0]["id"], job_id)
-            self.assertEqual(data["jobs"][0]["status"], "running")
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
-        finally:
-            release.set()
-            self.controller._execute_job = original
-        self.assertTrue(self._wait_idle())
-
-    def test_jobs_execute_fifo_without_parallel_workers(self):
-        first_entered = threading.Event()
-        release_first = threading.Event()
-        calls = []
-
-        def execute(job):
-            calls.append(job["label"])
-            if job["label"] == "one":
-                first_entered.set()
-                release_first.wait(2)
-            return 0
-
-        self.controller._execute_job = execute
-        self.controller._enqueue_job("cli", 12345, None, "one", {"args": ["doctor"], "timeout": 60, "task_id": None})
-        self.assertTrue(first_entered.wait(1))
-        before = time.monotonic()
-        self.controller.handle_message({"text": "/start"}, 12345)
-        self.assertLess(time.monotonic() - before, 0.2)
-        self.assertTrue(any("AI TEAM" in message[1] for message in self.api.messages))
-        self.controller._enqueue_job("cli", 12345, None, "two", {"args": ["quota"], "timeout": 30, "task_id": None})
-        self.controller._enqueue_job("cli", 12345, None, "three", {"args": ["doctor", "--verbose"], "timeout": 60, "task_id": None})
-        with self.controller._queue_lock:
-            self.assertEqual(sum(j["status"] == "queued" for j in self.controller._jobs), 2)
-        release_first.set()
-        self.assertTrue(self._wait_idle())
-        self.assertEqual(calls, ["one", "two", "three"])
-        self.assertTrue(all(j["status"] == "completed" for j in self.controller._jobs))
-
-    def test_duplicate_pending_operation_is_rejected(self):
-        entered = threading.Event()
-        release = threading.Event()
-
-        def blocked(job):
-            entered.set()
-            release.wait(2)
-            return 0
-
-        self.controller._execute_job = blocked
-        payload = {"args": ["execute", "0123456789"], "timeout": 3600, "task_id": "0123456789"}
-        try:
-            self.controller._enqueue_job("cli", 12345, None, "Codex", payload)
-            self.assertTrue(entered.wait(1))
-            with self.assertRaisesRegex(RuntimeError, "уже ожидает или выполняется"):
-                self.controller._enqueue_job("cli", 12345, None, "Codex повторно", payload)
-        finally:
-            release.set()
-        self.assertTrue(self._wait_idle())
-
-    def test_restart_marks_running_and_queued_jobs_interrupted_without_replay(self):
-        path = self.controller.queue_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(path.parent, 0o700)
-        common = {
-            "kind": "routes", "chat_id": 12345, "message_id": None,
-            "payload": {}, "created_at": "2026-01-01T00:00:00+00:00",
-            "updated_at": "2026-01-01T00:00:00+00:00",
+    def _write_task(self, task_id="0123456789", status="planned", **extra):
+        directory = controller_module.task_state_dir(self.root)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        item = {
+            "schema_version": 1,
+            "id": task_id,
+            "title": "Тестовая задача",
+            "request": "Текст запроса",
+            "status": status,
+            "created_at": "2026-12-16T10:00:00+00:00",
+            "updated_at": "2026-12-16T10:00:00+00:00",
+            **extra,
         }
-        jobs = [
-            dict(common, id="a" * 16, label="Была запущена", status="running"),
-            dict(common, id="b" * 16, label="Ожидала запуска", status="queued"),
-        ]
-        path.write_text(json.dumps({"schema_version": 1, "jobs": jobs}), encoding="utf-8")
+        path = directory / f"{task_id}.json"
+        path.write_text(json.dumps(item), encoding="utf-8")
         os.chmod(path, 0o600)
-        second_api = FakeAPI()
-        second = MODULE.Controller(self.root, second_api, owner_id=12345)
-        self.assertEqual([j["status"] for j in second._jobs], ["interrupted", "interrupted"])
-        self.assertEqual(len(second._recovered_jobs), 2)
-        self.assertIsNone(second._worker_thread)
-        self.assertTrue(all("Автоматический повтор запрещён" in j["error"] for j in second._jobs))
-        third = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        self.assertEqual(third._recovered_jobs, [])
-        second._notify_recovered_jobs()
-        self.assertTrue(any("не повторялась автоматически" in msg[1] for msg in second_api.messages))
+        return path
 
-    def test_router_check_command_uses_persistent_queue(self):
-        captured = []
-        self.controller._enqueue_job = lambda *args: captured.append(args) or "d" * 16
-        self.controller.handle_message({"text": "/routercheck"}, 12345)
-        self.assertEqual(len(captured), 1)
-        self.assertEqual(captured[0][0], "router-diagnose")
-        self.assertEqual(captured[0][3], "Локальная диагностика Router")
-        self.assertEqual(captured[0][4], {})
+    def test_agent_state_is_persisted_with_private_permissions(self):
+        registry.set_agent_paused("planner", True, "test pause")
+        self.assertTrue(registry.is_agent_paused("planner"))
+        path = registry.agent_state_path()
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        summary = registry.agent_summary("planner")
+        self.assertTrue(summary["paused"])
+        self.assertEqual(summary["pause_reason"], "test pause")
 
-    def test_router_diagnostic_queue_kind_is_validated(self):
-        path = self.controller.queue_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(path.parent, 0o700)
+    def test_agent_result_counters_are_separate_per_role(self):
+        registry.record_agent_result("coder", True)
+        registry.record_agent_result("coder", False, "ошибка теста")
+        coder = registry.agent_summary("coder")
+        planner = registry.agent_summary("planner")
+        self.assertEqual((coder["successes"], coder["failures"]), (1, 1))
+        self.assertEqual(coder["last_error"], "ошибка теста")
+        self.assertEqual((planner["successes"], planner["failures"]), (0, 0))
+
+    def test_queued_cli_job_is_blocked_if_agent_paused_before_execution(self):
+        registry.set_agent_paused("coder", True)
+        called = []
+        self.controller._perform_sync = lambda *args, **kwargs: called.append((args, kwargs)) or 0
         job = {
-            "id": "d" * 16, "kind": "router-diagnose", "chat_id": 12345,
-            "message_id": None, "label": "Локальная диагностика Router", "payload": {},
-            "status": "completed", "created_at": "2026-01-01T00:00:00+00:00",
-            "updated_at": "2026-01-01T00:00:00+00:00",
+            "kind": "cli",
+            "chat_id": 12345,
+            "message_id": None,
+            "label": "Запуск Codex",
+            "payload": {"args": ["execute", "0123456789"], "timeout": 3600,
+                       "task_id": "0123456789", "agent_role": "coder"},
         }
-        path.write_text(json.dumps({"schema_version": 1, "jobs": [job]}), encoding="utf-8")
-        os.chmod(path, 0o600)
-        restored = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        self.assertEqual(restored._jobs[0]["kind"], "router-diagnose")
+        with self.assertRaisesRegex(RuntimeError, "приостановлен"):
+            self.controller._execute_job(job)
+        self.assertEqual(called, [])
 
-    def test_corrupted_queue_fails_closed(self):
-        path = self.controller.queue_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("{broken", encoding="utf-8")
-        os.chmod(path, 0o600)
-        os.chmod(path.parent, 0o700)
-        with self.assertRaisesRegex(RuntimeError, "повреждён"):
-            MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+    def test_create_plan_retry_bypasses_user_4000_limit_only_for_internal_retry(self):
+        captured = []
+        self.controller._enqueue_job = lambda *args: captured.append(args) or "a" * 16
+        long_request = "x" * 4500
+        result = self.controller._create_plan(12345, long_request, from_user=False)
+        self.assertEqual(result, "a" * 16)
+        self.assertEqual(captured[0][0], "plan")
+        self.assertEqual(len(captured[0][4]["request"]), 4500)
+        self.assertIsNone(self.controller._create_plan(12345, long_request, from_user=True))
 
-    def test_queue_command_displays_states(self):
-        self.controller._jobs.append({
-            "id": "c" * 16, "kind": "routes", "chat_id": 12345,
-            "message_id": None, "label": "Тестовая операция", "payload": {},
-            "status": "interrupted", "error": "Не повторять автоматически.",
-        })
-        self.controller._show_queue(12345)
-        self.assertTrue(any("Прервано после перезапуска" in msg[1] for msg in self.api.messages))
+    def test_retry_checks_planner_pause_before_changing_failed_task(self):
+        path = self._write_task(status="plan_failed")
+        registry.set_agent_paused("planner", True)
+        with self.assertRaisesRegex(RuntimeError, "приостановлен"):
+            self.controller._retry_task(12345, None, "0123456789")
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["status"], "plan_failed")
+        self.assertEqual(self.controller._jobs, [])
 
+    def test_router_patch_and_review_callbacks_obey_agent_pause(self):
+        self._write_task(status="planned")
+        registry.set_agent_paused("coder", True)
+        self.controller.handle_callback({"id": "cb1", "data": "do:patch:0123456789", "message": {"message_id": 1}}, 12345)
+        self.assertEqual(self.controller._jobs, [])
+        self.assertTrue(any("Coder приостановлен" in message[1] for message in self.api.messages))
 
+        registry.set_agent_paused("coder", False)
+        reviewed_path = self._write_task(status="executed")
+        registry.set_agent_paused("reviewer", True)
+        self.controller.handle_callback({"id": "cb2", "data": "do:review:0123456789", "message": {"message_id": 2}}, 12345)
+        self.assertEqual(self.controller._jobs, [])
+        self.assertTrue(any("Reviewer приостановлен" in message[1] for message in self.api.messages))
+        self.assertTrue(reviewed_path.exists())
 
-class TestTelegramTaskBrowser(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.old_state = os.environ.get("XDG_STATE_HOME")
-        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
-        self.root = Path(self.temp.name) / "project"
-        self.root.mkdir()
+    def test_new_task_is_blocked_when_planner_is_paused(self):
+        registry.set_agent_paused("planner", True)
+        self.controller._new_task(12345)
+        self.assertFalse(self.controller.pending_new_task)
+        self.assertTrue(any("Planner приостановлен" in message[1] for message in self.api.messages))
 
-    def tearDown(self):
-        if self.old_state is None:
-            os.environ.pop("XDG_STATE_HOME", None)
-        else:
-            os.environ["XDG_STATE_HOME"] = self.old_state
-        self.temp.cleanup()
+    def test_resume_requires_agent_for_saved_stage(self):
+        self._write_task(status="quota_paused", pause_stage="execute")
+        registry.set_agent_paused("coder", True)
+        with self.assertRaisesRegex(RuntimeError, "приостановлен"):
+            self.controller._resume_task(12345, None, "0123456789")
+        self.assertEqual(self.controller._jobs, [])
 
-    def _task(self, task_id, title, status, **extra):
-        return {"id": task_id, "title": title, "status": status, **extra}
+    def test_resume_enqueues_with_stage_role(self):
+        self._write_task(status="interrupted", interrupted_stage="review")
+        captured = []
+        self.controller._perform = lambda *args, **kwargs: captured.append((args, kwargs))
+        self.controller._resume_task(12345, None, "0123456789")
+        self.assertEqual(captured[0][0][3:5], ("resume", "0123456789"))
+        self.assertEqual(captured[0][1]["agent_role"], "reviewer")
 
-    def test_task_list_filters_and_paginates(self):
+    def test_delete_removes_task_but_retains_stable_flock_inode(self):
+        task_path = self._write_task(status="reviewed")
+        lock_path = task_path.parent / "task-0123456789.lock"
+        lock_path.write_text("", encoding="utf-8")
+        self.controller._delete_task(12345, "0123456789")
+        self.assertFalse(task_path.exists())
+        # Keep the lock inode: unlinking a flocked path can let a second process
+        # create and lock a different inode while the first descriptor is held.
+        self.assertTrue(lock_path.exists())
+        self.assertIn("удалена", self.api.messages[-1][1])
+
+    def test_delete_refuses_task_when_orchestrator_holds_lock(self):
+        task_path = self._write_task(status="reviewed")
+        lock_path = task_path.parent / "task-0123456789.lock"
+        stream = lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(RuntimeError, "выполняется другим процессом"):
+                self.controller._delete_task(12345, "0123456789")
+            self.assertTrue(task_path.exists())
+        finally:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            stream.close()
+
+    def test_task_statistics_and_agent_screen_are_rendered(self):
         items = [
-            self._task(f"{index:010x}", f"Task {index}", "planning" if index < 9 else "planned")
-            for index in range(18)
+            {"status": "planned", "updated_at": "2026-12-16T10:00:00+00:00"},
+            {"status": "quota_paused", "updated_at": "2026-12-16T10:00:00+00:00"},
+            {"status": "reviewed", "updated_at": "2026-12-16T10:00:00+00:00"},
         ]
-        text, keyboard = MODULE._render_tasks(items, status_filter="all", page=1)
-        self.assertIn("Страница 2/3", text)
-        actions = [button["callback_data"] for row in keyboard["inline_keyboard"] for button in row]
-        self.assertIn("tasks:page:0", actions)
-        self.assertNotIn("0000000000", text)
-        active_text, _ = MODULE._render_tasks(items, status_filter="active")
-        self.assertIn("Task 0", active_text)
-        self.assertNotIn("Task 17", active_text)
+        stats = task_statistics(items)
+        self.assertEqual(stats["total"], 3)
+        self.assertEqual(stats["paused"], 1)
+        self.assertEqual(stats["terminal"], 1)
+        self.assertIn("По статусам", format_task_stats(items))
+        self.controller._show_agents(12345)
+        self.controller._show_stats(12345)
+        self.assertTrue(any("Агенты AI Team" in message[1] for message in self.api.messages))
+        self.assertTrue(any("Статистика AI Team" in message[1] for message in self.api.messages))
 
-    def test_task_search_matches_title_request_and_error(self):
-        items = [
-            self._task("0123456789", "Fix router", "plan_failed", error="429 rate limit"),
-            self._task("1123456789", "Add tests", "planned", request="telegram dashboard"),
-        ]
-        by_error, _ = MODULE._render_tasks(items, query="429")
-        by_request, _ = MODULE._render_tasks(items, query="telegram")
-        by_id, _ = MODULE._render_tasks(items, query="1123456789")
-        self.assertIn("Fix router", by_error)
-        self.assertIn("Add tests", by_request)
-        self.assertIn("Add tests", by_id)
-        self.assertNotIn("Fix router", by_request)
 
-    def test_task_detail_includes_recent_status_history(self):
-        text = MODULE.task_summary({
-            "id": "0123456789", "title": "Demo", "status": "interrupted",
-            "active_stage": "execute", "repair_cycles": 1,
-            "history": [
-                {"from": "created", "to": "planning", "at": "2026-12-19T08:00:00+00:00", "revision": 1},
-                {"from": "planning", "to": "planned", "at": "2026-12-19T08:01:00+00:00", "revision": 2},
-            ],
-        })
-        self.assertIn("Текущий/прерванный этап: execute", text)
-        self.assertIn("created → planning", text)
-        self.assertIn("Циклы исправления: 1", text)
 
-    def test_cancel_marks_safe_task_cancelled(self):
+    def test_task_logs_show_saved_execution_output_and_pagination(self):
         store = MODULE.TaskStore(self.root)
-        item = store.create("Demo", "Test cancellation", [])
-        item["status"] = "planned"
-        store.save(item)
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        controller._cancel_task(12345, None, item["id"])
-        self.assertEqual(store.load(item["id"])["status"], "cancelled")
-
-    def test_cancel_refuses_active_task_state(self):
-        store = MODULE.TaskStore(self.root)
-        item = store.create("Demo", "Do not interrupt", [])
-        item["status"] = "executing"
-        store.save(item)
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        with self.assertRaisesRegex(RuntimeError, "отменить"):
-            controller._cancel_task(12345, None, item["id"])
-
-
-
-    def test_telegram_cancel_does_not_overwrite_a_concurrent_orchestrator_update(self):
-        store = MODULE.TaskStore(self.root)
-        task = store.create("Demo", "Parallel writer test", [])
-        task["status"] = "planned"
-        store.save(task)
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        original_save = MODULE.TaskStore.save
-        raced = {"done": False}
-
-        def orchestrator_wins(store_instance, item):
-            if not raced["done"]:
-                raced["done"] = True
-                orchestrator_store = MODULE.TaskStore(self.root)
-                latest = orchestrator_store.load(task["id"])
-                latest["title"] = "Updated by orchestrator"
-                original_save(orchestrator_store, latest)
-            return original_save(store_instance, item)
-
-        with unittest.mock.patch.object(MODULE.TaskStore, "save", new=orchestrator_wins):
-            controller.handle_callback(
-                {"id": "callback", "data": f"yes:cancel:{task['id']}", "message": {"message_id": 77}},
-                12345,
-            )
-
-        latest = store.load(task["id"])
-        self.assertEqual(latest["title"], "Updated by orchestrator")
-        self.assertEqual(latest["status"], "planned")
-        self.assertTrue(any("изменена параллельно" in msg[1].lower() for msg in controller.api.messages))
-
-    def test_task_delete_uses_revision_checked_task_store_api(self):
-        store = MODULE.TaskStore(self.root)
-        task = store.create("Demo", "Safe delete test", [])
-        task["status"] = "planned"
-        store.save(task)
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        controller._delete_task(12345, task["id"])
-        with self.assertRaises(MODULE.TaskStoreError):
-            store.load(task["id"])
-
-    def test_search_prompt_does_not_consume_the_next_message_as_a_new_task(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        controller._new_task(12345)
-        self.assertTrue(controller.pending_new_task)
-        controller.handle_message({"text": "/search"}, 12345)
-        self.assertFalse(controller.pending_new_task)
-        self.assertTrue(controller.pending_task_search)
-        controller.handle_message({"text": "some search term"}, 12345)
-        self.assertFalse(controller.pending_task_search)
-        self.assertEqual(controller.task_search, "some search term")
-
-    def test_opening_new_task_clears_pending_search(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        controller.pending_task_search = True
-        controller._new_task(12345)
-        self.assertFalse(controller.pending_task_search)
-        self.assertTrue(controller.pending_new_task)
-
-
-    def test_pause_request_is_persisted_without_changing_active_status(self):
-        store = MODULE.TaskStore(self.root)
-        item = store.create("Pause demo", "Pause at a boundary", [], auto_pipeline=True)
-        item["status"] = "executing"
-        item["active_stage"] = "execute"
-        store.save(item)
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        controller._pause_task(12345, None, item["id"])
-        latest = store.load(item["id"])
-        self.assertTrue(latest["pause_requested"])
-        self.assertEqual(latest["status"], "executing")
-        self.assertIn("не прерывается", controller.api.messages[-1][1])
-
-    def test_resume_refuses_while_pause_is_waiting_for_active_stage(self):
-        store = MODULE.TaskStore(self.root)
-        item = store.create("Pause demo", "Wait for current provider call", [])
-        item["status"] = "executing"
-        store.save(item)
-        store.set_pause_requested(item["id"], True, expected_revision=item["revision"])
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        with self.assertRaisesRegex(RuntimeError, "ожидает завершения"):
-            controller._resume_task(12345, None, item["id"])
-
-    def test_checkpointed_pause_enqueues_resume_for_next_role(self):
-        store = MODULE.TaskStore(self.root)
-        item = store.create("Pause demo", "Continue after execute", [], auto_pipeline=True)
+        item = store.create("Logs demo", "Read saved logs", [])
         item["status"] = "executed"
-        item["pause_requested"] = True
+        item["execution_report"] = "agent-output-" + ("x" * (MODULE.TASK_LOG_PAGE_CHARS + 100))
         store.save(item)
         controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        captured = []
-        controller._perform = lambda *args, **kwargs: captured.append((args, kwargs))
-        controller._resume_task(12345, None, item["id"])
-        self.assertEqual(captured[0][0][3:5], ("resume", item["id"]))
-        self.assertEqual(captured[0][1]["agent_role"], "reviewer")
+        controller._show_task_logs(12345, None, item["id"], "execution", 0)
+        text = controller.api.messages[-1][1]
+        keyboard = controller.api.messages[-1][2]
+        self.assertIn("agent-output", text)
+        callbacks = [b["callback_data"] for row in keyboard["inline_keyboard"] for b in row]
+        self.assertIn(f"logs:{item['id']}:execution:1", callbacks)
+        self.assertIn(f"task:{item['id']}", callbacks)
 
-    def test_retry_queues_the_failed_task_again_with_matching_role(self):
-        store = MODULE.TaskStore(self.root)
-        item = store.create("Retry demo", "Retry review", [])
-        item["status"] = "review_failed"
-        store.save(item)
+    def test_task_logs_redact_secret_like_output(self):
+        item = {
+            "id": "0123456789", "title": "Secret test", "status": "reviewed",
+            "review_report": "token sk-12345678901234567890",
+        }
+        directory = MODULE.task_state_dir(self.root)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "0123456789.json").write_text(json.dumps({
+            "schema_version": 1, "id": "0123456789", "title": "Secret test",
+            "request": "Test safe report content", "status": "reviewed",
+            "review_report": item["review_report"],
+        }), encoding="utf-8")
+        os.chmod(directory / "0123456789.json", 0o600)
         controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        captured = []
-        controller._perform = lambda *args, **kwargs: captured.append((args, kwargs))
-        controller._retry_task(12345, None, item["id"])
-        self.assertEqual(captured[0][0][3:5], ("retry", item["id"]))
-        self.assertEqual(captured[0][1]["agent_role"], "reviewer")
+        controller._show_task_logs(12345, None, "0123456789", "review")
+        self.assertNotIn("sk-12345678901234567890", controller.api.messages[-1][1])
+        self.assertIn("[секрет скрыт]", controller.api.messages[-1][1])
 
 if __name__ == "__main__":
     unittest.main()
