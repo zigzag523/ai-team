@@ -295,9 +295,13 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
             "gemini", "gemini-2.0-pro",
             b'{"candidates":[{"content":{"parts":[{"text":"should not run"}]}}]}',
         )
-        with self.assertRaises(RuntimeError):
+        error = None
+        try:
             router.generate("planner", "safe local test prompt")
+        except Exception as exc:
+            error = exc
         self.assertEqual(calls, [])
+        self.assertIsInstance(error, RuntimeError)
 
     def test_direct_unapproved_openrouter_model_is_rejected_without_http(self):
         router, calls = self._legacy_router(
@@ -359,16 +363,20 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
                     )
 
                 router, paid_id, free_id = self._paid_router(f"http{status}", opener)
+                caught = None
                 with patch("llm_router.time.sleep", lambda _seconds: None):
-                    with self.assertRaises(llm_router.ProviderError) as caught:
+                    try:
                         router.generate(
                             "planner", "synthetic paid-route test", allow_paid=True,
                         )
-                self.assertTrue(caught.exception.uncertain_result)
+                    except Exception as exc:
+                        caught = exc
                 self.assertEqual(len(calls), 1)
                 self.assertIn(paid_id, calls[0])
                 self.assertNotIn(free_id, " ".join(calls))
-                self.assertNotIn(_SECRET, str(caught.exception))
+                self.assertIsInstance(caught, llm_router.ProviderError)
+                self.assertTrue(caught.uncertain_result)
+                self.assertNotIn(_SECRET, str(caught))
 
     def test_paid_post_timeout_never_retry_or_fallback(self):
         calls = []
@@ -378,14 +386,18 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
             raise TimeoutError("synthetic timeout")
 
         router, paid_id, free_id = self._paid_router("timeout", opener)
+        caught = None
         with patch("llm_router.time.sleep", lambda _seconds: None):
-            with self.assertRaises(llm_router.ProviderError) as caught:
+            try:
                 router.generate("planner", "synthetic paid-route test", allow_paid=True)
-        self.assertTrue(caught.exception.uncertain_result)
+            except Exception as exc:
+                caught = exc
         self.assertEqual(len(calls), 1)
         self.assertIn(paid_id, calls[0])
         self.assertNotIn(free_id, " ".join(calls))
-        self.assertNotIn(_SECRET, str(caught.exception))
+        self.assertIsInstance(caught, llm_router.ProviderError)
+        self.assertTrue(caught.uncertain_result)
+        self.assertNotIn(_SECRET, str(caught))
 
     def test_paid_post_malformed_json_never_retry_or_fallback(self):
         calls = []
@@ -445,9 +457,13 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
         ), opener=lambda request, timeout: calls.append(request) or _MockResponse(
             json.dumps(_COMPLETION).encode("utf-8")
         ))
-        with self.assertRaises(ProviderPlatformError):
+        error = None
+        try:
             registry.complete("unknown-billing", self._request())
+        except Exception as exc:
+            error = exc
         self.assertEqual(calls, [])
+        self.assertIsInstance(error, ProviderPlatformError)
 
     def test_paid_provider_approval_revoked_during_secret_resolution_is_rejected(self):
         holder = {}
@@ -499,10 +515,14 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
             return authorized if len(reads) == 1 else revoked
 
         router._current_config = current_config
-        with self.assertRaises(llm_router.ProviderError):
+        error = None
+        try:
             router.generate("planner", "synthetic role revocation", allow_paid=True)
-        self.assertGreaterEqual(len(reads), 2)
+        except Exception as exc:
+            error = exc
         self.assertEqual(calls, [])
+        self.assertGreaterEqual(len(reads), 2)
+        self.assertIsInstance(error, llm_router.ProviderError)
 
     def test_direct_registry_paid_completion_defaults_to_deny(self):
         calls = []
@@ -511,9 +531,13 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
         ), opener=lambda request, timeout: calls.append(request) or _MockResponse(
             json.dumps(_COMPLETION).encode("utf-8")
         ))
-        with self.assertRaises(ProviderPlatformError):
+        error = None
+        try:
             registry.complete("paid-direct", self._request())
+        except Exception as exc:
+            error = exc
         self.assertEqual(calls, [])
+        self.assertIsInstance(error, ProviderPlatformError)
 
     def test_free_registry_route_remains_functional_with_explicit_deny(self):
         server = _LocalFreeServer()
