@@ -2803,6 +2803,14 @@ class Controller:
             for command, description in BOT_COMMANDS
         ]})
         print("AI Team Telegram controller запущен. Разрешён только настроенный owner ID.")
+        # Consume a stale stop flag left by a previous run so it cannot
+        # immediately terminate this instance.
+        stale_flag = state_base() / "ai-team" / "telegram-controller" / "stop_requested"
+        if stale_flag.exists() and not stale_flag.is_symlink():
+            try:
+                stale_flag.unlink()
+            except OSError:
+                pass
         self._notify_recovered_jobs()
         replays, interrupted = self._recover_inbox()
         for record in replays:
@@ -2815,6 +2823,16 @@ class Controller:
         attempt = 0
         while True:
             try:
+                # Cooperative stop: ai-team service stop writes this flag; the
+                # controller exits between polls without starting new work.
+                stop_flag = state_base() / "ai-team" / "telegram-controller" / "stop_requested"
+                if stop_flag.exists() and not stop_flag.is_symlink():
+                    try:
+                        stop_flag.unlink()
+                    except OSError:
+                        pass
+                    print("AI Team Telegram controller остановлен по флагу сервиса.")
+                    return
                 updates = self.api.call("getUpdates", {
                     "offset": self.offset,
                     "timeout": 25,

@@ -80,6 +80,18 @@ python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py watch-all --hel
 
 Перед `execute`, `resume`, `watch` или применением подготовленного diff внимательно проверяй план и список разрешённых файлов. Автоматические тесты не заменяют ревью изменений.
 
+## Сервис (Telegram + dispatcher)
+
+Долгоживущие процессы управляются одной командой: `start`, `stop`, `restart`, `status`, `logs`, `doctor`, `install-autostart`. Защита от дублей, мягкая остановка, логи и автозапуск через Termux:Boot:
+
+```bash
+cd /путь/к/ai-team
+./scripts/ai-team-service start
+./scripts/ai-team-service status
+```
+
+Подробности для Android/Termux: [docs/DEPLOYMENT_TERMUX_24_7.md](docs/DEPLOYMENT_TERMUX_24_7.md).
+
 ## Настройка LLM Router
 
 Встроенные Gemini/OpenRouter маршруты сохранены. Дополнительно Router поддерживает расширяемый каталог API-провайдеров, capability-based маршрутизацию, резервные модели и явное управление платными вызовами.

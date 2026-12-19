@@ -34,7 +34,16 @@
 
 ## Запуск 24/7 на Android / Termux
 
-Для ручного запуска:
+Единая точка управления — сервис (`ai-team service`): запуск, мягкая остановка, статус, логи, doctor и автозапуск через Termux:Boot. Полная пошаговая инструкция: [docs/DEPLOYMENT_TERMUX_24_7.md](DEPLOYMENT_TERMUX_24_7.md).
+
+```bash
+cd ~/ai-team
+./scripts/ai-team-service start
+./scripts/ai-team-service status
+./scripts/ai-team-service install-autostart --project-root ~/ai-team
+```
+
+Ручной запуск только контроллера (без dispatcher) по-прежнему возможен:
 
 ```bash
 cd ~/ai-team
@@ -42,22 +51,6 @@ command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
 ./scripts/ai-team-telegram
 ```
 
-Для автозапуска после перезагрузки установи приложение **Termux:Boot** из того же источника, что и Termux. Затем создай boot-скрипт:
-
-```bash
-mkdir -p ~/.termux/boot
-cat > ~/.termux/boot/ai-team-telegram <<'EOF'
-#!/data/data/com.termux/files/usr/bin/sh
-command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
-mkdir -p "$HOME/.local/state/ai-team"
-cd "$HOME/ai-team"
-export AI_TEAM_PROJECT_ROOT="$HOME/ai-team"
-exec "$HOME/ai-team/scripts/ai-team-telegram" \
-  >> "$HOME/.local/state/ai-team/telegram-controller.log" 2>&1
-EOF
-chmod 700 ~/.termux/boot/ai-team-telegram
-```
-
-Открой Termux:Boot один раз после установки и разреши автозапуск. Для работы в фоне отключи оптимизацию батареи для Termux и Termux:Boot. На Android производитель устройства всё равно может принудительно остановить фоновые процессы; абсолютную непрерывную работу 24/7 сама ОС не гарантирует. При запуске из boot-скрипта целевой проект по умолчанию — `~/ai-team`; другой путь укажи в `AI_TEAM_PROJECT_ROOT`.
+Открой Termux:Boot один раз после установки, отключи оптимизацию батареи для Termux и Termux:Boot. Android не гарантирует абсолютную фоновую работу 24/7; диагностика — `ai-team service status / logs`.
 
 Команды, которые выполняют или применяют изменения, сохраняют отдельное подтверждение.
