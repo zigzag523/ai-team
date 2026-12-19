@@ -887,13 +887,20 @@ class ProviderRegistry:
         raise ProviderPlatformError(f"Model '{provider_id}/{model_id}' is not enabled or is not configured.")
 
     def _api_key(self, provider: Mapping[str, Any]) -> str:
-        key = self.secret_resolver.resolve(provider["api_key_env"])
-        if not key:
+        key_name = provider["api_key_env"]
+        try:
+            key = self.secret_resolver.resolve(key_name)
+        except Exception:
+            # A pluggable resolver may raise diagnostics containing backend
+            # details. Never allow those exceptions (or credential values) to
+            # escape the provider boundary.
+            key = None
+        if not isinstance(key, str) or not key.strip():
             raise ProviderPlatformError(
-                f"Missing API key for provider '{provider['id']}'. Set environment variable {provider['api_key_env']} "
+                f"Missing API key for provider '{provider['id']}'. Set environment variable {key_name} "
                 "or inject a SecretResolver backed by the application's SecretStore."
             )
-        return key
+        return key.strip()
 
     def _adapter(self, provider: Mapping[str, Any]) -> ProviderAdapter:
         adapter = self.adapters.get(provider["protocol"])
