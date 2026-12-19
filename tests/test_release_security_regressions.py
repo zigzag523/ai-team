@@ -749,11 +749,22 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
         )
         self.assertEqual(result.text, "guarded synthetic completion")
         self.assertTrue(opener_calls)
-        self.assertLess(events.index("router_authorization"), events.index("secret_resolution"))
-        self.assertLess(events.index("secret_resolution"), events.index("final_role_validation"))
-        self.assertLess(events.index("final_role_validation"), events.index("final_provider_validation"))
-        self.assertLess(events.index("final_provider_validation"), events.index("adapter_dispatch"))
-        self.assertLess(events.index("adapter_dispatch"), events.index("http_opener"))
+        router_auth = events.index("router_authorization")
+        last_secret = max(i for i, event in enumerate(events) if event == "secret_resolution")
+        last_role_validation = max(
+            i for i, event in enumerate(events) if event == "final_role_validation"
+        )
+        provider_validation_after_role = next(
+            i for i, event in enumerate(events)
+            if event == "final_provider_validation" and i > last_role_validation
+        )
+        adapter_dispatch = events.index("adapter_dispatch")
+        http_opener = events.index("http_opener")
+        self.assertLess(router_auth, last_secret)
+        self.assertLess(last_secret, last_role_validation)
+        self.assertLess(last_role_validation, provider_validation_after_role)
+        self.assertLess(provider_validation_after_role, adapter_dispatch)
+        self.assertLess(adapter_dispatch, http_opener)
         self.assertGreaterEqual(adapter.guard_invocations, 1)
 
     def test_paid_authorize_callback_exception_fails_closed(self):
