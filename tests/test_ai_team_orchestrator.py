@@ -844,6 +844,7 @@ class OrchestratorTests(unittest.TestCase):
         ):
             root = Path(td) / "repo"
             root.mkdir()
+            subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
             args = SimpleNamespace(
                 root=str(root), poll_seconds=15, max_wait_hours=0,
                 workers=2, codex_bin="codex", timeout=10,
@@ -867,6 +868,7 @@ class OrchestratorTests(unittest.TestCase):
         ):
             root = Path(td) / "repo"
             root.mkdir()
+            subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
             store = team.TaskStore(root)
             args = SimpleNamespace(
                 root=str(root), poll_seconds=15, max_wait_hours=0,

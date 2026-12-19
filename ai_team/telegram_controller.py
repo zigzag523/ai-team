@@ -958,7 +958,7 @@ class Controller:
 
     def _show_stats(self, chat_id: int, message_id: int | None = None) -> None:
         items = list_tasks(self.root)
-        lines = ["📈 АНАЛИТИКА AI TEAM", "", format_task_stats(items), "", "По агентам:"]
+        lines = ["📈 Статистика AI Team", "", format_task_stats(items), "", "По агентам:"]
         for summary in list_agent_summaries():
             state = "⏸ пауза" if summary["paused"] else "активен"
             lines.append(

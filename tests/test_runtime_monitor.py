@@ -79,7 +79,7 @@ class RuntimeMonitorTests(unittest.TestCase):
         self.assertTrue(loaded["paused"])
         self.assertEqual(3, loaded["workers"])
         self.assertFalse(loaded["notifications"])
-        with self.assertRaisesRegex(ValueError, "1–4"):
+        with self.assertRaisesRegex(ValueError, "1 до 4"):
             reopened.update_control(workers=5)
         with self.assertRaisesRegex(ValueError, "bool"):
             reopened.update_control(enabled=1)
