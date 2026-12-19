@@ -166,7 +166,7 @@ class ProviderPlatformTests(unittest.TestCase):
         provider = payload["providers"]["unit-openai"]
         self.assertEqual(provider["api_key_env"], "UNIT_OPENAI_API_KEY")
         self.assertNotIn("mock-secret-value", raw)
-        self.assertNotIn("api_key", {name for name in provider if name != "api_key_env"})
+        self.assertNotIn("api_key", provider)
         self.assertEqual(self.catalogue.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.catalogue.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(model["provider"], "unit-openai")
