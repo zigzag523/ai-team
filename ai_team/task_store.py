@@ -7,6 +7,7 @@ import json
 import os
 import re
 import tempfile
+import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,6 +24,7 @@ TASK_STATUSES = frozenset({
     "review_failed", "plan_failed", "quota_paused", "router_paused",
     "interrupted", "patch_ready", "cancelled",
 })
+TASK_MODES = frozenset({"auto", "codex", "router"})
 _SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{25,}\b"),
@@ -66,6 +68,21 @@ def _state_directory(root: Path) -> Path:
     return directory
 
 
+def _git_head_commit(root: Path) -> str | None:
+    """Return the immutable current commit, or None for non-Git/unborn projects."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD^{commit}"],
+            text=True, capture_output=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    commit = proc.stdout.strip().lower()
+    return commit if re.fullmatch(r"[0-9a-f]{40,64}", commit) else None
+
+
 def _secret_like(value: str) -> bool:
     return any(pattern.search(value) for pattern in _SECRET_PATTERNS)
 
@@ -102,6 +119,21 @@ class TaskStore:
             raise TaskCorruptError("В записи задачи некорректный текст запроса.")
         if not isinstance(status, str) or status not in TASK_STATUSES:
             raise TaskCorruptError("В записи задачи неизвестный статус.")
+        pipeline_complete = value.get("auto_pipeline_complete", False)
+        auto_pipeline = value.get("auto_pipeline", False)
+        isolate = value.get("isolate", False)
+        planner_mode = value.get("planner_mode", "auto")
+        reviewer_mode = value.get("reviewer_mode", "auto")
+        repair_cycles = value.get("repair_cycles", 0)
+        if type(pipeline_complete) is not bool or type(auto_pipeline) is not bool or type(isolate) is not bool:
+            raise TaskCorruptError("В записи задачи некорректные флаги автопроцесса/изоляции.")
+        if (
+            not isinstance(planner_mode, str) or planner_mode not in TASK_MODES
+            or not isinstance(reviewer_mode, str) or reviewer_mode not in TASK_MODES
+        ):
+            raise TaskCorruptError("В записи задачи указан неизвестный режим planner/reviewer.")
+        if type(repair_cycles) is not int or not 0 <= repair_cycles <= 100:
+            raise TaskCorruptError("В записи задачи некорректное число циклов исправления.")
         revision = value.get("revision", 0)
         if type(revision) is not int or revision < 0:
             raise TaskCorruptError("В записи задачи некорректная ревизия.")
@@ -114,6 +146,12 @@ class TaskStore:
                     raise TaskCorruptError("Задача принадлежит другому Git-проекту.")
             except (OSError, RuntimeError):
                 raise TaskCorruptError("В записи задачи некорректный корень проекта.") from None
+        baseline_commit = value.get("baseline_commit")
+        if baseline_commit is not None and (
+            not isinstance(baseline_commit, str)
+            or re.fullmatch(r"[0-9a-f]{40,64}", baseline_commit) is None
+        ):
+            raise TaskCorruptError("В записи задачи некорректный baseline commit.")
         history = value.get("history", [])
         if not isinstance(history, list) or len(history) > MAX_HISTORY_EVENTS:
             raise TaskCorruptError("В записи задачи повреждена история переходов.")
@@ -126,9 +164,61 @@ class TaskStore:
                     or (previous is not None and (not isinstance(previous, str) or previous not in TASK_STATUSES))
                     or not isinstance(event.get("at"), str)):
                 raise TaskCorruptError("В записи задачи повреждена история переходов.")
+        worktree = value.get("worktree")
+        if worktree is not None:
+            required_worktree_fields = {
+                "schema_version", "state", "task_id", "project_root", "path",
+                "branch", "base_commit", "updated_at", "issue",
+            }
+            if not isinstance(worktree, dict) or set(worktree) != required_worktree_fields:
+                raise TaskCorruptError("В записи задачи повреждено состояние Git worktree.")
+            if (
+                type(worktree.get("schema_version")) is not int
+                or worktree["schema_version"] != 1
+                or worktree.get("task_id") != task_id
+                or worktree.get("project_root") != str(self.root)
+                or not isinstance(worktree.get("state"), str)
+                or worktree["state"] not in {"creating", "ready", "needs_review"}
+                or worktree.get("branch") != "ai-team/task-" + task_id
+                or not isinstance(worktree.get("base_commit"), str)
+                or re.fullmatch(r"[0-9a-f]{40,64}", worktree["base_commit"]) is None
+                or not isinstance(worktree.get("path"), str)
+                or not Path(worktree["path"]).is_absolute()
+                or chr(0) in worktree["path"]
+                or os.path.normpath(worktree["path"]) != worktree["path"]
+                or not isinstance(worktree.get("updated_at"), str)
+                or not 1 <= len(worktree["updated_at"]) <= 64
+                or (
+                    worktree.get("issue") is not None
+                    and (
+                        not isinstance(worktree.get("issue"), str)
+                        or worktree["issue"] not in {
+                            "worktree_unverifiable", "identity_mismatch", "head_mismatch",
+                            "unexpected_changes", "unexpected_task_state",
+                        }
+                    )
+                )
+                or (worktree["state"] == "needs_review" and worktree.get("issue") is None)
+                or (worktree["state"] != "needs_review" and worktree.get("issue") is not None)
+            ):
+                raise TaskCorruptError("В записи задачи некорректны идентификаторы Git worktree.")
+            try:
+                recorded_at = datetime.fromisoformat(worktree["updated_at"].replace("Z", "+00:00"))
+                if recorded_at.tzinfo is None:
+                    raise ValueError("timezone required")
+            except ValueError:
+                raise TaskCorruptError("В записи задачи некорректное время состояния Git worktree.") from None
         result = dict(value)
+        # Discard legacy performance telemetry; it is outside the autonomous core.
+        result.pop("stage_metrics", None)
         result["revision"] = revision
         result["history"] = list(history)
+        result["auto_pipeline_complete"] = pipeline_complete
+        result["auto_pipeline"] = auto_pipeline
+        result["isolate"] = isolate
+        result["planner_mode"] = planner_mode
+        result["reviewer_mode"] = reviewer_mode
+        result["repair_cycles"] = repair_cycles
         return result
 
     def _read_path(self, path: Path, expected_id: str) -> dict[str, Any]:
@@ -203,6 +293,12 @@ class TaskStore:
         with self._write_lock(task_id):
             existing = self._read_path(path, task_id) if path.exists() else None
             actual = existing["revision"] if existing else 0
+            if (
+                existing
+                and existing.get("baseline_commit") is not None
+                and validated_input.get("baseline_commit") != existing["baseline_commit"]
+            ):
+                raise TaskStoreError("Baseline commit задачи неизменяем; создай новую задачу для другого состояния проекта.")
             if actual != expected:
                 raise TaskConflictError(
                     f"Задача {task_id} уже обновлена другим процессом "
@@ -235,6 +331,12 @@ class TaskStore:
         request: str,
         baseline_paths: list[str],
         baseline_hashes: dict[str, str] | None = None,
+        baseline_commit: str | None = None,
+        *,
+        auto_pipeline: bool = False,
+        planner_mode: str = "auto",
+        reviewer_mode: str = "auto",
+        isolate: bool = False,
     ) -> dict[str, Any]:
         if not isinstance(title, str) or not isinstance(request, str):
             raise TaskStoreError("Название и текст задачи должны быть строками.")
@@ -251,6 +353,21 @@ class TaskStore:
             raise TaskStoreError("Некорректный список исходных изменений проекта.")
         if baseline_hashes is not None and not isinstance(baseline_hashes, dict):
             raise TaskStoreError("Некорректная карта исходных хешей проекта.")
+        if type(auto_pipeline) is not bool or type(isolate) is not bool:
+            raise TaskStoreError("Флаги auto_pipeline и isolate должны быть bool.")
+        if (
+            not isinstance(planner_mode, str) or planner_mode not in TASK_MODES
+            or not isinstance(reviewer_mode, str) or reviewer_mode not in TASK_MODES
+        ):
+            raise TaskStoreError("Неизвестный режим planner/reviewer.")
+        if baseline_commit is None:
+            baseline_commit = _git_head_commit(self.root)
+        if baseline_commit is not None and (
+            not isinstance(baseline_commit, str)
+            or re.fullmatch(r"[0-9a-fA-F]{40,64}", baseline_commit) is None
+        ):
+            raise TaskStoreError("Нужен полный SHA commit для фиксации исходной версии задачи.")
+        baseline_commit = baseline_commit.lower() if baseline_commit else None
         task_id = os.urandom(16).hex()[:10]
         stamp = _now()
         item: dict[str, Any] = {
@@ -258,9 +375,16 @@ class TaskStore:
             "request": request, "status": "created", "created_at": stamp,
             "updated_at": stamp, "project_root": str(self.root), "project_name": self.root.name,
             "baseline_paths": list(baseline_paths), "baseline_hashes": dict(baseline_hashes or {}),
+            "baseline_commit": baseline_commit,
             "planner_advice": "", "plan": "", "execution_report": "", "review_report": "",
             "after_hashes": {}, "allowed_paths": [], "unexpected_paths": [], "error": "",
             "revision": 0, "history": [],
+            "auto_pipeline_complete": False,
+            "auto_pipeline": auto_pipeline,
+            "planner_mode": planner_mode,
+            "reviewer_mode": reviewer_mode,
+            "isolate": isolate,
+            "repair_cycles": 0,
         }
         self.save(item)
         return item

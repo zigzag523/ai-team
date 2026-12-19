@@ -3,9 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ai_team.router_policy import (
-    RouterPolicyError, approved_paid_route, approved_routes, load_policy, restrict_router_config,
-)
+from ai_team.router_policy import RouterPolicyError, approved_routes, load_policy, restrict_router_config
 
 
 class RouterPolicyTests(unittest.TestCase):
@@ -13,25 +11,53 @@ class RouterPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "missing.json"
             self.assertEqual(load_policy(path)["router_free_routes"], {})
-            self.assertEqual(load_policy(path)["router_paid_routes"], {})
             with self.assertRaises(RouterPolicyError):
                 approved_routes("planner", path)
-            with self.assertRaises(RouterPolicyError):
-                approved_paid_route("planner", path)
 
-    def test_loads_and_deduplicates_explicit_pairs(self):
+    def test_exact_confirmed_free_pairs_are_accepted_and_deduplicated(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "policy.json"
             path.write_text(json.dumps({
                 "schema_version": 1,
                 "router_free_routes": {"planner": [
-                    {"provider": "gemini", "model": "flash-free"},
-                    {"provider": "gemini", "model": "flash-free"},
-                    {"provider": "", "model": "ignored"},
+                    {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+                    {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+                    {"provider": "openrouter", "model": "openrouter/free"},
+                    {"provider": "openrouter", "model": "vendor/model:free"},
                 ]},
             }), encoding="utf-8")
             routes = approved_routes("planner", path)
-            self.assertEqual(routes, [{"provider": "gemini", "model": "flash-free"}])
+            self.assertEqual(len(routes), 3)
+            self.assertEqual(routes[0], {"provider": "gemini", "model": "gemini-3.5-flash-lite"})
+            self.assertEqual(routes[1], {"provider": "openrouter", "model": "openrouter/free"})
+
+    def test_unconfirmed_provider_or_model_is_rejected(self):
+        bad_pairs = [
+            ("gemini", "gemini-3.1-pro"),
+            ("openrouter", "vendor/model"),
+            ("groq", "fast"),
+            ("cerebras", "instruct"),
+        ]
+        for provider, model in bad_pairs:
+            with self.subTest(provider=provider, model=model), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "policy.json"
+                path.write_text(json.dumps({
+                    "schema_version": 1,
+                    "router_free_routes": {"planner": [{"provider": provider, "model": model}]},
+                }), encoding="utf-8")
+                with self.assertRaises(RouterPolicyError):
+                    load_policy(path)
+
+    def test_unsupported_policy_fields_are_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "policy.json"
+            path.write_text(json.dumps({
+                "schema_version": 1,
+                "router_free_routes": {},
+                "unsupported_policy_field": {},
+            }), encoding="utf-8")
+            with self.assertRaises(RouterPolicyError):
+                load_policy(path)
 
     def test_rejects_symlink_policy(self):
         with tempfile.TemporaryDirectory() as td:
@@ -45,73 +71,20 @@ class RouterPolicyTests(unittest.TestCase):
 
     def test_only_exact_allowlisted_routes_survive(self):
         config = {"roles": {"reviewer": [
-            {"provider": "gemini", "model": "free-review"},
-            {"provider": "openrouter", "model": "paid-review"},
+            {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+            {"provider": "openrouter", "model": "some-paid-model"},
         ]}, "limits": {"max_output_tokens": 1000}}
         result = restrict_router_config(config, "reviewer", [
-            {"provider": "gemini", "model": "free-review"},
+            {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
         ])
-        self.assertEqual(len(result["roles"]["reviewer"]), 1)
+        self.assertEqual(result["roles"]["reviewer"], [
+            {"provider": "gemini", "model": "gemini-3.5-flash-lite"}
+        ])
         self.assertEqual(len(config["roles"]["reviewer"]), 2)
         with self.assertRaises(RouterPolicyError):
-            restrict_router_config(config, "reviewer", [{"provider": "gemini", "model": "other"}])
-
-
-    def test_paid_route_is_separate_and_only_tooken_club_is_allowed(self):
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "policy.json"
-            path.write_text(json.dumps({
-                "schema_version": 1,
-                "router_free_routes": {"planner": [
-                    {"provider": "gemini", "model": "flash-free"},
-                ]},
-                "router_paid_routes": {"planner": [
-                    {"provider": "tookenclub", "model": "gpt-5.5"},
-                ]},
-            }), encoding="utf-8")
-            self.assertEqual(
-                approved_routes("planner", path),
-                [{"provider": "gemini", "model": "flash-free"}],
-            )
-            self.assertEqual(
-                approved_paid_route("planner", path),
-                {"provider": "tookenclub", "model": "gpt-5.5"},
-            )
-
-    def test_paid_route_rejects_other_providers_and_multiple_models(self):
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "policy.json"
-            path.write_text(json.dumps({
-                "schema_version": 1,
-                "router_paid_routes": {"planner": [
-                    {"provider": "openrouter", "model": "some-paid-model"},
-                ]},
-            }), encoding="utf-8")
-            with self.assertRaises(RouterPolicyError):
-                approved_paid_route("planner", path)
-
-            path.write_text(json.dumps({
-                "schema_version": 1,
-                "router_paid_routes": {"planner": [
-                    {"provider": "tookenclub", "model": "gpt-5.5"},
-                    {"provider": "tookenclub", "model": "claude-opus"},
-                ]},
-            }), encoding="utf-8")
-            with self.assertRaises(RouterPolicyError):
-                approved_paid_route("planner", path)
-
-    def test_paid_route_is_rejected_for_coder_role(self):
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "policy.json"
-            path.write_text(json.dumps({
-                "schema_version": 1,
-                "router_paid_routes": {"coder": [
-                    {"provider": "tookenclub", "model": "gpt-5.5"},
-                ]},
-            }), encoding="utf-8")
-            with self.assertRaises(RouterPolicyError):
-                load_policy(path)
-
+            restrict_router_config(config, "reviewer", [
+                {"provider": "openrouter", "model": "some-paid-model"}
+            ])
 
 
 if __name__ == "__main__":

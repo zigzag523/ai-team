@@ -1,0 +1,1089 @@
+"""Extensible provider adapters and model catalogue for the existing AI Team Router.
+
+No provider credentials are persisted. The catalogue stores only connection
+metadata and explicitly supplied model capabilities/pricing. Built-in
+OpenAI-compatible transport is stdlib-only; provider-specific protocols can
+be installed as Python entry points or registered by an embedding application.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.metadata
+import json
+import os
+import re
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping
+
+from ai_team.secret_scan import contains_secret_in_payload, contains_secret_like_text
+
+SCHEMA_VERSION = 1
+MAX_CATALOG_BYTES = 512 * 1024
+MAX_PROVIDERS = 100
+MAX_MODELS_PER_PROVIDER = 500
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+PROVIDER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}$")
+ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,79}$")
+BILLING_TYPES = frozenset({"free", "paid", "unknown"})
+CAPABILITIES = frozenset({
+    "chat", "streaming", "structured_output", "tools", "vision",
+    "json_mode", "reasoning", "fast",
+})
+
+
+class ProviderPlatformError(RuntimeError):
+    """Safe provider platform configuration or operation failure."""
+
+
+class AdapterError(ProviderPlatformError):
+    """Normalized provider failure; raw response bodies and credentials are never exposed."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        category: str = "provider_error",
+        status: int | None = None,
+        transient: bool = False,
+        retry_after: float | None = None,
+        uncertain_result: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.category = category
+        self.status = status
+        self.transient = transient
+        self.retry_after = retry_after
+        self.uncertain_result = uncertain_result
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    provider: str
+    model_id: str
+    display_name: str
+    protocol: str
+    capabilities: frozenset[str] = frozenset({"chat"})
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+    requests_per_minute: int | None = None
+    tokens_per_minute: int | None = None
+    available: bool = True
+    connection_state: str = "configured"
+    pricing_source: str | None = None
+    input_price_per_million: float | None = None
+    output_price_per_million: float | None = None
+    streaming: bool = False
+    structured_output: bool = False
+
+    def cost_usd(self, input_tokens: int | None, output_tokens: int | None) -> float | None:
+        if self.input_price_per_million is None or self.output_price_per_million is None:
+            return None
+        if input_tokens is None or output_tokens is None:
+            return None
+        if min(input_tokens, output_tokens) < 0:
+            return None
+        return (
+            input_tokens * self.input_price_per_million
+            + output_tokens * self.output_price_per_million
+        ) / 1_000_000
+
+
+@dataclass(frozen=True)
+class ProviderRequest:
+    model: str
+    prompt: str
+    system: str = ""
+    max_output_tokens: int = 1200
+    timeout_seconds: int = 60
+    required_capabilities: frozenset[str] = frozenset({"chat"})
+    metadata: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ProviderResponse:
+    text: str
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    finish_reason: str | None = None
+    request_id: str | None = None
+
+
+class SecretResolver(ABC):
+    """Credential resolver contract; implementations must never log returned values."""
+
+    @abstractmethod
+    def resolve(self, secret_name: str) -> str | None:
+        raise NotImplementedError
+
+
+class EnvironmentSecretResolver(SecretResolver):
+    """Resolve provider keys from explicitly named environment variables."""
+
+    def resolve(self, secret_name: str) -> str | None:
+        value = os.environ.get(secret_name)
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+class MappingSecretResolver(SecretResolver):
+    """In-memory resolver for tests or embedding an existing SecretStore."""
+
+    def __init__(self, values: Mapping[str, str]):
+        self._values = dict(values)
+
+    def resolve(self, secret_name: str) -> str | None:
+        value = self._values.get(secret_name)
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+class CallableSecretResolver(SecretResolver):
+    """Bridge an existing SecretStore using a read-only name-to-value callback.
+
+    Example: CallableSecretResolver(secret_store.get_secret). The callback is
+    never logged, and exceptions are converted to a missing-secret result.
+    """
+
+    def __init__(self, resolver: Callable[[str], str | None]):
+        if not callable(resolver):
+            raise TypeError("resolver must be callable")
+        self._resolver = resolver
+
+    def resolve(self, secret_name: str) -> str | None:
+        try:
+            value = self._resolver(secret_name)
+        except Exception:
+            return None
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+class ProviderAdapter(ABC):
+    """SDK contract for a provider protocol implementation.
+
+    Implementations receive the validated non-secret provider definition, a
+    resolved secret and a normalized request. Add an adapter without editing
+    ModelRouter or the orchestrator, then register it under its protocol.
+    """
+
+    protocol: str
+    supported_request_capabilities: frozenset[str] = frozenset({"chat"})
+
+    @abstractmethod
+    def complete(
+        self, provider: Mapping[str, Any], api_key: str, request: ProviderRequest,
+        opener: Callable, model: ModelSpec,
+    ) -> ProviderResponse:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_models(
+        self, provider: Mapping[str, Any], api_key: str, opener: Callable, timeout: int,
+    ) -> list[str]:
+        raise NotImplementedError
+
+    def health_check(
+        self, provider: Mapping[str, Any], api_key: str, opener: Callable, timeout: int,
+    ) -> bool:
+        self.list_models(provider, api_key, opener, timeout)
+        return True
+
+    def cancel(self, provider: Mapping[str, Any], request_id: str) -> bool:
+        """Return True only when the remote API confirms cancellation."""
+        return False
+
+
+def _retry_after(headers: Any) -> float | None:
+    value = headers.get("Retry-After") if headers else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return max(0.0, min(float(value.strip()), 86_400.0))
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            return max(0.0, min((date - datetime.now(timezone.utc)).total_seconds(), 86_400.0))
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def _classify_http(status: int, body: bytes) -> tuple[str, str, bool]:
+    try:
+        payload = json.loads(body[:16_384].decode("utf-8", errors="replace"))
+    except (ValueError, UnicodeDecodeError):
+        payload = {}
+    hints: list[str] = []
+
+    def collect(value: Any, depth: int = 0) -> None:
+        if depth > 4 or len(hints) >= 20:
+            return
+        if isinstance(value, dict):
+            for key, nested in value.items():
+                if key in {"message", "code", "type", "status"} and isinstance(nested, str):
+                    hints.append(nested[:200].lower())
+                elif isinstance(nested, (dict, list)):
+                    collect(nested, depth + 1)
+        elif isinstance(value, list):
+            for nested in value[:10]:
+                collect(nested, depth + 1)
+
+    collect(payload)
+    hint = " ".join(hints)
+    if status == 401:
+        return "auth", "API key was rejected by the provider", False
+    if status == 403:
+        if any(term in hint for term in ("quota", "billing", "spend_limit", "credits")):
+            return "billing", "Provider denied access because of quota or billing", False
+        return "permission", "Provider denied access to this API or model", False
+    if status == 402 or (status == 429 and any(term in hint for term in ("insufficient_quota", "billing", "credits"))):
+        return "billing", "Provider requires an available balance or quota", False
+    if status == 429:
+        return "rate_limit", "Provider rate limit reached", True
+    if status == 404:
+        return "not_found", "Provider endpoint or model was not found", False
+    if status in {408, 409, 425, 500, 502, 503, 504}:
+        return "transient", "Provider temporarily unavailable", True
+    if status == 413:
+        return "request_too_large", "Provider rejected the request size", False
+    return "provider_error", "Provider rejected the request", False
+
+
+def _safe_base_url(value: str) -> str:
+    if not isinstance(value, str) or len(value) > 500:
+        raise ProviderPlatformError("base_url must be a URL shorter than 500 characters.")
+    parsed = urllib.parse.urlsplit(value.strip())
+    if contains_secret_like_text(value) or parsed.scheme not in {"https", "http"} or not parsed.hostname:
+        raise ProviderPlatformError("base_url must be an absolute HTTP(S) URL.")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ProviderPlatformError("base_url must not contain credentials, query parameters or fragments.")
+    if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise ProviderPlatformError("HTTP is allowed only for localhost providers; use HTTPS otherwise.")
+    return value.rstrip("/")
+
+
+def _validate_provider_id(value: str) -> str:
+    if not isinstance(value, str) or not PROVIDER_ID_RE.fullmatch(value):
+        raise ProviderPlatformError("provider_id must be a lowercase slug (2–40 characters).")
+    return value
+
+
+def _validate_capabilities(value: Iterable[str]) -> list[str]:
+    try:
+        values = list(value)
+    except TypeError:
+        raise ProviderPlatformError("Model capabilities must be a list.") from None
+    if any(not isinstance(item, str) or item not in CAPABILITIES for item in values):
+        raise ProviderPlatformError("Unknown model capability.")
+    return sorted(set(values))
+
+
+class OpenAICompatibleAdapter(ProviderAdapter):
+    """Adapter for APIs implementing /chat/completions and /models."""
+
+    protocol = "openai-compatible"
+    supports_cancellation = False
+    supported_request_capabilities = frozenset({"chat", "structured_output", "json_mode"})
+
+    @staticmethod
+    def _request(
+        opener: Callable, url: str, method: str, headers: dict[str, str],
+        body: dict[str, Any] | None, timeout: int, *, sent: bool,
+    ) -> dict[str, Any]:
+        if body is not None and contains_secret_in_payload(body):
+            raise AdapterError("Request payload looks like it contains a secret.", category="secret_guard")
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with opener(request, timeout=timeout) as response:
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise AdapterError("Provider response exceeded 8 MiB.", category="response_too_large")
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise AdapterError("Provider returned an invalid JSON object.", category="invalid_response")
+            return parsed
+        except urllib.error.HTTPError as exc:
+            try:
+                raw_error = exc.read(16_384)
+            except Exception:
+                raw_error = b""
+            category, message, transient = _classify_http(exc.code, raw_error)
+            raise AdapterError(
+                message, category=category, status=exc.code, transient=transient,
+                retry_after=_retry_after(exc.headers), uncertain_result=False,
+            ) from None
+        except (TimeoutError, urllib.error.URLError, OSError) as exc:
+            reason = getattr(exc, "reason", None)
+            is_timeout = isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError)
+            category = "timeout_uncertain" if is_timeout and sent else "network"
+            raise AdapterError(
+                "Provider request timed out; remote completion may be unknown."
+                if category == "timeout_uncertain" else "Provider network request failed.",
+                category=category, transient=True, uncertain_result=sent,
+            ) from None
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise AdapterError("Provider returned malformed JSON.", category="invalid_response") from None
+
+    def _headers(self, api_key: str) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+    def list_models(
+        self, provider: Mapping[str, Any], api_key: str, opener: Callable, timeout: int,
+    ) -> list[str]:
+        payload = self._request(
+            opener, f"{provider['base_url']}/models", "GET",
+            self._headers(api_key), None, timeout, sent=False,
+        )
+        data = payload.get("data")
+        if not isinstance(data, list):
+            raise AdapterError("Model discovery response did not contain a data list.", category="invalid_response")
+        result = []
+        for item in data[:1000]:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                value = item["id"].strip()
+                if value and MODEL_ID_RE.fullmatch(value):
+                    result.append(value)
+        return sorted(set(result))
+
+    def complete(
+        self, provider: Mapping[str, Any], api_key: str, request: ProviderRequest,
+        opener: Callable, model: ModelSpec,
+    ) -> ProviderResponse:
+        if "chat" not in model.capabilities:
+            raise AdapterError("Selected model is not declared as chat-capable.", category="incompatible_model")
+        messages = []
+        if request.system:
+            messages.append({"role": "system", "content": request.system})
+        messages.append({"role": "user", "content": request.prompt})
+        payload: dict[str, Any] = {
+            "model": request.model, "messages": messages,
+            "max_tokens": request.max_output_tokens, "stream": False,
+        }
+        if {"structured_output", "json_mode"} & set(request.required_capabilities):
+            payload["response_format"] = {"type": "json_object"}
+        response = self._request(
+            opener, f"{provider['base_url']}/chat/completions", "POST",
+            self._headers(api_key), payload, request.timeout_seconds, sent=True,
+        )
+        choices = response.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise AdapterError("Provider response did not contain a completion choice.", category="invalid_response")
+        message = choices[0].get("message")
+        content = message.get("content") if isinstance(message, dict) else ""
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") for part in content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
+        if not isinstance(content, str) or not content.strip():
+            raise AdapterError("Provider returned an empty completion.", category="empty_response")
+        usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
+        inp, out, total = usage.get("prompt_tokens"), usage.get("completion_tokens"), usage.get("total_tokens")
+
+        def token_count(value: Any) -> int | None:
+            return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+        request_id = response.get("id")
+        if not isinstance(request_id, str) or len(request_id) > 160:
+            request_id = None
+        finish = choices[0].get("finish_reason")
+        if not isinstance(finish, str):
+            finish = None
+        return ProviderResponse(content, token_count(inp), token_count(out), token_count(total), finish, request_id)
+
+
+class ProviderRegistry:
+    """Persistent provider/model catalogue plus runtime adapter registration."""
+
+    def __init__(
+        self,
+        *,
+        catalog_path: Path | None = None,
+        adapters: Mapping[str, ProviderAdapter] | None = None,
+        secret_resolver: SecretResolver | None = None,
+        keys: Mapping[str, str] | None = None,
+        opener: Callable | None = None,
+        load_entry_points: bool = True,
+    ):
+        if catalog_path is None:
+            base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).expanduser()
+            catalog_path = base / "ai-team" / "providers.json"
+        self.path = catalog_path
+        if secret_resolver is not None:
+            self.secret_resolver = secret_resolver
+        elif keys is not None:
+            self.secret_resolver = MappingSecretResolver(keys)
+        else:
+            self.secret_resolver = EnvironmentSecretResolver()
+        self.opener = opener or _safe_provider_opener()
+        self.adapters: dict[str, ProviderAdapter] = {OpenAICompatibleAdapter.protocol: OpenAICompatibleAdapter()}
+        if adapters:
+            for protocol, adapter in adapters.items():
+                self.register_adapter(protocol, adapter)
+        if load_entry_points:
+            self._load_entry_points()
+
+    def register_adapter(self, protocol: str, adapter: ProviderAdapter) -> None:
+        if not isinstance(protocol, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{1,39}", protocol):
+            raise ProviderPlatformError("Adapter protocol must be a lowercase slug.")
+        if not isinstance(adapter, ProviderAdapter):
+            raise ProviderPlatformError("Adapter must implement ProviderAdapter.")
+        if getattr(adapter, "protocol", None) != protocol:
+            raise ProviderPlatformError("Adapter protocol does not match its registration key.")
+        self.adapters[protocol] = adapter
+
+    def _load_entry_points(self) -> None:
+        try:
+            points = importlib.metadata.entry_points()
+            selected = points.select(group="ai_team.providers") if hasattr(points, "select") else points.get("ai_team.providers", [])
+            for point in selected:
+                try:
+                    factory = point.load()
+                    if isinstance(factory, type):
+                        adapter = factory()
+                    elif isinstance(factory, ProviderAdapter):
+                        adapter = factory
+                    elif callable(factory):
+                        adapter = factory()
+                    else:
+                        adapter = factory
+                    protocol = getattr(adapter, "protocol", point.name)
+                    self.register_adapter(protocol, adapter)
+                except Exception:
+                    # A broken optional plugin must not prevent built-in providers
+                    # from working. It is reported when that protocol is selected.
+                    continue
+        except Exception:
+            return
+
+    def _read(self) -> dict[str, Any]:
+        if self.path.is_symlink():
+            raise ProviderPlatformError("Provider catalogue must not be a symlink.")
+        if not self.path.exists():
+            return {"schema_version": SCHEMA_VERSION, "providers": {}}
+        try:
+            if not self.path.is_file() or self.path.stat().st_size > MAX_CATALOG_BYTES:
+                raise ProviderPlatformError("Provider catalogue is too large or unavailable.")
+            if os.name == "posix" and self.path.stat().st_mode & 0o077:
+                raise ProviderPlatformError("Provider catalogue permissions must be 600.")
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except ProviderPlatformError:
+            raise
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raise ProviderPlatformError("Provider catalogue is invalid; original file was preserved.") from None
+        if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+            raise ProviderPlatformError("Unsupported provider catalogue schema.")
+        providers = data.get("providers")
+        if not isinstance(providers, dict) or len(providers) > MAX_PROVIDERS:
+            raise ProviderPlatformError("Invalid provider catalogue.")
+        for provider_id, item in providers.items():
+            self._validate_definition(provider_id, item)
+        return data
+
+    def _validate_definition(self, provider_id: str, item: Any) -> dict[str, Any]:
+        _validate_provider_id(provider_id)
+        if not isinstance(item, dict) or item.get("id") != provider_id:
+            raise ProviderPlatformError("Provider definition ID mismatch.")
+        allowed_fields = {
+            "id", "label", "protocol", "base_url", "api_key_env",
+            "billing_type", "allow_paid", "enabled", "models",
+            "connection_state", "last_checked_at",
+        }
+        if set(item) - allowed_fields:
+            raise ProviderPlatformError("Provider catalogue contains unsupported fields; secrets must never be stored there.")
+        protocol = item.get("protocol")
+        if not isinstance(protocol, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{1,39}", protocol):
+            raise ProviderPlatformError("Invalid provider protocol slug.")
+        base_url = _safe_base_url(item.get("base_url", ""))
+        key_name = item.get("api_key_env")
+        if not isinstance(key_name, str) or not ENV_NAME_RE.fullmatch(key_name):
+            raise ProviderPlatformError("api_key_env must be an environment variable name.")
+        billing = item.get("billing_type")
+        if billing not in BILLING_TYPES:
+            raise ProviderPlatformError("billing_type must be free, paid or unknown.")
+        if type(item.get("enabled")) is not bool or type(item.get("allow_paid")) is not bool:
+            raise ProviderPlatformError("Provider enabled and allow_paid must be booleans.")
+        label = item.get("label")
+        if not isinstance(label, str) or not 1 <= len(label.strip()) <= 80:
+            raise ProviderPlatformError("Provider label must contain 1–80 characters.")
+        models = item.get("models", [])
+        if not isinstance(models, list) or len(models) > MAX_MODELS_PER_PROVIDER:
+            raise ProviderPlatformError("Invalid provider model list.")
+        seen: set[str] = set()
+        for model in models:
+            self._validate_model(provider_id, protocol, model)
+            if model["model_id"] in seen:
+                raise ProviderPlatformError("Duplicate model IDs in provider catalogue.")
+            seen.add(model["model_id"])
+        if billing != "paid" and item["allow_paid"]:
+            raise ProviderPlatformError("allow_paid can only be enabled for a paid provider.")
+        return item
+
+    def _validate_model(self, provider_id: str, protocol: str, value: Any) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise ProviderPlatformError("Model definition must be an object.")
+        allowed_fields = {
+            "provider", "model_id", "display_name", "protocol", "capabilities",
+            "context_window", "max_output_tokens", "requests_per_minute", "tokens_per_minute",
+            "input_price_per_million", "output_price_per_million", "enabled", "pricing_source",
+        }
+        if set(value) - allowed_fields:
+            raise ProviderPlatformError("Model catalogue contains unsupported fields.")
+        model_id = value.get("model_id")
+        if not isinstance(model_id, str) or not MODEL_ID_RE.fullmatch(model_id):
+            raise ProviderPlatformError("Invalid model_id.")
+        if value.get("provider") != provider_id or value.get("protocol") != protocol:
+            raise ProviderPlatformError("Model provider/protocol does not match its provider.")
+        name = value.get("display_name")
+        if not isinstance(name, str) or not 1 <= len(name) <= 120:
+            raise ProviderPlatformError("Model display_name must contain 1–120 characters.")
+        caps = _validate_capabilities(value.get("capabilities", ["chat"]))
+        for field_name in ("context_window", "max_output_tokens", "requests_per_minute", "tokens_per_minute"):
+            number = value.get(field_name)
+            if number is not None and (type(number) is not int or not 1 <= number <= 10_000_000):
+                raise ProviderPlatformError(f"{field_name} must be a positive integer when specified.")
+        for field_name in ("input_price_per_million", "output_price_per_million"):
+            price = value.get(field_name)
+            if price is not None and (
+                isinstance(price, bool) or not isinstance(price, (int, float))
+                or price < 0 or price > 1_000_000
+            ):
+                raise ProviderPlatformError(f"{field_name} must be a non-negative configured number.")
+        source = value.get("pricing_source")
+        has_price = value.get("input_price_per_million") is not None or value.get("output_price_per_million") is not None
+        if has_price and (
+            not isinstance(source, str) or not 1 <= len(source.strip()) <= 240
+            or contains_secret_like_text(source)
+        ):
+            raise ProviderPlatformError("Pricing requires a non-secret verification source (URL or owner-verified reference).")
+        if type(value.get("enabled", True)) is not bool:
+            raise ProviderPlatformError("Model enabled must be boolean.")
+        return value
+
+    def _write(self, data: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if self.path.parent.is_symlink() or self.path.is_symlink():
+            raise ProviderPlatformError("Unsafe provider catalogue path.")
+        os.chmod(self.path.parent, 0o700)
+        lock_path = self.path.with_suffix(".lock")
+        if lock_path.is_symlink():
+            raise ProviderPlatformError("Provider catalogue lock must not be a symlink.")
+        import fcntl
+        fd_lock = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.fchmod(fd_lock, 0o600)
+            fcntl.flock(fd_lock, fcntl.LOCK_EX)
+            # Re-read after locking to avoid dropping concurrent catalogue updates.
+            if self.path.exists():
+                latest = self._read()
+                data = latest if data is latest else data
+            encoded = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            if len(encoded.encode("utf-8")) > MAX_CATALOG_BYTES:
+                raise ProviderPlatformError("Provider catalogue exceeds 512 KiB.")
+            fd, name = tempfile.mkstemp(prefix=".providers-", dir=self.path.parent)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(encoded)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(name, self.path)
+                os.chmod(self.path, 0o600)
+                try:
+                    directory_fd = os.open(self.path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
+                except OSError:
+                    pass
+            finally:
+                try:
+                    os.unlink(name)
+                except FileNotFoundError:
+                    pass
+        finally:
+            fcntl.flock(fd_lock, fcntl.LOCK_UN)
+            os.close(fd_lock)
+
+    def _mutate(self, mutation: Callable[[dict[str, Any]], Any]) -> Any:
+        # The lock is taken by _write; mutations are merged/re-read under that lock
+        # by callers through the dedicated transactional helper below.
+        data = self._read()
+        result = mutation(data)
+        self._write(data)
+        return result
+
+    @property
+    def provider_ids(self) -> set[str]:
+        return set(self._read()["providers"])
+
+    def provider(self, provider_id: str) -> dict[str, Any]:
+        providers = self._read()["providers"]
+        item = providers.get(provider_id)
+        if item is None:
+            raise ProviderPlatformError(f"Unknown provider '{provider_id}'.")
+        return dict(item)
+
+    def adapter_available(self, provider_id: str) -> bool:
+        provider = self.provider(provider_id)
+        return provider.get("protocol") in self.adapters
+
+    def supports_request_capabilities(
+        self, provider_id: str, required: Iterable[str],
+    ) -> bool:
+        try:
+            provider = self.provider(provider_id)
+            adapter = self._adapter(provider)
+            request_capabilities = set(required) & {
+                "streaming", "structured_output", "tools", "vision", "json_mode"
+            }
+            return request_capabilities <= set(adapter.supported_request_capabilities)
+        except (ProviderPlatformError, TypeError):
+            return False
+
+    def providers(self, *, include_disabled: bool = True) -> list[dict[str, Any]]:
+        values = list(self._read()["providers"].values())
+        if not include_disabled:
+            values = [item for item in values if item.get("enabled") is True]
+        result = []
+        for item in values:
+            public = dict(item)
+            public["adapter_available"] = public.get("protocol") in self.adapters
+            result.append(public)
+        return sorted(result, key=lambda item: item["id"])
+
+    def add_provider(
+        self, provider_id: str, label: str, *, protocol: str = "openai-compatible",
+        base_url: str, api_key_env: str, billing_type: str = "unknown",
+        allow_paid: bool = False,
+    ) -> dict[str, Any]:
+        provider_id = _validate_provider_id(provider_id)
+        if protocol not in self.adapters:
+            raise ProviderPlatformError(f"No adapter is registered for protocol '{protocol}'.")
+        if not isinstance(allow_paid, bool):
+            raise ProviderPlatformError("allow_paid must be boolean.")
+        if billing_type not in BILLING_TYPES:
+            raise ProviderPlatformError("billing_type must be free, paid or unknown.")
+        if billing_type == "paid" and allow_paid is not True:
+            raise ProviderPlatformError("Paid provider requires explicit allow_paid=True.")
+        if billing_type != "paid" and allow_paid:
+            raise ProviderPlatformError("allow_paid is valid only for a paid provider.")
+        definition = {
+            "id": provider_id, "label": _clean_label(label), "protocol": protocol,
+            "base_url": _safe_base_url(base_url), "api_key_env": api_key_env,
+            "billing_type": billing_type, "allow_paid": allow_paid,
+            "enabled": True, "models": [],
+        }
+        self._validate_definition(provider_id, definition)
+        with _catalog_lock(self.path):
+            data = self._read()
+            if provider_id in data["providers"]:
+                raise ProviderPlatformError(f"Provider '{provider_id}' already exists.")
+            if len(data["providers"]) >= MAX_PROVIDERS:
+                raise ProviderPlatformError("Provider catalogue limit reached.")
+            data["providers"][provider_id] = definition
+            self._write_locked(data)
+        return dict(definition)
+
+    def update_provider(
+        self, provider_id: str, *, label: str | None = None,
+        base_url: str | None = None, api_key_env: str | None = None,
+        billing_type: str | None = None, allow_paid: bool | None = None,
+        protocol: str | None = None,
+    ) -> dict[str, Any]:
+        """Update non-secret provider metadata without replacing its models."""
+        with _catalog_lock(self.path):
+            data = self._read()
+            provider = data["providers"].get(provider_id)
+            if provider is None:
+                raise ProviderPlatformError(f"Unknown provider '{provider_id}'.")
+            updated = dict(provider)
+            if label is not None:
+                updated["label"] = _clean_label(label)
+            if base_url is not None:
+                updated["base_url"] = _safe_base_url(base_url)
+            if api_key_env is not None:
+                if not isinstance(api_key_env, str) or not ENV_NAME_RE.fullmatch(api_key_env):
+                    raise ProviderPlatformError("api_key_env must be an environment variable name.")
+                updated["api_key_env"] = api_key_env
+            if protocol is not None:
+                if not isinstance(protocol, str) or protocol not in self.adapters:
+                    raise ProviderPlatformError("The requested provider protocol adapter is not registered.")
+                updated["protocol"] = protocol
+                for model in updated["models"]:
+                    model["protocol"] = protocol
+            if billing_type is not None:
+                if billing_type not in BILLING_TYPES:
+                    raise ProviderPlatformError("billing_type must be free, paid or unknown.")
+                updated["billing_type"] = billing_type
+                if billing_type != "paid":
+                    updated["allow_paid"] = False
+            if allow_paid is not None:
+                if type(allow_paid) is not bool:
+                    raise ProviderPlatformError("allow_paid must be boolean.")
+                updated["allow_paid"] = allow_paid
+            self._validate_definition(provider_id, updated)
+            data["providers"][provider_id] = updated
+            self._write_locked(data)
+            return dict(updated)
+
+    def update_model(
+        self, provider_id: str, model_id: str, *,
+        display_name: str | None = None, capabilities: Iterable[str] | None = None,
+        context_window: int | None = None, max_output_tokens: int | None = None,
+        requests_per_minute: int | None = None, tokens_per_minute: int | None = None,
+        input_price_per_million: float | None = None,
+        output_price_per_million: float | None = None,
+        pricing_source: str | None = None,
+    ) -> dict[str, Any]:
+        """Update declared model metadata; unspecified values are preserved."""
+        with _catalog_lock(self.path):
+            data = self._read()
+            provider = data["providers"].get(provider_id)
+            if provider is None:
+                raise ProviderPlatformError(f"Unknown provider '{provider_id}'.")
+            for model in provider["models"]:
+                if model.get("model_id") != model_id:
+                    continue
+                updated = dict(model)
+                values = {
+                    "display_name": display_name,
+                    "context_window": context_window,
+                    "max_output_tokens": max_output_tokens,
+                    "requests_per_minute": requests_per_minute,
+                    "tokens_per_minute": tokens_per_minute,
+                    "input_price_per_million": input_price_per_million,
+                    "output_price_per_million": output_price_per_million,
+                    "pricing_source": pricing_source,
+                }
+                for name, value in values.items():
+                    if value is not None:
+                        updated[name] = value
+                if capabilities is not None:
+                    updated["capabilities"] = _validate_capabilities(capabilities)
+                self._validate_model(provider_id, provider["protocol"], updated)
+                model.clear()
+                model.update(updated)
+                self._write_locked(data)
+                return dict(updated)
+            raise ProviderPlatformError(f"Unknown model '{provider_id}/{model_id}'.")
+
+    def add_model(
+        self, provider_id: str, model_id: str, *, display_name: str | None = None,
+        capabilities: Iterable[str] = ("chat",), context_window: int | None = None,
+        max_output_tokens: int | None = None, input_price_per_million: float | None = None,
+        output_price_per_million: float | None = None, available: bool = True,
+        pricing_source: str | None = None, requests_per_minute: int | None = None,
+        tokens_per_minute: int | None = None,
+    ) -> dict[str, Any]:
+        with _catalog_lock(self.path):
+            data = self._read()
+            provider = data["providers"].get(provider_id)
+            if provider is None:
+                raise ProviderPlatformError(f"Unknown provider '{provider_id}'.")
+            if len(provider["models"]) >= MAX_MODELS_PER_PROVIDER:
+                raise ProviderPlatformError("Provider model limit reached.")
+            if type(available) is not bool:
+                raise ProviderPlatformError("available must be boolean.")
+            model = {
+                "provider": provider_id, "model_id": model_id,
+                "display_name": display_name or model_id,
+                "protocol": provider["protocol"],
+                "capabilities": _validate_capabilities(capabilities),
+                "context_window": context_window,
+                "max_output_tokens": max_output_tokens,
+                "requests_per_minute": requests_per_minute,
+                "tokens_per_minute": tokens_per_minute,
+                "input_price_per_million": input_price_per_million,
+                "output_price_per_million": output_price_per_million,
+                "pricing_source": pricing_source,
+                "enabled": available,
+            }
+            self._validate_model(provider_id, provider["protocol"], model)
+            if any(item["model_id"] == model_id for item in provider["models"]):
+                raise ProviderPlatformError(f"Model '{model_id}' already exists.")
+            provider["models"].append(model)
+            self._write_locked(data)
+        return dict(model)
+
+    def set_provider_enabled(self, provider_id: str, enabled: bool) -> None:
+        if type(enabled) is not bool:
+            raise ProviderPlatformError("enabled must be boolean.")
+        with _catalog_lock(self.path):
+            data = self._read()
+            provider = data["providers"].get(provider_id)
+            if provider is None:
+                raise ProviderPlatformError(f"Unknown provider '{provider_id}'.")
+            provider["enabled"] = enabled
+            self._write_locked(data)
+
+    def set_model_enabled(self, provider_id: str, model_id: str, enabled: bool) -> None:
+        if type(enabled) is not bool:
+            raise ProviderPlatformError("enabled must be boolean.")
+        with _catalog_lock(self.path):
+            data = self._read()
+            provider = data["providers"].get(provider_id)
+            if provider is None:
+                raise ProviderPlatformError(f"Unknown provider '{provider_id}'.")
+            for model in provider["models"]:
+                if model["model_id"] == model_id:
+                    model["enabled"] = enabled
+                    self._write_locked(data)
+                    return
+            raise ProviderPlatformError(f"Unknown model '{model_id}'.")
+
+    def models(self, provider_id: str | None = None, *, include_disabled: bool = False) -> list[ModelSpec]:
+        providers = self._read()["providers"]
+        result = []
+        for ident, provider in providers.items():
+            if provider_id is not None and ident != provider_id:
+                continue
+            if not provider["enabled"] and not include_disabled:
+                continue
+            for item in provider["models"]:
+                if not item.get("enabled", True) and not include_disabled:
+                    continue
+                result.append(self._to_model_spec(provider, item))
+        return result
+
+    @staticmethod
+    def _to_model_spec(provider: Mapping[str, Any], model: Mapping[str, Any]) -> ModelSpec:
+        caps = frozenset(model["capabilities"])
+        return ModelSpec(
+            provider=provider["id"], model_id=model["model_id"],
+            display_name=model["display_name"], protocol=model["protocol"],
+            capabilities=caps, context_window=model.get("context_window"),
+            max_output_tokens=model.get("max_output_tokens"),
+            requests_per_minute=model.get("requests_per_minute"),
+            tokens_per_minute=model.get("tokens_per_minute"),
+            available=bool(model.get("enabled", True)),
+            connection_state=str(provider.get("connection_state", "configured")),
+            pricing_source=model.get("pricing_source"),
+            input_price_per_million=model.get("input_price_per_million"),
+            output_price_per_million=model.get("output_price_per_million"),
+            streaming="streaming" in caps,
+            structured_output="structured_output" in caps or "json_mode" in caps,
+        )
+
+    def model(self, provider_id: str, model_id: str) -> ModelSpec:
+        for item in self.models(provider_id):
+            if item.model_id == model_id:
+                return item
+        raise ProviderPlatformError(f"Model '{provider_id}/{model_id}' is not enabled or is not configured.")
+
+    def _api_key(self, provider: Mapping[str, Any]) -> str:
+        key_name = provider["api_key_env"]
+        try:
+            key = self.secret_resolver.resolve(key_name)
+        except Exception:
+            # A pluggable resolver may raise diagnostics containing backend
+            # details. Never allow those exceptions (or credential values) to
+            # escape the provider boundary.
+            key = None
+        if not isinstance(key, str) or not key.strip():
+            raise ProviderPlatformError(
+                f"Missing API key for provider '{provider['id']}'. Set environment variable {key_name} "
+                "or inject a SecretResolver backed by the application's SecretStore."
+            )
+        return key.strip()
+
+    def _adapter(self, provider: Mapping[str, Any]) -> ProviderAdapter:
+        adapter = self.adapters.get(provider["protocol"])
+        if adapter is None:
+            raise ProviderPlatformError(f"Provider adapter '{provider['protocol']}' is unavailable.")
+        return adapter
+
+    def complete(self, provider_id: str, request: ProviderRequest) -> ProviderResponse:
+        provider = self.provider(provider_id)
+        if not provider["enabled"]:
+            raise ProviderPlatformError(f"Provider '{provider_id}' is disabled.")
+        model = self.model(provider_id, request.model)
+        missing = set(request.required_capabilities) - set(model.capabilities)
+        if missing:
+            raise ProviderPlatformError(
+                f"Model '{provider_id}/{request.model}' lacks required capabilities: {', '.join(sorted(missing))}."
+            )
+        adapter = self._adapter(provider)
+        request_capabilities = set(request.required_capabilities) & {
+            "streaming", "structured_output", "tools", "vision", "json_mode"
+        }
+        unsupported = request_capabilities - set(adapter.supported_request_capabilities)
+        if unsupported:
+            raise ProviderPlatformError(
+                f"Adapter '{provider['protocol']}' cannot execute request capabilities: {', '.join(sorted(unsupported))}."
+            )
+        if not 1 <= request.timeout_seconds <= 3600 or not 1 <= request.max_output_tokens <= 1_000_000:
+            raise ProviderPlatformError("Invalid request timeout or max_output_tokens.")
+        key = self._api_key(provider)
+        opener = self.opener or _safe_provider_opener()
+        try:
+            return adapter.complete(provider, key, request, opener, model)
+        except AdapterError:
+            raise
+        except Exception:
+            raise AdapterError("Provider adapter failed without a safe diagnostic.", category="adapter_error") from None
+
+    def cancel(self, provider_id: str, request_id: str) -> bool:
+        provider = self.provider(provider_id)
+        if not isinstance(request_id, str) or not 1 <= len(request_id) <= 160:
+            raise ProviderPlatformError("Invalid provider request ID.")
+        try:
+            return bool(self._adapter(provider).cancel(provider, request_id))
+        except Exception:
+            return False
+
+    def can_cancel(self, provider_id: str) -> bool:
+        provider = self.provider(provider_id)
+        return bool(getattr(self._adapter(provider), "supports_cancellation", False))
+
+    def discover_models(self, provider_id: str, *, timeout: int = 15) -> list[str]:
+        provider = self.provider(provider_id)
+        key = self._api_key(provider)
+        opener = self.opener or _safe_provider_opener()
+        return self._adapter(provider).list_models(provider, key, opener, timeout)
+
+    def health_check(self, provider_id: str, *, timeout: int = 15) -> bool:
+        provider = self.provider(provider_id)
+        if not provider["enabled"]:
+            raise ProviderPlatformError(f"Provider '{provider_id}' is disabled.")
+        key = self._api_key(provider)
+        opener = self.opener or _safe_provider_opener()
+        try:
+            ok = self._adapter(provider).health_check(provider, key, opener, timeout)
+        except (AdapterError, ProviderPlatformError, OSError):
+            self._record_health(provider_id, "unavailable")
+            raise
+        self._record_health(provider_id, "available")
+        return bool(ok)
+
+    def _record_health(self, provider_id: str, state: str) -> None:
+        with _catalog_lock(self.path):
+            data = self._read()
+            provider = data["providers"].get(provider_id)
+            if provider is None:
+                return
+            provider["connection_state"] = state
+            provider["last_checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            self._write_locked(data)
+
+    def can_cancel(self, provider_id: str) -> bool:
+        provider = self.provider(provider_id)
+        return bool(getattr(self._adapter(provider), "supports_cancellation", False))
+
+
+def _clean_label(value: str) -> str:
+    if not isinstance(value, str):
+        raise ProviderPlatformError("Provider label must be a string.")
+    value = value.strip()
+    if not 1 <= len(value) <= 80 or contains_secret_like_text(value):
+        raise ProviderPlatformError("Invalid provider label.")
+    return value
+
+
+def _safe_provider_opener():
+    class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            original = urllib.parse.urlsplit(req.full_url)
+            target = urllib.parse.urlsplit(newurl)
+            old_origin = (original.scheme, original.hostname, original.port or 443)
+            new_origin = (target.scheme, target.hostname, target.port or 443)
+            redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+            if redirected is not None and old_origin != new_origin:
+                for values in (redirected.headers, redirected.unredirected_hdrs):
+                    for key in list(values):
+                        if key.lower() in {"authorization", "proxy-authorization", "x-api-key", "api-key"}:
+                            values.pop(key, None)
+            return redirected
+    return urllib.request.build_opener(SameOriginRedirect()).open
+
+
+class _catalog_lock:
+    def __init__(self, path: Path):
+        self.path = path
+        self.stream = None
+
+    def __enter__(self):
+        import fcntl
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if self.path.parent.is_symlink() or not self.path.parent.is_dir():
+            raise ProviderPlatformError("Provider catalogue directory must not be a symlink.")
+        os.chmod(self.path.parent, 0o700)
+        lock = self.path.with_suffix(".lock")
+        if lock.is_symlink():
+            raise ProviderPlatformError("Provider catalogue lock must not be a symlink.")
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        self.stream = os.fdopen(fd, "a+")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        import fcntl
+        if self.stream:
+            fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
+            self.stream.close()
+        return False
+
+
+def _provider_registry_write_locked(self: ProviderRegistry, data: dict[str, Any]) -> None:
+    if self.path.is_symlink() or self.path.parent.is_symlink():
+        raise ProviderPlatformError("Unsafe provider catalogue path.")
+    encoded = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    if len(encoded.encode("utf-8")) > MAX_CATALOG_BYTES:
+        raise ProviderPlatformError("Provider catalogue exceeds 512 KiB.")
+    fd, name = tempfile.mkstemp(prefix=".providers-", dir=self.path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, self.path)
+        os.chmod(self.path, 0o600)
+        try:
+            directory_fd = os.open(self.path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            pass
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+
+
+ProviderRegistry._write_locked = _provider_registry_write_locked  # type: ignore[attr-defined]
+
+
+def configured_provider_ids(path: Path | None = None) -> set[str]:
+    try:
+        registry = ProviderRegistry(catalog_path=path)
+        return registry.provider_ids
+    except ProviderPlatformError:
+        return set()
+
+
+def configured_key_names(path: Path | None = None) -> set[str]:
+    try:
+        registry = ProviderRegistry(catalog_path=path)
+        return {item["api_key_env"] for item in registry.providers()}
+    except ProviderPlatformError:
+        return set()

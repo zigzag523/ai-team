@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -38,8 +39,74 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(loaded["history"][0]["revision"], 1)
         self.assertIsNone(loaded["history"][0]["from"])
         self.assertEqual(loaded["history"][0]["to"], "created")
+        self.assertFalse(loaded["auto_pipeline_complete"])
         self.assertEqual(self.store.task_path(item["id"]).stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.store.directory.stat().st_mode & 0o777, 0o700)
+
+    def test_create_persists_dispatch_configuration_in_the_initial_revision(self):
+        item = self.store.create(
+            "Isolated automatic task",
+            "Implement a bounded change",
+            [],
+            auto_pipeline=True,
+            planner_mode="router",
+            reviewer_mode="router",
+            isolate=True,
+        )
+        loaded = self.store.load(item["id"])
+        self.assertEqual(item["revision"], 1)
+        self.assertEqual(loaded["revision"], 1)
+        self.assertTrue(loaded["auto_pipeline"])
+        self.assertTrue(loaded["isolate"])
+        self.assertEqual(loaded["planner_mode"], "router")
+        self.assertEqual(loaded["reviewer_mode"], "router")
+        self.assertEqual(loaded["repair_cycles"], 0)
+        self.assertEqual(loaded["status"], "created")
+
+    def test_invalid_dispatch_configuration_is_rejected(self):
+        with self.assertRaises(TaskStoreError):
+            self.store.create(
+                "Invalid mode", "Request", [], auto_pipeline=True, planner_mode="unknown",
+            )
+        item = self._create()
+        item["isolate"] = "yes"
+        with self.assertRaises(TaskCorruptError):
+            self.store.save(item)
+
+    def test_create_pins_current_git_head_commit(self):
+        subprocess.run(["git", "-C", str(self.root), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.email", "tests@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.name", "AI Team Tests"], check=True)
+        (self.root / "README.md").write_text("baseline\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "baseline"], check=True)
+        expected = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"],
+            text=True, capture_output=True, check=True,
+        ).stdout.strip()
+        item = self._create()
+        self.assertEqual(item["baseline_commit"], expected)
+        self.assertEqual(self.store.load(item["id"])["baseline_commit"], expected)
+
+    def test_saved_baseline_commit_cannot_be_changed(self):
+        subprocess.run(["git", "-C", str(self.root), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.email", "tests@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.name", "AI Team Tests"], check=True)
+        (self.root / "README.md").write_text("baseline\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "baseline"], check=True)
+        item = self._create()
+        pinned = item["baseline_commit"]
+        item["baseline_commit"] = "a" * 40 if pinned != "a" * 40 else "b" * 40
+        with self.assertRaisesRegex(TaskStoreError, "неизменяем"):
+            self.store.save(item)
+        self.assertEqual(self.store.load(item["id"])["baseline_commit"], pinned)
+
+    def test_invalid_baseline_commit_is_rejected(self):
+        item = self._create()
+        item["baseline_commit"] = "not-a-full-sha"
+        with self.assertRaises(TaskCorruptError):
+            self.store.save(item)
 
     def test_status_changes_append_bounded_data_minimal_history(self):
         item = self._create()
@@ -110,6 +177,26 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(upgraded["revision"], 1)
         self.assertEqual(upgraded["history"][0]["to"], "planned")
 
+    def test_legacy_record_defaults_auto_pipeline_completion_to_false(self):
+        item = self._create()
+        path = self.store.task_path(item["id"])
+        payload = self.store.load(item["id"])
+        payload.pop("auto_pipeline_complete")
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(path, 0o600)
+        loaded = self.store.load(item["id"])
+        self.assertFalse(loaded["auto_pipeline_complete"])
+
+    def test_invalid_auto_pipeline_completion_flag_is_rejected(self):
+        item = self._create()
+        path = self.store.task_path(item["id"])
+        payload = self.store.load(item["id"])
+        payload["auto_pipeline_complete"] = "yes"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(path, 0o600)
+        with self.assertRaises(TaskCorruptError):
+            self.store.load(item["id"])
+
     def test_cross_project_record_is_rejected(self):
         item = self._create()
         other = Path(self.temp.name) / "other-project"
@@ -170,6 +257,27 @@ class TaskStoreTests(unittest.TestCase):
     def test_task_path_rejects_traversal(self):
         with self.assertRaises(TaskStoreError):
             self.store.task_path("../outside")
+
+
+    def test_task_store_drops_deferred_stage_metrics(self):
+        item = self._create()
+        path = self.store.task_path(item["id"])
+        payload = self.store.load(item["id"])
+        payload["stage_metrics"] = [{
+            "stage": "plan",
+            "mode": "router",
+            "started_at": "2026-12-19T00:00:00+00:00",
+            "finished_at": "2026-12-19T00:00:01+00:00",
+            "duration_ms": 1000,
+            "outcome": "success",
+        }]
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(path, 0o600)
+        loaded = self.store.load(item["id"])
+        self.assertNotIn("stage_metrics", loaded)
+        self.store.save(loaded)
+        persisted = json.loads(path.read_text(encoding="utf-8"))
+        self.assertNotIn("stage_metrics", persisted)
 
 
 if __name__ == "__main__":
