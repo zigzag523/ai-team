@@ -994,16 +994,12 @@ class ModelRouter:
         failures: list[str] = []
         attempts = 0
         last_provider_error: ProviderError | None = None
-        blocked_providers: set[str] = set()
         try:
             from ai_team.router_cooldowns import route_retry_at, mark_route_failed, mark_route_success
         except Exception:
             route_retry_at = mark_route_failed = mark_route_success = None
         for route_index, route in enumerate(selected_routes):
             provider, model = route["provider"], route["model"]
-            if provider in blocked_providers:
-                failures.append(f"{provider}: skipped after provider authentication failure")
-                continue
             if callable(route_retry_at):
                 try:
                     retry_at = route_retry_at(provider, model)
@@ -1105,11 +1101,9 @@ class ModelRouter:
                         ) from None
                     classified = classify_router_error(exc)
                     if isinstance(classified, (RouterAuthError, RouterBillingError)):
-                        # Authentication/permission failures are provider-scoped.
-                        # Never retry another model using the same rejected key.
-                        blocked_providers.add(provider)
-                        if route_index < len(selected_routes) - 1:
-                            break
+                        # Credentials, permissions and billing state require owner
+                        # intervention. Stop the complete request immediately: even
+                        # a different provider could incur an unintended paid charge.
                         raise classified from None
                     if exc.transient:
                         if (

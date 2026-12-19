@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -34,6 +35,18 @@ class FakeResponse:
 
 
 class TestRouterUsageAccounting(unittest.TestCase):
+    def setUp(self):
+        # Cooldowns are intentionally persistent in production. Give each test
+        # an isolated state directory so a previous test's 429 cannot suppress
+        # a later successful mock response for the same provider/model pair.
+        self._state_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self._state_directory.cleanup)
+        environment = patch.dict(
+            os.environ, {"XDG_STATE_HOME": self._state_directory.name},
+        )
+        environment.start()
+        self.addCleanup(environment.stop)
+
     def _make_router(self, provider, payload, directory):
         config = MODULE.default_config()
         config["roles"]["general"] = [{"provider": provider, "model": "unit-test-model"}]
