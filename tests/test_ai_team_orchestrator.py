@@ -560,10 +560,23 @@ class OrchestratorTests(unittest.TestCase):
                 self.assertTrue(team.is_protected_path(path))
         self.assertFalse(team.is_protected_path("src/service.py"))
 
-    def test_router_auto_requires_explicit_allowlist(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_CONFIG_HOME": td}):
+    def test_router_auto_requires_explicit_allowlist_and_persists_failure(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": str(Path(td) / "config"),
+                         "XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "project"
+            root.mkdir()
             with self.assertRaises(team.RouterPausedError):
-                team.use_router_mode("auto", "planner")
+                team.use_router_mode("auto", "planner", task_id="0123456789", root=root)
+            from ai_team.runtime_monitor import EventStore
+            journal = EventStore(team.TaskStore(root).directory / "runtime")
+            events = journal.tail(10)
+            self.assertTrue(any(
+                event["type"] == "router.failed"
+                and event["task_id"] == "0123456789"
+                for event in events
+            ))
             with self.assertRaises(team.RouterPausedError):
                 team.use_router_mode("router", "planner")
             self.assertFalse(team.use_router_mode("codex", "planner"))

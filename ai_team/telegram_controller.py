@@ -1307,14 +1307,18 @@ class Controller:
         if not events:
             return
         last_cursor = int(events[-1].get("id", self.event_cursor) or self.event_cursor)
+        next_cursor = last_cursor
         if control.get("notifications"):
             important = [
                 event for event in events
                 if event.get("type") in {"task.failed", "task.completed", "task.paused", "router.failed"}
             ]
             if important:
+                # Keep a Telegram post compact. Unsent events remain behind the durable
+                # cursor and will be delivered in a later poll rather than being dropped.
+                batch = important[:6]
                 lines = ["🔔 AI TEAM · СОБЫТИЯ"]
-                for event in important:
+                for event in batch:
                     payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
                     kind = str(event.get("type"))
                     icon = (
@@ -1327,10 +1331,19 @@ class Controller:
                     lines.append(f"{icon} {title[:100]} · {kind}")
                     if detail:
                         lines.append(detail[:220])
-                lines.append(f"Открой «Системные события» для полной хронологии до #{last_cursor}.")
+                remaining = len(important) - len(batch)
+                batch_cursor = int(batch[-1].get("id", self.event_cursor) or self.event_cursor)
+                lines.append(
+                    f"Открой «Системные события» для полной хронологии. "
+                    f"Новые события до #{batch_cursor}."
+                )
+                if remaining:
+                    lines.append(f"В очереди уведомлений осталось: {remaining}.")
+                    next_cursor = batch_cursor
                 self.api.send(self.owner_id, "\n".join(lines), main_keyboard())
-        self.events.save_cursor(last_cursor)
-        self.event_cursor = last_cursor
+        self.events.save_cursor(next_cursor)
+        self.event_cursor = next_cursor
+
 
     def _show_tasks(
         self, chat_id: int, message_id: int | None = None, *, reset: bool = False,

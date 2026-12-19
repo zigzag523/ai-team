@@ -630,6 +630,28 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         self.assertEqual(len(controller.api.messages), 1)
         self.assertEqual(controller.events.load_cursor(), saved_cursor)
 
+    def test_notification_batches_leave_unhandled_events_for_next_poll(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        for index in range(7):
+            controller.events.emit(
+                "task.failed",
+                task_id=f"{index:010x}",
+                payload={"title": f"Failed task {index}", "error": "test failure"},
+            )
+
+        controller._poll_system_events()
+        self.assertEqual(1, len(controller.api.messages))
+        self.assertIn("Failed task 0", controller.api.messages[0][1])
+        self.assertIn("Failed task 5", controller.api.messages[0][1])
+        self.assertNotIn("Failed task 6", controller.api.messages[0][1])
+        first_cursor = controller.events.load_cursor()
+        self.assertEqual(6, first_cursor)
+
+        controller._poll_system_events()
+        self.assertEqual(2, len(controller.api.messages))
+        self.assertIn("Failed task 6", controller.api.messages[1][1])
+        self.assertEqual(7, controller.events.load_cursor())
+
     def test_event_history_view_filters_by_task(self):
         controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
         controller.events.emit(

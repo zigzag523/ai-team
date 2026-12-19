@@ -653,7 +653,7 @@ def _router_generate(
         if not task_id:
             return
         try:
-            EventStore(TaskStore(root).directory).emit(
+            EventStore(TaskStore(root).directory / "runtime").emit(
                 kind,
                 task_id=task_id,
                 payload={"agent": role, "error": error[:700], **details},
@@ -1064,7 +1064,7 @@ def use_router_mode(
     except Exception as exc:
         if task_id:
             try:
-                EventStore(TaskStore(root or _SCRIPT_ROOT).directory).emit(
+                EventStore(TaskStore(root or _SCRIPT_ROOT).directory / "runtime").emit(
                     "router.failed", task_id=task_id,
                     payload={"agent": role, "error": str(exc)[:700]},
                 )
