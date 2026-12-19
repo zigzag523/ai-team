@@ -12,6 +12,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import random
 import re
 import secrets
 import shutil
@@ -45,6 +46,9 @@ JOB_ID_RE = re.compile(r"^[a-f0-9]{16}$")
 JOB_SCHEMA_VERSION = 1
 MAX_QUEUE_RECORDS = 100
 MAX_PENDING_JOBS = 50
+INBOX_SCHEMA_VERSION = 1
+INBOX_STATUSES = frozenset({"received", "queued", "processed", "failed", "interrupted"})
+INBOX_MAX_RECORDS = 200
 MAX_QUEUED_PLAN_CHARS = 50_000
 TASK_PAGE_SIZE = 8
 TASK_FILTER_STATUSES = {
@@ -61,6 +65,31 @@ MODEL_ROLE_LABELS = {
     "general": "General", "planner": "Planner", "coder": "Coder",
     "reviewer": "Reviewer", "tester": "Tester",
 }
+
+# Commands advertised via Telegram setMyCommands. Every entry must have a real
+# handler in handle_message; tests dispatch each command to keep the menu and
+# the handlers in sync.
+BOT_COMMANDS: list[tuple[str, str]] = [
+    ("start", "Открыть панель управления"),
+    ("help", "Список команд и краткая справка"),
+    ("dashboard", "Реальное состояние автономной системы"),
+    ("events", "История событий проекта"),
+    ("autonomy", "Управление dispatcher"),
+    ("status", "Сводка AI Team"),
+    ("tasks", "Список задач с фильтрами"),
+    ("list", "Алиас /tasks — список задач"),
+    ("models", "Модели и API: allow-list маршруты"),
+    ("search", "Поиск задачи по тексту, ID или ошибке"),
+    ("agents", "Состояние и управление агентами"),
+    ("stats", "Статистика AI Team"),
+    ("queue", "Очередь операций"),
+    ("routes", "Маршруты Router"),
+    ("routercheck", "Локальная диагностика Router"),
+    ("quota", "Квота Codex"),
+    ("doctor", "Диагностика установки"),
+    ("new", "Создать задачу через Router"),
+    ("cancel", "Отменить ввод задачи"),
+]
 TASK_FILTER_LABELS = {
     "all": "Все",
     "active": "Активные",
@@ -394,13 +423,32 @@ class TelegramAPI:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 result = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"Telegram API вернул HTTP {exc.code} для {method}.") from None
+            error = RuntimeError(f"Telegram API вернул HTTP {exc.code} для {method}.")
+            retry_after = self._retry_after_from_body(exc)
+            if retry_after is not None:
+                error.retry_after = retry_after  # type: ignore[attr-defined]
+            raise error from None
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
             raise RuntimeError(f"Не удалось связаться с Telegram API ({method}).") from None
         if not isinstance(result, dict) or not result.get("ok"):
             code = result.get("error_code", "unknown") if isinstance(result, dict) else "unknown"
-            raise RuntimeError(f"Telegram API отклонил {method} (код {code}).")
+            error = RuntimeError(f"Telegram API отклонил {method} (код {code}).")
+            parameters = result.get("parameters") if isinstance(result, dict) else None
+            if isinstance(parameters, dict) and isinstance(parameters.get("retry_after"), (int, float)):
+                error.retry_after = float(parameters["retry_after"])  # type: ignore[attr-defined]
+            raise error
         return result.get("result")
+
+    @staticmethod
+    def _retry_after_from_body(exc: urllib.error.HTTPError) -> float | None:
+        try:
+            detail = json.loads(exc.read().decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return None
+        parameters = detail.get("parameters") if isinstance(detail, dict) else None
+        if isinstance(parameters, dict) and isinstance(parameters.get("retry_after"), (int, float)):
+            return float(parameters["retry_after"])
+        return None
 
     def send(self, chat_id: int, text: str, keyboard: dict[str, Any] | None = None) -> dict[str, Any] | None:
         parts = chunks(text)
@@ -578,6 +626,8 @@ class Controller:
         self._model_choices: dict[str, dict[str, str]] = {}
         self.offset_path = state_base() / "ai-team" / "telegram-controller" / "offset.json"
         self.offset = self._load_offset()
+        self.inbox_path = state_base() / "ai-team" / "telegram-controller" / "inbox.json"
+        self._inbox: dict[str, dict[str, Any]] = self._load_inbox()
         self.monitor = RuntimeMonitor(TaskStore(root).directory)
         self.events = self.monitor.events
         self.event_cursor = self.events.load_cursor()
@@ -845,7 +895,14 @@ class Controller:
     def _show_queue(self, chat_id: int, message_id: int | None = None) -> None:
         with self._queue_lock:
             jobs = [dict(item) for item in self._jobs[-8:]]
-        if not jobs:
+        inbox_labels = {"received": "📥 Получено", "queued": "⚙️ В обработке",
+                        "processed": "✅ Обработано", "failed": "⚠️ Ошибка обработки",
+                        "interrupted": "⛔ Прервано перезапуском"}
+        inbox_records = [
+            record for record in self._inbox.values()
+            if record.get("status") in {"received", "queued", "failed", "interrupted"}
+        ]
+        if not jobs and not inbox_records:
             text = "📥 Очередь операций пуста."
         else:
             labels = {"queued": "🕒 В очереди", "running": "⚙️ Выполняется",
@@ -857,10 +914,32 @@ class Controller:
                 if item.get("error"):
                     lines.append(str(item["error"])[:180])
                 lines.append("")
+            if inbox_records:
+                lines.extend(["📨 Inbox входящих команд:", ""])
+                for record in sorted(inbox_records, key=lambda item: str(item.get("created_at") or ""))[-6:]:
+                    update = record.get("update") or {}
+                    message = update.get("message") or update.get("callback_query") or {}
+                    caption = str(message.get("text") or message.get("data") or "команда")[:60]
+                    lines.append(
+                        f"{inbox_labels.get(record.get('status'), record.get('status'))} · "
+                        f"update {record.get('update_id')}: {caption}"
+                    )
+                    if record.get("error"):
+                        lines.append(str(record["error"])[:160])
+                lines.append("")
             text = "\n".join(lines).strip()
-        keyboard = {"inline_keyboard": [[{"text": "🔄 Обновить очередь", "callback_data": "home:queue"}],
-                                         [{"text": "🏠 Главное меню", "callback_data": "home:menu"}]]}
-        self._reply(chat_id, message_id, text, keyboard)
+        rows = [[{"text": "🔄 Обновить очередь", "callback_data": "home:queue"}]]
+        retry_records = [
+            record for record in inbox_records
+            if record.get("status") in {"interrupted", "failed"}
+        ]
+        for record in retry_records[:4]:
+            rows.append([{
+                "text": f"🔁 Повторить update {record.get('update_id')}",
+                "callback_data": f"inbox:retry:{record.get('update_id')}",
+            }])
+        rows.append([{"text": "🏠 Главное меню", "callback_data": "home:menu"}])
+        self._reply(chat_id, message_id, text, {"inline_keyboard": rows})
 
     def _notify_recovered_jobs(self) -> None:
         if not self._recovered_jobs:
@@ -902,6 +981,163 @@ class Controller:
             if os.path.exists(temp_name):
                 os.unlink(temp_name)
         self.offset = value
+
+    # ------------------------------------------------------------------
+    # Durable inbox for incoming Telegram updates.
+    #
+    # Flow per update: durable "received" record → advance offset →
+    # "queued" (handler is about to run) → "processed" | "failed".
+    # After a crash, "received" records are replayed safely (their handler
+    # never ran), while records stuck in "queued" have an uncertain outcome
+    # and become "interrupted": they are never re-executed automatically,
+    # only by an explicit owner action. Delivery is deduplicated by
+    # update_id, so redelivered updates cannot enqueue the same work twice.
+    # ------------------------------------------------------------------
+
+    def _load_inbox(self) -> dict[str, dict[str, Any]]:
+        path = self.inbox_path
+        if path.is_symlink():
+            raise RuntimeError("Файл inbox Telegram не должен быть symlink.")
+        if not path.exists():
+            return {}
+        if not path.is_file() or path.stat().st_size > 1024 * 1024:
+            raise RuntimeError("Файл inbox Telegram недоступен или слишком большой.")
+        if os.name == "posix" and path.stat().st_mode & 0o077:
+            raise RuntimeError("Небезопасные права файла inbox Telegram. Требуются права 600.")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raise RuntimeError("Файл inbox Telegram повреждён; автоматический запуск остановлен.") from None
+        if not isinstance(data, dict) or data.get("schema_version") != INBOX_SCHEMA_VERSION:
+            raise RuntimeError("Неподдерживаемая схема inbox Telegram.")
+        records = data.get("records")
+        if not isinstance(records, dict):
+            raise RuntimeError("Файл inbox Telegram повреждён; автоматический запуск остановлен.")
+        cleaned: dict[str, dict[str, Any]] = {}
+        for key, record in records.items():
+            if (
+                isinstance(key, str) and isinstance(record, dict)
+                and record.get("status") in INBOX_STATUSES
+                and isinstance(record.get("update"), dict)
+            ):
+                cleaned[key] = record
+        return cleaned
+
+    def _save_inbox(self) -> None:
+        path = self.inbox_path
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if path.parent.is_symlink() or path.is_symlink():
+            raise RuntimeError("Небезопасный каталог состояния Telegram.")
+        # Bound the file: evict the oldest terminal records first, never
+        # touch records that still require processing.
+        if len(self._inbox) > INBOX_MAX_RECORDS:
+            evictable = sorted(
+                (key for key, record in self._inbox.items()
+                 if record.get("status") in {"processed", "failed", "interrupted"}),
+                key=lambda key: str(self._inbox[key].get("updated_at") or ""),
+            )
+            for key in evictable[: len(self._inbox) - INBOX_MAX_RECORDS]:
+                self._inbox.pop(key, None)
+        fd, temp_name = tempfile.mkstemp(prefix=".inbox-", dir=path.parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump({
+                    "schema_version": INBOX_SCHEMA_VERSION,
+                    "records": self._inbox,
+                }, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_name, path)
+        finally:
+            if os.path.exists(temp_name):
+                os.unlink(temp_name)
+
+    def _inbox_put(self, key: str, status: str, *, update: dict[str, Any] | None = None,
+                   error: str | None = None) -> dict[str, Any]:
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        record = self._inbox.get(key)
+        if record is None:
+            if update is None:
+                raise RuntimeError("Запись inbox отсутствует.")
+            record = {
+                "update_id": key,
+                "update": update,
+                "created_at": stamp,
+            }
+            self._inbox[key] = record
+        record["status"] = status
+        record["updated_at"] = stamp
+        if error:
+            record["error"] = error[:400]
+        elif status == "processed":
+            record.pop("error", None)
+        self._save_inbox()
+        return record
+
+    def _recover_inbox(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Classify unfinished updates after a restart.
+
+        Returns (safe_replays, interrupted). "received" records never reached
+        their handler and are safe to replay; "queued" records have an
+        uncertain outcome and are only marked as interrupted.
+        """
+        replays: list[dict[str, Any]] = []
+        interrupted: list[dict[str, Any]] = []
+        changed = False
+        for key, record in self._inbox.items():
+            status = record.get("status")
+            if status == "received":
+                replays.append(dict(record))
+            elif status == "queued":
+                record["status"] = "interrupted"
+                record["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                record["error"] = "Обработка была прервана перезапуском; исход неизвестен."
+                interrupted.append(dict(record))
+                changed = True
+        if changed:
+            self._save_inbox()
+        return replays, interrupted
+
+    def _run_inbox_update(self, key: str) -> None:
+        record = self._inbox.get(key)
+        if record is None:
+            raise RuntimeError("Запись inbox не найдена.")
+        self._inbox_put(key, "queued")
+        try:
+            self.process_update(record["update"])
+        except Exception as exc:  # noqa: BLE001
+            self._inbox_put(key, "failed", error=f"{type(exc).__name__}: {str(exc)[:300]}")
+            raise
+        self._inbox_put(key, "processed")
+
+    def _ingest_update(self, update: dict[str, Any]) -> None:
+        raw_id = update.get("update_id")
+        if not isinstance(raw_id, int) or raw_id < 0:
+            # Defensive fallback for payloads without an id (tests/tools):
+            # no offset bookkeeping, plain authorization + processing.
+            ok, chat_id = self.authorized(update)
+            if ok and chat_id is not None:
+                self.process_update(update)
+            return
+        key = str(raw_id)
+        record = self._inbox.get(key)
+        if record is not None and record.get("status") in {
+            "queued", "processed", "failed", "interrupted",
+        }:
+            # Already handed to a handler (or terminal): never run twice.
+            self._save_offset(raw_id + 1)
+            return
+        ok, chat_id = self.authorized(update)
+        if not ok or chat_id is None:
+            self._save_offset(raw_id + 1)
+            return
+        if record is None:
+            self._inbox_put(key, "received", update=update)
+        # The receipt is durable now, so advancing the offset cannot lose the
+        # update: recovery replays "received" records after a crash.
+        self._save_offset(raw_id + 1)
+        self._run_inbox_update(key)
 
     def authorized(self, update: dict[str, Any]) -> tuple[bool, int | None]:
         message = update.get("message") or update.get("callback_query") or {}
@@ -1735,14 +1971,14 @@ class Controller:
             from ai_team.provider_platform import ProviderRegistry
             registry = ProviderRegistry()
             paid_providers = [p for p in registry.providers(include_disabled=True)
-                              if p.get("billing") == "paid"]
+                              if p.get("billing_type") == "paid"]
         except Exception:  # noqa: BLE001
             paid_providers = []
         lines.extend(["", "Платные провайдеры (каталог платформы; только явное разрешение):"])
         if paid_providers:
             for entry in paid_providers:
                 state = "разрешён" if entry.get("allow_paid") else "запрещён"
-                lines.append(f"• {entry.get('provider_id')} — {state}")
+                lines.append(f"• {entry.get('id')} — {state}")
         else:
             lines.append("• зарегистрированных платных провайдеров нет")
         audit_reader = getattr(router, "recent_route_audit", None)
@@ -2258,6 +2494,17 @@ class Controller:
                 self._show_autonomy(chat_id, message_id)
             elif data == "home:tasks":
                 self._show_tasks(chat_id, message_id)
+            elif len(parts) == 3 and parts[0] == "inbox" and parts[1] == "retry":
+                # Explicit owner action: re-run an interrupted/failed update.
+                # Never triggered automatically because the original outcome
+                # of an interrupted update is unknown.
+                key = parts[2]
+                record = self._inbox.get(key)
+                if record is None or record.get("status") not in {"interrupted", "failed"}:
+                    raise RuntimeError("Эта запись inbox не требует повтора.")
+                self._run_inbox_update(key)
+                self._reply(chat_id, message_id,
+                            f"✅ Update {key} обработан повторно.", main_keyboard())
             elif data == "home:queue":
                 self._show_queue(chat_id, message_id)
             elif data == "home:agents":
@@ -2552,25 +2799,20 @@ class Controller:
 
     def run(self) -> None:
         self.api.call("setMyCommands", {"commands": [
-            {"command": "start", "description": "Открыть панель управления"},
-            {"command": "dashboard", "description": "Реальное состояние автономной системы"},
-            {"command": "events", "description": "История событий проекта"},
-            {"command": "autonomy", "description": "Управление dispatcher"},
-            {"command": "status", "description": "Сводка AI Team"},
-            {"command": "tasks", "description": "Список задач с фильтрами"},
-            {"command": "search", "description": "Поиск задачи по тексту, ID или ошибке"},
-            {"command": "agents", "description": "Состояние и управление агентами"},
-            {"command": "stats", "description": "Статистика AI Team"},
-            {"command": "queue", "description": "Очередь операций"},
-            {"command": "routes", "description": "Маршруты Router"},
-            {"command": "routercheck", "description": "Локальная диагностика Router"},
-            {"command": "quota", "description": "Квота Codex"},
-            {"command": "doctor", "description": "Диагностика установки"},
-            {"command": "new", "description": "Создать задачу через Router"},
-            {"command": "cancel", "description": "Отменить ввод задачи"},
+            {"command": command, "description": description}
+            for command, description in BOT_COMMANDS
         ]})
         print("AI Team Telegram controller запущен. Разрешён только настроенный owner ID.")
         self._notify_recovered_jobs()
+        replays, interrupted = self._recover_inbox()
+        for record in replays:
+            try:
+                self._run_inbox_update(str(record["update_id"]))
+            except Exception as exc:  # noqa: BLE001
+                print(f"Inbox recovery: update {record['update_id']} не восстановлен ({type(exc).__name__}).")
+        if interrupted:
+            self._notify_interrupted_updates(interrupted)
+        attempt = 0
         while True:
             try:
                 updates = self.api.call("getUpdates", {
@@ -2578,19 +2820,58 @@ class Controller:
                     "timeout": 25,
                     "allowed_updates": ["message", "callback_query"],
                 }, timeout=40) or []
+                attempt = 0
                 for update in updates:
-                    next_offset = int(update.get("update_id", self.offset)) + 1
-                    # Persist before processing: at-most-once delivery is safer than
-                    # accidentally repeating a Codex execution after a restart.
-                    self._save_offset(next_offset)
-                    self.process_update(update)
+                    self._ingest_update(update)
                 self._poll_system_events()
             except KeyboardInterrupt:
                 print("AI Team Telegram controller остановлен.")
                 return
             except Exception as exc:  # noqa: BLE001
-                print(f"Ошибка Telegram controller: {type(exc).__name__}: {str(exc)[:240]}")
-                time.sleep(3)
+                attempt += 1
+                delay = self._poll_retry_delay(exc, attempt)
+                print(
+                    f"Ошибка Telegram controller: {type(exc).__name__}: {str(exc)[:200]} "
+                    f"— повтор через {delay:.1f} с (попытка {attempt})."
+                )
+                time.sleep(delay)
+
+    @staticmethod
+    def _poll_retry_delay(exc: BaseException, attempt: int) -> float:
+        """Bounded delay: honor Telegram retry_after, otherwise exponential
+        backoff with jitter. Never sleeps longer than 180 seconds."""
+        retry_after = getattr(exc, "retry_after", None)
+        if isinstance(retry_after, (int, float)) and retry_after > 0:
+            return min(float(retry_after), 180.0)
+        base = min(60.0, 2.0 ** min(max(attempt, 1), 6))
+        return round(base + random.uniform(0.0, min(base * 0.25, 5.0)), 2)
+
+    def _notify_interrupted_updates(self, interrupted: list[dict[str, Any]]) -> None:
+        lines = [
+            "⚠️ После перезапуска прерваны обработки Telegram-команд:",
+            "",
+        ]
+        keyboard_rows: list[list[dict[str, str]]] = []
+        for record in interrupted[:6]:
+            update = record.get("update") or {}
+            message = update.get("message") or update.get("callback_query") or {}
+            text = str(message.get("text") or message.get("data") or "команда")[:80]
+            lines.append(f"• update {record.get('update_id')}: {text}")
+            keyboard_rows.append([
+                {"text": f"🔁 Повторить update {record.get('update_id')}",
+                 "callback_data": f"inbox:retry:{record.get('update_id')}"},
+            ])
+        lines.extend([
+            "",
+            "Исход неизвестен, автоматический повтор не выполнялся. "
+            "Повтори только если убедился, что команда не была выполнена.",
+        ])
+        keyboard_rows.append([{"text": "📥 Очередь", "callback_data": "home:queue"}])
+        try:
+            self.api.send(self.owner_id, "\n".join(lines),
+                          {"inline_keyboard": keyboard_rows})
+        except Exception as exc:  # noqa: BLE001
+            print(f"Не удалось уведомить о прерванных updates: {type(exc).__name__}.")
 
 
 def main(argv: list[str] | None = None) -> int:

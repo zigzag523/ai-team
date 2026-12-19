@@ -18,15 +18,23 @@ class MockResponse:
     def __init__(self, body: bytes, headers: dict[str, str] | None = None):
         self.body = body
         self.headers = headers or {}
+        self.closed = False
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_args):
+        self.close()
         return False
 
     def read(self, _limit=-1):
         return self.body
+
+    def close(self):
+        # File-like contract: production code and temp-file finalizers may
+        # call close(); an AttributeError here surfaces as an unraisable
+        # warning during garbage collection.
+        self.closed = True
 
 
 class UniversalRouterTests(unittest.TestCase):

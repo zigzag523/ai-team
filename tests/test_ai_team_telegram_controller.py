@@ -805,5 +805,235 @@ class TestMemoryAndSettingsSections(unittest.TestCase):
         settings.assert_called_once_with(12345, 5)
 
 
+class TestBotCommandsAndRegistryDisplay(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        self.old_config = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.temp.name) / "config")
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir()
+        self.api = FakeAPI()
+        self.controller = MODULE.Controller(self.root, self.api, owner_id=12345)
+
+    def tearDown(self):
+        if self.old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state
+        if self.old_config is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self.old_config
+        self.temp.cleanup()
+
+    def test_every_menu_command_has_a_real_handler(self):
+        # Advertised commands must dispatch without hitting the
+        # unknown-command fallback; jobs are stubbed so no CLI runs.
+        with unittest.mock.patch.object(MODULE.Controller, "_perform"), \
+             unittest.mock.patch.object(MODULE.Controller, "_enqueue_job"):
+            for command, _description in MODULE.BOT_COMMANDS:
+                with self.subTest(command=command):
+                    self.api.messages.clear()
+                    self.controller.handle_message({"text": "/" + command}, 12345)
+                    fallbacks = [
+                        text for _chat, text, _kb in self.api.messages
+                        if text.startswith("Команды: /start")
+                    ]
+                    self.assertEqual(fallbacks, [], f"/{command} не имеет обработчика")
+
+    def test_menu_includes_help_models_and_list(self):
+        names = {command for command, _description in MODULE.BOT_COMMANDS}
+        self.assertTrue({"help", "models", "list"} <= names, names)
+        # Sanity check: the fallback still exists for unknown commands.
+        self.controller.handle_message({"text": "/definitely-unknown"}, 12345)
+        self.assertTrue(
+            any(text.startswith("Команды: /start") for _c, text, _k in self.api.messages)
+        )
+
+    def test_models_menu_uses_provider_registry_public_fields(self):
+        from types import SimpleNamespace
+        router = SimpleNamespace(
+            ROLES=("planner",),
+            PROVIDERS={"gemini": {"key": "GEMINI_API_KEY", "label": "Gemini"}},
+            recent_route_audit=lambda limit: [],
+        )
+        config = {"roles": {"planner": [{"provider": "gemini", "model": "gemini-3.5-flash-lite"}]}}
+        policy = {"router_free_routes": {"planner": [
+            {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+        ]}}
+        fake_registry = SimpleNamespace(providers=lambda *, include_disabled=True: [
+            {"id": "paid-acme", "label": "Paid Acme", "billing_type": "paid",
+             "allow_paid": False, "enabled": True},
+            {"id": "paid-allowed", "label": "Paid Allowed", "billing_type": "paid",
+             "allow_paid": True, "enabled": True},
+            {"id": "free-acme", "label": "Free Acme", "billing_type": "free",
+             "allow_paid": False, "enabled": True},
+        ])
+        with unittest.mock.patch.object(
+            self.controller, "_load_model_context",
+            return_value=(router, config, policy, {"GEMINI_API_KEY": "dummy"}),
+        ), unittest.mock.patch(
+            "ai_team.provider_platform.ProviderRegistry", return_value=fake_registry
+        ):
+            self.controller._show_models(12345)
+        text = self.api.messages[-1][1]
+        self.assertIn("paid-acme — запрещён", text)
+        self.assertIn("paid-allowed — разрешён", text)
+        # Free catalogue providers are not part of the paid section.
+        self.assertNotIn("free-acme", text)
+
+
+class TestDurableInbox(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        self.old_config = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.temp.name) / "config")
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir()
+        self.api = FakeAPI()
+        self.controller = MODULE.Controller(self.root, self.api, owner_id=12345)
+
+    def tearDown(self):
+        if self.old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state
+        if self.old_config is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self.old_config
+        self.temp.cleanup()
+
+    @staticmethod
+    def _update(update_id, text="/help"):
+        return {
+            "update_id": update_id,
+            "message": {
+                "text": text,
+                "from": {"id": 12345},
+                "chat": {"id": 12345, "type": "private"},
+            },
+        }
+
+    def test_update_is_processed_once_and_redelivery_is_deduplicated(self):
+        update = self._update(101)
+        self.controller._ingest_update(update)
+        record = self.controller._inbox["101"]
+        self.assertEqual(record["status"], "processed")
+        self.assertEqual(self.controller.offset, 102)
+        first_count = len(self.api.messages)
+        self.assertGreater(first_count, 0)
+        # Telegram redelivers the same update: it must not run twice.
+        self.controller._ingest_update(update)
+        self.assertEqual(len(self.api.messages), first_count)
+        self.assertEqual(self.controller._inbox["101"]["status"], "processed")
+
+    def test_received_record_is_replayed_after_restart(self):
+        # Crash window: receipt persisted, offset advanced, handler never ran.
+        update = self._update(202)
+        self.controller._inbox_put("202", "received", update=update)
+        self.controller._save_offset(203)
+        # Restart: a fresh controller loads the same state directory.
+        api = FakeAPI()
+        restarted = MODULE.Controller(self.root, api, owner_id=12345)
+        replays, interrupted = restarted._recover_inbox()
+        self.assertEqual([item["update_id"] for item in replays], ["202"])
+        self.assertEqual(interrupted, [])
+        for record in replays:
+            restarted._run_inbox_update(str(record["update_id"]))
+        self.assertEqual(restarted._inbox["202"]["status"], "processed")
+        self.assertGreater(len(api.messages), 0)
+
+    def test_queued_record_becomes_interrupted_and_requires_explicit_retry(self):
+        update = self._update(303, text="/models")
+        self.controller._inbox_put("303", "queued", update=update)
+        api = FakeAPI()
+        restarted = MODULE.Controller(self.root, api, owner_id=12345)
+        replays, interrupted = restarted._recover_inbox()
+        self.assertEqual(replays, [])
+        self.assertEqual([item["update_id"] for item in interrupted], ["303"])
+        # The uncertain update was NOT executed automatically.
+        self.assertEqual(restarted._inbox["303"]["status"], "interrupted")
+        self.assertEqual(len(api.messages), 0)
+        # Explicit owner retry executes it exactly once.
+        restarted.handle_callback(
+            {"id": "cb", "data": "inbox:retry:303", "message": {"message_id": 9}}, 12345
+        )
+        self.assertEqual(restarted._inbox["303"]["status"], "processed")
+        self.assertGreater(len(api.messages), 0)
+
+    def test_failed_handler_is_recorded_and_not_auto_replayed(self):
+        update = self._update(404)
+        with unittest.mock.patch.object(
+            MODULE.Controller, "handle_message", side_effect=RuntimeError("boom")
+        ):
+            with self.assertRaises(RuntimeError):
+                self.controller._ingest_update(update)
+        self.assertEqual(self.controller._inbox["404"]["status"], "failed")
+        self.assertIn("boom", self.controller._inbox["404"].get("error", ""))
+        api = FakeAPI()
+        restarted = MODULE.Controller(self.root, api, owner_id=12345)
+        replays, interrupted = restarted._recover_inbox()
+        self.assertEqual(replays, [])
+        self.assertEqual(interrupted, [])
+        self.assertEqual(restarted._inbox["404"]["status"], "failed")
+
+    def test_unauthorized_update_advances_offset_without_inbox_record(self):
+        update = {
+            "update_id": 505,
+            "message": {
+                "text": "/help",
+                "from": {"id": 54321},
+                "chat": {"id": 54321, "type": "private"},
+            },
+        }
+        self.controller._ingest_update(update)
+        self.assertEqual(self.controller.offset, 506)
+        self.assertNotIn("505", self.controller._inbox)
+        self.assertEqual(self.api.messages, [])
+
+    def test_inbox_file_is_private_and_corrupt_state_fails_closed(self):
+        update = self._update(606)
+        self.controller._ingest_update(update)
+        path = self.controller.inbox_path
+        self.assertTrue(path.is_file())
+        if os.name == "posix":
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        path.write_text("{broken", encoding="utf-8")
+        if os.name == "posix":
+            os.chmod(path, 0o600)
+        with self.assertRaisesRegex(RuntimeError, "повреждён"):
+            MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+
+    def test_poll_retry_delay_honors_retry_after_and_caps_backoff(self):
+        error = RuntimeError("HTTP 429")
+        error.retry_after = 7
+        self.assertEqual(MODULE.Controller._poll_retry_delay(error, 1), 7.0)
+        error.retry_after = 9999
+        self.assertEqual(MODULE.Controller._poll_retry_delay(error, 1), 180.0)
+        plain = RuntimeError("network")
+        first = MODULE.Controller._poll_retry_delay(plain, 1)
+        self.assertGreaterEqual(first, 2.0)
+        self.assertLess(first, 3.0)
+        late = MODULE.Controller._poll_retry_delay(plain, 10)
+        self.assertGreaterEqual(late, 60.0)
+        self.assertLess(late, 66.0)
+
+    def test_queue_view_lists_unfinished_inbox_records_with_retry(self):
+        update = self._update(707, text="/tasks")
+        self.controller._inbox_put("707", "interrupted", update=update,
+                                   error="Обработка была прервана перезапуском.")
+        self.controller._show_queue(12345)
+        text, keyboard = self.api.messages[-1][1], self.api.messages[-1][2]["inline_keyboard"]
+        self.assertIn("Inbox входящих команд", text)
+        self.assertIn("update 707", text)
+        callbacks = {button["callback_data"] for row in keyboard for button in row}
+        self.assertIn("inbox:retry:707", callbacks)
+
+
 if __name__ == "__main__":
     unittest.main()

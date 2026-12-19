@@ -31,12 +31,14 @@ AI TEAM объединяет оркестратор задач, LLM Router, пр
 pkg update
 pkg install python git gh -y
 cd ~
-git clone --branch feat/autonomous-core-clean https://github.com/zigzag523/ai-team.git ai-team
+git clone https://github.com/zigzag523/ai-team.git ai-team
 cd ~/ai-team
 python -m pip install -r requirements-dev.txt
 ```
 
-Репозиторий может быть приватным: перед `git clone` авторизуйся в GitHub или скачай исходники способом, доступным для твоего аккаунта.
+Обычная установка берёт стабильную ветку репозитория по умолчанию (`main`). Репозиторий может быть приватным: перед `git clone` авторизуйся в GitHub или скачай исходники способом, доступным для твоего аккаунта.
+
+Для разработки и проверки ещё не смерженных изменений используй отдельную инструкцию: клонируй нужную ветку или PR-ветку явно, например `git clone --branch arena/2d8a206c-ai-team <url> ai-team`, и не подменяй ей обычную установку.
 
 Проверь установку:
 

@@ -98,7 +98,7 @@ class MockProviderServer:
         return False
 
 
-class TestProtocolAdapter(ProviderAdapter):
+class ProtocolAdapterStub(ProviderAdapter):
     protocol = "test-protocol"
     supports_cancellation = True
     supported_request_capabilities = frozenset({"chat", "reasoning"})
@@ -308,7 +308,7 @@ class ProviderPlatformTests(unittest.TestCase):
                 ))
 
     def test_custom_protocol_adapter_registers_lists_models_completes_and_cancels(self):
-        adapter = TestProtocolAdapter()
+        adapter = ProtocolAdapterStub()
         registry = self._registry(
             adapters={"test-protocol": adapter},
             secret_resolver=MappingSecretResolver({"CUSTOM_API_KEY": "custom-secret"}),
