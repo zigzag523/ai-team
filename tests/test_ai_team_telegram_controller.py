@@ -346,6 +346,20 @@ class TestPersistentTelegramQueue(unittest.TestCase):
 
 
 class TestTelegramTaskBrowser(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir()
+
+    def tearDown(self):
+        if self.old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state
+        self.temp.cleanup()
+
     def _task(self, task_id, title, status, **extra):
         return {"id": task_id, "title": title, "status": status, **extra}
 
