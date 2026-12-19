@@ -501,7 +501,12 @@ class ProviderRegistry:
             raise
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             raise ProviderPlatformError("Provider catalogue is invalid; original file was preserved.") from None
-        if not isinstance(data, dict) or set(data) != {"schema_version", "providers"} or data.get("schema_version") != SCHEMA_VERSION:
+        if (
+            not isinstance(data, dict)
+            or set(data) != {"schema_version", "providers"}
+            or type(data.get("schema_version")) is not int
+            or data.get("schema_version") != SCHEMA_VERSION
+        ):
             raise ProviderPlatformError("Unsupported provider catalogue schema or top-level fields.")
         providers = data.get("providers")
         if not isinstance(providers, dict) or len(providers) > MAX_PROVIDERS:
@@ -974,8 +979,37 @@ class ProviderRegistry:
         adapter = self._adapter(provider)
         key = self._api_key(provider)
         opener = self.opener or _safe_provider_opener()
+        # Re-read after credential resolution, immediately before dispatch.
+        # Reject identity changes so the resolved key cannot be used with
+        # newly configured provider metadata.
+        dispatch_provider = self.provider(provider_id)
+        if (
+            dispatch_provider.get("enabled") is not True
+            or dispatch_provider.get("billing_type") != billing
+            or dispatch_provider.get("api_key_env") != provider.get("api_key_env")
+            or dispatch_provider.get("protocol") != provider.get("protocol")
+            or dispatch_provider.get("base_url") != provider.get("base_url")
+        ):
+            raise ProviderPlatformError("Provider configuration changed during dispatch authorization.")
+        if billing == "paid" and dispatch_provider.get("allow_paid") is not True:
+            raise ProviderPlatformError("Paid provider approval was revoked before dispatch.")
+        dispatch_model = next(
+            (self._to_model_spec(dispatch_provider, item) for item in dispatch_provider.get("models", [])
+             if item.get("model_id") == request.model and item.get("enabled", True) is True),
+            None,
+        )
+        if dispatch_model is None:
+            raise ProviderPlatformError("Selected provider model was disabled before dispatch.")
+        if set(request.required_capabilities) - set(dispatch_model.capabilities):
+            raise ProviderPlatformError("Selected model capabilities changed before dispatch.")
+        dispatch_adapter = self._adapter(dispatch_provider)
+        dispatch_requested = set(request.required_capabilities) & {
+            "streaming", "structured_output", "tools", "vision", "json_mode"
+        }
+        if dispatch_requested - set(dispatch_adapter.supported_request_capabilities):
+            raise ProviderPlatformError("Adapter capabilities changed before dispatch.")
         try:
-            return adapter.complete(provider, key, request, opener, model)
+            return dispatch_adapter.complete(dispatch_provider, key, request, opener, dispatch_model)
         except AdapterError:
             raise
         except Exception:
