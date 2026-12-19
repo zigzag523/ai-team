@@ -263,25 +263,39 @@ class BudgetLedger:
         return _LedgerLock(self.path, self.lock_path)
 
     def reserve(self, estimate_tokens: int, limits: dict,
-                provider: str | None = None, model: str | None = None) -> str:
+                provider: str | None = None, model: str | None = None, *,
+                role: str | None = None, project_id: str | None = None,
+                task_id: str | None = None, cost_estimate_usd: float | None = None,
+                daily_budget_usd: float = 0.0, catalog_provider: bool = False) -> str:
         reservation = f"{os.getpid()}-{time.time_ns()}"
         with self._locked() as data:
-            day = data.setdefault(today_key(), {"requests": 0, "used_tokens": 0, "reserved_tokens": 0, "events": []})
+            day = data.setdefault(today_key(), {"requests": 0, "used_tokens": 0, "reserved_tokens": 0, "used_cost_usd": 0.0, "reserved_cost_usd": 0.0, "events": []})
+            day.setdefault("used_cost_usd", 0.0)
+            day.setdefault("reserved_cost_usd", 0.0)
             req_limit, token_limit = limits["daily_request_limit"], limits["daily_token_limit"]
             if req_limit and day["requests"] >= req_limit:
                 raise RuntimeError(f"Достигнут дневной лимит запросов: {req_limit}")
             if token_limit and day["used_tokens"] + day["reserved_tokens"] + estimate_tokens > token_limit:
                 raise RuntimeError(f"Запрос превысит дневной лимит токенов: {token_limit}")
+            if daily_budget_usd and cost_estimate_usd is not None:
+                if day["used_cost_usd"] + day["reserved_cost_usd"] + cost_estimate_usd > daily_budget_usd:
+                    raise RuntimeError(f"Запрос превысит дневной бюджет Router: ${daily_budget_usd:.4f}")
             event = {
                 "id": reservation, "status": "reserved",
                 "reserved_tokens": estimate_tokens, "day": today_key(),
                 "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             }
             # Provider/model IDs are bounded operational metadata, never prompt content.
-            if isinstance(provider, str) and provider in {"gemini", "openrouter"}:
+            if isinstance(provider, str) and re.fullmatch(r"[a-z][a-z0-9_-]{1,39}", provider) and (provider in {"gemini", "openrouter"} or catalog_provider):
                 event["provider"] = provider
             if isinstance(model, str) and 0 < len(model) <= 180:
                 event["model"] = model
+            for field_name, value in (("role", role), ("project_id", project_id), ("task_id", task_id)):
+                if isinstance(value, str) and 0 < len(value) <= 160 and not contains_secret_like_text(value):
+                    event[field_name] = value
+            if cost_estimate_usd is not None and isinstance(cost_estimate_usd, (int, float)) and not isinstance(cost_estimate_usd, bool) and 0 <= cost_estimate_usd <= 1_000_000:
+                event["reserved_cost_usd"] = float(cost_estimate_usd)
+                day["reserved_cost_usd"] += float(cost_estimate_usd)
             day["requests"] += 1
             day["reserved_tokens"] += estimate_tokens
             day["events"].append(event)
@@ -289,7 +303,7 @@ class BudgetLedger:
         return reservation
 
     def settle(self, reservation: str, actual_tokens: int | None, status: str,
-               finish_reason: str | None = None) -> None:
+               finish_reason: str | None = None, *, actual_cost_usd: float | None = None) -> None:
         with self._locked() as data:
             event = None
             day = None
@@ -310,11 +324,21 @@ class BudgetLedger:
                 event["finish_reason"] = reason
             if actual_tokens is None:
                 event["reservation_retained"] = True
+                if actual_cost_usd is None:
+                    event["cost_reservation_retained"] = True
                 return
             reserved = int(event.get("reserved_tokens", 0))
             day["reserved_tokens"] = max(0, day["reserved_tokens"] - reserved)
             day["used_tokens"] += max(0, int(actual_tokens))
             event["reservation_retained"] = False
+            reserved_cost = float(event.get("reserved_cost_usd", 0.0))
+            if actual_cost_usd is not None and isinstance(actual_cost_usd, (int, float)) and not isinstance(actual_cost_usd, bool) and 0 <= actual_cost_usd <= 1_000_000:
+                day["reserved_cost_usd"] = max(0.0, day["reserved_cost_usd"] - reserved_cost)
+                day["used_cost_usd"] += float(actual_cost_usd)
+                event["cost_usd"] = float(actual_cost_usd)
+                event["cost_reservation_retained"] = False
+            elif reserved_cost:
+                event["cost_reservation_retained"] = True
 
     def release(self, reservation: str, reason: str = "not_sent") -> None:
         """Return an unused reservation when no provider request was made."""
@@ -333,6 +357,8 @@ class BudgetLedger:
             event["status"] = "released"
             event["release_reason"] = str(reason or "not_sent")[:80]
             day["reserved_tokens"] = max(0, int(day.get("reserved_tokens", 0)) - reserved)
+            reserved_cost = float(event.get("reserved_cost_usd", 0.0))
+            day["reserved_cost_usd"] = max(0.0, day.get("reserved_cost_usd", 0.0) - reserved_cost)
             day["requests"] = max(0, int(day.get("requests", 0)) - 1)
 
     def summary(self) -> dict:
@@ -345,12 +371,12 @@ class BudgetLedger:
             if not isinstance(event, dict):
                 continue
             provider, model = event.get("provider"), event.get("model")
-            if provider not in {"gemini", "openrouter"} or not isinstance(model, str):
+            if not isinstance(provider, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{1,39}", provider) or not isinstance(model, str):
                 continue
             if event.get("status") in {"reserved", "released"}:
                 continue
             key = f"{provider}/{model}"
-            item = by_route.setdefault(key, {"requests": 0, "success": 0, "failed": 0, "tokens": 0, "unknown_usage": 0})
+            item = by_route.setdefault(key, {"requests": 0, "success": 0, "failed": 0, "tokens": 0, "cost_usd": 0.0, "unknown_usage": 0})
             item["requests"] += 1
             if event.get("status") == "success":
                 item["success"] += 1
@@ -361,6 +387,8 @@ class BudgetLedger:
                 item["tokens"] += tokens
             elif event.get("reservation_retained"):
                 item["unknown_usage"] += 1
+            if isinstance(event.get("cost_usd"), (int, float)) and not isinstance(event.get("cost_usd"), bool):
+                item["cost_usd"] += float(event["cost_usd"])
         day["by_route"] = by_route
         return day
 
@@ -577,11 +605,16 @@ def _safe_finish_reason(value) -> str | None:
 
 class ModelRouter:
     def __init__(self, config: dict | None = None, keys: dict[str, str] | None = None,
-                 opener: Callable = urllib.request.urlopen, ledger: BudgetLedger | None = None):
+                 opener: Callable | None = None, ledger: BudgetLedger | None = None,
+                 provider_registry: ProviderRegistry | None = None,
+                 secret_resolver: SecretResolver | None = None):
         self.config = config or load_config()
         self.keys = keys if keys is not None else available_keys()
         self.opener = opener if opener is not None else _safe_opener()
         self.ledger = ledger or BudgetLedger()
+        self.provider_registry = provider_registry or ProviderRegistry(
+            keys=self.keys, opener=self.opener, secret_resolver=secret_resolver,
+        )
 
     def _post_json(self, url: str, headers: dict, payload: dict, timeout: int, provider: str) -> dict:
         if contains_secret_in_payload(payload):
@@ -636,7 +669,7 @@ class ModelRouter:
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise ProviderError(provider, "провайдер вернул невалидный JSON") from None
 
-    def _call(self, provider: str, model: str, prompt: str, system: str, max_output: int, timeout: int) -> tuple[str, int | None, int | None, int | None]:
+    def _call_legacy(self, provider: str, model: str, prompt: str, system: str, max_output: int, timeout: int) -> tuple[str, int | None, int | None, int | None]:
         meta = PROVIDERS[provider]
         key = self.keys.get(meta["key"])
         if not key:
@@ -733,51 +766,171 @@ class ModelRouter:
             )
         return text, inp, out, total
 
-    def generate(self, role: str, prompt: str, system: str = "", max_output_tokens: int | None = None) -> Result:
+    def _call(self, provider: str, model: str, prompt: str, system: str,
+              max_output: int, timeout: int) -> tuple[str, int | None, int | None, int | None]:
+        try:
+            dynamic_ids = self.provider_registry.provider_ids
+        except ProviderPlatformError:
+            dynamic_ids = set()
+        if provider not in dynamic_ids:
+            return self._call_legacy(provider, model, prompt, system, max_output, timeout)
+        try:
+            result = self.provider_registry.complete(provider, ProviderRequest(
+                model=model, prompt=prompt, system=system,
+                max_output_tokens=max_output, timeout_seconds=timeout,
+                required_capabilities=frozenset({"chat"}),
+            ))
+            return result.text, result.input_tokens, result.output_tokens, result.total_tokens
+        except AdapterError as exc:
+            raise ProviderError(
+                provider, str(exc), exc.transient, exc.status, exc.retry_after,
+                exc.category, uncertain_result=exc.uncertain_result,
+            ) from None
+        except ProviderPlatformError as exc:
+            raise ProviderError(provider, str(exc), False, category="provider_configuration") from None
+
+    def generate(self, role: str, prompt: str, system: str = "", max_output_tokens: int | None = None,
+                 *, required_capabilities: Iterable[str] = ("chat",), allow_paid: bool = False,
+                 project_id: str | None = None, task_id: str | None = None) -> Result:
         if role not in ROLES:
             raise ValueError(f"Неизвестная роль {role}; выбери: {', '.join(ROLES)}")
         if not prompt or not prompt.strip():
             raise ValueError("prompt не должен быть пустым")
+        if type(allow_paid) is not bool:
+            raise ValueError("allow_paid must be boolean")
         if contains_secret_like_text(prompt + "\n" + system):
             raise ValueError("В финальном prompt обнаружен текст, похожий на секрет; запрос не отправлен")
+        try:
+            required = frozenset(required_capabilities)
+        except TypeError:
+            raise ValueError("required_capabilities must be an iterable of capability names") from None
+        if any(not isinstance(value, str) or value not in {
+            "chat", "streaming", "structured_output", "tools", "vision",
+            "json_mode", "reasoning", "fast",
+        } for value in required):
+            raise ValueError("Unknown required model capability")
+        required = required | {"chat"}
         configured_routes = self.config["roles"].get(role, [])
-        routes = rank_free_routes(
-            role,
-            classify_task_complexity(role, prompt, system),
-            configured_routes,
-        )
-        if not routes:
-            raise RuntimeError(
-                f"Для роли {role} нет разрешённых бесплатных маршрутов Gemini/OpenRouter. "
-                "Проверь точный allow-list; запрос не отправлен."
-            )
         limits = self.config["limits"]
+        complexity = classify_task_complexity(role, prompt, system)
         requested = max_output_tokens if max_output_tokens is not None else limits["max_output_tokens"]
-        max_output = cap_output_tokens(
-            role, requested, configured=limits.get("max_output_tokens")
-        )
+        max_output = cap_output_tokens(role, requested, configured=limits.get("max_output_tokens"))
         timeout = limits["timeout_seconds"]
         retry_attempts = limits["retry_attempts"]
         max_fallbacks = limits["max_fallbacks"]
-        failures, attempts = [], 0
-        last_provider_error: ProviderError | None = None
         prompt_estimate = max(1, (len(prompt) + len(system) + 1) // 2)
+
+        try:
+            dynamic_ids = self.provider_registry.provider_ids
+        except ProviderPlatformError:
+            dynamic_ids = set()
+        eligible_provider_ids = set(PROVIDERS)
+        dynamic_specs: dict[tuple[str, str], Any] = {}
+        filtered: list[dict[str, str]] = []
+        rejection_reasons: list[str] = []
+        for route in configured_routes:
+            provider, model = route.get("provider"), route.get("model")
+            if provider in PROVIDERS:
+                if required - {"chat"}:
+                    rejection_reasons.append(f"{provider}/{model}: capabilities are not verified in the legacy catalogue")
+                    continue
+                filtered.append({"provider": provider, "model": model})
+                continue
+            if provider not in dynamic_ids:
+                continue
+            try:
+                definition = self.provider_registry.provider(provider)
+                if definition.get("enabled") is not True:
+                    rejection_reasons.append(f"{provider}: provider is disabled")
+                    continue
+                billing = definition.get("billing_type", "unknown")
+                if billing == "unknown":
+                    rejection_reasons.append(f"{provider}: billing type is unknown")
+                    continue
+                if billing == "paid" and not (allow_paid and definition.get("allow_paid") is True):
+                    rejection_reasons.append(f"{provider}: paid route requires provider approval and allow_paid=True")
+                    continue
+                spec = self.provider_registry.model(provider, model)
+                missing = required - set(spec.capabilities)
+                if missing:
+                    rejection_reasons.append(
+                        f"{provider}/{model}: missing capabilities {','.join(sorted(missing))}"
+                    )
+                    continue
+                if spec.context_window is not None and prompt_estimate + max_output > spec.context_window:
+                    rejection_reasons.append(f"{provider}/{model}: context window is too small")
+                    continue
+                budget_limit = float(limits.get("daily_budget_usd", 0.0))
+                if billing == "paid" and budget_limit > 0:
+                    estimate_cost = spec.cost_usd(prompt_estimate, max_output)
+                    if estimate_cost is None:
+                        rejection_reasons.append(
+                            f"{provider}/{model}: cannot enforce daily cost budget without verified input/output prices"
+                        )
+                        continue
+                dynamic_specs[(provider, model)] = spec
+                eligible_provider_ids.add(provider)
+                filtered.append({"provider": provider, "model": model})
+            except ProviderPlatformError as exc:
+                rejection_reasons.append(f"{provider}/{model}: {str(exc)[:160]}")
+        if not filtered:
+            detail = "; ".join(rejection_reasons[-5:])
+            raise RuntimeError(
+                f"Для роли {role} нет совместимых доступных маршрутов. "
+                + (detail if detail else "Настрой провайдеров, модели и fallback.")
+            )
+        # Preserve the legacy complexity ranking when no extension provider is
+        # configured. With custom providers, explicit route order is authoritative.
+        if not any(route["provider"] in dynamic_ids for route in filtered):
+            routes = rank_free_routes(role, complexity, filtered, allowed_providers=eligible_provider_ids)
+        else:
+            routes = filtered
+        if not routes:
+            raise RuntimeError(f"Для роли {role} нет разрешённых маршрутов с нужными возможностями.")
         selected_routes = routes[:max_fallbacks + 1]
+        failures: list[str] = []
+        attempts = 0
+        last_provider_error: ProviderError | None = None
         for route_index, route in enumerate(selected_routes):
             provider, model = route["provider"], route["model"]
-            provider_key = PROVIDERS[provider]["key"]
-            if not self.keys.get(provider_key):
-                failures.append(f"{provider}: ключ не настроен")
-                continue
+            spec = dynamic_specs.get((provider, model))
+            if provider in dynamic_ids:
+                try:
+                    definition = self.provider_registry.provider(provider)
+                    self.provider_registry._api_key(definition)
+                except ProviderPlatformError as exc:
+                    failures.append(f"{provider}: {str(exc)[:160]}")
+                    continue
+                billing = definition.get("billing_type", "unknown")
+            else:
+                key_name = PROVIDERS[provider]["key"]
+                if not self.keys.get(key_name):
+                    failures.append(f"{provider}: ключ не настроен")
+                    continue
+                billing = "free"
+            route_output = min(max_output, spec.max_output_tokens) if spec and spec.max_output_tokens else max_output
+            estimated_cost = (
+                spec.cost_usd(prompt_estimate, route_output)
+                if spec is not None and billing == "paid" else None
+            )
             final_retries = retry_attempts + 1
             for retry_index in range(final_retries):
-                reservation = self.ledger.reserve(prompt_estimate + max_output, limits, provider=provider, model=model)
+                reservation = self.ledger.reserve(
+                    prompt_estimate + route_output, limits, provider=provider, model=model,
+                    role=role, project_id=project_id, task_id=task_id,
+                    cost_estimate_usd=estimated_cost,
+                    daily_budget_usd=float(limits.get("daily_budget_usd", 0.0)),
+                    catalog_provider=provider in dynamic_ids,
+                )
                 attempts += 1
                 try:
-                    text, inp, out, total = self._call(provider, model, prompt, system, max_output, timeout)
+                    text, inp, out, total = self._call(
+                        provider, model, prompt, system, route_output, timeout
+                    )
                     if not text.strip():
                         raise ProviderError(
-                            PROVIDERS[provider]["label"], "пустой ответ модели",
+                            PROVIDERS.get(provider, {}).get("label", provider),
+                            "пустой ответ модели",
                             input_tokens=inp, output_tokens=out, total_tokens=total,
                         )
                     actual = _reported_usage_total(inp, out, total)
@@ -789,7 +942,10 @@ class ModelRouter:
                         ) + (
                             estimated_output if estimated_output is not None else max(1, len(text) // 4)
                         )
-                    self.ledger.settle(reservation, actual, "success")
+                    actual_cost = spec.cost_usd(inp, out) if spec is not None else None
+                    self.ledger.settle(
+                        reservation, actual, "success", actual_cost_usd=actual_cost
+                    )
                     return Result(text, provider, model, inp, out, total, attempts)
                 except ProviderError as exc:
                     actual = _reported_usage_total(
@@ -798,17 +954,26 @@ class ModelRouter:
                     self.ledger.settle(
                         reservation, actual, "failed", finish_reason=exc.finish_reason
                     )
-                    failures.append(str(exc))
+                    failures.append(f"{provider}: {exc}")
                     last_provider_error = exc
+                    # A timed-out paid request may have completed remotely. Do not
+                    # retry it or send the same paid operation to another fallback.
+                    if billing == "paid" and exc.uncertain_result:
+                        raise ProviderError(
+                            provider,
+                            "Платный запрос завершился тайм-аутом с неопределённым результатом; "
+                            "повтор и fallback остановлены во избежание двойной оплаты.",
+                            True, exc.status, exc.retry_after, "timeout_uncertain",
+                            uncertain_result=True,
+                        ) from None
                     classified = classify_router_error(exc)
                     if isinstance(classified, (RouterAuthError, RouterBillingError)):
-                        # Authentication, billing and exhausted-quota signals are not
-                        # ordinary model failures: stop rather than probing more routes.
+                        # Do not retry this provider. A separately configured,
+                        # explicitly eligible fallback may still serve the request.
+                        if provider in dynamic_ids and route_index < len(selected_routes) - 1:
+                            break
                         raise classified from None
                     if exc.transient and retry_index < retry_attempts:
-                        # Never repeat a rate-limited route. For other transient errors,
-                        # retry only when doing so cannot violate the provider's
-                        # Retry-After window; longer waits are handed to the caller.
                         if isinstance(classified, RouterRateLimitError):
                             break
                         delay = exc.retry_after if exc.retry_after is not None else min(2 ** retry_index, 4)
@@ -828,8 +993,6 @@ class ModelRouter:
         if last_provider_error is not None:
             classified = classify_router_error(last_provider_error)
             if isinstance(classified, (RouterRateLimitError, RouterTransientError)):
-                # Preserve status and Retry-After so the task layer can persist a
-                # cooldown and pause until the route is eligible again.
                 raise classified from None
         detail = "; ".join(failures[-6:]) or "нет доступных настроенных провайдеров"
         raise RuntimeError("Все маршруты исчерпаны: " + detail)

@@ -41,15 +41,17 @@ def classify_task_complexity(role: str, prompt: str, system: str = "") -> str:
 
 
 def rank_free_routes(role: str, complexity: str,
-                     routes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                     routes: list[dict[str, Any]], *,
+                     allowed_providers: frozenset[str] | set[str] | None = None) -> list[dict[str, Any]]:
     """Prefer model IDs that match task needs while preserving stable configured order."""
     if complexity not in COMPLEXITY:
         raise ValueError("Unknown Router task complexity.")
+    permitted = set(FREE_AUTO_PROVIDERS if allowed_providers is None else allowed_providers)
     safe = [
         (index, dict(route))
         for index, route in enumerate(routes)
         if isinstance(route, dict)
-        and route.get("provider") in FREE_AUTO_PROVIDERS
+        and route.get("provider") in permitted
         and isinstance(route.get("model"), str)
         and route["model"].strip()
     ]

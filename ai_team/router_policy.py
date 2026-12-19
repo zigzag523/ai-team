@@ -22,7 +22,22 @@ def _is_confirmed_free(provider: str, model: str) -> bool:
         return model in FREE_GEMINI_MODELS
     if provider == "openrouter":
         return model == "openrouter/free" or model.endswith(":free")
-    return False
+    # A user-registered provider is free only when its billing class and exact
+    # model have been explicitly configured by the owner. Unknown/paid routes
+    # never enter the automatic free policy.
+    try:
+        from ai_team.provider_platform import ProviderRegistry
+        registry = ProviderRegistry()
+        if provider not in registry.provider_ids:
+            return False
+        definition = registry.provider(provider)
+        return (
+            definition.get("enabled") is True
+            and definition.get("billing_type") == "free"
+            and any(item.model_id == model for item in registry.models(provider))
+        )
+    except Exception:
+        return False
 
 def load_policy(path: Path | None = None) -> dict[str, Any]:
     source = path or policy_path()

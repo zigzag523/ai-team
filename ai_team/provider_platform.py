@@ -267,6 +267,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
     """Adapter for APIs implementing /chat/completions and /models."""
 
     protocol = "openai-compatible"
+    supports_cancellation = False
 
     @staticmethod
     def _request(
@@ -398,7 +399,7 @@ class ProviderRegistry:
             catalog_path = base / "ai-team" / "providers.json"
         self.path = catalog_path
         self.secret_resolver = secret_resolver or MappingSecretResolver(keys or {}) if keys is not None else (secret_resolver or EnvironmentSecretResolver())
-        self.opener = opener or urllib.request.urlopen
+        self.opener = opener or _safe_provider_opener()
         self.adapters: dict[str, ProviderAdapter] = {OpenAICompatibleAdapter.protocol: OpenAICompatibleAdapter()}
         if adapters:
             for protocol, adapter in adapters.items():
@@ -697,7 +698,7 @@ class ProviderRegistry:
             capabilities=caps, context_window=model.get("context_window"),
             max_output_tokens=model.get("max_output_tokens"),
             available=bool(model.get("enabled", True)),
-            connection_state="configured",
+            connection_state=str(provider.get("connection_state", "configured")),
             input_price_per_million=model.get("input_price_per_million"),
             output_price_per_million=model.get("output_price_per_million"),
             streaming="streaming" in caps,
@@ -754,11 +755,27 @@ class ProviderRegistry:
             raise ProviderPlatformError(f"Provider '{provider_id}' is disabled.")
         key = self._api_key(provider)
         opener = self.opener or _safe_provider_opener()
-        return self._adapter(provider).health_check(provider, key, opener, timeout)
+        try:
+            ok = self._adapter(provider).health_check(provider, key, opener, timeout)
+        except (AdapterError, ProviderPlatformError, OSError):
+            self._record_health(provider_id, "unavailable")
+            raise
+        self._record_health(provider_id, "available")
+        return bool(ok)
+
+    def _record_health(self, provider_id: str, state: str) -> None:
+        with _catalog_lock(self.path):
+            data = self._read()
+            provider = data["providers"].get(provider_id)
+            if provider is None:
+                return
+            provider["connection_state"] = state
+            provider["last_checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            self._write_locked(data)
 
     def can_cancel(self, provider_id: str) -> bool:
         provider = self.provider(provider_id)
-        return type(self._adapter(provider).cancel) is not type(ProviderAdapter.cancel)
+        return bool(getattr(self._adapter(provider), "supports_cancellation", False))
 
 
 def _clean_label(value: str) -> str:
