@@ -173,7 +173,7 @@ class RouterReliabilityTests(unittest.TestCase):
             class FakeModelRouter:
                 def __init__(self, config):
                     self.route = dict(config["roles"]["planner"][0])
-                def generate(self, role, prompt, system="", max_output_tokens=None):
+                def generate(self, role, prompt, system="", max_output_tokens=None, *, allow_paid=False):
                     attempted.append(self.route)
                     return SimpleNamespace(
                         text="mock response", provider=self.route["provider"],

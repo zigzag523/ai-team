@@ -145,19 +145,10 @@ def classify_router_error(exc: BaseException) -> RouterSafetyError | None:
     model = _safe_field(getattr(exc, "model", None), 120)
     retry_after = retry_after_of(exc)
 
-    # HTTP semantics take precedence over body-derived categories. Some APIs
-    # use 403 for exhausted quota/billing rather than invalid credentials.
-    if status == 401:
-        return RouterAuthError(
-            "Ключ или права доступа Router требуют проверки владельца.",
-            status=status, provider=provider, model=model,
-        )
-    if status == 403:
-        if category in {"billing", "quota_or_billing", "quota_exhausted"}:
-            return RouterBillingError(
-                "Провайдер сообщил об оплате или квоте; автоматический платный fallback запрещён.",
-                status=status, provider=provider, model=model,
-            )
+    # HTTP status is authoritative. In particular, an ambiguous or
+    # provider-controlled response category must never reclassify HTTP 403
+    # as billing and unlock a different route.
+    if status in {401, 403}:
         return RouterAuthError(
             "Ключ или права доступа Router требуют проверки владельца.",
             status=status, provider=provider, model=model,
