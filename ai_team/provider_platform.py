@@ -180,6 +180,9 @@ class ProviderAdapter(ABC):
     """
 
     protocol: str
+    # Paid adapters must opt in and accept the dispatch_guard keyword. Legacy
+    # adapters remain valid for free traffic but cannot dispatch paid requests.
+    supports_dispatch_guard = False
     supported_request_capabilities: frozenset[str] = frozenset({"chat"})
 
     @abstractmethod
@@ -297,18 +300,24 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 
     protocol = "openai-compatible"
     supports_cancellation = False
+    supports_dispatch_guard = True
     supported_request_capabilities = frozenset({"chat", "structured_output", "json_mode"})
 
     @staticmethod
     def _request(
         opener: Callable, url: str, method: str, headers: dict[str, str],
         body: dict[str, Any] | None, timeout: int, *, sent: bool,
+        dispatch_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         if body is not None and contains_secret_in_payload(body):
             raise AdapterError("Request payload looks like it contains a secret.", category="secret_guard")
         data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
+            # Authorization belongs after HTTP request preparation and directly
+            # before the transport boundary. No paid bytes leave before this.
+            if dispatch_guard is not None:
+                dispatch_guard()
             with opener(request, timeout=timeout) as response:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
@@ -374,7 +383,8 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 
     def complete(
         self, provider: Mapping[str, Any], api_key: str, request: ProviderRequest,
-        opener: Callable, model: ModelSpec,
+        opener: Callable, model: ModelSpec, *,
+        dispatch_guard: Callable[[], None] | None = None,
     ) -> ProviderResponse:
         if "chat" not in model.capabilities:
             raise AdapterError("Selected model is not declared as chat-capable.", category="incompatible_model")
@@ -391,6 +401,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         response = self._request(
             opener, f"{provider['base_url']}/chat/completions", "POST",
             self._headers(api_key), payload, request.timeout_seconds, sent=True,
+            dispatch_guard=dispatch_guard,
         )
         choices = response.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -932,14 +943,55 @@ class ProviderRegistry:
         return adapter
 
     def complete(
-        self, provider_id: str, request: ProviderRequest, *, allow_paid: bool = False,
+        self,
+        provider_id: str,
+        request: ProviderRequest,
+        *,
+        allow_paid: bool = False,
+        authorize_paid: Callable[[], bool] | None = None,
     ) -> ProviderResponse:
         if type(allow_paid) is not bool:
             raise ProviderPlatformError("allow_paid authorization must be a boolean.")
+
         provider = self.provider(provider_id)
-        if not provider["enabled"]:
+        if provider.get("enabled") is not True:
             raise ProviderPlatformError(f"Provider '{provider_id}' is disabled.")
-        model = self.model(provider_id, request.model)
+        billing = provider.get("billing_type")
+        if billing == "unknown":
+            raise ProviderPlatformError("Provider billing is unknown; automatic completion is blocked.")
+        if billing not in {"free", "paid"}:
+            raise ProviderPlatformError("Provider billing configuration is invalid.")
+
+        def check_role_approval() -> None:
+            if not callable(authorize_paid):
+                raise ProviderPlatformError("Paid completion requires a role authorization callback.")
+            try:
+                approved = authorize_paid()
+            except Exception:
+                raise ProviderPlatformError("Paid role authorization check failed.") from None
+            if approved is not True:
+                raise ProviderPlatformError("Paid role authorization was denied.")
+
+        if billing == "paid":
+            if provider.get("allow_paid") is not True or allow_paid is not True:
+                raise ProviderPlatformError(
+                    "Paid completion requires current provider approval and per-call authorization."
+                )
+            # Check before resolving credentials, then check again at the
+            # adapter's final dispatch boundary to close the resolver race.
+            check_role_approval()
+
+        model_data = next(
+            (
+                item for item in provider.get("models", [])
+                if item.get("model_id") == request.model
+                and item.get("enabled", True) is True
+            ),
+            None,
+        )
+        if model_data is None:
+            raise ProviderPlatformError("Selected provider model is no longer enabled or configured.")
+        model = self._to_model_spec(provider, model_data)
         missing = set(request.required_capabilities) - set(model.capabilities)
         if missing:
             raise ProviderPlatformError(
@@ -956,61 +1008,78 @@ class ProviderRegistry:
             )
         if not 1 <= request.timeout_seconds <= 3600 or not 1 <= request.max_output_tokens <= 1_000_000:
             raise ProviderPlatformError("Invalid request timeout or max_output_tokens.")
-        # Re-read current metadata at the final authorization boundary.
-        provider = self.provider(provider_id)
-        if provider.get("enabled") is not True:
-            raise ProviderPlatformError(f"Provider '{provider_id}' is disabled.")
-        billing = provider.get("billing_type")
-        if billing == "unknown":
-            raise ProviderPlatformError("Provider billing is unknown; automatic completion is blocked.")
-        if billing == "paid":
-            if provider.get("allow_paid") is not True or allow_paid is not True:
-                raise ProviderPlatformError("Paid completion requires current provider approval and per-call authorization.")
-        elif billing != "free":
-            raise ProviderPlatformError("Provider billing configuration is invalid.")
-        current_model = next(
-            (self._to_model_spec(provider, item) for item in provider.get("models", [])
-             if item.get("model_id") == request.model and item.get("enabled", True) is True),
-            None,
-        )
-        if current_model is None:
-            raise ProviderPlatformError("Selected provider model is no longer enabled or configured.")
-        model = current_model
-        adapter = self._adapter(provider)
+
+        if billing == "paid" and getattr(adapter, "supports_dispatch_guard", False) is not True:
+            raise ProviderPlatformError(
+                "Paid dispatch is blocked because this adapter does not support dispatch_guard."
+            )
+
+        def validate_current_dispatch() -> tuple[dict[str, Any], ModelSpec, ProviderAdapter]:
+            current_provider = self.provider(provider_id)
+            if current_provider.get("enabled") is not True:
+                raise ProviderPlatformError(f"Provider '{provider_id}' is disabled.")
+            if current_provider.get("billing_type") != billing:
+                raise ProviderPlatformError("Provider billing configuration changed before dispatch.")
+            for field_name in ("api_key_env", "protocol", "base_url"):
+                if current_provider.get(field_name) != provider.get(field_name):
+                    raise ProviderPlatformError(
+                        "Provider configuration changed during dispatch authorization."
+                    )
+            if billing == "paid" and current_provider.get("allow_paid") is not True:
+                raise ProviderPlatformError("Paid provider approval was revoked before dispatch.")
+
+            current_model_data = next(
+                (
+                    item for item in current_provider.get("models", [])
+                    if item.get("model_id") == request.model
+                    and item.get("enabled", True) is True
+                ),
+                None,
+            )
+            if current_model_data is None:
+                raise ProviderPlatformError("Selected provider model was disabled before dispatch.")
+            current_model = self._to_model_spec(current_provider, current_model_data)
+            if set(request.required_capabilities) - set(current_model.capabilities):
+                raise ProviderPlatformError("Selected model capabilities changed before dispatch.")
+
+            current_adapter = self._adapter(current_provider)
+            if current_adapter is not adapter:
+                raise ProviderPlatformError("Provider adapter changed before dispatch.")
+            if billing == "paid" and getattr(current_adapter, "supports_dispatch_guard", False) is not True:
+                raise ProviderPlatformError(
+                    "Paid dispatch is blocked because this adapter does not support dispatch_guard."
+                )
+            current_requested = set(request.required_capabilities) & {
+                "streaming", "structured_output", "tools", "vision", "json_mode"
+            }
+            if current_requested - set(current_adapter.supported_request_capabilities):
+                raise ProviderPlatformError("Adapter capabilities changed before dispatch.")
+            return current_provider, current_model, current_adapter
+
         key = self._api_key(provider)
+        # Re-read after credential resolution. The same validation is repeated
+        # by dispatch_guard after the adapter has prepared the HTTP request.
+        dispatch_provider, dispatch_model, dispatch_adapter = validate_current_dispatch()
         opener = self.opener or _safe_provider_opener()
-        # Re-read after credential resolution, immediately before dispatch.
-        # Reject identity changes so the resolved key cannot be used with
-        # newly configured provider metadata.
-        dispatch_provider = self.provider(provider_id)
-        if (
-            dispatch_provider.get("enabled") is not True
-            or dispatch_provider.get("billing_type") != billing
-            or dispatch_provider.get("api_key_env") != provider.get("api_key_env")
-            or dispatch_provider.get("protocol") != provider.get("protocol")
-            or dispatch_provider.get("base_url") != provider.get("base_url")
-        ):
-            raise ProviderPlatformError("Provider configuration changed during dispatch authorization.")
-        if billing == "paid" and dispatch_provider.get("allow_paid") is not True:
-            raise ProviderPlatformError("Paid provider approval was revoked before dispatch.")
-        dispatch_model = next(
-            (self._to_model_spec(dispatch_provider, item) for item in dispatch_provider.get("models", [])
-             if item.get("model_id") == request.model and item.get("enabled", True) is True),
-            None,
-        )
-        if dispatch_model is None:
-            raise ProviderPlatformError("Selected provider model was disabled before dispatch.")
-        if set(request.required_capabilities) - set(dispatch_model.capabilities):
-            raise ProviderPlatformError("Selected model capabilities changed before dispatch.")
-        dispatch_adapter = self._adapter(dispatch_provider)
-        dispatch_requested = set(request.required_capabilities) & {
-            "streaming", "structured_output", "tools", "vision", "json_mode"
-        }
-        if dispatch_requested - set(dispatch_adapter.supported_request_capabilities):
-            raise ProviderPlatformError("Adapter capabilities changed before dispatch.")
+
+        def dispatch_guard() -> None:
+            validate_current_dispatch()
+            if billing == "paid":
+                # Run last: this is the role-level check immediately before
+                # OpenAICompatibleAdapter hands the prepared request to opener.
+                check_role_approval()
+
         try:
-            return dispatch_adapter.complete(dispatch_provider, key, request, opener, dispatch_model)
-        except AdapterError:
+            if billing == "paid":
+                return dispatch_adapter.complete(
+                    dispatch_provider, key, request, opener, dispatch_model,
+                    dispatch_guard=dispatch_guard,
+                )
+            # Keep the established adapter API compatible for free traffic.
+            return dispatch_adapter.complete(
+                dispatch_provider, key, request, opener, dispatch_model,
+            )
+        except (AdapterError, ProviderPlatformError):
             raise
         except Exception:
             raise AdapterError("Provider adapter failed without a safe diagnostic.", category="adapter_error") from None

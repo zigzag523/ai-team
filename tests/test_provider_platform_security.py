@@ -145,8 +145,141 @@ class ProviderPlatformSecurityTests(unittest.TestCase):
         self.registry.provider = changed_metadata
         with self.assertRaises(ProviderPlatformError):
             self.registry.complete(
+                "paid-provider", ProviderRequest(model="m", prompt="p"),
+                allow_paid=True, authorize_paid=lambda: True,
+            )
+
+    def _add_paid_provider(self, protocol="openai-compatible"):
+        self.registry.add_provider(
+            "paid-provider", "Paid", protocol=protocol,
+            base_url="https://provider.example/v1", api_key_env="UNIT_API_KEY",
+            billing_type="paid", allow_paid=True,
+        )
+        self.registry.add_model("paid-provider", "m")
+
+    def test_provider_approval_revoked_while_secret_is_resolved_blocks_dispatch(self):
+        self._add_paid_provider()
+        registry = self.registry
+        class RevokingResolver:
+            def resolve(self, _secret_name):
+                registry.update_provider("paid-provider", allow_paid=False)
+                return "test-secret"
+        self.registry.secret_resolver = RevokingResolver()
+        opener = Mock()
+        self.registry.opener = opener
+        with self.assertRaises(ProviderPlatformError):
+            self.registry.complete(
+                "paid-provider", ProviderRequest(model="m", prompt="p"),
+                allow_paid=True, authorize_paid=lambda: True,
+            )
+        opener.assert_not_called()
+
+    def test_role_approval_revoked_while_secret_is_resolved_blocks_dispatch(self):
+        self._add_paid_provider()
+        role = {"approved": True}
+        class RevokingResolver:
+            def resolve(self, _secret_name):
+                role["approved"] = False
+                return "test-secret"
+        self.registry.secret_resolver = RevokingResolver()
+        opener = Mock()
+        self.registry.opener = opener
+        with self.assertRaises(ProviderPlatformError):
+            self.registry.complete(
+                "paid-provider", ProviderRequest(model="m", prompt="p"),
+                allow_paid=True, authorize_paid=lambda: role["approved"],
+            )
+        opener.assert_not_called()
+
+    def test_paid_dispatch_requires_callback_and_explicit_allow_paid(self):
+        self._add_paid_provider()
+        with self.assertRaises(ProviderPlatformError):
+            self.registry.complete(
                 "paid-provider", ProviderRequest(model="m", prompt="p"), allow_paid=True,
             )
+        with self.assertRaises(ProviderPlatformError):
+            self.registry.complete(
+                "paid-provider", ProviderRequest(model="m", prompt="p"),
+                allow_paid=False, authorize_paid=lambda: True,
+            )
+
+    def test_role_callback_false_or_exception_blocks_dispatch(self):
+        self._add_paid_provider()
+        opener = Mock()
+        self.registry.opener = opener
+        with self.assertRaises(ProviderPlatformError):
+            self.registry.complete(
+                "paid-provider", ProviderRequest(model="m", prompt="p"),
+                allow_paid=True, authorize_paid=lambda: False,
+            )
+        def broken_authorization():
+            raise RuntimeError("private role backend diagnostic")
+        with self.assertRaises(ProviderPlatformError):
+            self.registry.complete(
+                "paid-provider", ProviderRequest(model="m", prompt="p"),
+                allow_paid=True, authorize_paid=broken_authorization,
+            )
+        opener.assert_not_called()
+
+    def test_paid_dispatch_guard_runs_after_request_preparation_before_opener(self):
+        self._add_paid_provider()
+        events = []
+        def authorize():
+            events.append("authorize")
+            return True
+        def opener(_request, timeout):
+            events.append("opener")
+            return _Response(b'{"choices":[{"message":{"content":"ok"}}]}')
+        self.registry.opener = opener
+        result = self.registry.complete(
+            "paid-provider", ProviderRequest(model="m", prompt="p"),
+            allow_paid=True, authorize_paid=authorize,
+        )
+        self.assertEqual(result.text, "ok")
+        self.assertEqual(events[-2:], ["authorize", "opener"])
+
+    def test_paid_adapter_without_dispatch_guard_support_is_blocked(self):
+        adapter_calls = []
+        class LegacyAdapter(ProviderAdapter):
+            protocol = "legacy"
+            def list_models(self, provider, api_key, opener, timeout):
+                return []
+            def complete(self, provider, api_key, request, opener, model):
+                adapter_calls.append("complete")
+                raise AssertionError("legacy paid adapter must not dispatch")
+        registry = ProviderRegistry(
+            catalog_path=self.path, keys={"UNIT_API_KEY": "test-secret"},
+            adapters={"legacy": LegacyAdapter()}, load_entry_points=False,
+        )
+        registry.add_provider(
+            "paid-provider", "Paid legacy", protocol="legacy",
+            base_url="https://provider.example/v1", api_key_env="UNIT_API_KEY",
+            billing_type="paid", allow_paid=True,
+        )
+        registry.add_model("paid-provider", "m")
+        opener = Mock()
+        registry.opener = opener
+        with self.assertRaises(ProviderPlatformError):
+            registry.complete(
+                "paid-provider", ProviderRequest(model="m", prompt="p"),
+                allow_paid=True, authorize_paid=lambda: True,
+            )
+        opener.assert_not_called()
+        self.assertEqual(adapter_calls, [])
+
+    def test_free_dispatch_remains_compatible_without_role_callback(self):
+        self.registry.add_provider(
+            "free-provider", "Free", base_url="https://provider.example/v1",
+            api_key_env="UNIT_API_KEY", billing_type="free",
+        )
+        self.registry.add_model("free-provider", "m")
+        self.registry.opener = lambda *_args, **_kwargs: _Response(
+            b'{"choices":[{"message":{"content":"free-ok"}}]}'
+        )
+        result = self.registry.complete(
+            "free-provider", ProviderRequest(model="m", prompt="p"),
+        )
+        self.assertEqual(result.text, "free-ok")
 
     def test_unknown_billing_is_blocked(self):
         self.registry.add_provider(
