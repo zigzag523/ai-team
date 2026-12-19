@@ -1205,6 +1205,12 @@ class TestRepositoryUI(unittest.TestCase):
         self.assertIn("feature/x", text)
         self.assertIn("ai_team/core.py", text)
         self.assertIn("Впереди origin: 2", text)
+        # The sync view refreshes the registry record (last_sync_at/branch).
+        from ai_team.project_registry import get_project
+        refreshed = get_project(record["id"])
+        self.assertEqual(refreshed["branch"], "feature/x")
+        self.assertIsNotNone(refreshed["last_sync_at"])
+        self.assertIn("dirty_count", refreshed["checkout_state"] or "")
 
     def test_repo_prs_view_renders(self):
         record = self._add_repo("https://github.com/a/one")

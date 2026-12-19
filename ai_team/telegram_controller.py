@@ -2566,6 +2566,22 @@ class Controller:
                           keyboard=_repos_back_keyboard())
             return
         dirty = state.get("dirty_count") or 0
+        # Sync check refreshes the registry's view of the checkout (O4).
+        try:
+            from ai_team import project_registry as _registry
+            _registry.update_project(
+                project_id,
+                branch=state.get("branch"),
+                last_sync_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                checkout_state=json.dumps({
+                    "branch": state.get("branch"),
+                    "dirty_count": dirty,
+                    "ahead": state.get("ahead"),
+                    "behind": state.get("behind"),
+                }, ensure_ascii=False)[:2000],
+            )
+        except Exception:  # noqa: BLE001 — a stale registry field must not break the view
+            pass
         lines = [
             f"🔍 {record['name']}",
             f"Ветка: {state.get('branch') or '—'}",
