@@ -158,13 +158,15 @@ class AgentControlTests(unittest.TestCase):
         self.assertEqual(captured[0][0][3:5], ("resume", "0123456789"))
         self.assertEqual(captured[0][1]["agent_role"], "reviewer")
 
-    def test_delete_removes_task_and_stale_lock_file(self):
+    def test_delete_removes_task_but_retains_stable_flock_inode(self):
         task_path = self._write_task(status="reviewed")
         lock_path = task_path.parent / "task-0123456789.lock"
         lock_path.write_text("", encoding="utf-8")
         self.controller._delete_task(12345, "0123456789")
         self.assertFalse(task_path.exists())
-        self.assertFalse(lock_path.exists())
+        # Keep the lock inode: unlinking a flocked path can let a second process
+        # create and lock a different inode while the first descriptor is held.
+        self.assertTrue(lock_path.exists())
         self.assertIn("удалена", self.api.messages[-1][1])
 
     def test_delete_refuses_task_when_orchestrator_holds_lock(self):

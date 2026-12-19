@@ -9,7 +9,7 @@ Codex auth, selected provider and quota are checked before every model invocatio
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import ast
 import fcntl
 import hashlib
@@ -42,6 +42,7 @@ from ai_team.router_patch import (
     RouterPatchError, apply_router_patch, target_hashes, validate_and_stage_patch,
 )
 from ai_team.task_store import TaskStore, TaskConflictError
+from ai_team.runtime_monitor import EventStore, InstanceLease, RuntimeMonitor, _process_start_token
 from ai_team.project_intelligence import analyze_project, format_profile, save_profile
 
 SCHEMA_VERSION = 1
@@ -635,8 +636,10 @@ def run_codex(
 
 
 
-def _router_generate(root: Path, role: str, prompt: str, system: str,
-                    max_output_tokens: int) -> tuple[str, str]:
+def _router_generate(
+    root: Path, role: str, prompt: str, system: str,
+    max_output_tokens: int, task_id: str | None = None,
+) -> tuple[str, str]:
     from ai_team.router_budget import reserve_router_budget, settle_router_budget
     from ai_team.router_cooldowns import RouterCooldownError, format_retry_time, mark_route_failed, mark_route_success, route_retry_at
     from ai_team.router_errors import (
@@ -645,6 +648,20 @@ def _router_generate(root: Path, role: str, prompt: str, system: str,
     )
     from ai_team.router_policy import approved_routes_for_role, restrict_router_config
     from llm_router import ModelRouter, load_config
+
+    def emit_router_event(kind: str, error: str = "", **details: Any) -> None:
+        if not task_id:
+            return
+        try:
+            EventStore(TaskStore(root).directory / "runtime").emit(
+                kind,
+                task_id=task_id,
+                payload={"agent": role, "error": error[:700], **details},
+            )
+        except (OSError, RuntimeError, ValueError):
+            return
+
+    emit_router_event("router.requested")
     root_text = str(_SCRIPT_ROOT)
     if root_text in sys.path: sys.path.remove(root_text)
     sys.path.insert(0, root_text)
@@ -711,17 +728,30 @@ def _router_generate(root: Path, role: str, prompt: str, system: str,
                 max(attempts, int(result.attempts or 1)))
             settled = True
             identity = f"{result.provider}/{result.model}; attempts={attempts}; tokens={result.total_tokens if result.total_tokens is not None else 'n/a'}"
+            emit_router_event(
+                "router.completed",
+                provider=str(result.provider),
+                model=str(result.model),
+                attempts=attempts,
+                total_tokens=result.total_tokens if isinstance(result.total_tokens, int) else None,
+            )
             return result.text.strip(), identity
         raise RouterCooldownError("; ".join(failures) or "Все разрешённые бесплатные модели временно недоступны.")
-    except RouterPausedError:
+    except RouterPausedError as exc:
+        emit_router_event("router.failed", str(exc))
         raise
     except RouterSafetyError as exc:
         record = router_error_record(exc) or {}
-        raise RouterPausedError(f"ROUTER_STOP:{record.get('code', 'router_safety_stop')}:{safe_error_summary(exc)}") from None
+        message = f"ROUTER_STOP:{record.get('code', 'router_safety_stop')}:{safe_error_summary(exc)}"
+        emit_router_event("router.failed", message)
+        raise RouterPausedError(message) from None
     except Exception as exc:
         if isinstance(exc, RouterCooldownError) or exc.__class__.__name__ in {"RouterBudgetError", "RouterPolicyError"}:
-            raise RouterPausedError(str(exc)) from None
-        raise RouterPausedError(f"Router не выполнил запрос ({exc.__class__.__name__}); Codex fallback запрещён.") from None
+            message = str(exc)
+        else:
+            message = f"Router не выполнил запрос ({exc.__class__.__name__}); Codex fallback запрещён."
+        emit_router_event("router.failed", message)
+        raise RouterPausedError(message) from None
     finally:
         if ticket is not None and not settled:
             settle_router_budget(ticket, None, max(1, attempts))
@@ -791,8 +821,11 @@ def router_plan(root: Path, item: dict) -> str:
 
 Не изменяй файлы и не запускай сеть, production, внешние интеграции, commit, push или deploy.
 """
-    text, identity = _router_generate(root, "planner", prompt,
-        "Ты строгий архитектор. Не выдумывай пути или символы.", 1400)
+    text, identity = _router_generate(
+        root, "planner", prompt,
+        "Ты строгий архитектор. Не выдумывай пути или символы.", 1400,
+        task_id=str(item.get("id") or ""),
+    )
     return f"Планировщик: Router ({identity})\n\n{text[:24000]}"
 def collect_router_review_evidence(root: Path, item: dict) -> str:
     baseline = set(item.get("baseline_paths") or [])
@@ -917,6 +950,7 @@ def draft_router_patch(args: argparse.Namespace) -> int:
             root, "coder", prompt,
             "Ты — строгий генератор unified diff. Возвращай только безопасный минимальный diff. Не выдумывай содержимое файлов, не добавляй внешних действий и следуй протоколу ответа буквально.",
             3200,
+            task_id=str(item.get("id") or ""),
         )
         if patch_text.strip().startswith("PATCH_BLOCKED:"):
             raise RouterPatchError(patch_text.strip()[:500])
@@ -1018,10 +1052,15 @@ DIFF:
 
 Проверь критерии, scope, безопасность, ошибки и регрессии. Не выдумывай запуск тестов.
 """
-    text, identity = _router_generate(root, "reviewer", prompt,
-        "Ты строгий независимый code reviewer. Отделяй факты от предположений.", 900)
+    text, identity = _router_generate(
+        root, "reviewer", prompt,
+        "Ты строгий независимый code reviewer. Отделяй факты от предположений.", 900,
+        task_id=str(item.get("id") or ""),
+    )
     return f"Ревьюер: Router ({identity}); проверены пути: {len(current_paths)}\n\n{text}"
-def use_router_mode(mode: str, role: str) -> bool:
+def use_router_mode(
+    mode: str, role: str, task_id: str | None = None, root: Path | None = None,
+) -> bool:
     if mode not in {"auto", "codex", "router"}:
         raise RuntimeError(f"Некорректный режим {role}: {mode}")
     if mode == "codex":
@@ -1030,6 +1069,14 @@ def use_router_mode(mode: str, role: str) -> bool:
     try:
         approved_routes_for_role(role)
     except Exception as exc:
+        if task_id:
+            try:
+                EventStore(TaskStore(root or _SCRIPT_ROOT).directory / "runtime").emit(
+                    "router.failed", task_id=task_id,
+                    payload={"agent": role, "error": str(exc)[:700]},
+                )
+            except (OSError, RuntimeError, ValueError):
+                pass
         # `auto` is deliberately Router-first and never silently spends Codex quota.
         raise RouterPausedError(
             f"Для роли {role} нет доступного разрешённого бесплатного маршрута Router. "
@@ -1190,7 +1237,7 @@ def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
     item["project_profile_generated_at"] = profile.get("generated_at", "")
     item["project_profile_schema"] = profile.get("schema_version", 1)
     item["project_profile_saved"] = str(profile_file)
-    if use_router_mode(planner_mode, "planner"):
+    if use_router_mode(planner_mode, "planner", str(item.get("id") or ""), root=root):
         plan = router_plan(root, item)
         validate_execution_scope({**item, "plan": plan}, root)
         source = "router"
@@ -1204,7 +1251,7 @@ def generate_review_for_item(
     root: Path, item: dict, current: list[str], reviewer_mode: str,
     codex_bin: str, timeout: int, lock_root: Path | None = None,
 ) -> tuple[str, str]:
-    if use_router_mode(reviewer_mode, "reviewer"):
+    if use_router_mode(reviewer_mode, "reviewer", str(item.get("id") or ""), root=root):
         return router_review(root, item, current), "router"
     return run_codex(build_review_prompt(item, current), root, "read-only", codex_bin,
                      timeout=timeout, lock_root=lock_root), "codex-explicit"
@@ -1214,6 +1261,12 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
     while True:
         item = store.load(item_id)
         if item.get("auto_pipeline_complete") is True:
+            return 0
+        if item.get("pause_requested") is True:
+            print(
+                f"Задача {item_id}: запрос паузы сохранён; контрольная точка достигнута, "
+                "следующий этап не запускается."
+            )
             return 0
         args = SimpleNamespace(
             root=str(root), id=item_id, codex_bin=codex_bin, timeout=timeout,
@@ -1290,6 +1343,7 @@ def run_full_task(args: argparse.Namespace) -> int:
                 item["status"] = "planning"
                 item["active_stage"] = "plan"
                 store.save(item)
+                stage_checkpoint = store.load(item_id)
                 plan, source = generate_plan_for_item(
                     root, item, item.get("planner_mode", args.planner),
                     args.codex_bin, args.timeout,
@@ -1299,7 +1353,7 @@ def run_full_task(args: argparse.Namespace) -> int:
                 item["plan_source"] = source
                 item["status"] = "planned"
                 item["active_stage"] = ""
-                store.save(item)
+                store.save_checkpoint(item, checkpoint=stage_checkpoint)
                 print(f"План составлен ({source}); разрешённые файлы проверены локально.")
                 print("\n" + plan)
             elif status in {"planning", "executing", "reviewing"}:
@@ -1390,12 +1444,13 @@ def create_plan(args: argparse.Namespace) -> int:
             item["status"] = "planning"
             item["active_stage"] = "plan"
             store.save(item)
+            stage_checkpoint = store.load(item["id"])
             plan, source = generate_plan_for_item(root, item, planner_mode, args.codex_bin, args.timeout)
             item["plan"] = plan
             item["plan_source"] = source
             item["status"] = "planned"
             item["active_stage"] = ""
-            store.save(item)
+            store.save_checkpoint(item, checkpoint=stage_checkpoint)
             print(f"План готов. ID задачи: {item['id']} (источник: {source})")
             print("Репозиторий не изменялся на этапе планирования.")
             print("\n" + plan)
@@ -1453,6 +1508,7 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
     if contains_secret_like_text(item["plan"] + item["request"]):
         raise RuntimeError("В задаче/плане обнаружен текст, похожий на секрет; запуск отменён.")
     begin_execution_stage(root, store, item, allowed_paths)
+    stage_checkpoint = store.load(args.id)
     try:
         report = run_codex(
             build_execution_prompt(item), workspace_root, "workspace-write", args.codex_bin,
@@ -1462,6 +1518,7 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
             raise RuntimeError("В отчёте Codex обнаружен текст, похожий на секрет; отчёт не сохранён.")
         item["execution_report"] = report
         item["status"] = "executed"
+        item["active_stage"] = ""
         item["after_paths"] = git_status_paths(workspace_root)
         item["after_hashes"] = hash_dirty_paths(workspace_root, item["after_paths"])
         baseline = set(item.get("baseline_paths") or [])
@@ -1475,7 +1532,7 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
             rel for rel, old_hash in before_hashes.items()
             if after_hashes.get(rel) != old_hash
         )
-        store.save(item)
+        store.save_checkpoint(item, checkpoint=stage_checkpoint)
         print(f"Реализация завершила работу. ID задачи: {item['id']}")
         print("\n" + report)
         print(f"\nДля независимого read-only ревью: python3 .codex/tools/ai_team_orchestrator.py review {item['id']}")
@@ -1497,6 +1554,7 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
                 print(f"  {path}")
         return 0
     except Exception as exc:
+        item = store.load(args.id)
         item["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
         item["after_paths"] = git_status_paths(workspace_root)
         item["after_hashes"] = hash_dirty_paths(workspace_root, item["after_paths"])
@@ -1544,6 +1602,7 @@ def _review_task_unlocked(args: argparse.Namespace) -> int:
     item["status"] = "reviewing"
     item["active_stage"] = "review"
     store.save(item)
+    stage_checkpoint = store.load(args.id)
     try:
         current = git_status_paths(workspace_root)
         current_hashes = hash_dirty_paths(workspace_root, current)
@@ -1556,10 +1615,11 @@ def _review_task_unlocked(args: argparse.Namespace) -> int:
         item["review_report"] = report
         item["status"] = "reviewed"
         item["active_stage"] = ""
-        store.save(item)
+        store.save_checkpoint(item, checkpoint=stage_checkpoint)
         print(f"Ревью завершено. ID задачи: {item['id']} (источник: {item.get('review_source', 'unknown')})\n\n{report}")
         return 0
     except Exception as exc:
+        item = store.load(args.id)
         item["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
         if isinstance(exc, CodexQuotaBlocked):
             item["status"] = "quota_paused"
@@ -1748,6 +1808,7 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
         item["active_stage"] = stage
         item["error"] = ""
         store.save(item)
+    stage_checkpoint = store.load(args.id)
     try:
         if stage == "plan":
             planner_mode = item.get("planner_mode", "auto")
@@ -1791,7 +1852,7 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             item["status"] = "reviewed"
             item["pause_stage"] = ""
         item["active_stage"] = ""
-        store.save(item)
+        store.save_checkpoint(item, checkpoint=stage_checkpoint)
         print(f"Задача {item['id']} продолжена на этапе {stage}; статус: {item['status']}.")
         # The caller continues the auto pipeline only after this task lock is released.
         return 0
@@ -1821,12 +1882,75 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
 
 def resume_task(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
+    store = TaskStore(root)
     with task_lock(root, args.id):
-        result = _resume_task_unlocked(args)
-    item = TaskStore(root).load(args.id)
+        item = store.load(args.id)
+        if item.get("pause_requested"):
+            if item.get("status") in {"planning", "executing", "reviewing"}:
+                raise RuntimeError(
+                    "Запрос паузы ещё ожидает контрольной точки; текущий этап не прерывается."
+                )
+            item = store.set_pause_requested(
+                args.id, False, expected_revision=item["revision"],
+            )
+            result = 0
+            if item.get("status") in {"interrupted", "quota_paused", "router_paused"}:
+                result = _resume_task_unlocked(args)
+        else:
+            result = _resume_task_unlocked(args)
+    item = store.load(args.id)
     if item.get("auto_pipeline") and item.get("status") in {"planned", "executed", "reviewed"}:
         return continue_auto_pipeline(root, args.id, args.codex_bin, args.timeout)
     return result
+
+
+def retry_stage_for_status(status: str) -> str | None:
+    return {
+        "plan_failed": "plan",
+        "execution_failed": "execute",
+        "review_failed": "review",
+    }.get(status)
+
+
+def retry_task(args: argparse.Namespace) -> int:
+    """Retry a failed stage in the same task record after validating its snapshot."""
+    root = project_root(Path(args.root) if args.root else None)
+    store = TaskStore(root)
+    with task_lock(root, args.id):
+        item = store.load(args.id)
+        stage = retry_stage_for_status(str(item.get("status", "")))
+        if stage is None:
+            raise RuntimeError(
+                "Повтор доступен только для plan_failed, execution_failed или review_failed."
+            )
+        workspace_root = root
+        if stage != "plan":
+            workspace_root, item = resolve_task_workspace(root, store, item)
+            validate_plan_baseline(item, root)
+            if "after_paths" not in item or "after_hashes" not in item:
+                raise RuntimeError(
+                    "Для безопасного повтора не сохранён snapshot файлов после неудачного этапа."
+                )
+        current_paths = git_status_paths(workspace_root)
+        current_hashes = hash_dirty_paths(workspace_root, current_paths)
+        if stage != "plan" and (
+            current_paths != item.get("after_paths", [])
+            or current_hashes != item.get("after_hashes", {})
+        ):
+            raise RuntimeError(
+                "Рабочее дерево изменилось после ошибки. Автоматический повтор остановлен; "
+                "сначала проверь diff."
+            )
+        item["status"] = "interrupted"
+        item["interrupted_stage"] = stage
+        item["active_stage"] = ""
+        item["pause_stage"] = ""
+        item["pause_requested"] = False
+        item["recovery_paths"] = current_paths
+        item["recovery_hashes"] = current_hashes
+        item["error"] = f"Владелец запросил повтор этапа {stage}; snapshot файлов проверен."
+        store.save(item)
+    return resume_task(args)
 
 def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, timeout: int) -> tuple[float | None, str]:
     status = item.get("status")
@@ -2048,57 +2172,166 @@ def _dispatch_watch_all_candidate(
 
 
 def watch_all_task(args: argparse.Namespace) -> int:
-    """Dispatch isolated auto-pipeline tasks concurrently with one workspace per task."""
+    """Run one leased dispatcher with durable heartbeat and live control settings."""
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
+    monitor = RuntimeMonitor(store.directory)
     poll_seconds = max(15, min(int(args.poll_seconds), 3600))
     max_wait_hours = max(0, int(args.max_wait_hours))
-    max_workers = max(1, min(int(getattr(args, "workers", 2)), 4))
+    requested_workers = max(1, min(int(getattr(args, "workers", 2)), 4))
+    control = monitor.read_control()
+    if "updated_at" not in control:
+        control = monitor.update_control(workers=requested_workers)
     started = time.monotonic()
+    started_at = utc_now()
     warned_legacy: set[str] = set()
     warned_scope_waits: dict[str, str] = {}
-    print("AI TEAM parallel dispatcher запущен. Автоматически запускаются только задачи с auto_pipeline=true и isolate=true.")
-    print(f"Параллельных task workers: {max_workers}; каждый task использует отдельный worktree.")
-    print("Codex-вызовы сериализуются общей project-level блокировкой; Router-этапы и подготовка worktree могут идти параллельно.")
+    last_candidates: list[dict] = []
+    last_error = ""
+    lease = InstanceLease(store.directory / "watch-all.instance.lock")
     try:
-        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="ai-team-task") as pool:
-            while True:
-                if max_wait_hours and time.monotonic() - started >= max_wait_hours * 3600:
-                    print(f"Достигнут предел ожидания {max_wait_hours} ч. Все незавершённые задачи сохранены.")
-                    return 0
-                candidates = watch_all_candidates(store.list())
-                futures = {}
-                for listed in candidates:
-                    task_id = listed.get("id")
-                    if not isinstance(task_id, str):
-                        continue
-                    if listed.get("isolate") is not True:
-                        if task_id not in warned_legacy:
-                            warned_legacy.add(task_id)
-                            print(
-                                f"{task_id}: оставлена в очереди без изменений — "
-                                f"при необходимости запусти execute {task_id} --isolate; "
-                                "dispatcher не меняет старые задачи автоматически."
-                            )
-                        continue
-                    futures[pool.submit(_dispatch_watch_all_candidate, root, store, task_id, args)] = task_id
+        with lease:
+            pid = os.getpid()
+            runtime_base = {
+                "pid": pid,
+                "pid_start_token": _process_start_token(pid),
+                "started_at": started_at,
+                "project_root": str(root),
+                "max_workers": 4,
+            }
+            monitor.update_runtime(
+                **runtime_base, state="starting", worker_count=0,
+                active_task_ids=[], last_error="",
+            )
+            monitor.events.emit("agent.started", payload={"agent": "dispatcher", "pid": pid})
+            print("AI TEAM dispatcher запущен. Статус, heartbeat и управление сохраняются между процессами.")
+            print("Автоматически запускаются только задачи с auto_pipeline=true и isolate=true.")
+            print(f"Предел workers: {control['workers']} (допустимый диапазон 1–4).")
+            stopping = False
+            try:
+                with ThreadPoolExecutor(max_workers=4, thread_name_prefix="ai-team-task") as pool:
+                    futures: dict[Any, str] = {}
+                    last_scan = 0.0
+                    last_heartbeat_event = time.monotonic() - 60
+                    while True:
+                        for future in list(futures):
+                            if not future.done():
+                                continue
+                            task_id = futures.pop(future)
+                            try:
+                                outcome, detail = future.result()
+                            except Exception as exc:  # noqa: BLE001
+                                outcome, detail = "error", f"{type(exc).__name__}: {str(exc)[:500]}"
+                                last_error = detail
+                            if outcome == "scope_wait":
+                                if warned_scope_waits.get(task_id) != detail:
+                                    print(f"Dispatcher: задача {task_id} ждёт освобождения файлов: {detail}")
+                                    warned_scope_waits[task_id] = detail
+                            else:
+                                warned_scope_waits.pop(task_id, None)
+                            if outcome in {"error", "manual"}:
+                                last_error = detail[:500]
+                                print(f"Dispatcher: {outcome}: {detail}")
 
-                for future in as_completed(futures):
-                    task_id = futures[future]
-                    outcome, detail = future.result()
-                    if outcome == "scope_wait":
-                        if warned_scope_waits.get(task_id) != detail:
-                            print(f"Dispatcher: задача {task_id} ждёт освобождения файлов: {detail}")
-                            warned_scope_waits[task_id] = detail
-                    else:
-                        warned_scope_waits.pop(task_id, None)
-                    if outcome in {"error", "manual"}:
-                        print(f"Dispatcher: {outcome}: {detail}")
-                time.sleep(poll_seconds)
+                        control = monitor.read_control()
+                        elapsed = time.monotonic() - started
+                        if max_wait_hours and elapsed >= max_wait_hours * 3600:
+                            stopping = True
+                        if control.get("stop_requested"):
+                            stopping = True
+
+                        now = time.monotonic()
+                        if (
+                            not stopping
+                            and control["enabled"]
+                            and not control["paused"]
+                            and (last_scan == 0.0 or now - last_scan >= poll_seconds)
+                        ):
+                            last_candidates = watch_all_candidates(store.list())
+                            active_ids = set(futures.values())
+                            slots = max(0, min(4, control["workers"]) - len(futures))
+                            for listed in last_candidates:
+                                if slots <= 0:
+                                    break
+                                task_id = listed.get("id")
+                                if not isinstance(task_id, str) or task_id in active_ids:
+                                    continue
+                                if listed.get("isolate") is not True:
+                                    if task_id not in warned_legacy:
+                                        warned_legacy.add(task_id)
+                                        print(
+                                            f"{task_id}: оставлена в очереди без изменений — "
+                                            "для автоматической обработки нужен --isolate."
+                                        )
+                                    continue
+                                futures[pool.submit(
+                                    _dispatch_watch_all_candidate, root, store, task_id, args,
+                                )] = task_id
+                                active_ids.add(task_id)
+                                slots -= 1
+                            last_scan = now
+                        elif not last_candidates:
+                            last_candidates = watch_all_candidates(store.list())
+
+                        state = (
+                            "stopping" if stopping
+                            else "paused" if control["paused"]
+                            else "disabled" if not control["enabled"]
+                            else "running"
+                        )
+                        monitor.update_runtime(
+                            **runtime_base,
+                            state=state,
+                            worker_count=len(futures),
+                            active_task_ids=list(futures.values()),
+                            queued_task_count=max(0, len(last_candidates) - len(futures)),
+                            configured_workers=control["workers"],
+                            auto_enabled=control["enabled"],
+                            queue_paused=control["paused"],
+                            last_error=last_error,
+                        )
+                        if now - last_heartbeat_event >= 60:
+                            monitor.events.emit("worker.heartbeat", payload={
+                                "pid": pid,
+                                "workers": len(futures),
+                                "queued": max(0, len(last_candidates) - len(futures)),
+                                "state": state,
+                            })
+                            last_heartbeat_event = now
+                        if stopping and not futures:
+                            break
+                        if futures:
+                            wait(tuple(futures), timeout=5, return_when=FIRST_COMPLETED)
+                        else:
+                            time.sleep(5)
+                return 0
+            finally:
+                monitor.update_runtime(
+                    **runtime_base,
+                    state="stopped",
+                    worker_count=0,
+                    active_task_ids=[],
+                    queued_task_count=max(0, len(last_candidates)),
+                    last_error=last_error,
+                    stopped_at=utc_now(),
+                )
+                try:
+                    current_control = monitor.read_control()
+                    if current_control.get("stop_requested"):
+                        monitor.update_control(stop_requested=False)
+                except (OSError, RuntimeError, ValueError):
+                    pass
+                monitor.events.emit("agent.stopped", payload={
+                    "agent": "dispatcher",
+                    "reason": "stop_requested" if stopping else "process_exit",
+                    "last_error": last_error,
+                })
     except KeyboardInterrupt:
-        print("AI TEAM dispatcher остановлен пользователем; состояние всех задач и worktree сохранено.")
+        print("AI TEAM dispatcher остановлен владельцем; активные workers завершат текущие этапы.", file=sys.stderr)
         return 130
-
+    except RuntimeError as exc:
+        print(f"AI TEAM dispatcher не запущен: {str(exc)[:300]}", file=sys.stderr)
+        return 2
 
 def task_status(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
@@ -2257,6 +2490,12 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--codex-bin", default="codex")
     resume.add_argument("--timeout", type=int, default=3600)
     resume.set_defaults(func=resume_task)
+
+    retry = sub.add_parser("retry", help="безопасно повторить упавший этап существующей задачи")
+    retry.add_argument("id")
+    retry.add_argument("--codex-bin", default="codex")
+    retry.add_argument("--timeout", type=int, default=3600)
+    retry.set_defaults(func=retry_task)
 
     watch = sub.add_parser("watch", help="ждать сброса квот/cooldown и автоматически продолжать одну задачу")
     watch.add_argument("id", help="ID ранее сохранённой задачи")

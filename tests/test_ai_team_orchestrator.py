@@ -560,10 +560,23 @@ class OrchestratorTests(unittest.TestCase):
                 self.assertTrue(team.is_protected_path(path))
         self.assertFalse(team.is_protected_path("src/service.py"))
 
-    def test_router_auto_requires_explicit_allowlist(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_CONFIG_HOME": td}):
+    def test_router_auto_requires_explicit_allowlist_and_persists_failure(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": str(Path(td) / "config"),
+                         "XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "project"
+            root.mkdir()
             with self.assertRaises(team.RouterPausedError):
-                team.use_router_mode("auto", "planner")
+                team.use_router_mode("auto", "planner", task_id="0123456789", root=root)
+            from ai_team.runtime_monitor import EventStore
+            journal = EventStore(team.TaskStore(root).directory / "runtime")
+            events = journal.tail(10)
+            self.assertTrue(any(
+                event["type"] == "router.failed"
+                and event["task_id"] == "0123456789"
+                for event in events
+            ))
             with self.assertRaises(team.RouterPausedError):
                 team.use_router_mode("router", "planner")
             self.assertFalse(team.use_router_mode("codex", "planner"))
@@ -640,7 +653,7 @@ class OrchestratorTests(unittest.TestCase):
             ]}, "limits": {"max_output_tokens": 1200, "timeout_seconds": 60}}
             class FakeRouter:
                 def __init__(self, config): self.config = config
-                def generate(self, role, prompt, system=None, max_output_tokens=None, *, allow_paid=False):
+                def generate(self, role, prompt, system=None, max_output_tokens=None):
                     route = self.config["roles"][role][0]
                     if route["provider"] == "gemini":
                         raise RouterRateLimitError(provider="gemini", retry_after=35.0, status=429)
@@ -835,6 +848,48 @@ class OrchestratorTests(unittest.TestCase):
         parsed = team.build_parser().parse_args(["watch-all"])
         self.assertEqual(parsed.command, "watch-all")
         self.assertTrue(callable(parsed.func))
+
+
+
+    def test_watch_all_persists_heartbeat_and_shutdown_events(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+            args = SimpleNamespace(
+                root=str(root), poll_seconds=15, max_wait_hours=0,
+                workers=2, codex_bin="codex", timeout=10,
+            )
+            with patch.object(team.time, "sleep", side_effect=KeyboardInterrupt):
+                result = team.watch_all_task(args)
+            self.assertEqual(130, result)
+            store = team.TaskStore(root)
+            monitor = team.RuntimeMonitor(store.directory)
+            runtime = monitor.read_runtime()
+            self.assertEqual("stopped", runtime["state"])
+            self.assertIsNotNone(runtime.get("heartbeat_at"))
+            kinds = [event["type"] for event in monitor.events.tail(20)]
+            self.assertIn("agent.started", kinds)
+            self.assertIn("worker.heartbeat", kinds)
+            self.assertIn("agent.stopped", kinds)
+
+    def test_watch_all_refuses_second_live_dispatcher(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+            store = team.TaskStore(root)
+            args = SimpleNamespace(
+                root=str(root), poll_seconds=15, max_wait_hours=0,
+                workers=2, codex_bin="codex", timeout=10,
+            )
+            lease = team.InstanceLease(store.directory / "watch-all.instance.lock")
+            with lease:
+                self.assertEqual(2, team.watch_all_task(args))
 
 
 
@@ -1131,130 +1186,61 @@ class OrchestratorTests(unittest.TestCase):
             self.assertIn("--isolate", detail)
             self.assertEqual(store.load(item["id"])["status"], "planned")
 
-    def test_paid_router_uses_one_tooken_model_and_separate_daily_ledger(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            config_home = root / "config"
-            state_home = root / "state"
-            policy_dir = config_home / "ai-team"
-            policy_dir.mkdir(parents=True)
-            (policy_dir / "ai-team-policy.json").write_text(json.dumps({
-                "schema_version": 1,
-                "router_free_routes": {},
-                "router_paid_routes": {
-                    "planner": [{"provider": "tookenclub", "model": "gpt-5.5"}],
-                },
-            }), encoding="utf-8")
 
-            captured = {}
-            class FakeLedger:
-                def __init__(self, path):
-                    captured["ledger_path"] = Path(path)
-
-            class FakeRouter:
-                def __init__(self, config, ledger):
-                    captured["config"] = config
-                    captured["ledger"] = ledger
-
-                def generate(self, role, prompt, system="", max_output_tokens=None):
-                    captured["call"] = (role, prompt, system, max_output_tokens)
-                    return SimpleNamespace(
-                        text="1. Понимание задачи",
-                        provider="tookenclub",
-                        model="gpt-5.5",
-                        attempts=1,
-                        total_tokens=100,
-                    )
-
-            fake_module = types.ModuleType("llm_router")
-            fake_module.BudgetLedger = FakeLedger
-            fake_module.ModelRouter = FakeRouter
-            fake_module.load_config = lambda: {
-                "roles": {},
-                "limits": {"max_output_tokens": 1200, "timeout_seconds": 90,
-                           "retry_attempts": 1, "max_fallbacks": 3,
-                           "daily_request_limit": 0, "daily_token_limit": 0},
-            }
-            with patch.dict(os.environ, {
-                "XDG_CONFIG_HOME": str(config_home),
-                "XDG_STATE_HOME": str(state_home),
-            }), patch.dict(sys.modules, {"llm_router": fake_module}), \
-                 patch("ai_team.router_budget.reserve_router_budget", return_value={"ticket": 1}) as reserve, \
-                 patch("ai_team.router_budget.settle_router_budget") as settle:
-                text, identity = team._router_generate_paid(
-                    root, "planner", "Plan this", "System", 100
-                )
-
-            self.assertEqual(text, "1. Понимание задачи")
-            self.assertIn("платный маршрут", identity)
-            self.assertEqual(captured["ledger_path"], state_home / "ai-team" / "router-paid-usage.json")
-            self.assertEqual(
-                captured["config"]["roles"]["planner"],
-                [{"provider": "tookenclub", "model": "gpt-5.5"}],
-            )
-            self.assertEqual(captured["config"]["limits"]["retry_attempts"], 0)
-            self.assertEqual(captured["config"]["limits"]["max_fallbacks"], 0)
-            self.assertEqual(captured["config"]["limits"]["daily_request_limit"], 2)
-            self.assertEqual(captured["config"]["limits"]["daily_token_limit"], 8000)
-            self.assertEqual(captured["call"], ("planner", "Plan this", "System", 100))
-            reserve.assert_called_once_with(15, 100, 1)
-            settle.assert_called_once()
-
-    def test_paid_router_rejects_oversized_prompt_before_provider_call(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {
-            "XDG_CONFIG_HOME": td,
-            "XDG_STATE_HOME": str(Path(td) / "state"),
-        }):
-            with self.assertRaisesRegex(team.RouterPausedError, "слишком велик"):
-                team._router_generate_paid(
-                    Path(td), "planner", "x" * 16000, "system", 768
-                )
-
-    def test_paid_router_modes_are_explicit_cli_choices(self):
-        plan_args = team.build_parser().parse_args([
-            "plan", "--title", "Paid plan", "--task-file", "TASK.md",
-            "--planner", "paid-router", "--reviewer", "paid-router",
-        ])
-        self.assertEqual(plan_args.planner, "paid-router")
-        self.assertEqual(plan_args.reviewer, "paid-router")
-        review_args = team.build_parser().parse_args([
-            "review", "0123456789", "--reviewer", "paid-router",
-        ])
-        self.assertEqual(review_args.reviewer, "paid-router")
-
-    def test_watch_never_automatically_retries_paid_router_stage(self):
-        with tempfile.TemporaryDirectory() as td:
-            delay, reason = team._watch_delay(
-                Path(td),
-                {
-                    "status": "interrupted",
-                    "interrupted_stage": "plan",
-                    "planner_mode": "paid-router",
-                },
-                60, "codex", 10,
-            )
-            self.assertIsNone(delay)
-            self.assertIn("не повторяет платные запросы автоматически", reason)
-
-
-    def test_list_tasks_warns_when_task_records_are_corrupt(self):
+    def test_auto_pipeline_honors_pause_at_stage_boundary(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
         ):
             root = Path(td) / "repo"
             root.mkdir()
             store = team.TaskStore(root)
-            bad = store.directory / ("a" * 10 + ".json")
-            bad.write_text("{broken", encoding="utf-8")
-            bad.chmod(0o600)
-            args = SimpleNamespace(root=str(root))
-            with patch.object(team, "project_root", return_value=root), \
-                 patch.object(team, "TaskStore", return_value=store), \
-                 patch("sys.stdout", new_callable=__import__("io").StringIO) as output:
-                self.assertEqual(team.list_tasks(args), 0)
-            self.assertIn("Задач пока нет", output.getvalue())
-            self.assertIn("некорректные записи", output.getvalue().lower())
-            self.assertIn(bad.name, output.getvalue())
+            item = store.create(
+                "Pause pipeline", "Pause before review", [],
+                auto_pipeline=True, isolate=False,
+            )
+            item["status"] = "planned"
+            item["plan"] = (
+                "1. Understanding\n2. Design\n"
+                "3. Разрешённые к изменению файлы\n- src/example.py\n"
+                "4. Steps\n"
+            )
+            store.save(item)
+            item = store.set_pause_requested(
+                item["id"], True, expected_revision=item["revision"],
+            )
+            with patch.object(team, "validate_execution_scope", return_value=["src/example.py"]), \
+                 patch.object(team, "execute_task", side_effect=AssertionError("paused task must not launch")):
+                self.assertEqual(team.continue_auto_pipeline(root, item["id"], "unused", 10), 0)
+            saved = store.load(item["id"])
+            self.assertTrue(saved["pause_requested"])
+            self.assertEqual(saved["status"], "planned")
+            self.assertFalse(saved["auto_pipeline_complete"])
+
+    def test_retry_plan_failure_reuses_existing_task_record(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Retry plan", "Retry planner", [])
+            item["status"] = "plan_failed"
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
+            with patch.object(team, "resume_task", return_value=0) as resume:
+                self.assertEqual(team.retry_task(args), 0)
+                resume.assert_called_once_with(args)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "interrupted")
+            self.assertEqual(saved["interrupted_stage"], "plan")
+            self.assertEqual(saved["recovery_paths"], [])
+            self.assertEqual(saved["recovery_hashes"], {})
 
 if __name__ == "__main__":
     unittest.main()
