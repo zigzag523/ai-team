@@ -31,6 +31,10 @@ from ai_team.router_errors import (
 from ai_team.router_limits import cap_output_tokens
 from ai_team.router_routes import free_route_decision
 from ai_team.secret_scan import contains_secret_in_payload, contains_secret_like_text
+from ai_team.provider_platform import (
+    AdapterError, ProviderPlatformError, ProviderRegistry, ProviderRequest,
+    SecretResolver, configured_provider_ids, configured_key_names,
+)
 
 # API credentials are deliberately environment-only in the standalone release.
 # No helper module is imported from the target project or another application.
@@ -68,6 +72,7 @@ def default_config() -> dict:
             "max_fallbacks": 3,
             "daily_request_limit": 0,
             "daily_token_limit": 0,
+            "daily_budget_usd": 0.0,
         },
     }
 
@@ -111,6 +116,7 @@ def load_config(path: Path | None = None) -> dict:
     raw_limits = data.get("limits", {})
     if not isinstance(raw_roles, dict) or not isinstance(raw_limits, dict):
         raise RuntimeError("Неверная структура настроек маршрутизации")
+    known_providers = set(PROVIDERS) | configured_provider_ids()
     for role in ROLES:
         routes = raw_roles.get(role, [])
         if not isinstance(routes, list):
@@ -121,7 +127,7 @@ def load_config(path: Path | None = None) -> dict:
             if not isinstance(item, dict):
                 continue
             provider, model = item.get("provider"), item.get("model")
-            if provider not in PROVIDERS or not isinstance(model, str) or not model.strip() or len(model) > 180:
+            if provider not in known_providers or not isinstance(model, str) or not model.strip() or len(model) > 180:
                 continue
             ident = (provider, model.strip())
             if ident not in seen:
@@ -130,6 +136,11 @@ def load_config(path: Path | None = None) -> dict:
         cfg["roles"][role] = clean
     for key, default in cfg["limits"].items():
         value = raw_limits.get(key, default)
+        if key == "daily_budget_usd":
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0 or value > 1_000_000:
+                raise RuntimeError("daily_budget_usd должен быть числом от 0 до 1000000")
+            cfg["limits"][key] = float(value)
+            continue
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise RuntimeError(f"Лимит {key} должен быть целым числом >= 0")
         cfg["limits"][key] = value
@@ -229,10 +240,11 @@ def _locked_config_update(path: Path | None, mutate: Callable[[dict], dict],
 
 
 def available_keys() -> dict[str, str]:
-    """Read only explicitly exported provider keys; never import external key stores."""
+    """Read only explicitly exported provider keys; never persist or print values."""
+    names = set(KEY_NAMES) | configured_key_names()
     return {
         name: value.strip()
-        for name in KEY_NAMES
+        for name in names
         if isinstance((value := os.environ.get(name)), str) and value.strip()
     }
 
@@ -401,6 +413,7 @@ class ProviderError(Exception):
     output_tokens: int | None = None
     total_tokens: int | None = None
     finish_reason: str | None = None
+    uncertain_result: bool = False
     def __str__(self):
         status = f" HTTP {self.status}" if self.status else ""
         reason = _safe_finish_reason(self.finish_reason)
