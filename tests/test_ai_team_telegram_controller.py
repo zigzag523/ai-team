@@ -487,5 +487,54 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         self.assertFalse(controller.pending_task_search)
         self.assertTrue(controller.pending_new_task)
 
+
+    def test_pause_request_is_persisted_without_changing_active_status(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Pause demo", "Pause at a boundary", [], auto_pipeline=True)
+        item["status"] = "executing"
+        item["active_stage"] = "execute"
+        store.save(item)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller._pause_task(12345, None, item["id"])
+        latest = store.load(item["id"])
+        self.assertTrue(latest["pause_requested"])
+        self.assertEqual(latest["status"], "executing")
+        self.assertIn("не прерывается", controller.api.messages[-1][1])
+
+    def test_resume_refuses_while_pause_is_waiting_for_active_stage(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Pause demo", "Wait for current provider call", [])
+        item["status"] = "executing"
+        store.save(item)
+        store.set_pause_requested(item["id"], True, expected_revision=item["revision"])
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        with self.assertRaisesRegex(RuntimeError, "ожидает завершения"):
+            controller._resume_task(12345, None, item["id"])
+
+    def test_checkpointed_pause_enqueues_resume_for_next_role(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Pause demo", "Continue after execute", [], auto_pipeline=True)
+        item["status"] = "executed"
+        item["pause_requested"] = True
+        store.save(item)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        captured = []
+        controller._perform = lambda *args, **kwargs: captured.append((args, kwargs))
+        controller._resume_task(12345, None, item["id"])
+        self.assertEqual(captured[0][0][3:5], ("resume", item["id"]))
+        self.assertEqual(captured[0][1]["agent_role"], "reviewer")
+
+    def test_retry_queues_the_failed_task_again_with_matching_role(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Retry demo", "Retry review", [])
+        item["status"] = "review_failed"
+        store.save(item)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        captured = []
+        controller._perform = lambda *args, **kwargs: captured.append((args, kwargs))
+        controller._retry_task(12345, None, item["id"])
+        self.assertEqual(captured[0][0][3:5], ("retry", item["id"]))
+        self.assertEqual(captured[0][1]["agent_role"], "reviewer")
+
 if __name__ == "__main__":
     unittest.main()

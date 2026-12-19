@@ -1131,5 +1131,61 @@ class OrchestratorTests(unittest.TestCase):
             self.assertIn("--isolate", detail)
             self.assertEqual(store.load(item["id"])["status"], "planned")
 
+
+    def test_auto_pipeline_honors_pause_at_stage_boundary(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            store = team.TaskStore(root)
+            item = store.create(
+                "Pause pipeline", "Pause before review", [],
+                auto_pipeline=True, isolate=False,
+            )
+            item["status"] = "planned"
+            item["plan"] = (
+                "1. Understanding\n2. Design\n"
+                "3. Разрешённые к изменению файлы\n- src/example.py\n"
+                "4. Steps\n"
+            )
+            store.save(item)
+            item = store.set_pause_requested(
+                item["id"], True, expected_revision=item["revision"],
+            )
+            with patch.object(team, "validate_execution_scope", return_value=["src/example.py"]), \
+                 patch.object(team, "execute_task", side_effect=AssertionError("paused task must not launch")):
+                self.assertEqual(team.continue_auto_pipeline(root, item["id"], "unused", 10), 0)
+            saved = store.load(item["id"])
+            self.assertTrue(saved["pause_requested"])
+            self.assertEqual(saved["status"], "planned")
+            self.assertFalse(saved["auto_pipeline_complete"])
+
+    def test_retry_plan_failure_reuses_existing_task_record(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Retry plan", "Retry planner", [])
+            item["status"] = "plan_failed"
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
+            with patch.object(team, "resume_task", return_value=0) as resume:
+                self.assertEqual(team.retry_task(args), 0)
+                resume.assert_called_once_with(args)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "interrupted")
+            self.assertEqual(saved["interrupted_stage"], "plan")
+            self.assertEqual(saved["recovery_paths"], [])
+            self.assertEqual(saved["recovery_hashes"], {})
+
 if __name__ == "__main__":
     unittest.main()

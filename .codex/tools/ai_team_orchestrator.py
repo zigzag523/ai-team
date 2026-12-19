@@ -1208,6 +1208,12 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
         item = store.load(item_id)
         if item.get("auto_pipeline_complete") is True:
             return 0
+        if item.get("pause_requested") is True:
+            print(
+                f"Задача {item_id}: запрос паузы сохранён; контрольная точка достигнута, "
+                "следующий этап не запускается."
+            )
+            return 0
         args = SimpleNamespace(
             root=str(root), id=item_id, codex_bin=codex_bin, timeout=timeout,
             reviewer=item.get("reviewer_mode", "auto"),
@@ -1283,6 +1289,7 @@ def run_full_task(args: argparse.Namespace) -> int:
                 item["status"] = "planning"
                 item["active_stage"] = "plan"
                 store.save(item)
+                stage_checkpoint = store.load(item_id)
                 plan, source = generate_plan_for_item(
                     root, item, item.get("planner_mode", args.planner),
                     args.codex_bin, args.timeout,
@@ -1292,7 +1299,7 @@ def run_full_task(args: argparse.Namespace) -> int:
                 item["plan_source"] = source
                 item["status"] = "planned"
                 item["active_stage"] = ""
-                store.save(item)
+                store.save_checkpoint(item, checkpoint=stage_checkpoint)
                 print(f"План составлен ({source}); разрешённые файлы проверены локально.")
                 print("\n" + plan)
             elif status in {"planning", "executing", "reviewing"}:
@@ -1383,12 +1390,13 @@ def create_plan(args: argparse.Namespace) -> int:
             item["status"] = "planning"
             item["active_stage"] = "plan"
             store.save(item)
+            stage_checkpoint = store.load(item["id"])
             plan, source = generate_plan_for_item(root, item, planner_mode, args.codex_bin, args.timeout)
             item["plan"] = plan
             item["plan_source"] = source
             item["status"] = "planned"
             item["active_stage"] = ""
-            store.save(item)
+            store.save_checkpoint(item, checkpoint=stage_checkpoint)
             print(f"План готов. ID задачи: {item['id']} (источник: {source})")
             print("Репозиторий не изменялся на этапе планирования.")
             print("\n" + plan)
@@ -1446,6 +1454,7 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
     if contains_secret_like_text(item["plan"] + item["request"]):
         raise RuntimeError("В задаче/плане обнаружен текст, похожий на секрет; запуск отменён.")
     begin_execution_stage(root, store, item, allowed_paths)
+    stage_checkpoint = store.load(args.id)
     try:
         report = run_codex(
             build_execution_prompt(item), workspace_root, "workspace-write", args.codex_bin,
@@ -1455,6 +1464,7 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
             raise RuntimeError("В отчёте Codex обнаружен текст, похожий на секрет; отчёт не сохранён.")
         item["execution_report"] = report
         item["status"] = "executed"
+        item["active_stage"] = ""
         item["after_paths"] = git_status_paths(workspace_root)
         item["after_hashes"] = hash_dirty_paths(workspace_root, item["after_paths"])
         baseline = set(item.get("baseline_paths") or [])
@@ -1468,7 +1478,7 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
             rel for rel, old_hash in before_hashes.items()
             if after_hashes.get(rel) != old_hash
         )
-        store.save(item)
+        store.save_checkpoint(item, checkpoint=stage_checkpoint)
         print(f"Реализация завершила работу. ID задачи: {item['id']}")
         print("\n" + report)
         print(f"\nДля независимого read-only ревью: python3 .codex/tools/ai_team_orchestrator.py review {item['id']}")
@@ -1490,6 +1500,7 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
                 print(f"  {path}")
         return 0
     except Exception as exc:
+        item = store.load(args.id)
         item["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
         item["after_paths"] = git_status_paths(workspace_root)
         item["after_hashes"] = hash_dirty_paths(workspace_root, item["after_paths"])
@@ -1537,6 +1548,7 @@ def _review_task_unlocked(args: argparse.Namespace) -> int:
     item["status"] = "reviewing"
     item["active_stage"] = "review"
     store.save(item)
+    stage_checkpoint = store.load(args.id)
     try:
         current = git_status_paths(workspace_root)
         current_hashes = hash_dirty_paths(workspace_root, current)
@@ -1549,10 +1561,11 @@ def _review_task_unlocked(args: argparse.Namespace) -> int:
         item["review_report"] = report
         item["status"] = "reviewed"
         item["active_stage"] = ""
-        store.save(item)
+        store.save_checkpoint(item, checkpoint=stage_checkpoint)
         print(f"Ревью завершено. ID задачи: {item['id']} (источник: {item.get('review_source', 'unknown')})\n\n{report}")
         return 0
     except Exception as exc:
+        item = store.load(args.id)
         item["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
         if isinstance(exc, CodexQuotaBlocked):
             item["status"] = "quota_paused"
@@ -1741,6 +1754,7 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
         item["active_stage"] = stage
         item["error"] = ""
         store.save(item)
+    stage_checkpoint = store.load(args.id)
     try:
         if stage == "plan":
             planner_mode = item.get("planner_mode", "auto")
@@ -1784,7 +1798,7 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             item["status"] = "reviewed"
             item["pause_stage"] = ""
         item["active_stage"] = ""
-        store.save(item)
+        store.save_checkpoint(item, checkpoint=stage_checkpoint)
         print(f"Задача {item['id']} продолжена на этапе {stage}; статус: {item['status']}.")
         # The caller continues the auto pipeline only after this task lock is released.
         return 0
@@ -1814,12 +1828,75 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
 
 def resume_task(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
+    store = TaskStore(root)
     with task_lock(root, args.id):
-        result = _resume_task_unlocked(args)
-    item = TaskStore(root).load(args.id)
+        item = store.load(args.id)
+        if item.get("pause_requested"):
+            if item.get("status") in {"planning", "executing", "reviewing"}:
+                raise RuntimeError(
+                    "Запрос паузы ещё ожидает контрольной точки; текущий этап не прерывается."
+                )
+            item = store.set_pause_requested(
+                args.id, False, expected_revision=item["revision"],
+            )
+            result = 0
+            if item.get("status") in {"interrupted", "quota_paused", "router_paused"}:
+                result = _resume_task_unlocked(args)
+        else:
+            result = _resume_task_unlocked(args)
+    item = store.load(args.id)
     if item.get("auto_pipeline") and item.get("status") in {"planned", "executed", "reviewed"}:
         return continue_auto_pipeline(root, args.id, args.codex_bin, args.timeout)
     return result
+
+
+def retry_stage_for_status(status: str) -> str | None:
+    return {
+        "plan_failed": "plan",
+        "execution_failed": "execute",
+        "review_failed": "review",
+    }.get(status)
+
+
+def retry_task(args: argparse.Namespace) -> int:
+    """Retry a failed stage in the same task record after validating its snapshot."""
+    root = project_root(Path(args.root) if args.root else None)
+    store = TaskStore(root)
+    with task_lock(root, args.id):
+        item = store.load(args.id)
+        stage = retry_stage_for_status(str(item.get("status", "")))
+        if stage is None:
+            raise RuntimeError(
+                "Повтор доступен только для plan_failed, execution_failed или review_failed."
+            )
+        workspace_root = root
+        if stage != "plan":
+            workspace_root, item = resolve_task_workspace(root, store, item)
+            validate_plan_baseline(item, root)
+            if "after_paths" not in item or "after_hashes" not in item:
+                raise RuntimeError(
+                    "Для безопасного повтора не сохранён snapshot файлов после неудачного этапа."
+                )
+        current_paths = git_status_paths(workspace_root)
+        current_hashes = hash_dirty_paths(workspace_root, current_paths)
+        if stage != "plan" and (
+            current_paths != item.get("after_paths", [])
+            or current_hashes != item.get("after_hashes", {})
+        ):
+            raise RuntimeError(
+                "Рабочее дерево изменилось после ошибки. Автоматический повтор остановлен; "
+                "сначала проверь diff."
+            )
+        item["status"] = "interrupted"
+        item["interrupted_stage"] = stage
+        item["active_stage"] = ""
+        item["pause_stage"] = ""
+        item["pause_requested"] = False
+        item["recovery_paths"] = current_paths
+        item["recovery_hashes"] = current_hashes
+        item["error"] = f"Владелец запросил повтор этапа {stage}; snapshot файлов проверен."
+        store.save(item)
+    return resume_task(args)
 
 def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, timeout: int) -> tuple[float | None, str]:
     status = item.get("status")
@@ -2250,6 +2327,12 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--codex-bin", default="codex")
     resume.add_argument("--timeout", type=int, default=3600)
     resume.set_defaults(func=resume_task)
+
+    retry = sub.add_parser("retry", help="безопасно повторить упавший этап существующей задачи")
+    retry.add_argument("id")
+    retry.add_argument("--codex-bin", default="codex")
+    retry.add_argument("--timeout", type=int, default=3600)
+    retry.set_defaults(func=retry_task)
 
     watch = sub.add_parser("watch", help="ждать сброса квот/cooldown и автоматически продолжать одну задачу")
     watch.add_argument("id", help="ID ранее сохранённой задачи")

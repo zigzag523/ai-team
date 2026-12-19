@@ -59,6 +59,15 @@ TASK_FILTER_LABELS = {
     "action": "Нужна реакция",
     "finished": "Завершённые",
 }
+TASK_PAUSABLE_STATUSES = frozenset({
+    "planning", "planned", "executing", "executed", "reviewing", "reviewed",
+})
+TASK_ACTIVE_STATUSES = frozenset({"planning", "executing", "reviewing"})
+TASK_RETRYABLE_STATUSES = {
+    "plan_failed": "planner",
+    "execution_failed": "coder",
+    "review_failed": "reviewer",
+}
 TASK_CANCELLABLE_STATUSES = frozenset({
     "created", "planned", "patch_ready", "executed", "changes_required",
     "review_incomplete", "interrupted", "quota_paused", "router_paused",
@@ -183,12 +192,20 @@ def task_keyboard(item: dict[str, Any]) -> dict[str, Any]:
         rows.append([{"text": "⚠️ Подготовить применение diff", "callback_data": f"ask:apply:{task_id}"}])
     elif status == "executed":
         rows.append([{"text": "🔎 Ревью бесплатным Router", "callback_data": f"do:review:{task_id}"}])
+    if item.get("pause_requested"):
+        if status in TASK_ACTIVE_STATUSES:
+            rows.append([{"text": "⏳ Пауза ожидает контрольной точки", "callback_data": f"task:{task_id}"}])
+        else:
+            rows.append([{"text": "▶️ Продолжить после паузы", "callback_data": f"resume:{task_id}"}])
+    elif status in TASK_PAUSABLE_STATUSES and not item.get("auto_pipeline_complete"):
+        if status in TASK_ACTIVE_STATUSES or item.get("auto_pipeline"):
+            rows.append([{"text": "⏸ Пауза на контрольной точке", "callback_data": f"pause:{task_id}"}])
     if status in TASK_CANCELLABLE_STATUSES:
         rows.append([{"text": "⛔ Отменить задачу", "callback_data": f"ask:cancel:{task_id}"}])
     if status in {"interrupted", "quota_paused", "router_paused"}:
         rows.append([{"text": "▶️ Продолжить задачу", "callback_data": f"resume:{task_id}"}])
-    elif status == "plan_failed":
-        rows.append([{"text": "🔁 Повторить планирование", "callback_data": f"retry:{task_id}"}])
+    elif status in TASK_RETRYABLE_STATUSES:
+        rows.append([{"text": "🔁 Повторить упавший этап", "callback_data": f"retry:{task_id}"}])
     if status not in {"created", "planning", "executing", "reviewing"}:
         rows.append([{"text": "🗑 Удалить задачу", "callback_data": f"ask:delete:{task_id}"}])
     rows.append([{"text": "🔄 Обновить задачу", "callback_data": f"task:{task_id}"}])
@@ -251,6 +268,8 @@ def task_summary(item: dict[str, Any]) -> str:
         lines.extend(["", "Ревью:", str(item["review_report"])[:1000]])
     if item.get("repair_cycles") is not None:
         lines.append(f"Циклы исправления: {item.get('repair_cycles', 0)}")
+    if item.get("pause_requested"):
+        lines.append("⏸ Пауза запрошена: исполнитель остановится после текущего этапа.")
     if item.get("auto_pipeline"):
         lines.append("Автопроцесс: включён" + (" · изолированный worktree" if item.get("isolate") else ""))
     stage = item.get("active_stage") or item.get("interrupted_stage") or item.get("pause_stage")
@@ -1150,6 +1169,8 @@ class Controller:
                 self._resume_agent(chat_id, message_id, parts[2])
             elif len(parts) == 2 and parts[0] == "task":
                 self._show_task(chat_id, message_id, parts[1])
+            elif len(parts) == 2 and parts[0] == "pause":
+                self._pause_task(chat_id, message_id, parts[1])
             elif len(parts) == 2 and parts[0] == "resume":
                 self._resume_task(chat_id, message_id, parts[1])
             elif len(parts) == 2 and parts[0] == "retry":
@@ -1234,34 +1255,74 @@ class Controller:
         except Exception as exc:  # noqa: BLE001
             self.api.send(chat_id, f"⚠️ {type(exc).__name__}: {str(exc)[:500]}", main_keyboard())
 
+    def _pause_task(self, chat_id: int, message_id: int | None, task_id: str) -> None:
+        store = TaskStore(self.root)
+        item = store.load(task_id)
+        status = str(item.get("status", ""))
+        if status not in TASK_PAUSABLE_STATUSES or item.get("auto_pipeline_complete"):
+            raise RuntimeError("Пауза доступна только до завершения текущего цикла задачи.")
+        if status not in TASK_ACTIVE_STATUSES and not item.get("auto_pipeline"):
+            raise RuntimeError("Эта задача уже ждёт ручного действия и не имеет следующего автоматического этапа.")
+        latest = store.set_pause_requested(
+            task_id, True, expected_revision=item["revision"],
+        )
+        active = latest.get("status") in TASK_ACTIVE_STATUSES
+        message = (
+            "⏸ Запрос паузы сохранён в TaskStore. Текущий вызов агента не прерывается; "
+            "исполнитель остановится на ближайшей безопасной контрольной точке."
+            if active
+            else "⏸ Задача приостановлена на границе этапов. Следующий этап не запустится, пока не нажмёшь Resume."
+        )
+        self._reply(chat_id, message_id, message + "\n\n" + task_summary(latest), task_keyboard(latest))
+
     def _resume_task(self, chat_id: int, message_id: int | None, task_id: str) -> None:
         item = load_task(self.root, task_id)
+        if item.get("pause_requested"):
+            if item.get("status") in TASK_ACTIVE_STATUSES:
+                raise RuntimeError(
+                    "Запрос паузы ещё ожидает завершения текущего этапа. Обнови карточку после контрольной точки."
+                )
+            role = {
+                "planned": "coder",
+                "executed": "reviewer",
+                "reviewed": "coder" if item.get("auto_pipeline") else None,
+            }.get(str(item.get("status")))
+            if role:
+                self._require_agent(role)
+            self._perform(
+                chat_id, message_id, "Снимаю кооперативную паузу и продолжаю с сохранённого этапа",
+                "resume", task_id, timeout=3600, task_id=task_id, agent_role=role,
+            )
+            return
         if item.get("status") not in {"interrupted", "quota_paused", "router_paused"}:
-            raise RuntimeError("Продолжить можно только задачу со статусом interrupted, quota_paused или router_paused.")
+            raise RuntimeError(
+                "Продолжить можно только задачу после паузы, прерывания, quota или Router cooldown."
+            )
         stage = item.get("pause_stage") or item.get("interrupted_stage")
         role = AGENT_STAGE_MAP.get(str(stage))
         if role is None:
             raise RuntimeError("Не удалось определить роль агента для продолжения этапа.")
         self._require_agent(role)
-        self._perform(chat_id, message_id, f"Продолжаю этап {stage} через оркестратор",
-                      "resume", task_id, timeout=3600, task_id=task_id, agent_role=role)
+        self._perform(
+            chat_id, message_id, f"Продолжаю этап {stage} через оркестратор",
+            "resume", task_id, timeout=3600, task_id=task_id, agent_role=role,
+        )
 
     def _retry_task(self, chat_id: int, message_id: int | None, task_id: str) -> None:
-        # Check pause before touching the task record: a paused planner must not
-        # cause a failed task to be relabelled as cancelled.
-        self._require_agent("planner")
         item = load_task(self.root, task_id)
-        if item.get("status") != "plan_failed":
-            raise RuntimeError("Повторное планирование доступно только для задачи со статусом plan_failed.")
-        request = str(item.get("request") or "").strip()
-        job_id = self._create_plan(chat_id, request, from_user=False)
-        if job_id:
-            self.api.send(
-                chat_id,
-                f"🔁 Повторное планирование добавлено в очередь (ID {job_id[:8]}). "
-                "Исходная запись сохранена со статусом plan_failed для истории.",
-                main_keyboard(),
-            )
+        role = TASK_RETRYABLE_STATUSES.get(str(item.get("status", "")))
+        if role is None:
+            raise RuntimeError("Повтор доступен только для задач с ошибкой plan, execute или review.")
+        self._require_agent(role)
+        labels = {
+            "planner": "Повторяю планирование",
+            "coder": "Повторяю реализацию с сохранённого состояния",
+            "reviewer": "Повторяю независимое ревью",
+        }
+        self._perform(
+            chat_id, message_id, labels[role],
+            "retry", task_id, timeout=3600, task_id=task_id, agent_role=role,
+        )
 
     def _cancel_task(self, chat_id: int, message_id: int | None, task_id: str) -> None:
         if not TASK_ID_RE.fullmatch(task_id):
