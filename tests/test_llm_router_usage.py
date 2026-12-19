@@ -54,15 +54,16 @@ class TestRouterUsageAccounting(unittest.TestCase):
             "schema_version": 1,
             "router_free_routes": {
                 "general": [
-                    {"provider": "openrouter", "model": "unit-test-model"},
-                    {"provider": "gemini", "model": "unit-test-model"},
+                    {"provider": "openrouter", "model": "openrouter/free"},
+                    {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
                 ],
             },
         }), encoding="utf-8")
 
     def _make_router(self, provider, payload, directory):
         config = MODULE.default_config()
-        config["roles"]["general"] = [{"provider": provider, "model": "unit-test-model"}]
+        model = "openrouter/free" if provider == "openrouter" else "gemini-3.5-flash-lite"
+        config["roles"]["general"] = [{"provider": provider, "model": model}]
         config["limits"]["max_output_tokens"] = 16
         config["limits"]["retry_attempts"] = 0
         config["limits"]["max_fallbacks"] = 0
@@ -170,7 +171,7 @@ class TestRouterUsageAccounting(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config = MODULE.default_config()
             config["roles"]["general"] = [
-                {"provider": "openrouter", "model": "unit-test-model"},
+                {"provider": "openrouter", "model": "openrouter/free"},
             ]
             config["limits"].update({
                 "max_output_tokens": 16,
@@ -197,8 +198,8 @@ class TestRouterUsageAccounting(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config = MODULE.default_config()
             config["roles"]["general"] = [
-                {"provider": "openrouter", "model": "first-model"},
-                {"provider": "gemini", "model": "second-model"},
+                {"provider": "openrouter", "model": "openrouter/free"},
+                {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
             ]
             config["limits"].update({
                 "max_output_tokens": 16,
@@ -290,7 +291,7 @@ class TestRouterUsageAccounting(unittest.TestCase):
 
             for value in ("nan", "inf", "-inf", "-0.01", "1000000.01"):
                 with self.subTest(boundary="cli", value=value), patch.object(
-                    sys, "argv", ["llm_router.py", "set-budget", "--usd", value],
+                    sys, "argv", ["llm_router.py", "set-budget", f"--usd={value}"],
                 ):
                     with self.assertRaises(RuntimeError):
                         MODULE.main()

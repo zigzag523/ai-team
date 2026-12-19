@@ -324,8 +324,10 @@ class UniversalRouterTests(unittest.TestCase):
         )
         self._provider(registry, "first-api", "https://first.example/v1", key_name="FIRST_API_KEY")
         self._provider(registry, "second-api", "https://second.example/v1", key_name="SECOND_API_KEY")
+        config = self._config(("first-api", "model-a"), ("second-api", "model-a"))
+        config["limits"]["retry_attempts"] = 0
         router = llm_router.ModelRouter(
-            config=self._config(("first-api", "model-a"), ("second-api", "model-a")),
+            config=config,
             provider_registry=registry,
             ledger=llm_router.BudgetLedger(self.usage_path),
         )
