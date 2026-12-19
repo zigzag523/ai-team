@@ -162,12 +162,22 @@ class ProviderPlatformTests(unittest.TestCase):
         with MockProviderServer() as server:
             model = self._add_provider(registry, server)
         raw = self.catalogue.read_text(encoding="utf-8")
-        self.assertIn("UNIT_OPENAI_API_KEY", raw)
+        payload = json.loads(raw)
+        provider = payload["providers"]["unit-openai"]
+        self.assertEqual(provider["api_key_env"], "UNIT_OPENAI_API_KEY")
         self.assertNotIn("mock-secret-value", raw)
-        self.assertNotIn("api_key", raw.lower().replace("api_key_env", ""))
+        self.assertNotIn("api_key", {name for name in provider if name != "api_key_env"})
         self.assertEqual(self.catalogue.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.catalogue.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(model["provider"], "unit-openai")
+
+        # Loading the persisted catalogue must retain the reference verbatim.
+        reloaded = self._registry(keys={"UNIT_OPENAI_API_KEY": "mock-secret-value"})
+        self.assertEqual(
+            reloaded.provider("unit-openai")["api_key_env"],
+            "UNIT_OPENAI_API_KEY",
+        )
+        self.assertNotIn("mock-secret-value", self.catalogue.read_text(encoding="utf-8"))
 
     def test_openai_compatible_discovery_health_check_and_completion(self):
         with MockProviderServer() as server:
@@ -381,6 +391,104 @@ class ProviderPlatformTests(unittest.TestCase):
             self.assertIn("mock-reasoner", discovered)
             self.assertNotIn("mock-reasoner", [m.model_id for m in registry.models("unit-openai")])
             self.assertIsNone(registry.model("unit-openai", "mock-chat-model").input_price_per_million)
+
+    
+    def test_environment_secret_resolver_resolves_named_key_and_authenticates_mock_request(self):
+        secret_value = "environment-only-test-secret"
+        with patch.dict(os.environ, {"UNIT_OPENAI_API_KEY": secret_value}):
+            resolver = EnvironmentSecretResolver()
+            self.assertEqual(resolver.resolve("UNIT_OPENAI_API_KEY"), secret_value)
+            with MockProviderServer() as server:
+                registry = self._registry(secret_resolver=resolver)
+                self._add_provider(registry, server)
+                response = registry.complete(
+                    "unit-openai",
+                    ProviderRequest(model="mock-chat-model", prompt="environment resolver test"),
+                )
+                self.assertEqual(response.text, "mock answer")
+                post = [item for item in server.requests if item["method"] == "POST"][-1]
+                self.assertEqual(post["authorization"], f"Bearer {secret_value}")
+                persisted = self.catalogue.read_text(encoding="utf-8")
+                self.assertNotIn(secret_value, persisted)
+                self.assertEqual(
+                    json.loads(persisted)["providers"]["unit-openai"]["api_key_env"],
+                    "UNIT_OPENAI_API_KEY",
+                )
+
+    def test_callable_secret_resolver_is_used_by_provider_with_existing_store_callback(self):
+        calls = []
+        secret_value = "existing-secret-store-test-value"
+
+        def secret_store_get(name):
+            calls.append(name)
+            return secret_value if name == "UNIT_OPENAI_API_KEY" else None
+
+        resolver = CallableSecretResolver(secret_store_get)
+        with MockProviderServer() as server:
+            registry = self._registry(secret_resolver=resolver)
+            self._add_provider(registry, server)
+            response = registry.complete(
+                "unit-openai",
+                ProviderRequest(model="mock-chat-model", prompt="callable resolver test"),
+            )
+            self.assertEqual(response.text, "mock answer")
+            post = [item for item in server.requests if item["method"] == "POST"][-1]
+            self.assertEqual(post["authorization"], f"Bearer {secret_value}")
+            self.assertEqual(calls, ["UNIT_OPENAI_API_KEY"])
+            persisted = self.catalogue.read_text(encoding="utf-8")
+            self.assertNotIn(secret_value, persisted)
+            self.assertEqual(
+                json.loads(persisted)["providers"]["unit-openai"]["api_key_env"],
+                "UNIT_OPENAI_API_KEY",
+            )
+
+    def test_catalog_write_uses_private_atomic_replace_and_cleans_failed_temp_file(self):
+        registry = self._registry()
+        real_replace = os.replace
+        replacements = []
+
+        def inspect_replace(source, destination):
+            source_path = Path(source)
+            destination_path = Path(destination)
+            self.assertEqual(destination_path, self.catalogue)
+            self.assertEqual(source_path.parent, self.catalogue.parent)
+            self.assertEqual(source_path.stat().st_mode & 0o777, 0o600)
+            replacements.append((source_path, destination_path))
+            real_replace(source, destination)
+
+        with MockProviderServer() as server:
+            with patch("ai_team.provider_platform.os.replace", side_effect=inspect_replace):
+                self._add_provider(registry, server)
+        self.assertEqual(len(replacements), 2)
+        self.assertEqual(self.catalogue.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.catalogue.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(list(self.catalogue.parent.glob(".providers-*")), [])
+
+        original = self.catalogue.read_bytes()
+        with patch(
+            "ai_team.provider_platform.os.replace",
+            side_effect=OSError("simulated atomic replacement failure"),
+        ):
+            with self.assertRaises(OSError):
+                registry.add_model("unit-openai", "must-not-persist")
+        self.assertEqual(self.catalogue.read_bytes(), original)
+        self.assertEqual(list(self.catalogue.parent.glob(".providers-*")), [])
+
+    def test_catalog_rejects_missing_or_invalid_api_key_environment_reference(self):
+        with MockProviderServer() as server:
+            registry = self._registry()
+            self._add_provider(registry, server)
+
+        data = json.loads(self.catalogue.read_text(encoding="utf-8"))
+        del data["providers"]["unit-openai"]["api_key_env"]
+        self.catalogue.write_text(json.dumps(data), encoding="utf-8")
+        os.chmod(self.catalogue, 0o600)
+        corrupted = self.catalogue.read_bytes()
+
+        with self.assertRaises(ProviderPlatformError):
+            self._registry().provider("unit-openai")
+        self.assertEqual(self.catalogue.read_bytes(), corrupted)
+
 
 
 if __name__ == "__main__":
