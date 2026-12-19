@@ -11,6 +11,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -104,6 +105,65 @@ class _LocalFreeServer:
         self.server.server_close()
         self.thread.join(timeout=2)
 
+
+
+
+class _DispatchGuardAdapter(ProviderAdapter):
+    """Synthetic adapter that requires a final guard immediately before opener."""
+
+    protocol = "dispatch-guard"
+    supported_request_capabilities = frozenset({"chat"})
+
+    def __init__(self, events, before_guard=None):
+        self.events = events
+        self.before_guard = before_guard
+        self.guard_invocations = 0
+
+    def complete(
+        self, provider, api_key, request, opener, model, *, dispatch_guard=None,
+    ):
+        self.events.append("adapter_dispatch")
+        if self.before_guard is not None:
+            self.before_guard()
+        if not callable(dispatch_guard):
+            raise ProviderPlatformError("Paid adapter requires a dispatch guard.")
+        self.guard_invocations += 1
+        allowed = dispatch_guard()
+        if allowed is False:
+            raise ProviderPlatformError("Dispatch guard denied the request.")
+        http_request = urllib.request.Request(
+            f"{provider['base_url']}/chat/completions",
+            data=b"{}",
+            headers={"Authorization": f"Bearer {api_key}"},
+            method="POST",
+        )
+        with opener(http_request, timeout=request.timeout_seconds) as response:
+            response.read()
+        self.events.append("adapter_return")
+        return ProviderResponse("guarded synthetic completion")
+
+    def list_models(self, provider, api_key, opener, timeout):
+        return []
+
+    def health_check(self, provider, api_key, opener, timeout):
+        return True
+
+
+class _LegacyPaidAdapter(ProviderAdapter):
+    """Adapter deliberately lacking the paid-dispatch guard interface."""
+
+    protocol = "legacy-no-dispatch-guard"
+    supported_request_capabilities = frozenset({"chat"})
+
+    def __init__(self):
+        self.complete_calls = 0
+
+    def complete(self, provider, api_key, request, opener, model):
+        self.complete_calls += 1
+        return ProviderResponse("unsafe adapter must never run")
+
+    def list_models(self, provider, api_key, opener, timeout):
+        return []
 
 class _FalseHealthAdapter(ProviderAdapter):
     protocol = "false-health"
@@ -355,7 +415,7 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
     # must stop immediately, with exactly one request and no fallback.
 
     def test_paid_http_500_502_503_504_never_retry_or_fallback(self):
-        for status in (500, 502, 503, 504):
+        for status in (408, 500, 502, 503, 504):
             with self.subTest(status=status):
                 calls = []
 
@@ -603,6 +663,368 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
             error = exc
         self.assertEqual(calls, [])
         self.assertIsInstance(error, ProviderPlatformError)
+
+
+
+    def test_paid_registry_requires_allow_paid_true_even_with_authorizer(self):
+        calls = []
+        registry = self._registry((
+            ("paid-flag", "paid", True, "https://paid-flag.example/v1"),
+        ), opener=lambda request, timeout: calls.append(request) or _MockResponse(
+            json.dumps(_COMPLETION).encode("utf-8")
+        ))
+        with self.assertRaises(ProviderPlatformError):
+            registry.complete(
+                "paid-flag", self._request(),
+                allow_paid=False, authorize_paid=lambda: True,
+            )
+        self.assertEqual(calls, [])
+
+    def test_paid_registry_requires_authorize_paid_callback(self):
+        calls = []
+        registry = self._registry((
+            ("paid-no-callback", "paid", True, "https://paid-no-callback.example/v1"),
+        ), opener=lambda request, timeout: calls.append(request) or _MockResponse(
+            json.dumps(_COMPLETION).encode("utf-8")
+        ))
+        with self.assertRaises(ProviderPlatformError):
+            registry.complete(
+                "paid-no-callback", self._request(), allow_paid=True,
+            )
+        self.assertEqual(calls, [])
+
+    def test_paid_authorize_callback_runs_after_secret_resolution(self):
+        events = []
+        secret_seen = False
+
+        def resolve(_name):
+            nonlocal secret_seen
+            events.append("secret_resolution")
+            secret_seen = True
+            return _SECRET
+
+        adapter = _DispatchGuardAdapter(events)
+        opener_calls = []
+
+        def opener(request, timeout):
+            events.append("http_opener")
+            opener_calls.append(request)
+            return _MockResponse(b"{}")
+
+        registry = ProviderRegistry(
+            catalog_path=self.catalog_path,
+            secret_resolver=CallableSecretResolver(resolve),
+            adapters={adapter.protocol: adapter},
+            opener=opener,
+            load_entry_points=False,
+        )
+        registry.add_provider(
+            "paid-trace", "Paid Trace",
+            protocol=adapter.protocol,
+            base_url="https://paid-trace.example/v1",
+            api_key_env="PAID_TRACE_API_KEY",
+            billing_type="paid",
+            allow_paid=True,
+        )
+        registry.add_model("paid-trace", "model-a", display_name="Paid Trace Model")
+
+        original_provider = registry.provider
+
+        def tracked_provider(provider_id):
+            value = original_provider(provider_id)
+            if secret_seen:
+                events.append("final_provider_validation")
+            return value
+
+        registry.provider = tracked_provider
+
+        def authorize_paid():
+            events.append("final_role_validation")
+            return True
+
+        events.append("router_authorization")
+        result = registry.complete(
+            "paid-trace", self._request(),
+            allow_paid=True, authorize_paid=authorize_paid,
+        )
+        self.assertEqual(result.text, "guarded synthetic completion")
+        self.assertTrue(opener_calls)
+        self.assertLess(events.index("router_authorization"), events.index("secret_resolution"))
+        self.assertLess(events.index("secret_resolution"), events.index("final_role_validation"))
+        self.assertLess(events.index("final_role_validation"), events.index("final_provider_validation"))
+        self.assertLess(events.index("final_provider_validation"), events.index("adapter_dispatch"))
+        self.assertLess(events.index("adapter_dispatch"), events.index("http_opener"))
+        self.assertGreaterEqual(adapter.guard_invocations, 1)
+
+    def test_paid_authorize_callback_exception_fails_closed(self):
+        events = []
+        opener_calls = []
+
+        def resolve(_name):
+            events.append("secret_resolution")
+            return _SECRET
+
+        adapter = _DispatchGuardAdapter(events)
+        registry = ProviderRegistry(
+            catalog_path=self.catalog_path,
+            secret_resolver=CallableSecretResolver(resolve),
+            adapters={adapter.protocol: adapter},
+            opener=lambda request, timeout: opener_calls.append(request) or _MockResponse(b"{}"),
+            load_entry_points=False,
+        )
+        registry.add_provider(
+            "paid-callback-error", "Paid Callback Error",
+            protocol=adapter.protocol,
+            base_url="https://paid-callback-error.example/v1",
+            api_key_env="PAID_CALLBACK_ERROR_API_KEY",
+            billing_type="paid",
+            allow_paid=True,
+        )
+        registry.add_model(
+            "paid-callback-error", "model-a", display_name="Paid Callback Error Model",
+        )
+
+        def broken_authorizer():
+            events.append("final_role_validation")
+            raise RuntimeError("synthetic authorization backend failure")
+
+        with self.assertRaises(ProviderPlatformError):
+            registry.complete(
+                "paid-callback-error", self._request(),
+                allow_paid=True, authorize_paid=broken_authorizer,
+            )
+        self.assertIn("secret_resolution", events)
+        self.assertIn("final_role_validation", events)
+        self.assertNotIn("adapter_dispatch", events)
+        self.assertEqual(opener_calls, [])
+
+    def test_unknown_billing_stays_denied_with_positive_paid_authorizer(self):
+        calls = []
+        registry = self._registry((
+            ("unknown-authorized", "unknown", True, "https://unknown-authorized.example/v1"),
+        ), opener=lambda request, timeout: calls.append(request) or _MockResponse(
+            json.dumps(_COMPLETION).encode("utf-8")
+        ))
+        with self.assertRaises(ProviderPlatformError):
+            registry.complete(
+                "unknown-authorized", self._request(),
+                allow_paid=True, authorize_paid=lambda: True,
+            )
+        self.assertEqual(calls, [])
+
+    def test_role_revocation_inside_adapter_dispatch_guard_blocks_http_opener(self):
+        events = []
+        opener_calls = []
+        self.policy_path.parent.mkdir(parents=True, exist_ok=True)
+        self.router_config_path.parent.mkdir(parents=True, exist_ok=True)
+        config = self._config(
+            [("paid-role-guard", "model-a")],
+            paid_roles=("planner",), max_fallbacks=0,
+        )
+
+        def revoke_role():
+            current = llm_router.load_config(self.router_config_path)
+            current["paid_roles"] = []
+            llm_router.save_config(current, self.router_config_path)
+
+        adapter = _DispatchGuardAdapter(events, before_guard=revoke_role)
+        registry = ProviderRegistry(
+            catalog_path=self.catalog_path,
+            secret_resolver=CallableSecretResolver(
+                lambda _name: events.append("secret_resolution") or _SECRET
+            ),
+            adapters={adapter.protocol: adapter},
+            opener=lambda request, timeout: (
+                events.append("http_opener"),
+                opener_calls.append(request),
+                _MockResponse(b"{}"),
+            )[-1],
+            load_entry_points=False,
+        )
+        registry.add_provider(
+            "paid-role-guard", "Paid Role Guard",
+            protocol=adapter.protocol,
+            base_url="https://paid-role-guard.example/v1",
+            api_key_env="PAID_ROLE_GUARD_API_KEY",
+            billing_type="paid",
+            allow_paid=True,
+        )
+        registry.add_model("paid-role-guard", "model-a", display_name="Paid Role Guard Model")
+
+        def authorize_paid():
+            events.append("final_role_validation")
+            current = llm_router.load_config(self.router_config_path)
+            return "planner" in current.get("paid_roles", [])
+
+        with self.assertRaises(ProviderPlatformError):
+            registry.complete(
+                "paid-role-guard", self._request(),
+                allow_paid=True, authorize_paid=authorize_paid,
+            )
+        self.assertEqual(adapter.guard_invocations, 1)
+        self.assertIn("adapter_dispatch", events)
+        self.assertEqual(opener_calls, [])
+        self.assertNotIn("http_opener", events)
+
+    def test_provider_approval_revocation_inside_dispatch_guard_blocks_http_opener(self):
+        events = []
+        opener_calls = []
+        adapter = _DispatchGuardAdapter(events)
+
+        def revoke_provider():
+            registry.update_provider("paid-provider-guard", allow_paid=False)
+
+        adapter.before_guard = revoke_provider
+        registry = ProviderRegistry(
+            catalog_path=self.catalog_path,
+            secret_resolver=CallableSecretResolver(
+                lambda _name: events.append("secret_resolution") or _SECRET
+            ),
+            adapters={adapter.protocol: adapter},
+            opener=lambda request, timeout: (
+                events.append("http_opener"),
+                opener_calls.append(request),
+                _MockResponse(b"{}"),
+            )[-1],
+            load_entry_points=False,
+        )
+        registry.add_provider(
+            "paid-provider-guard", "Paid Provider Guard",
+            protocol=adapter.protocol,
+            base_url="https://paid-provider-guard.example/v1",
+            api_key_env="PAID_PROVIDER_GUARD_API_KEY",
+            billing_type="paid",
+            allow_paid=True,
+        )
+        registry.add_model(
+            "paid-provider-guard", "model-a", display_name="Paid Provider Guard Model",
+        )
+
+        with self.assertRaises(ProviderPlatformError):
+            registry.complete(
+                "paid-provider-guard", self._request(),
+                allow_paid=True, authorize_paid=lambda: True,
+            )
+        self.assertEqual(adapter.guard_invocations, 1)
+        self.assertIn("adapter_dispatch", events)
+        self.assertEqual(opener_calls, [])
+        self.assertNotIn("http_opener", events)
+
+    def test_paid_adapter_without_dispatch_guard_is_rejected_before_adapter_call(self):
+        adapter = _LegacyPaidAdapter()
+        registry = ProviderRegistry(
+            catalog_path=self.catalog_path,
+            secret_resolver=CallableSecretResolver(lambda _name: _SECRET),
+            adapters={adapter.protocol: adapter},
+            opener=lambda *_args, **_kwargs: self.fail("paid adapter must not open HTTP"),
+            load_entry_points=False,
+        )
+        registry.add_provider(
+            "paid-legacy-adapter", "Paid Legacy Adapter",
+            protocol=adapter.protocol,
+            base_url="https://paid-legacy-adapter.example/v1",
+            api_key_env="PAID_LEGACY_ADAPTER_API_KEY",
+            billing_type="paid",
+            allow_paid=True,
+        )
+        registry.add_model(
+            "paid-legacy-adapter", "model-a", display_name="Paid Legacy Adapter Model",
+        )
+        with self.assertRaises(ProviderPlatformError):
+            registry.complete(
+                "paid-legacy-adapter", self._request(),
+                allow_paid=True, authorize_paid=lambda: True,
+            )
+        self.assertEqual(adapter.complete_calls, [])
+
+    def test_router_event_order_revalidates_role_after_final_secret_resolution(self):
+        events = []
+        opener_calls = []
+        secret_resolutions = 0
+        adapter = _DispatchGuardAdapter(events)
+
+        def resolve(_name):
+            nonlocal secret_resolutions
+            secret_resolutions += 1
+            events.append("secret_resolution")
+            return _SECRET
+
+        registry = ProviderRegistry(
+            catalog_path=self.catalog_path,
+            secret_resolver=CallableSecretResolver(resolve),
+            adapters={adapter.protocol: adapter},
+            opener=lambda request, timeout: (
+                events.append("http_opener"),
+                opener_calls.append(request),
+                _MockResponse(b"{}"),
+            )[-1],
+            load_entry_points=False,
+        )
+        registry.add_provider(
+            "paid-router-trace", "Paid Router Trace",
+            protocol=adapter.protocol,
+            base_url="https://paid-router-trace.example/v1",
+            api_key_env="PAID_ROUTER_TRACE_API_KEY",
+            billing_type="paid",
+            allow_paid=True,
+        )
+        registry.add_model(
+            "paid-router-trace", "model-a", display_name="Paid Router Trace Model",
+        )
+        config = self._config(
+            [("paid-router-trace", "model-a")],
+            paid_roles=("planner",), max_fallbacks=0,
+        )
+        router = self._router(config, registry)
+        original_current_config = router._current_config
+        role_reads_after_secret = 0
+
+        def tracked_current_config():
+            nonlocal role_reads_after_secret
+            value = original_current_config()
+            if "secret_resolution" in events:
+                role_reads_after_secret += 1
+                events.append("final_role_validation")
+            else:
+                events.append("router_authorization")
+            return value
+
+        router._current_config = tracked_current_config
+        original_provider = registry.provider
+
+        def tracked_provider(provider_id):
+            value = original_provider(provider_id)
+            if secret_resolutions:
+                events.append("final_provider_validation")
+            return value
+
+        registry.provider = tracked_provider
+        result = router.generate(
+            "planner", "synthetic paid router trace",
+            allow_paid=True,
+        )
+        self.assertEqual(result.text, "guarded synthetic completion")
+        self.assertGreaterEqual(secret_resolutions, 1)
+        self.assertGreaterEqual(role_reads_after_secret, 1)
+        last_secret = max(i for i, event in enumerate(events) if event == "secret_resolution")
+        role_after_secret = next(
+            (i for i, event in enumerate(events) if event == "final_role_validation" and i > last_secret),
+            None,
+        )
+        provider_after_role = next(
+            (i for i, event in enumerate(events) if event == "final_provider_validation"
+             and role_after_secret is not None and i > role_after_secret),
+            None,
+        )
+        adapter_dispatch = events.index("adapter_dispatch")
+        http_opener = events.index("http_opener")
+        self.assertIsNotNone(role_after_secret, events)
+        self.assertIsNotNone(provider_after_role, events)
+        self.assertLess(events.index("router_authorization"), last_secret)
+        self.assertLess(role_after_secret, provider_after_role)
+        self.assertLess(provider_after_role, adapter_dispatch)
+        self.assertLess(adapter_dispatch, http_opener)
+        self.assertEqual(len(opener_calls), 1)
 
     def test_free_registry_route_remains_functional_with_explicit_deny(self):
         server = _LocalFreeServer()
