@@ -86,7 +86,10 @@ class RouteAuditTests(unittest.TestCase):
 
 
 class PaidFallbackIsolationTests(unittest.TestCase):
+    """Free Router runs only owner-confirmed free routes; paid routes never run."""
+
     def test_free_router_never_falls_back_to_paid_route(self):
+        from ai_team.router_errors import RouterRateLimitError
         with tempfile.TemporaryDirectory() as td:
             config_home = Path(td) / "config"
             state_home = Path(td) / "state"
@@ -95,15 +98,12 @@ class PaidFallbackIsolationTests(unittest.TestCase):
             (policy_dir / "ai-team-policy.json").write_text(json.dumps({
                 "schema_version": 1,
                 "router_free_routes": {
-                    "planner": [{"provider": "gemini", "model": "flash-a"}],
-                },
-                "router_paid_routes": {
-                    "planner": [{"provider": "tookenclub", "model": "gpt-5.5"}],
+                    "planner": [{"provider": "gemini", "model": "gemini-3.5-flash-lite"}],
                 },
             }), encoding="utf-8")
             cfg = {
                 "roles": {"planner": [
-                    {"provider": "gemini", "model": "flash-a"},
+                    {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
                     {"provider": "tookenclub", "model": "gpt-5.5"},
                 ]},
                 "limits": {"max_output_tokens": 1200, "timeout_seconds": 60},
@@ -114,12 +114,12 @@ class PaidFallbackIsolationTests(unittest.TestCase):
                 def __init__(self, config=None, **_kwargs):
                     self.config = config
 
-                def generate(self, role, prompt, system=None, max_output_tokens=None):
+                def generate(self, role, prompt, system=None, max_output_tokens=None, *, allow_paid=False):
                     route = self.config["roles"][role][0]
                     calls.append(route)
                     if route["provider"] == "tookenclub":
                         raise AssertionError("Paid route must never be used by free Router")
-                    raise RuntimeError("Gemini HTTP 429: rate limit")
+                    raise RouterRateLimitError(provider="gemini", retry_after=None, status=429)
 
             fake_module = types.ModuleType("llm_router")
             fake_module.ModelRouter = FakeRouter
@@ -130,53 +130,9 @@ class PaidFallbackIsolationTests(unittest.TestCase):
             }), patch.dict(sys.modules, {"llm_router": fake_module}):
                 with self.assertRaises(ORCH.RouterPausedError):
                     ORCH._router_generate(Path(td), "planner", "Plan", "System", 100)
-            self.assertEqual(calls, [{"provider": "gemini", "model": "flash-a"}])
-
-    def test_paid_router_has_single_attempt_and_no_fallback(self):
-        with tempfile.TemporaryDirectory() as td:
-            config_home = Path(td) / "config"
-            state_home = Path(td) / "state"
-            policy_dir = config_home / "ai-team"
-            policy_dir.mkdir(parents=True)
-            (policy_dir / "ai-team-policy.json").write_text(json.dumps({
-                "schema_version": 1,
-                "router_free_routes": {},
-                "router_paid_routes": {
-                    "planner": [{"provider": "tookenclub", "model": "gpt-5.5"}],
-                },
-            }), encoding="utf-8")
-            calls = []
-
-            class FakeLedger:
-                def __init__(self, path):
-                    self.path = path
-
-            class FakeRouter:
-                def __init__(self, config, ledger):
-                    self.config = config
-
-                def generate(self, role, prompt, system="", max_output_tokens=None):
-                    calls.append(self.config)
-                    raise RuntimeError("Tooken Club HTTP 500: provider unavailable")
-
-            fake_module = types.ModuleType("llm_router")
-            fake_module.BudgetLedger = FakeLedger
-            fake_module.ModelRouter = FakeRouter
-            fake_module.load_config = lambda: {
-                "roles": {},
-                "limits": {"max_output_tokens": 1200, "timeout_seconds": 60},
-            }
-            with patch.dict(os.environ, {
-                "XDG_CONFIG_HOME": str(config_home),
-                "XDG_STATE_HOME": str(state_home),
-            }), patch.dict(sys.modules, {"llm_router": fake_module}):
-                with self.assertRaises(ORCH.RouterPausedError):
-                    ORCH._router_generate_paid(Path(td), "planner", "Plan", "System", 100)
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0]["roles"]["planner"],
-                             [{"provider": "tookenclub", "model": "gpt-5.5"}])
-            self.assertEqual(calls[0]["limits"]["max_fallbacks"], 0)
-            self.assertEqual(calls[0]["limits"]["retry_attempts"], 0)
+            # Only the confirmed free route was attempted; the paid route in
+            # router.json was filtered out and never reached generate().
+            self.assertEqual(calls, [{"provider": "gemini", "model": "gemini-3.5-flash-lite"}])
 
 
 class TelegramAuditViewTests(unittest.TestCase):

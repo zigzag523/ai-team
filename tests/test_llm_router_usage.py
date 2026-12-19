@@ -49,7 +49,11 @@ class TestRouterUsageAccounting(unittest.TestCase):
 
     def _make_router(self, provider, payload, directory):
         config = MODULE.default_config()
-        config["roles"]["general"] = [{"provider": provider, "model": "unit-test-model"}]
+        # Legacy providers only execute owner-confirmed free model pairs.
+        confirmed_model = (
+            "openrouter/free" if provider == "openrouter" else "gemini-3.5-flash-lite"
+        )
+        config["roles"]["general"] = [{"provider": provider, "model": confirmed_model}]
         config["limits"]["max_output_tokens"] = 16
         config["limits"]["retry_attempts"] = 0
         config["limits"]["max_fallbacks"] = 0
@@ -157,7 +161,7 @@ class TestRouterUsageAccounting(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config = MODULE.default_config()
             config["roles"]["general"] = [
-                {"provider": "openrouter", "model": "unit-test-model"},
+                {"provider": "openrouter", "model": "openrouter/free"},
             ]
             config["limits"].update({
                 "max_output_tokens": 16,
@@ -184,8 +188,8 @@ class TestRouterUsageAccounting(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config = MODULE.default_config()
             config["roles"]["general"] = [
-                {"provider": "openrouter", "model": "first-model"},
-                {"provider": "gemini", "model": "second-model"},
+                {"provider": "openrouter", "model": "openrouter/free"},
+                {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
             ]
             config["limits"].update({
                 "max_output_tokens": 16,
@@ -207,7 +211,9 @@ class TestRouterUsageAccounting(unittest.TestCase):
                 router, "_call",
                 side_effect=[rate_limit, ("fallback response", 5, 2, 7)],
             ) as call:
-                result = router.generate("general", "test")
+                # A complex prompt keeps the configured route order stable in
+                # the deterministic ranking: openrouter primary, gemini fallback.
+                result = router.generate("general", "plan the architecture refactor")
             self.assertEqual(result.provider, "gemini")
             self.assertEqual(result.text, "fallback response")
             self.assertEqual(call.call_count, 2)

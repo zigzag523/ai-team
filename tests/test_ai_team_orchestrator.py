@@ -653,7 +653,7 @@ class OrchestratorTests(unittest.TestCase):
             ]}, "limits": {"max_output_tokens": 1200, "timeout_seconds": 60}}
             class FakeRouter:
                 def __init__(self, config): self.config = config
-                def generate(self, role, prompt, system=None, max_output_tokens=None):
+                def generate(self, role, prompt, system=None, max_output_tokens=None, *, allow_paid=False):
                     route = self.config["roles"][role][0]
                     if route["provider"] == "gemini":
                         raise RouterRateLimitError(provider="gemini", retry_after=35.0, status=429)

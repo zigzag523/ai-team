@@ -158,10 +158,10 @@ class _LegacyPaidAdapter(ProviderAdapter):
     supported_request_capabilities = frozenset({"chat"})
 
     def __init__(self):
-        self.complete_calls = 0
+        self.complete_calls = []
 
     def complete(self, provider, api_key, request, opener, model):
-        self.complete_calls += 1
+        self.complete_calls.append(model.model_id)
         return ProviderResponse("unsafe adapter must never run")
 
     def list_models(self, provider, api_key, opener, timeout):

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -33,6 +34,7 @@ from ai_team.agent_registry import (
 from ai_team.stats import format_task_stats
 from ai_team.task_store import TaskConflictError, TaskStore, TaskStoreError
 from ai_team.runtime_monitor import RuntimeMonitor, event_metrics, format_duration, redact
+from ai_team.router_policy import PAID_PROVIDERS, load_policy
 
 TEAM_ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "AI Team Control"
@@ -54,6 +56,10 @@ TASK_FILTER_STATUSES = {
         "execution_failed", "review_failed",
     }),
     "finished": frozenset({"reviewed", "cancelled"}),
+}
+MODEL_ROLE_LABELS = {
+    "general": "General", "planner": "Planner", "coder": "Coder",
+    "reviewer": "Reviewer", "tester": "Tester",
 }
 TASK_FILTER_LABELS = {
     "all": "Все",
@@ -566,6 +572,10 @@ class Controller:
         self.task_search = ""
         self.task_view_message_id: int | None = None
         self.task_view_chat_id: int | None = None
+        # One-shot tokens for the model management menu: every action button
+        # carries an opaque id and is re-validated against policy before use.
+        self._model_actions: dict[str, dict[str, str]] = {}
+        self._model_choices: dict[str, dict[str, str]] = {}
         self.offset_path = state_base() / "ai-team" / "telegram-controller" / "offset.json"
         self.offset = self._load_offset()
         self.monitor = RuntimeMonitor(TaskStore(root).directory)
@@ -1018,7 +1028,7 @@ class Controller:
         text = (
             "🤖 AI TEAM · CONTROL CENTER\n\n"
             "Управление задачами, автономным dispatcher и наблюдение за реальными событиями проекта.\n"
-            "Неподключённые разделы отмечаются отдельно и не показывают фиктивные данные.\n\n"
+            "Все разделы показывают реальные данные локальных компонентов; секреты не выводятся.\n\n"
             "Выбери раздел:"
         )
         if message_id is None:
@@ -1293,14 +1303,6 @@ class Controller:
             [{"text": "🏠 Меню", "callback_data": "home:menu"}],
         ]})
 
-    def _show_placeholder(self, chat_id: int, message_id: int | None, section: str) -> None:
-        labels = {"memory": "🧠 Память проекта", "models": "🎛 Модели и API", "settings": "⚙️ Настройки"}
-        self._reply(
-            chat_id, message_id,
-            f"{labels.get(section, section)}\n\nРаздел в разработке. Здесь пока нет подключённого интерфейса; данные не имитируются.",
-            {"inline_keyboard": [[{"text": "🏠 Главное меню", "callback_data": "home:menu"}]]},
-        )
-
     def _poll_system_events(self) -> None:
         control = self.monitor.read_control()
         events = self.events.read_events(self.event_cursor, limit=100)
@@ -1525,15 +1527,17 @@ class Controller:
             if command not in {"/search", "/new"}:
                 self.pending_new_task = False
                 self.pending_task_search = False
-            if command in {"/start", "/menu", "/help"}:
+            if command in {"/start", "/menu"}:
                 self._home(chat_id)
+            elif command == "/help":
+                self._show_help(chat_id)
             elif command in {"/dashboard", "/status"}:
                 self._show_dashboard(chat_id)
             elif command == "/events":
                 self._show_events(chat_id)
             elif command == "/autonomy":
                 self._show_autonomy(chat_id)
-            elif command == "/tasks":
+            elif command in {"/tasks", "/list"}:
                 self.pending_new_task = False
                 self.pending_task_search = False
                 self._show_tasks(chat_id, reset=True)
@@ -1555,6 +1559,8 @@ class Controller:
                 self._show_stats(chat_id)
             elif command == "/queue":
                 self._show_queue(chat_id)
+            elif command == "/models":
+                self._show_models(chat_id)
             elif command == "/routes":
                 self.show_routes(chat_id)
             elif command == "/routercheck":
@@ -1566,7 +1572,7 @@ class Controller:
             elif command == "/new":
                 self._new_task(chat_id)
             else:
-                self.api.send(chat_id, "Команды: /start, /dashboard, /status, /events, /autonomy, /tasks, /agents, /stats, /queue, /routes, /routercheck, /quota, /doctor, /new, /cancel")
+                self.api.send(chat_id, "Команды: /start, /help, /dashboard, /status, /events, /autonomy, /tasks, /list, /models, /agents, /stats, /queue, /routes, /routercheck, /quota, /doctor, /new, /cancel")
             return
         if self.pending_task_search:
             self.pending_task_search = False
@@ -1614,6 +1620,540 @@ class Controller:
         self._reply(chat_id, message_id, title + (output or "Нет вывода."), main_keyboard())
         return code
 
+    # ------------------------------------------------------------------
+    # Models & API menu (free allow-list management; never touches policy
+    # and never issues paid requests).
+    # ------------------------------------------------------------------
+
+    def _load_model_context(self):
+        """Load the installed Router and owner-approved route policy without network calls."""
+        router_path = TEAM_ROOT / "llm_router.py"
+        spec = importlib.util.spec_from_file_location("_ai_team_managed_llm_router", router_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("Не удалось загрузить LLM Router из установки AI Team.")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module, module.load_config(), load_policy(), module.available_keys()
+
+    @staticmethod
+    def _free_policy_pairs(policy: dict[str, Any], role: str) -> list[dict[str, str]]:
+        entries = policy.get("router_free_routes", {}).get(role, []) if isinstance(policy, dict) else []
+        pairs: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            provider, model = entry.get("provider"), entry.get("model")
+            if not isinstance(provider, str) or not isinstance(model, str):
+                continue
+            if provider in PAID_PROVIDERS:
+                continue
+            pair = (provider, model)
+            if pair not in seen:
+                pairs.append({"provider": provider, "model": model})
+                seen.add(pair)
+        return pairs
+
+    def _remember_model_action(self, role: str, provider: str, model: str) -> str:
+        while len(self._model_actions) >= 200:
+            self._model_actions.pop(next(iter(self._model_actions)))
+        token = secrets.token_hex(4)
+        while token in self._model_actions or token in self._model_choices:
+            token = secrets.token_hex(4)
+        self._model_actions[token] = {"role": role, "provider": provider, "model": model}
+        return token
+
+    def _validate_free_action(self, action: dict[str, str], router: Any, policy: dict[str, Any],
+                              keys: dict[str, str], *, require_key: bool = False) -> tuple[str, str, str]:
+        role, provider, model = action.get("role"), action.get("provider"), action.get("model")
+        if role not in router.ROLES:
+            raise RuntimeError("Неизвестная роль модели.")
+        if provider in PAID_PROVIDERS or provider not in router.PROVIDERS:
+            raise RuntimeError("Платный или неизвестный провайдер запрещён для управления из Telegram.")
+        approved = self._free_policy_pairs(policy, role)
+        if not any(item["provider"] == provider and item["model"] == model for item in approved):
+            raise RuntimeError("Этот маршрут не разрешён в бесплатной policy. Изменение отменено.")
+        if require_key:
+            meta = router.PROVIDERS.get(provider)
+            if not isinstance(meta, dict) or not keys.get(meta.get("key", "")):
+                raise RuntimeError("Ключ выбранного провайдера не найден. Изменение отменено.")
+        return role, provider, model
+
+    def _run_router_config_command(self, chat_id: int, message_id: int | None,
+                                   arguments: list[str], success_text: str) -> None:
+        command = [sys.executable, str(TEAM_ROOT / "llm_router.py"), *arguments]
+        try:
+            proc = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=30, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"Не удалось сохранить настройки Router ({type(exc).__name__}).") from None
+        output = _redact_secrets("\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part))[:1200]
+        if proc.returncode != 0:
+            raise RuntimeError(output or f"Router завершился с кодом {proc.returncode}.")
+        self._reply(chat_id, message_id,
+                    success_text + ("\n\n" + output if output else ""), main_keyboard())
+
+    def _show_models(self, chat_id: int, message_id: int | None = None) -> None:
+        try:
+            router, config, policy, keys = self._load_model_context()
+        except Exception as exc:  # noqa: BLE001
+            self._reply(chat_id, message_id,
+                        f"⚠️ Не удалось прочитать настройки моделей ({type(exc).__name__}).",
+                        main_keyboard())
+            return
+        labels = MODEL_ROLE_LABELS
+        lines = [
+            "🎛 МОДЕЛИ AI TEAM", "",
+            "Основная модель и fallback-цепочка меняются только среди пар из бесплатного allow-list.",
+            "Платные маршруты не меняются и не запускаются из этого меню.",
+            "", "Основные модели по ролям:",
+        ]
+        rows: list[list[dict[str, str]]] = []
+        for role in router.ROLES:
+            routes = config["roles"].get(role, [])
+            approved = {
+                (item.get("provider"), item.get("model"))
+                for item in policy.get("router_free_routes", {}).get(role, [])
+                if isinstance(item, dict) and item.get("provider") not in PAID_PROVIDERS
+            }
+            if routes:
+                first = routes[0]
+                marker = "✅" if (first.get("provider"), first.get("model")) in approved else "⚠️ не в allow-list"
+                lines.append(f"• {labels.get(role, role)}: {first['provider']}/{first['model']} — {marker}")
+                if len(routes) > 1:
+                    lines.append(f"  Fallback-маршрутов: {len(routes) - 1}")
+            else:
+                lines.append(f"• {labels.get(role, role)}: не настроена")
+            rows.append([
+                {"text": f"🎯 {labels.get(role, role)}", "callback_data": f"models:role:{role}"},
+                {"text": f"🔁 Fallback {labels.get(role, role)}", "callback_data": f"models:fallbacks:{role}"},
+            ])
+        lines.extend(["", "Провайдеры с найденными ключами:"])
+        available = [meta["label"] for meta in router.PROVIDERS.values() if keys.get(meta.get("key", ""))]
+        lines.append(", ".join(available) if available else "Ключи не найдены в окружении процесса.")
+        try:
+            from ai_team.provider_platform import ProviderRegistry
+            registry = ProviderRegistry()
+            paid_providers = [p for p in registry.providers(include_disabled=True)
+                              if p.get("billing") == "paid"]
+        except Exception:  # noqa: BLE001
+            paid_providers = []
+        lines.extend(["", "Платные провайдеры (каталог платформы; только явное разрешение):"])
+        if paid_providers:
+            for entry in paid_providers:
+                state = "разрешён" if entry.get("allow_paid") else "запрещён"
+                lines.append(f"• {entry.get('provider_id')} — {state}")
+        else:
+            lines.append("• зарегистрированных платных провайдеров нет")
+        audit_reader = getattr(router, "recent_route_audit", None)
+        recent = audit_reader(3) if callable(audit_reader) else []
+        if recent:
+            lines.extend(["", "Последние изменения router.json:"])
+            for event in recent:
+                lines.append(
+                    f"• {str(event.get('at', '?'))[:32]} — {event.get('action', '?')} "
+                    f"{event.get('role', '?')}: {event.get('provider', '?')}/{event.get('model', '?')}"
+                )
+        else:
+            lines.extend(["", "Локальный аудит изменений маршрутов пока пуст."])
+        lines.extend(["", "Меню не меняет policy, не проверяет тарифы и не отправляет API-запросы."])
+        rows.append([{"text": "🕘 История маршрутов", "callback_data": "home:models-audit"}])
+        rows.append([{"text": "🔄 Обновить", "callback_data": "home:models"},
+                     {"text": "🏠 Главное меню", "callback_data": "home:menu"}])
+        self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": rows})
+
+    def _show_route_audit(self, chat_id: int, message_id: int | None = None) -> None:
+        try:
+            router, _config, _policy, _keys = self._load_model_context()
+            reader = getattr(router, "recent_route_audit", None)
+            events = reader(20) if callable(reader) else []
+        except Exception as exc:  # noqa: BLE001
+            self._reply(chat_id, message_id,
+                        f"⚠️ Не удалось прочитать аудит маршрутов ({type(exc).__name__}).",
+                        main_keyboard())
+            return
+        lines = ["🕘 ИСТОРИЯ ИЗМЕНЕНИЙ МАРШРУТОВ", ""]
+        if not events:
+            lines.append("Изменений через Router CLI/Telegram пока нет.")
+        for event in events:
+            suffix = ""
+            if event.get("direction"):
+                suffix = f" ({event['direction']})"
+            elif event.get("index") is not None:
+                suffix = f" (позиция {event['index']})"
+            lines.append(
+                f"• {str(event.get('at', '?'))[:32]} · {event.get('action', '?')} · "
+                f"{event.get('role', '?')}: {event.get('provider', '?')}/"
+                f"{event.get('model', '?')}{suffix}"
+            )
+        lines.extend([
+            "",
+            "Хранятся только действие, роль, provider/model и локальное время. "
+            "Ключи, промпты и тексты задач не записываются.",
+        ])
+        keyboard = {"inline_keyboard": [[{"text": "⬅️ К моделям", "callback_data": "home:models"}]]}
+        self._reply(chat_id, message_id, "\n".join(lines), keyboard)
+
+    def _show_model_choices(self, chat_id: int, message_id: int | None, role: str) -> None:
+        router, config, policy, keys = self._load_model_context()
+        if role not in router.ROLES:
+            raise RuntimeError("Неизвестная роль модели.")
+        labels = MODEL_ROLE_LABELS
+        entries = self._free_policy_pairs(policy, role)
+        current = config["roles"].get(role, [])
+        current_primary = current[0] if current else None
+        rows: list[list[dict[str, str]]] = []
+        self._model_choices.clear()
+        visible = 0
+        skipped_no_key = 0
+        lines = [f"🎛 Выбор основной модели · {labels.get(role, role)}", "",
+                 "Доступны только пары provider/model из бесплатного allow-list."]
+        for entry in entries:
+            provider, model = entry.get("provider"), entry.get("model")
+            if provider not in router.PROVIDERS or not isinstance(model, str):
+                continue
+            meta = router.PROVIDERS[provider]
+            if not keys.get(meta.get("key", "")):
+                skipped_no_key += 1
+                continue
+            token = secrets.token_hex(4)
+            self._model_choices[token] = {"role": role, "provider": provider, "model": model}
+            selected = current_primary == {"provider": provider, "model": model}
+            caption = f"{'✅ ' if selected else ''}{meta.get('label', provider)} · {model}"
+            rows.append([{"text": caption[:60], "callback_data": f"models:select:{token}"}])
+            visible += 1
+            if visible >= 20:
+                break
+        if not visible:
+            lines.extend(["", "Нет вариантов одновременно с настроенным ключом и разрешением policy."])
+        if skipped_no_key:
+            lines.append(f"Пропущено вариантов без ключа провайдера: {skipped_no_key}.")
+        lines.extend(["", "Нажатие назначит модель основной, сохранив остальные маршруты как fallback."])
+        rows.append([{"text": "⬅️ К моделям", "callback_data": "home:models"}])
+        self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": rows})
+
+    def _stale_model_action(self, chat_id: int, message_id: int | None) -> None:
+        self._reply(chat_id, message_id,
+                    "Эта кнопка устарела. Открой раздел «Модели» и выбери вариант заново.",
+                    main_keyboard())
+
+    def _show_fallbacks(self, chat_id: int, message_id: int | None, role: str) -> None:
+        router, config, policy, keys = self._load_model_context()
+        if role not in router.ROLES:
+            raise RuntimeError("Неизвестная роль модели.")
+        labels = MODEL_ROLE_LABELS
+        approved = self._free_policy_pairs(policy, role)
+        approved_pairs = {(item["provider"], item["model"]) for item in approved}
+        routes = config["roles"].get(role, [])
+        lines = [
+            f"🔁 Fallback-цепочка · {labels.get(role, role)}", "",
+            "Менять можно только пары из бесплатного allow-list. Платные маршруты и policy не изменяются.",
+        ]
+        rows: list[list[dict[str, str]]] = []
+        configured_pairs: set[tuple[str, str]] = set()
+        for index, route in enumerate(routes[:12], 1):
+            provider, model = route.get("provider"), route.get("model")
+            if not isinstance(provider, str) or not isinstance(model, str):
+                continue
+            configured_pairs.add((provider, model))
+            meta = router.PROVIDERS.get(provider)
+            label = meta["label"] if isinstance(meta, dict) else str(provider)
+            if (provider, model) not in approved_pairs:
+                status = "⛔ не в бесплатном allow-list"
+            elif not isinstance(meta, dict) or not keys.get(meta.get("key", "")):
+                status = "⚠️ нет ключа провайдера"
+            else:
+                status = "✅ бесплатный allow-list и ключ"
+            lines.append(f"{index}. {label} / {model} — {status}")
+            if (provider, model) in approved_pairs:
+                token = self._remember_model_action(role, provider, model)
+                rows.append([
+                    {"text": f"⬆️ {index}", "callback_data": f"models:move:{token}:up"},
+                    {"text": f"⬇️ {index}", "callback_data": f"models:move:{token}:down"},
+                    {"text": f"🗑 {index}", "callback_data": f"models:askremove:{token}"},
+                ])
+        if not routes:
+            lines.extend(["", "Маршруты роли не настроены."])
+        elif len(routes) > 12:
+            lines.append(f"… и ещё {len(routes) - 12} маршрутов (показаны первые 12).")
+        addable: list[dict[str, str]] = []
+        skipped_no_key = 0
+        for entry in approved:
+            pair = (entry["provider"], entry["model"])
+            if pair in configured_pairs:
+                continue
+            meta = router.PROVIDERS.get(entry["provider"])
+            if not isinstance(meta, dict):
+                continue
+            if not keys.get(meta.get("key", "")):
+                skipped_no_key += 1
+                continue
+            addable.append(entry)
+        if addable:
+            lines.extend(["", "Добавить из бесплатного allow-list:"])
+            for entry in addable[:10]:
+                token = self._remember_model_action(role, entry["provider"], entry["model"])
+                meta = router.PROVIDERS[entry["provider"]]
+                caption = f"➕ {meta.get('label', entry['provider'])} · {entry['model']}"[:60]
+                rows.append([{"text": caption, "callback_data": f"models:add:{token}"}])
+        else:
+            lines.extend(["", "Новых бесплатных маршрутов с доступным ключом нет."])
+        if skipped_no_key:
+            lines.append(f"Пропущено разрешённых маршрутов без ключа: {skipped_no_key}.")
+        lines.extend(["", "Перемещение и удаление меняют только локальный router.json."])
+        rows.append([{"text": "⬅️ К моделям", "callback_data": "home:models"}])
+        self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": rows})
+
+    def _add_model_route(self, chat_id: int, message_id: int | None, token: str) -> None:
+        action = self._model_actions.pop(token, None)
+        if action is None:
+            self._stale_model_action(chat_id, message_id)
+            return
+        router, config, policy, keys = self._load_model_context()
+        role, provider, model = self._validate_free_action(
+            action, router, policy, keys, require_key=True
+        )
+        current = config["roles"].get(role, [])
+        if any(item.get("provider") == provider and item.get("model") == model for item in current):
+            raise RuntimeError("Этот маршрут уже настроен для роли.")
+        self._run_router_config_command(
+            chat_id, message_id,
+            ["set-route", "--role", role, "--provider", provider, "--model", model],
+            f"✅ Маршрут добавлен в конец fallback-цепочки: {provider}/{model}",
+        )
+        self._show_fallbacks(chat_id, None, role)
+
+    def _move_model_route(self, chat_id: int, message_id: int | None, token: str,
+                          direction: str) -> None:
+        action = self._model_actions.pop(token, None)
+        if action is None:
+            self._stale_model_action(chat_id, message_id)
+            return
+        if direction not in {"up", "down"}:
+            raise RuntimeError("Некорректное направление перемещения.")
+        router, config, policy, keys = self._load_model_context()
+        role, provider, model = self._validate_free_action(action, router, policy, keys)
+        routes = config["roles"].get(role, [])
+        index = next((position for position, item in enumerate(routes, 1)
+                      if item.get("provider") == provider and item.get("model") == model), None)
+        if index is None:
+            raise RuntimeError("Маршрут больше не настроен; открой раздел «Модели» заново.")
+        self._run_router_config_command(
+            chat_id, message_id,
+            ["move-route", "--role", role, "--index", str(index), "--direction", direction],
+            f"↕️ Маршрут перемещён ({direction}): {provider}/{model}",
+        )
+        self._show_fallbacks(chat_id, None, role)
+
+    def _ask_remove_model_route(self, chat_id: int, message_id: int | None, token: str) -> None:
+        action = self._model_actions.pop(token, None)
+        if action is None:
+            self._stale_model_action(chat_id, message_id)
+            return
+        router, config, policy, keys = self._load_model_context()
+        role, provider, model = self._validate_free_action(action, router, policy, keys)
+        routes = config["roles"].get(role, [])
+        if not any(item.get("provider") == provider and item.get("model") == model for item in routes):
+            raise RuntimeError("Маршрут больше не настроен; открой раздел «Модели» заново.")
+        confirm_token = self._remember_model_action(role, provider, model)
+        keyboard = {"inline_keyboard": [
+            [{"text": "✅ Удалить маршрут", "callback_data": f"models:yesremove:{confirm_token}"}],
+            [{"text": "⬅️ Отмена", "callback_data": f"models:fallbacks:{role}"}],
+        ]}
+        self._reply(
+            chat_id, message_id,
+            f"⚠️ Удалить маршрут {provider}/{model} из роли {MODEL_ROLE_LABELS.get(role, role)}?\n"
+            "Изменяется только локальный router.json; policy и платные маршруты не затрагиваются.",
+            keyboard,
+        )
+
+    def _remove_model_route(self, chat_id: int, message_id: int | None, token: str) -> None:
+        action = self._model_actions.pop(token, None)
+        if action is None:
+            self._stale_model_action(chat_id, message_id)
+            return
+        router, config, policy, keys = self._load_model_context()
+        role, provider, model = self._validate_free_action(action, router, policy, keys)
+        routes = config["roles"].get(role, [])
+        index = next((position for position, item in enumerate(routes, 1)
+                      if item.get("provider") == provider and item.get("model") == model), None)
+        if index is None:
+            raise RuntimeError("Маршрут больше не настроен; открой раздел «Модели» заново.")
+        self._run_router_config_command(
+            chat_id, message_id,
+            ["remove-route", "--role", role, "--index", str(index)],
+            f"🗑 Маршрут удалён: {provider}/{model}",
+        )
+        self._show_fallbacks(chat_id, None, role)
+
+    def _select_model_route(self, chat_id: int, message_id: int | None, token: str) -> None:
+        choice = self._model_choices.pop(token, None)
+        if choice is None:
+            self._stale_model_action(chat_id, message_id)
+            return
+        role, provider, model = choice["role"], choice["provider"], choice["model"]
+        router, _config, policy, keys = self._load_model_context()
+        approved = self._free_policy_pairs(policy, role)
+        if not any(item["provider"] == provider and item["model"] == model for item in approved):
+            raise RuntimeError("Эта модель больше не разрешена в бесплатной policy. Маршрут не изменён.")
+        meta = router.PROVIDERS.get(provider)
+        if not meta or not keys.get(meta.get("key", "")):
+            raise RuntimeError("Ключ выбранного провайдера не найден. Маршрут не изменён.")
+        command = [
+            sys.executable, str(TEAM_ROOT / "llm_router.py"), "set-primary",
+            "--role", role, "--provider", provider, "--model", model,
+        ]
+        try:
+            proc = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=30, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"Не удалось сохранить выбранную модель ({type(exc).__name__}).") from None
+        output = _redact_secrets("\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part))[:1200]
+        if proc.returncode != 0:
+            raise RuntimeError(output or f"Router завершился с кодом {proc.returncode}.")
+        self._reply(chat_id, message_id,
+                    f"✅ Основная модель роли {MODEL_ROLE_LABELS.get(role, role)} обновлена: {provider}/{model}",
+                    main_keyboard())
+
+    def _show_help(self, chat_id: int, message_id: int | None = None) -> None:
+        text = (
+            "ℹ️ СПРАВКА AI TEAM\n\n"
+            "/start — открыть панель\n"
+            "/status — состояние и активность\n"
+            "/tasks или /list — список задач\n"
+            "/new — создать задачу через бесплатный Router\n"
+            "/models — выбор основной модели и безопасное управление fallback из бесплатного allow-list\n"
+            "/routes — текущие маршруты Router\n"
+            "/routercheck — локальная проверка ключей, policy и маршрутов\n"
+            "/agents — управление агентами\n"
+            "/stats — статистика\n"
+            "/queue — очередь операций\n"
+            "/quota — квота Codex\n"
+            "/doctor — диагностика установки\n"
+            "/cancel — отменить ввод новой задачи\n\n"
+            "Выбор в /models не добавляет модель в allow-list и не запускает платные запросы."
+        )
+        self._reply(chat_id, message_id, text, main_keyboard())
+
+    # ------------------------------------------------------------------
+    # Project Memory menu (real ProjectMemoryStore actions; pending entries
+    # become context only after the owner approves them).
+    # ------------------------------------------------------------------
+
+    def _show_memory(self, chat_id: int, message_id: int | None = None) -> None:
+        try:
+            from ai_team.project_memory import ProjectMemoryStore
+            store = ProjectMemoryStore(self.root)
+            pending = store.list_pending()
+            approved = store.search("", statuses=("approved",), limit=100)
+        except Exception as exc:  # noqa: BLE001
+            self._reply(chat_id, message_id,
+                        f"⚠️ Не удалось прочитать Project Memory ({type(exc).__name__}).",
+                        main_keyboard())
+            return
+        lines = [
+            "🧠 PROJECT MEMORY", "",
+            f"Одобрено: {len(approved)} · Ожидают подтверждения: {len(pending)}", "",
+            "В контекст Planner попадают только одобренные записи. "
+            "Предложения из ревью становятся записями pending и не используются, пока ты их не подтвердишь.",
+        ]
+        rows: list[list[dict[str, str]]] = []
+        if pending:
+            lines.extend(["", "Ожидают подтверждения:"])
+            for item in pending[:6]:
+                content = str(item.get("content", "")).replace("\n", " ")[:120]
+                lines.append(f"• [{item.get('category', '?')}] {content}")
+                rows.append([
+                    {"text": "✅ Одобрить", "callback_data": f"memory:approve:{item['id']}"},
+                    {"text": "❌ Отклонить", "callback_data": f"memory:reject:{item['id']}"},
+                ])
+            if len(pending) > 6:
+                lines.append(f"… и ещё {len(pending) - 6} предложений.")
+        else:
+            lines.extend(["", "Предложений на подтверждение нет."])
+        rows.append([{"text": "👁 Контекст для задач", "callback_data": "memory:context"}])
+        rows.append([{"text": "🔄 Обновить", "callback_data": "home:memory"},
+                     {"text": "🏠 Главное меню", "callback_data": "home:menu"}])
+        self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": rows})
+
+    def _memory_transition(self, chat_id: int, message_id: int | None,
+                           entry_id: str, action: str) -> None:
+        from ai_team.project_memory import ProjectMemoryStore
+        store = ProjectMemoryStore(self.root)
+        if action == "approve":
+            store.approve(entry_id)
+        elif action == "reject":
+            store.reject(entry_id)
+        else:
+            raise RuntimeError("Неизвестное действие Project Memory.")
+        self._show_memory(chat_id, message_id)
+
+    def _show_memory_context(self, chat_id: int, message_id: int | None = None) -> None:
+        try:
+            from ai_team.project_memory import ProjectMemoryStore
+            store = ProjectMemoryStore(self.root)
+            context = store.get_context("")
+        except Exception as exc:  # noqa: BLE001
+            self._reply(chat_id, message_id,
+                        f"⚠️ Не удалось собрать контекст Project Memory ({type(exc).__name__}).",
+                        main_keyboard())
+            return
+        text = ("🧠 КОНТЕКСТ PROJECT MEMORY (только одобренные записи)\n\n"
+                + (context or "Одобренных записей пока нет.")
+                + "\n\nЭтот текст читает Planner перед планированием.")
+        keyboard = {"inline_keyboard": [[{"text": "⬅️ К памяти", "callback_data": "home:memory"}]]}
+        self._reply(chat_id, message_id, text[:4000], keyboard)
+
+    def _show_settings(self, chat_id: int, message_id: int | None = None) -> None:
+        try:
+            from ai_team.router_policy import load_policy, policy_path
+            snapshot = self.monitor.snapshot(list_tasks(self.root))
+            control = snapshot.get("control") or {}
+            policy = load_policy()
+            free_counts = {
+                role: len(entries)
+                for role, entries in sorted(policy.get("router_free_routes", {}).items())
+                if entries
+            }
+            base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).expanduser()
+            router_path = base / "ai-team" / "router.json"
+            paid_roles: list[str] = []
+            if router_path.is_file() and not router_path.is_symlink():
+                try:
+                    raw = json.loads(router_path.read_text(encoding="utf-8"))
+                    if isinstance(raw.get("paid_roles"), list):
+                        paid_roles = [str(item) for item in raw["paid_roles"]]
+                except (OSError, json.JSONDecodeError):
+                    paid_roles = []
+        except Exception as exc:  # noqa: BLE001
+            self._reply(chat_id, message_id,
+                        f"⚠️ Не удалось прочитать настройки ({type(exc).__name__}).",
+                        main_keyboard())
+            return
+        free_summary = ", ".join(f"{role}: {count}" for role, count in free_counts.items()) or "нет подтверждённых пар"
+        lines = [
+            "⚙️ НАСТРОЙКИ AI TEAM", "",
+            f"Проект: {self.root}",
+            f"Owner chat ID: {self.owner_id}",
+            f"Dispatcher: {snapshot.get('state', '—')}",
+            f"Уведомления: {'включены' if control.get('notifications', True) else 'отключены'}",
+            "",
+            "Бесплатная policy (подтверждённые пары):",
+            f"• {free_summary}",
+            "Платные роли router: " + (", ".join(paid_roles) if paid_roles else "не разрешены"),
+            "",
+            f"Файл policy: {policy_path()}",
+            f"Файл router.json: {router_path}",
+            "",
+            "Настройки только отображаются: изменения маршрутов — в разделе «Модели», "
+            "автономности — в разделе автономности. Ключи и секреты здесь не показываются.",
+        ]
+        rows = [
+            [{"text": "🎛 Модели и API", "callback_data": "home:models"},
+             {"text": "🧠 Память проекта", "callback_data": "home:memory"}],
+            [{"text": "🧭 Автономность", "callback_data": "home:autonomy"},
+             {"text": "🏠 Главное меню", "callback_data": "home:menu"}],
+        ]
+        self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": rows})
 
     def handle_callback(self, callback: dict[str, Any], chat_id: int) -> None:
         callback_id = str(callback.get("id", ""))
@@ -1658,11 +2198,31 @@ class Controller:
             elif data == "home:syslogs":
                 self._show_system_log(chat_id, message_id)
             elif data == "home:memory":
-                self._show_placeholder(chat_id, message_id, "memory")
+                self._show_memory(chat_id, message_id)
+            elif data == "memory:context":
+                self._show_memory_context(chat_id, message_id)
+            elif len(parts) == 3 and parts[0] == "memory" and parts[1] in {"approve", "reject"}:
+                self._memory_transition(chat_id, message_id, parts[2], parts[1])
             elif data == "home:models":
-                self._show_placeholder(chat_id, message_id, "models")
+                self._show_models(chat_id, message_id)
+            elif data == "home:models-audit":
+                self._show_route_audit(chat_id, message_id)
+            elif len(parts) == 3 and parts[0] == "models" and parts[1] == "role":
+                self._show_model_choices(chat_id, message_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "models" and parts[1] == "select":
+                self._select_model_route(chat_id, message_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "models" and parts[1] == "fallbacks":
+                self._show_fallbacks(chat_id, message_id, parts[2])
+            elif len(parts) == 4 and parts[0] == "models" and parts[1] == "move":
+                self._move_model_route(chat_id, message_id, parts[2], parts[3])
+            elif len(parts) == 3 and parts[0] == "models" and parts[1] == "add":
+                self._add_model_route(chat_id, message_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "models" and parts[1] == "askremove":
+                self._ask_remove_model_route(chat_id, message_id, parts[2])
+            elif len(parts) == 3 and parts[0] == "models" and parts[1] == "yesremove":
+                self._remove_model_route(chat_id, message_id, parts[2])
             elif data == "home:settings":
-                self._show_placeholder(chat_id, message_id, "settings")
+                self._show_settings(chat_id, message_id)
             elif data == "home:results":
                 self.task_filter, self.task_page, self.task_search = "finished", 0, ""
                 self._show_tasks(chat_id, message_id)

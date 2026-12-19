@@ -97,6 +97,8 @@ No price is inferred from a model name or fetched from an unverified source. Whe
 
 Per-model RPM/TPM values are optional. When present, the shared usage ledger enforces them across Router instances and skips a rate-limited route in favour of another eligible fallback.
 
+Dispatch-time enforcement: \`ProviderRegistry.complete(provider_id, request, *, allow_paid=False, authorize_paid=None)\` re-reads the provider after secret resolution (an approval revoked mid-flight fails closed), requires a live \`authorize_paid\` callback for every paid dispatch, and hands paid-capable adapters a \`dispatch_guard\` that must be re-run immediately before the connection is opened. Paid requests are attempted exactly once: an uncertain timeout or 5xx outcome stops retries and fallback instead of risking a second charge.
+
 ## Provider and model management
 
 Useful commands:
@@ -132,9 +134,12 @@ Create a small Python package that implements \`ProviderAdapter\`:
             # Do not log the api_key or response headers.
             ...
 
-        def complete(self, provider, api_key, request, opener, model):
+        def complete(self, provider, api_key, request, opener, model, *, dispatch_guard=None):
             # Translate ProviderRequest to the native request protocol.
             # Normalize status/timeout errors as AdapterError.
+            # For paid dispatches the registry passes dispatch_guard: call it
+            # right before opening the connection and refuse the request if it
+            # returns False or raises (approval may have been revoked).
             ...
             return ProviderResponse(
                 text=response_text,

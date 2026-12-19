@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 import re
 import tempfile
@@ -35,6 +36,9 @@ PROVIDER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}$")
 ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,79}$")
 BILLING_TYPES = frozenset({"free", "paid", "unknown"})
+# Provider IDs owned by the legacy Router adapters; the catalogue must never
+# shadow them or its routing/policy checks would be bypassed.
+LEGACY_PROVIDER_IDS = frozenset({"gemini", "openrouter"})
 CAPABILITIES = frozenset({
     "chat", "streaming", "structured_output", "tools", "vision",
     "json_mode", "reasoning", "fast",
@@ -292,6 +296,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 
     protocol = "openai-compatible"
     supports_cancellation = False
+    supports_dispatch_guard = True
     supported_request_capabilities = frozenset({"chat", "structured_output", "json_mode"})
 
     @staticmethod
@@ -361,10 +366,19 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 
     def complete(
         self, provider: Mapping[str, Any], api_key: str, request: ProviderRequest,
-        opener: Callable, model: ModelSpec,
+        opener: Callable, model: ModelSpec, *, dispatch_guard: Callable[[], bool] | None = None,
     ) -> ProviderResponse:
         if "chat" not in model.capabilities:
             raise AdapterError("Selected model is not declared as chat-capable.", category="incompatible_model")
+        if dispatch_guard is not None:
+            # Final owner/provider/role revalidation immediately before the
+            # network send; a denial stops the request before any HTTP call.
+            try:
+                allowed = dispatch_guard()
+            except Exception:
+                raise AdapterError("Paid dispatch guard failed; request blocked.", category="dispatch_denied") from None
+            if allowed is False:
+                raise AdapterError("Dispatch guard denied the request.", category="dispatch_denied")
         messages = []
         if request.system:
             messages.append({"role": "system", "content": request.system})
@@ -487,6 +501,10 @@ class ProviderRegistry:
             raise ProviderPlatformError("Provider catalogue is invalid; original file was preserved.") from None
         if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
             raise ProviderPlatformError("Unsupported provider catalogue schema.")
+        if set(data) - {"schema_version", "providers"}:
+            # Unknown root fields may smuggle credentials; fail closed without
+            # echoing their contents.
+            raise ProviderPlatformError("Provider catalogue contains unsupported root fields.")
         providers = data.get("providers")
         if not isinstance(providers, dict) or len(providers) > MAX_PROVIDERS:
             raise ProviderPlatformError("Invalid provider catalogue.")
@@ -546,11 +564,15 @@ class ProviderRegistry:
         model_id = value.get("model_id")
         if not isinstance(model_id, str) or not MODEL_ID_RE.fullmatch(model_id):
             raise ProviderPlatformError("Invalid model_id.")
+        if contains_secret_like_text(model_id):
+            raise ProviderPlatformError("model_id must not contain credential-shaped text.")
         if value.get("provider") != provider_id or value.get("protocol") != protocol:
             raise ProviderPlatformError("Model provider/protocol does not match its provider.")
         name = value.get("display_name")
         if not isinstance(name, str) or not 1 <= len(name) <= 120:
             raise ProviderPlatformError("Model display_name must contain 1–120 characters.")
+        if contains_secret_like_text(name):
+            raise ProviderPlatformError("display_name must not contain credential-shaped text.")
         caps = _validate_capabilities(value.get("capabilities", ["chat"]))
         for field_name in ("context_window", "max_output_tokens", "requests_per_minute", "tokens_per_minute"):
             number = value.get(field_name)
@@ -560,6 +582,7 @@ class ProviderRegistry:
             price = value.get(field_name)
             if price is not None and (
                 isinstance(price, bool) or not isinstance(price, (int, float))
+                or not math.isfinite(float(price))
                 or price < 0 or price > 1_000_000
             ):
                 raise ProviderPlatformError(f"{field_name} must be a non-negative configured number.")
@@ -673,6 +696,10 @@ class ProviderRegistry:
         allow_paid: bool = False,
     ) -> dict[str, Any]:
         provider_id = _validate_provider_id(provider_id)
+        if provider_id in LEGACY_PROVIDER_IDS:
+            raise ProviderPlatformError(
+                f"Provider '{provider_id}' is reserved by the legacy Router; it cannot be re-registered."
+            )
         if protocol not in self.adapters:
             raise ProviderPlatformError(f"No adapter is registered for protocol '{protocol}'.")
         if not isinstance(allow_paid, bool):
@@ -908,10 +935,33 @@ class ProviderRegistry:
             raise ProviderPlatformError(f"Provider adapter '{provider['protocol']}' is unavailable.")
         return adapter
 
-    def complete(self, provider_id: str, request: ProviderRequest) -> ProviderResponse:
+    def complete(
+        self, provider_id: str, request: ProviderRequest, *,
+        allow_paid: bool = False,
+        authorize_paid: Callable[[], bool] | None = None,
+    ) -> ProviderResponse:
+        """Execute one provider request behind the paid dispatch boundary.
+
+        Paid requests require all of: an owner-registered `allow_paid=True`
+        provider, a caller-supplied `allow_paid=True` assertion, a final
+        `authorize_paid` role revalidation that runs *after* secret resolution,
+        and an adapter that supports the dispatch guard. Unknown billing is
+        always denied. Free requests never need paid parameters.
+        """
         provider = self.provider(provider_id)
         if not provider["enabled"]:
             raise ProviderPlatformError(f"Provider '{provider_id}' is disabled.")
+        billing = provider.get("billing_type", "unknown")
+        if billing == "unknown":
+            raise ProviderPlatformError(
+                f"Provider '{provider_id}' has an unknown billing type; requests are denied."
+            )
+        if type(allow_paid) is not bool:
+            raise ProviderPlatformError("allow_paid must be boolean.")
+        if billing == "paid" and allow_paid is not True:
+            raise ProviderPlatformError(
+                f"Paid provider '{provider_id}' requires an explicit allow_paid=True dispatch assertion."
+            )
         model = self.model(provider_id, request.model)
         missing = set(request.required_capabilities) - set(model.capabilities)
         if missing:
@@ -927,11 +977,69 @@ class ProviderRegistry:
             raise ProviderPlatformError(
                 f"Adapter '{provider['protocol']}' cannot execute request capabilities: {', '.join(sorted(unsupported))}."
             )
+        if billing == "paid" and not getattr(adapter, "supports_dispatch_guard", False):
+            # A paid adapter that cannot revalidate immediately before the
+            # network send must never be invoked.
+            raise ProviderPlatformError(
+                f"Paid adapter '{provider['protocol']}' does not support the dispatch guard; request blocked."
+            )
         if not 1 <= request.timeout_seconds <= 3600 or not 1 <= request.max_output_tokens <= 1_000_000:
             raise ProviderPlatformError("Invalid request timeout or max_output_tokens.")
         key = self._api_key(provider)
         opener = self.opener or _safe_provider_opener()
+        dispatch_guard: Callable[[], bool] | None = None
+        if billing == "paid":
+            # Immediately after credential resolution, re-validate the live
+            # provider definition: an owner revocation during secret resolution
+            # must block the request before any authorization or dispatch.
+            current = self.provider(provider_id)
+            if (
+                current.get("enabled") is not True
+                or current.get("billing_type") != "paid"
+                or current.get("allow_paid") is not True
+            ):
+                raise ProviderPlatformError(
+                    f"Provider '{provider_id}' approval was revoked before dispatch; request blocked."
+                )
+            # Final role authorization strictly after secret resolution and
+            # before any adapter or network dispatch.
+            if not callable(authorize_paid):
+                raise ProviderPlatformError(
+                    f"Paid provider '{provider_id}' requires a final authorize_paid callback."
+                )
+            try:
+                authorized = authorize_paid()
+            except Exception:
+                raise ProviderPlatformError(
+                    "Final paid authorization check failed; request blocked."
+                ) from None
+            if authorized is not True:
+                raise ProviderPlatformError(
+                    f"Paid authorization for '{provider_id}' was denied or revoked; request blocked."
+                )
+
+            def dispatch_guard() -> bool:
+                # Last-moment revalidation executed inside the adapter right
+                # before the HTTP call: role permission first, then the
+                # provider's current owner approval.
+                try:
+                    if authorize_paid() is not True:
+                        return False
+                    current = self.provider(provider_id)
+                except ProviderPlatformError:
+                    return False
+                except Exception:
+                    return False
+                return (
+                    current.get("enabled") is True
+                    and current.get("billing_type") == "paid"
+                    and current.get("allow_paid") is True
+                )
         try:
+            if billing == "paid":
+                return adapter.complete(
+                    provider, key, request, opener, model, dispatch_guard=dispatch_guard,
+                )
             return adapter.complete(provider, key, request, opener, model)
         except AdapterError:
             raise
@@ -968,8 +1076,9 @@ class ProviderRegistry:
         except (AdapterError, ProviderPlatformError, OSError):
             self._record_health(provider_id, "unavailable")
             raise
-        self._record_health(provider_id, "available")
-        return bool(ok)
+        ok = bool(ok)
+        self._record_health(provider_id, "available" if ok else "unavailable")
+        return ok
 
     def _record_health(self, provider_id: str, state: str) -> None:
         with _catalog_lock(self.path):

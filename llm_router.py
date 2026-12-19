@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import re
 import sys
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Callable
 
 from ai_team.router_selection import classify_task_complexity, rank_free_routes
+from ai_team.router_policy import confirmed_free_route
 from ai_team.router_errors import (
     RouterAuthError, RouterBillingError, RouterConfigError,
     RouterRateLimitError, RouterTransientError, classify_router_error,
@@ -144,7 +146,10 @@ def load_config(path: Path | None = None) -> dict:
     for key, default in cfg["limits"].items():
         value = raw_limits.get(key, default)
         if key == "daily_budget_usd":
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0 or value > 1_000_000:
+            if (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(float(value)) or value < 0 or value > 1_000_000
+            ):
                 raise RuntimeError("daily_budget_usd должен быть числом от 0 до 1000000")
             cfg["limits"][key] = float(value)
             continue
@@ -165,6 +170,9 @@ def save_config(cfg: dict, path: Path | None = None) -> Path:
         "schema_version": 1,
         "roles": cfg.get("roles", {}),
         "limits": cfg.get("limits", {}),
+        # paid_roles is owner configuration; persisting it must never silently
+        # drop role-level paid approvals.
+        "paid_roles": cfg.get("paid_roles", []),
     }
     tmp = path.with_name(path.name + ".validate-tmp")
     try:
@@ -224,6 +232,7 @@ def _locked_config_update(path: Path | None, mutate: Callable[[dict], dict],
                 "schema_version": 1,
                 "roles": candidate.get("roles", {}),
                 "limits": candidate.get("limits", {}),
+                "paid_roles": candidate.get("paid_roles", []),
             }
             validation = target.with_name(target.name + ".validate-tmp")
             try:
@@ -285,6 +294,18 @@ class BudgetLedger:
                 requests_per_minute: int | None = None,
                 tokens_per_minute: int | None = None) -> str:
         reservation = f"{os.getpid()}-{time.time_ns()}"
+        if cost_estimate_usd is not None and (
+            isinstance(cost_estimate_usd, bool)
+            or not isinstance(cost_estimate_usd, (int, float))
+            or not math.isfinite(float(cost_estimate_usd))
+        ):
+            raise ValueError("cost_estimate_usd must be a finite number.")
+        if daily_budget_usd is not None and (
+            isinstance(daily_budget_usd, bool)
+            or not isinstance(daily_budget_usd, (int, float))
+            or not math.isfinite(float(daily_budget_usd))
+        ):
+            raise ValueError("daily_budget_usd must be a finite number.")
         with self._locked() as data:
             day = data.setdefault(today_key(), {"requests": 0, "used_tokens": 0, "reserved_tokens": 0, "used_cost_usd": 0.0, "reserved_cost_usd": 0.0, "events": []})
             day.setdefault("used_cost_usd", 0.0)
@@ -300,7 +321,13 @@ class BudgetLedger:
             if requests_per_minute or tokens_per_minute:
                 now = datetime.now(timezone.utc)
                 recent: list[dict[str, Any]] = []
-                for previous in day.get("events", []):
+                # The rolling 60-second window spans UTC date boundaries:
+                # yesterday's last requests still count after midnight.
+                window_events: list[Any] = []
+                for _day_name, day_data in data.items():
+                    if isinstance(day_data, dict):
+                        window_events.extend(day_data.get("events", []))
+                for previous in window_events:
                     if (
                         not isinstance(previous, dict)
                         or previous.get("provider") != provider
@@ -352,6 +379,12 @@ class BudgetLedger:
     def settle(self, reservation: str, actual_tokens: int | None, status: str,
                finish_reason: str | None = None, *, actual_cost_usd: float | None = None,
                error_category: str | None = None, error_status: int | None = None) -> None:
+        if actual_cost_usd is not None and (
+            isinstance(actual_cost_usd, bool)
+            or not isinstance(actual_cost_usd, (int, float))
+            or not math.isfinite(float(actual_cost_usd))
+        ):
+            raise ValueError("actual_cost_usd must be a finite number.")
         with self._locked() as data:
             event = None
             day = None
@@ -712,6 +745,20 @@ class ModelRouter:
             keys=self.keys, opener=self.opener, secret_resolver=secret_resolver,
         )
 
+    def _current_config(self) -> dict:
+        """Re-read the persisted Router config for final permission checks.
+
+        Falls back to the in-memory config when no config file exists yet so
+        embedded/test usage keeps working; an existing but corrupt file fails
+        closed.
+        """
+        path = config_path()
+        if path.is_symlink():
+            raise RuntimeError("Файл маршрутизации не должен быть символьной ссылкой")
+        if not path.exists():
+            return self.config
+        return load_config(path)
+
     def _post_json(self, url: str, headers: dict, payload: dict, timeout: int, provider: str) -> dict:
         if contains_secret_in_payload(payload):
             raise ProviderError(
@@ -759,7 +806,10 @@ class ModelRouter:
         except urllib.error.URLError as exc:
             reason = getattr(exc, "reason", None)
             reason_name = reason.__class__.__name__ if reason is not None else "NetworkError"
-            raise ProviderError(provider, f"сетевая ошибка ({reason_name})", True) from None
+            raise ProviderError(
+                provider, f"сетевая ошибка ({reason_name})", True,
+                category="network",
+            ) from None
         except (TimeoutError, OSError):
             raise ProviderError(provider, "тайм-аут или ошибка сети", True) from None
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -864,7 +914,10 @@ class ModelRouter:
 
     def _call(self, provider: str, model: str, prompt: str, system: str,
               max_output: int, timeout: int,
-              required_capabilities: Iterable[str] = ("chat",)) -> tuple[str, int | None, int | None, int | None]:
+              required_capabilities: Iterable[str] = ("chat",),
+              *, allow_paid: bool = False,
+              authorize_paid: Callable[[], bool] | None = None,
+              ) -> tuple[str, int | None, int | None, int | None]:
         try:
             dynamic_ids = self.provider_registry.provider_ids
         except ProviderPlatformError:
@@ -872,11 +925,15 @@ class ModelRouter:
         if provider not in dynamic_ids:
             return self._call_legacy(provider, model, prompt, system, max_output, timeout)
         try:
-            result = self.provider_registry.complete(provider, ProviderRequest(
-                model=model, prompt=prompt, system=system,
-                max_output_tokens=max_output, timeout_seconds=timeout,
-                required_capabilities=frozenset(required_capabilities),
-            ))
+            result = self.provider_registry.complete(
+                provider, ProviderRequest(
+                    model=model, prompt=prompt, system=system,
+                    max_output_tokens=max_output, timeout_seconds=timeout,
+                    required_capabilities=frozenset(required_capabilities),
+                ),
+                allow_paid=allow_paid,
+                authorize_paid=authorize_paid,
+            )
             return result.text, result.input_tokens, result.output_tokens, result.total_tokens
         except AdapterError as exc:
             raise ProviderError(
@@ -895,7 +952,9 @@ class ModelRouter:
             raise ValueError("prompt не должен быть пустым")
         if type(allow_paid) is not bool:
             raise ValueError("allow_paid must be boolean")
-        role_paid_allowed = allow_paid or role in self.config.get("paid_roles", [])
+        initial_config = self._current_config()
+        role_level_paid = role in initial_config.get("paid_roles", [])
+        role_paid_allowed = allow_paid or role_level_paid
         if contains_secret_like_text(prompt + "\n" + system):
             raise ValueError("В финальном prompt обнаружен текст, похожий на секрет; запрос не отправлен")
         try:
@@ -931,6 +990,16 @@ class ModelRouter:
             if provider in PROVIDERS:
                 if required - {"chat"}:
                     rejection_reasons.append(f"{provider}/{model}: capabilities are not verified in the legacy catalogue")
+                    continue
+                # Legacy provider/model pairs must be owner-confirmed free
+                # routes. An unconfirmed pair never reaches the network.
+                confirmed_model = model
+                if isinstance(confirmed_model, str) and provider == "gemini" and confirmed_model.startswith("models/"):
+                    confirmed_model = confirmed_model[len("models/"):]
+                if not confirmed_free_route(provider, confirmed_model):
+                    rejection_reasons.append(
+                        f"{provider}/{model}: маршрут не подтверждён бесплатным allow-list владельца"
+                    )
                     continue
                 filtered.append({"provider": provider, "model": model})
                 continue
@@ -995,9 +1064,13 @@ class ModelRouter:
         attempts = 0
         last_provider_error: ProviderError | None = None
         try:
-            from ai_team.router_cooldowns import route_retry_at, mark_route_failed, mark_route_success
+            from ai_team.router_cooldowns import (
+                route_retry_at, mark_route_failed, mark_route_success,
+                mark_route_network_failed,
+            )
         except Exception:
             route_retry_at = mark_route_failed = mark_route_success = None
+            mark_route_network_failed = None
         for route_index, route in enumerate(selected_routes):
             provider, model = route["provider"], route["model"]
             if callable(route_retry_at):
@@ -1014,14 +1087,35 @@ class ModelRouter:
                     )
                     continue
             spec = dynamic_specs.get((provider, model))
+            authorize_paid = None
             if provider in dynamic_ids:
                 try:
                     definition = self.provider_registry.provider(provider)
+                    # Pre-dispatch key availability check (secret resolution).
                     self.provider_registry._api_key(definition)
                 except ProviderPlatformError as exc:
                     failures.append(f"{provider}: {str(exc)[:160]}")
                     continue
                 billing = definition.get("billing_type", "unknown")
+                if billing == "paid":
+                    # Final owner permission re-read immediately before dispatch.
+                    current = self._current_config()
+                    if role_level_paid:
+                        if role not in current.get("paid_roles", []):
+                            raise ProviderError(
+                                provider,
+                                "Платное разрешение роли отозвано перед отправкой; запрос не выполнен.",
+                                False, category="paid_permission_denied",
+                            )
+                        # Strict revalidation callback: runs again after the
+                        # Registry resolves credentials and inside the adapter
+                        # dispatch guard immediately before the network send.
+                        authorize_paid = (
+                            lambda: role in self._current_config().get("paid_roles", [])
+                        )
+                    else:
+                        # Per-call owner consent applies only to this request.
+                        authorize_paid = lambda: True
             else:
                 key_name = PROVIDERS[provider]["key"]
                 if not self.keys.get(key_name):
@@ -1052,7 +1146,9 @@ class ModelRouter:
                 attempts += 1
                 try:
                     text, inp, out, total = self._call(
-                        provider, model, prompt, system, route_output, timeout, required
+                        provider, model, prompt, system, route_output, timeout, required,
+                        allow_paid=(billing == "paid"),
+                        authorize_paid=authorize_paid,
                     )
                     if not text.strip():
                         raise ProviderError(
@@ -1089,22 +1185,29 @@ class ModelRouter:
                     )
                     failures.append(f"{provider}: {exc}")
                     last_provider_error = exc
-                    # A timed-out paid request may have completed remotely. Do not
-                    # retry it or send the same paid operation to another fallback.
-                    if billing == "paid" and exc.uncertain_result:
-                        raise ProviderError(
-                            provider,
-                            "Платный запрос завершился тайм-аутом с неопределённым результатом; "
-                            "повтор и fallback остановлены во избежание двойной оплаты.",
-                            True, exc.status, exc.retry_after, "timeout_uncertain",
-                            uncertain_result=True,
-                        ) from None
                     classified = classify_router_error(exc)
                     if isinstance(classified, (RouterAuthError, RouterBillingError)):
                         # Credentials, permissions and billing state require owner
                         # intervention. Stop the complete request immediately: even
                         # a different provider could incur an unintended paid charge.
                         raise classified from None
+                    if billing == "paid":
+                        # A paid request is transmitted exactly once: never retry
+                        # the same paid POST and never fall back to another
+                        # provider. When the request reached the network, surface
+                        # the outcome as possibly unknown to the owner.
+                        if exc.status is None or exc.status in TRANSIENT_HTTP:
+                            exc.uncertain_result = True
+                        raise exc
+                    if exc.category == "network":
+                        # Connection-level failures never produced a response;
+                        # cool the route down instead of hammering it.
+                        if callable(mark_route_network_failed):
+                            try:
+                                mark_route_network_failed(provider, model)
+                            except Exception:
+                                pass
+                        break
                     if exc.transient:
                         if (
                             callable(mark_route_failed)

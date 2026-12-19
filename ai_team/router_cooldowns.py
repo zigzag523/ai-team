@@ -94,9 +94,25 @@ def route_retry_at(provider: str, model: str, now: float | None = None) -> float
         stream.close()
 
 
+def mark_route_network_failed(provider: str, model: str) -> float:
+    """Bounded cooldown after a connection-level failure (DNS, refused, reset).
+
+    The request never produced a response, so the route is cooled down without
+    treating it as an HTTP status and without any sleeping.
+    """
+    return _mark_route(provider, model, status=None, retry_after=None)
+
+
 def mark_route_failed(provider: str, model: str, status: int,
                       retry_after: float | None = None) -> float:
     if status not in {408, 409, 425, 429, 500, 502, 503, 504}:
+        raise ValueError("Для cooldown допустима только временная HTTP-ошибка.")
+    return _mark_route(provider, model, status=status, retry_after=retry_after)
+
+
+def _mark_route(provider: str, model: str, *,
+                status: int | None, retry_after: float | None) -> float:
+    if status is not None and status not in {408, 409, 425, 429, 500, 502, 503, 504}:
         raise ValueError("Для cooldown допустима только временная HTTP-ошибка.")
     if retry_after is not None:
         if (isinstance(retry_after, bool)
@@ -172,8 +188,10 @@ def cooldown_status() -> str:
                 continue
             retry_at = value.get("retry_at")
             if isinstance(retry_at, (int, float)) and retry_at > now:
+                status = value.get("status")
+                cause = f"HTTP {status}" if status is not None else "network"
                 entries.append(
-                    f"- {key}: HTTP {value.get('status', '?')}; повтор после {format_retry_time(float(retry_at))} UTC"
+                    f"- {key}: {cause}; повтор после {format_retry_time(float(retry_at))} UTC"
                 )
         return "\n".join(entries) if entries else "Нет активных cooldown Router."
     finally:

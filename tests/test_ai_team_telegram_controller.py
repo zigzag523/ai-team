@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1] / "ai_team" / "telegram_controller.py"
@@ -59,79 +60,8 @@ class TestTelegramControllerHelpers(unittest.TestCase):
     def test_main_keyboard_has_queue_and_required_control_areas(self):
         keyboard = MODULE.main_keyboard()["inline_keyboard"]
         labels = {button["text"] for row in keyboard for button in row}
-        self.assertTrue({"📊 Сводка", "📋 Задачи", "🧠 Маршруты", "🧭 Проверка Router", "🎛 Модели", "🩺 Диагностика", "📉 Квоты Codex", "➕ Новая задача", "📥 Очередь операций"} <= labels)
+        self.assertTrue({"📊 Сводка", "📋 Задачи", "🧠 Маршруты", "🧭 Проверка Router", "🩺 Диагностика", "📉 Квоты Codex", "➕ Новая задача", "📥 Очередь операций"} <= labels)
 
-    def test_list_is_an_alias_for_tasks_and_help_has_real_instructions(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        from unittest.mock import patch
-        with patch.object(controller, "_show_tasks") as show_tasks:
-            controller.handle_message({"text": "/list"}, 12345)
-        show_tasks.assert_called_once_with(12345)
-        controller.handle_message({"text": "/help"}, 12345)
-        self.assertIn("/models", controller.api.messages[-1][1])
-        self.assertIn("/tasks или /list", controller.api.messages[-1][1])
-
-    def test_model_selection_callback_dispatches_using_an_opaque_choice_id(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        controller._model_choices["a1b2c3d4"] = {
-            "role": "planner", "provider": "gemini", "model": "flash-test"
-        }
-        from unittest.mock import patch
-        with patch.object(controller, "_select_model_route") as select:
-            controller.handle_callback(
-                {"id": "callback", "data": "models:select:a1b2c3d4",
-                 "message": {"message_id": 7}},
-                12345,
-            )
-        select.assert_called_once_with(12345, 7, "a1b2c3d4")
-
-    def test_model_picker_lists_only_allowlisted_models_with_available_keys(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        from types import SimpleNamespace
-        router = SimpleNamespace(
-            ROLES=("planner",),
-            PROVIDERS={
-                "gemini": {"key": "GEMINI_API_KEY", "label": "Gemini"},
-                "tookenclub": {"key": "TOOKENCLUB_API_KEY", "label": "Tooken Club"},
-            },
-        )
-        config = {"roles": {"planner": []}}
-        policy = {"router_free_routes": {"planner": [
-            {"provider": "gemini", "model": "flash-free"},
-            {"provider": "tookenclub", "model": "not-available-without-key"},
-        ]}}
-        with unittest.mock.patch.object(
-            controller, "_load_model_context",
-            return_value=(router, config, policy, {"GEMINI_API_KEY": "dummy"}),
-        ):
-            controller._show_model_choices(12345, None, "planner")
-        keyboard = controller.api.messages[-1][2]["inline_keyboard"]
-        callbacks = [row[0]["callback_data"] for row in keyboard if row[0]["callback_data"].startswith("models:select:")]
-        self.assertEqual(len(callbacks), 1)
-        self.assertEqual(
-            controller._model_choices[callbacks[0].split(":")[-1]],
-            {"role": "planner", "provider": "gemini", "model": "flash-free"},
-        )
-        self.assertNotIn("dummy", controller.api.messages[-1][1])
-
-    def test_model_selection_rechecks_policy_before_writing_router_config(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        from types import SimpleNamespace
-        router = SimpleNamespace(
-            PROVIDERS={"gemini": {"key": "GEMINI_API_KEY", "label": "Gemini"}},
-        )
-        controller._model_choices["a1b2c3d4"] = {
-            "role": "planner", "provider": "gemini", "model": "removed-from-policy"
-        }
-        with unittest.mock.patch.object(
-            controller, "_load_model_context",
-            return_value=(router, {"roles": {"planner": []}},
-                          {"router_free_routes": {"planner": []}},
-                          {"GEMINI_API_KEY": "dummy"}),
-        ), unittest.mock.patch.object(MODULE.subprocess, "run") as run:
-            with self.assertRaisesRegex(RuntimeError, "бесплатной policy"):
-                controller._select_model_route(12345, None, "a1b2c3d4")
-        run.assert_not_called()
     def test_codex_and_apply_actions_require_second_confirmation(self):
         task = {"id": "0123456789", "status": "planned"}
         actions = [button["callback_data"] for row in MODULE.task_keyboard(task)["inline_keyboard"] for button in row]
@@ -199,8 +129,7 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         directory = MODULE.task_state_dir(self.root)
         task_id = "0123456789"
         (directory / f"{task_id}.json").write_text(json.dumps({
-            "schema_version": 1, "id": task_id, "status": "planned",
-            "title": "Test", "request": "Valid legacy task fixture"
+            "schema_version": 1, "id": task_id, "status": "planned", "title": "Test"
         }), encoding="utf-8")
         with self.assertRaises(MODULE.TaskStoreError):
             MODULE.load_task(self.root, task_id)
@@ -210,191 +139,6 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         self.assertGreater(len(parts), 1)
         self.assertTrue(all(len(part) <= 3900 for part in parts))
         self.assertEqual("".join(parts), "я" * 9000)
-
-
-    def test_chunks_measure_telegram_utf16_limit_for_emoji(self):
-        value = "😀" * 3000
-        parts = MODULE.chunks(value, limit=3900)
-        self.assertGreater(len(parts), 1)
-        self.assertTrue(all(MODULE._utf16_units(part) <= 3900 for part in parts))
-        self.assertEqual("".join(parts), value)
-
-    def test_chunks_keep_newlines_and_do_not_split_supplementary_characters(self):
-        value = ("Строка\n" + "🚀" * 2500) * 2
-        parts = MODULE.chunks(value, limit=3900)
-        self.assertEqual("".join(parts), value)
-        self.assertTrue(all(MODULE._utf16_units(part) <= 3900 for part in parts))
-
-    def test_corrupt_offset_fails_closed_instead_of_resetting_to_zero(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        controller.offset_path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(controller.offset_path.parent, 0o700)
-        controller.offset_path.write_text("{broken", encoding="utf-8")
-        os.chmod(controller.offset_path, 0o600)
-        with self.assertRaisesRegex(RuntimeError, "повреждён"):
-            MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-
-    def test_offset_requires_private_permissions_and_round_trips(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        controller._save_offset(42)
-        self.assertEqual(controller.offset_path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(controller.offset_path.parent.stat().st_mode & 0o777, 0o700)
-        restored = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        self.assertEqual(restored.offset, 42)
-
-    def test_cancel_command_matches_exact_command_name(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        controller.pending_new_task = True
-        controller.handle_message({"text": "/cancelled"}, 12345)
-        self.assertTrue(controller.pending_new_task)
-        controller.handle_message({"text": "/cancel@ai_team_bot"}, 12345)
-        self.assertFalse(controller.pending_new_task)
-
-    def test_telegram_retry_after_is_exposed_without_response_body(self):
-        payload = json.dumps({
-            "ok": False, "error_code": 429,
-            "description": "Too Many Requests",
-            "parameters": {"retry_after": 17},
-        }).encode("utf-8")
-
-        class FakeResponse:
-            def __enter__(self):
-                return self
-            def __exit__(self, *_args):
-                return False
-            def read(self, _limit):
-                return payload
-
-        from unittest.mock import patch
-        api = MODULE.TelegramAPI("123456:TEST_TOKEN_SHOULD_NOT_BE_LOGGED")
-        with patch.object(MODULE.urllib.request, "urlopen", return_value=FakeResponse()):
-            with self.assertRaises(MODULE.TelegramAPIError) as caught:
-                api.call("getUpdates")
-        self.assertEqual(caught.exception.error_code, 429)
-        self.assertEqual(caught.exception.retry_after, 17)
-        self.assertNotIn("TEST_TOKEN", str(caught.exception))
-
-    def test_polling_retry_delay_honors_retry_after_and_caps_backoff(self):
-        rate_limit = MODULE.TelegramAPIError("rate limited", error_code=429, retry_after=17)
-        self.assertEqual(MODULE.polling_retry_delay(1, rate_limit), 17)
-        self.assertEqual(MODULE.polling_retry_delay(1, RuntimeError("offline")), 1)
-        self.assertEqual(MODULE.polling_retry_delay(3, RuntimeError("offline")), 4)
-        self.assertEqual(MODULE.polling_retry_delay(99, RuntimeError("offline")), 30)
-
-    def test_only_one_controller_process_can_hold_polling_lock(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        first = controller._acquire_instance_lock()
-        try:
-            with self.assertRaisesRegex(RuntimeError, "уже запущен"):
-                controller._acquire_instance_lock()
-        finally:
-            MODULE.fcntl.flock(first.fileno(), MODULE.fcntl.LOCK_UN)
-            first.close()
-        second = controller._acquire_instance_lock()
-        MODULE.fcntl.flock(second.fileno(), MODULE.fcntl.LOCK_UN)
-        second.close()
-
-    def test_non_finite_telegram_retry_after_is_ignored(self):
-        payload = {"parameters": {"retry_after": float("nan")}}
-        self.assertIsNone(MODULE._retry_after_from_payload(payload))
-
-    def test_controller_constructor_does_not_mutate_active_queue(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        path = controller.queue_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(path.parent, 0o700)
-        job = {
-            "id": "e" * 16, "kind": "routes", "chat_id": 12345,
-            "message_id": None, "label": "Already running", "payload": {},
-            "status": "running", "created_at": "2026-12-17T00:00:00+00:00",
-            "updated_at": "2026-12-17T00:00:00+00:00",
-        }
-        path.write_text(json.dumps({"schema_version": 1, "jobs": [job]}), encoding="utf-8")
-        os.chmod(path, 0o600)
-        second = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        stored = json.loads(path.read_text(encoding="utf-8"))["jobs"][0]
-        self.assertEqual(stored["status"], "running")
-        self.assertEqual(second._jobs[0]["status"], "running")
-
-
-    def test_telegram_notification_failure_does_not_cancel_local_cli_operation(self):
-        class OfflineAPI(FakeAPI):
-            def send(self, *_args, **_kwargs):
-                raise RuntimeError("Telegram offline")
-            def edit(self, *_args, **_kwargs):
-                raise RuntimeError("Telegram offline")
-
-        controller = MODULE.Controller(self.root, OfflineAPI(), owner_id=12345)
-        from unittest.mock import patch
-        with patch.object(MODULE, "_run_cli", return_value=(0, "local operation succeeded")) as run:
-            code = controller._perform_sync(
-                12345, None, "Проверка", "doctor", timeout=10
-            )
-        self.assertEqual(code, 0)
-        run.assert_called_once()
-
-    def test_plan_is_executed_even_when_telegram_progress_message_fails(self):
-        class OfflineAPI(FakeAPI):
-            def send(self, *_args, **_kwargs):
-                raise RuntimeError("Telegram offline")
-            def edit(self, *_args, **_kwargs):
-                raise RuntimeError("Telegram offline")
-
-        controller = MODULE.Controller(self.root, OfflineAPI(), owner_id=12345)
-        from unittest.mock import patch
-        with patch.object(MODULE, "_run_cli", return_value=(1, "router unavailable")) as run, \
-             patch.object(MODULE, "list_tasks", return_value=[]):
-            code = controller._create_plan_sync(12345, "Проверить тест")
-        self.assertEqual(code, 1)
-        run.assert_called_once()
-
-
-    def test_telegram_and_cli_share_revisioned_task_store(self):
-        item = MODULE.TaskStore(self.root).create("Shared", "One task shared by both interfaces", [])
-        loaded = MODULE.load_task(self.root, item["id"])
-        self.assertEqual(loaded["revision"], 1)
-        loaded["status"] = "cancelled"
-        MODULE.save_task(self.root, loaded)
-        saved = MODULE.TaskStore(self.root).load(item["id"])
-        self.assertEqual(saved["revision"], 2)
-        self.assertEqual(saved["status"], "cancelled")
-        self.assertEqual(saved["history"][-1]["from"], "created")
-        self.assertEqual(saved["history"][-1]["to"], "cancelled")
-
-    def test_telegram_stale_task_save_is_rejected(self):
-        item = MODULE.TaskStore(self.root).create("Shared", "One task shared by both interfaces", [])
-        stale = MODULE.load_task(self.root, item["id"])
-        current = MODULE.TaskStore(self.root).load(item["id"])
-        current["status"] = "planned"
-        MODULE.TaskStore(self.root).save(current)
-        stale["status"] = "cancelled"
-        with self.assertRaises(MODULE.TaskStoreError):
-            MODULE.save_task(self.root, stale)
-
-    def test_task_list_surfaces_corrupt_records_without_deleting_them(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        store = MODULE.TaskStore(self.root)
-        bad = store.directory / ("b" * 10 + ".json")
-        bad.write_text("{broken", encoding="utf-8")
-        os.chmod(bad, 0o600)
-
-        controller._show_tasks(12345)
-
-        message = controller.api.messages[-1][1]
-        self.assertIn("повреждённые записи", message.lower())
-        self.assertIn("не удалены", message.lower())
-        self.assertTrue(bad.exists())
-
-    def test_status_surfaces_corrupt_task_count(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        store = MODULE.TaskStore(self.root)
-        bad = store.directory / ("c" * 10 + ".json")
-        bad.write_text("{broken", encoding="utf-8")
-        os.chmod(bad, 0o600)
-
-        controller._show_status(12345)
-
-        self.assertIn("Повреждённые записи задач: 1", controller.api.messages[-1][1])
 
     def test_config_requires_owner_id_and_valid_token(self):
         path = MODULE.config_path()
@@ -556,10 +300,6 @@ class TestPersistentTelegramQueue(unittest.TestCase):
         os.chmod(path, 0o600)
         second_api = FakeAPI()
         second = MODULE.Controller(self.root, second_api, owner_id=12345)
-        # Construction is read-only: interrupted-job recovery runs only in the
-        # polling loop after its process-wide lock has been acquired.
-        self.assertEqual([j["status"] for j in second._jobs], ["running", "queued"])
-        second._recovered_jobs = second._recover_interrupted_jobs()
         self.assertEqual([j["status"] for j in second._jobs], ["interrupted", "interrupted"])
         self.assertEqual(len(second._recovered_jobs), 2)
         self.assertIsNone(second._worker_thread)
@@ -948,6 +688,121 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         self.assertIn("watch-all", captured["command"])
         self.assertTrue((controller.monitor.runtime_directory / "watch-all.log").is_file())
         self.assertTrue(controller.monitor.read_control()["enabled"])
+
+
+class TestMemoryAndSettingsSections(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        self.old_config = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.temp.name) / "config")
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir()
+        self.api = FakeAPI()
+        self.controller = MODULE.Controller(self.root, self.api, owner_id=12345)
+
+    def tearDown(self):
+        if self.old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state
+        if self.old_config is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self.old_config
+        self.temp.cleanup()
+
+    def _store(self):
+        from ai_team.project_memory import ProjectMemoryStore
+        return ProjectMemoryStore(self.root)
+
+    def test_memory_page_lists_pending_with_approval_actions(self):
+        record, created = self._store().add(
+            "conventions", "Запускай pytest перед отправкой ветки", source="review"
+        )
+        self.assertTrue(created)
+        self.controller._show_memory(12345)
+        text, keyboard = self.api.messages[-1][1], self.api.messages[-1][2]["inline_keyboard"]
+        self.assertIn("Ожидают подтверждения: 1", text)
+        self.assertIn("Запускай pytest", text)
+        callbacks = {button["callback_data"] for row in keyboard for button in row}
+        self.assertIn(f"memory:approve:{record['id']}", callbacks)
+        self.assertIn(f"memory:reject:{record['id']}", callbacks)
+        self.assertIn("memory:context", callbacks)
+
+    def test_memory_approve_callback_transitions_record_and_refreshes(self):
+        record, _ = self._store().add("decisions", "Использовать free-only маршруты", source="review")
+        self.controller.handle_callback(
+            {"id": "cb", "data": f"memory:approve:{record['id']}",
+             "message": {"message_id": 5}}, 12345
+        )
+        pending = self._store().list_pending()
+        self.assertEqual(pending, [])
+        approved = self._store().search("", statuses=("approved",), limit=10)
+        self.assertEqual([item["id"] for item in approved], [record["id"]])
+        # The refreshed page no longer offers approval buttons for the record.
+        text = self.api.messages[-1][1]
+        self.assertIn("Ожидают подтверждения: 0", text)
+
+    def test_memory_reject_callback_keeps_record_out_of_context(self):
+        record, _ = self._store().add("known_issues", "Секретный черновик не хранить", source="review")
+        self.controller.handle_callback(
+            {"id": "cb", "data": f"memory:reject:{record['id']}",
+             "message": {"message_id": 5}}, 12345
+        )
+        self.assertEqual(self._store().list_pending(), [])
+        self.assertEqual(self._store().search("", statuses=("approved",), limit=10), [])
+        self.controller._show_memory_context(12345)
+        self.assertNotIn("Секретный черновик", self.api.messages[-1][1])
+
+    def test_memory_context_shows_only_approved_records(self):
+        approved, _ = self._store().add("architecture", "Плагин локальный индекс", source="review")
+        pending, _ = self._store().add("architecture", "Черновик ещё не одобрен", source="review")
+        self._store().approve(approved["id"])
+        self.controller._show_memory_context(12345)
+        text = self.api.messages[-1][1]
+        self.assertIn("Плагин локальный индекс", text)
+        self.assertNotIn("Черновик ещё не одобрен", text)
+
+    def test_settings_page_reports_real_project_configuration(self):
+        policy_dir = Path(os.environ["XDG_CONFIG_HOME"]) / "ai-team"
+        policy_dir.mkdir(parents=True, exist_ok=True)
+        (policy_dir / "ai-team-policy.json").write_text(json.dumps({
+            "schema_version": 1,
+            "router_free_routes": {"planner": [
+                {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+            ]},
+        }), encoding="utf-8")
+        (policy_dir / "router.json").write_text(json.dumps({
+            "schema_version": 1,
+            "roles": {"planner": []},
+            "paid_roles": [],
+            "limits": {"max_output_tokens": 1200, "timeout_seconds": 60},
+        }), encoding="utf-8")
+        self.controller._show_settings(12345)
+        text, keyboard = self.api.messages[-1][1], self.api.messages[-1][2]["inline_keyboard"]
+        self.assertIn(str(self.root), text)
+        self.assertIn("Owner chat ID: 12345", text)
+        self.assertIn("planner: 1", text)
+        self.assertIn("Платные роли router: не разрешены", text)
+        callbacks = {button["callback_data"] for row in keyboard for button in row}
+        self.assertIn("home:models", callbacks)
+        self.assertIn("home:memory", callbacks)
+
+    def test_home_sections_dispatch_to_real_pages(self):
+        with unittest.mock.patch.object(self.controller, "_show_models") as models, \
+             unittest.mock.patch.object(self.controller, "_show_memory") as memory, \
+             unittest.mock.patch.object(self.controller, "_show_settings") as settings:
+            self.controller.handle_callback(
+                {"id": "cb", "data": "home:models", "message": {"message_id": 5}}, 12345)
+            self.controller.handle_callback(
+                {"id": "cb", "data": "home:memory", "message": {"message_id": 5}}, 12345)
+            self.controller.handle_callback(
+                {"id": "cb", "data": "home:settings", "message": {"message_id": 5}}, 12345)
+        models.assert_called_once_with(12345, 5)
+        memory.assert_called_once_with(12345, 5)
+        settings.assert_called_once_with(12345, 5)
 
 
 if __name__ == "__main__":

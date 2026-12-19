@@ -63,7 +63,7 @@ class ProjectMemoryPlannerIntegrationTests(unittest.TestCase):
             return "Read-only research; no files for modification."
 
         self._patch_index(
-            use_router_mode=lambda *_: True,
+            use_router_mode=lambda *a, **k: True,
             router_plan=fake_router_plan,
             validate_execution_scope=lambda *_: [],
         )
@@ -83,7 +83,7 @@ class ProjectMemoryPlannerIntegrationTests(unittest.TestCase):
             return "Read-only research; no files for modification."
 
         self._patch_index(
-            use_router_mode=lambda *_: False,
+            use_router_mode=lambda *a, **k: False,
             run_codex=fake_codex,
             validate_execution_scope=lambda *_: [],
         )
@@ -101,7 +101,7 @@ class ProjectMemoryPlannerIntegrationTests(unittest.TestCase):
             '[{"category":"conventions","content":"Service clients are created through the adapter layer.","confidence":0.88}]\n'
             "Вердикт: APPROVE"
         )
-        self._patch_index(use_router_mode=lambda *_: True, router_review=lambda *_: report)
+        self._patch_index(use_router_mode=lambda *a, **k: True, router_review=lambda *a, **k: report)
         returned, source = team.generate_review_for_item(
             self.root, {"id": "0123456789", "request": "Review adapters"}, [], "auto", "codex", 10
         )

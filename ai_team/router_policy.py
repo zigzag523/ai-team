@@ -17,6 +17,13 @@ def policy_path() -> Path:
     base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).expanduser()
     return base / "ai-team" / "ai-team-policy.json"
 
+def confirmed_free_route(provider: str, model: str) -> bool:
+    """Public exact-pair check: is this legacy route owner-confirmed zero-cost?"""
+    if not isinstance(provider, str) or not isinstance(model, str):
+        return False
+    return _is_confirmed_free(provider, model.strip())
+
+
 def _is_confirmed_free(provider: str, model: str) -> bool:
     if provider == "gemini":
         return model in FREE_GEMINI_MODELS
@@ -38,6 +45,11 @@ def _is_confirmed_free(provider: str, model: str) -> bool:
         )
     except Exception:
         return False
+
+# Known paid-only provider IDs. They must never be presented as free choices
+# in any UI, even if a stale policy entry mentions them.
+PAID_PROVIDERS = frozenset({"tookenclub"})
+
 
 def load_policy(path: Path | None = None) -> dict[str, Any]:
     source = path or policy_path()
