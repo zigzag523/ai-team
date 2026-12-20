@@ -102,7 +102,8 @@ policy rewrite) — merge commit `2167a11`, all conflicts resolved, full suite g
 - `docs/ARCHITECTURE.md`: «Автономность и надёжность процессов (AUTONOMY 3.0)» section
   (coexists with main's Quality Engine section).
 - This status file updated; full suite + health_check green; commit(s) pushed; PR opened
-  against `main` (see PR link below).
+  against `main`: **https://github.com/zigzag523/ai-team/pull/33** (state OPEN, mergeable,
+  CI `test (3.11/3.12/3.13)` all pass).
 
 ## Changed files
 New: `ai_team/supervision.py`, `ai_team/supervisor.py`, `ai_team/leases.py`,
