@@ -1570,22 +1570,24 @@ class Controller:
         self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": rows})
 
     def _show_system_log(self, chat_id: int, message_id: int | None = None) -> None:
-        path = self.monitor.runtime_directory / "watch-all.log"
+        status = collect_autonomy_status(self.root)
+        directory = Path(status["state_directory"])
+        path = directory / "supervisor.log"
         if path.is_symlink():
-            raise RuntimeError("Журнал dispatcher не должен быть symlink.")
+            raise RuntimeError("Журнал Supervisor не должен быть symlink.")
         if not path.is_file():
-            content = "Файл watch-all.log ещё не создан. Запусти dispatcher из раздела автономности."
+            content = "Журнал Supervisor ещё не создан. Проверь scripts/ai-team-service status и doctor."
         else:
             with path.open("r", encoding="utf-8", errors="replace") as stream:
                 stream.seek(max(0, path.stat().st_size - 9000))
                 content = stream.read()[-7000:]
             content = redact(content)
             if not content.strip():
-                content = "Журнал пока пуст."
-        self._reply(chat_id, message_id, "📜 ПОСЛЕДНИЙ ВЫВОД WATCH-ALL\n\n" + content[-3200:],
+                content = "Журнал Supervisor пока пуст."
+        self._reply(chat_id, message_id, "📜 ЖУРНАЛ SUPERVISOR · AUTONOMY 3.0\n\n" + content[-3200:],
                     {"inline_keyboard": [
                         [{"text": "🔄 Обновить", "callback_data": "home:syslogs"},
-                         {"text": "🛰 События", "callback_data": "home:events"}],
+                         {"text": "🛰 Автономность", "callback_data": "home:autonomy"}],
                         [{"text": "🏠 Меню", "callback_data": "home:menu"}],
                     ]})
 
