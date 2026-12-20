@@ -216,8 +216,30 @@ owner configuration, never from model names. Execution of requested calls
 happens in the Agent Tool Runtime (`ai_team/tool_runtime.py`), not in the
 Router — see docs/AGENT_TOOLS.md.
 
+## Vision (image input)
+
+Multimodal content uses the same unified `messages` contract: a message
+`content` may be a list of parts `{"type": "text", "text": ...}` and
+`{"type": "image_url", "image_url": {"url": ...}}` where the URL is an
+`https://` link or a base64 `data:image/(jpeg|png|webp/gif)` URI (bounded
+size). `ModelRouter.generate(messages=...)` detects image parts and adds the
+`vision` required capability; routes without a verified vision-capable model
+are rejected before any HTTP request with explicit reasons — there is no
+silent fallback to a text-only or paid model.
+
+Vision is gated at BOTH levels, and capability flags are never inferred from
+model names: the adapter must declare `vision` in
+`supported_request_capabilities` (the built-in `openai-compatible` adapter
+does), the concrete model must carry `vision` in its catalogue
+`ModelSpec.capabilities` (owner/provider configuration), and the request
+must require it. The adapter re-checks image messages defensively
+(`incompatible_model` / `invalid_request` categories) before dispatch.
+Text, tool calling and images can coexist in one request; legacy Gemini and
+OpenRouter paths never receive image content — an image request against them
+is refused with "capabilities are not verified in the legacy catalogue".
+
 ## Current scope
 
 The OpenAI-compatible adapter currently implements non-streaming chat completion and model discovery. Provider-specific protocols may implement their own capabilities and cancellation. \`ModelRouter.generate()\` is a completion API (text messages, optionally tools). Streaming is declared only when both the model and adapter support it; the built-in OpenAI-compatible completion path does not claim streaming support.
 
-The legacy Gemini and OpenRouter request implementations remain intact (text-only; they never receive tools). Existing policies and configured free routes continue to work. The platform adds no third-party runtime dependency and does not make paid API calls during tests.
+The legacy Gemini and OpenRouter request implementations remain intact (text-only; they never receive tools or image content). Existing policies and configured free routes continue to work. The platform adds no third-party runtime dependency and does not make paid API calls during tests. A real free vision model must be configured by the owner (catalogue capabilities + key); the repository ships no pre-approved vision route and never enables one automatically.

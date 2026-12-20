@@ -319,6 +319,52 @@ def _task_status(args: Mapping[str, Any], ctx: ToolContext) -> Any:
                       for item in items[:50]]}
 
 
+def _task_attachments(args: Mapping[str, Any], ctx: ToolContext) -> Any:
+    """Attachment metadata of a task; image bytes only as bounded data URIs."""
+    from ai_team import attachments as attachment_store
+    from ai_team.task_store import TaskStore
+
+    task_id = str(args.get("task_id") or ctx.task_id or "").strip()
+    if not task_id:
+        raise ToolRuntimeError("Не указана задача для просмотра вложений.")
+    item = TaskStore(ctx.root).load(task_id)
+    records = item.get("attachments") or []
+    entries: list[dict[str, Any]] = []
+    total_bytes = 0
+    data_uri_budget = 2_000_000  # keep tool output bounded
+    for record in records:
+        attachment_id = record.get("id")
+        if not isinstance(attachment_id, str):
+            continue
+        entry = {
+            "id": attachment_id,
+            "mime": record.get("mime"),
+            "bytes": record.get("bytes"),
+            "sha256": record.get("sha256"),
+            "path": str(attachment_store.attachment_file(
+                ctx.root, task_id, attachment_id)),
+        }
+        size = record.get("bytes") if isinstance(record.get("bytes"), int) else 0
+        if total_bytes + size <= data_uri_budget:
+            try:
+                part = attachment_store.image_part(ctx.root, task_id, attachment_id)
+                entry["image_data_uri"] = part["image_url"]["url"]
+                total_bytes += size
+            except attachment_store.AttachmentError:
+                entry["image_data_uri"] = None
+        else:
+            entry["image_data_uri"] = None
+        entries.append(entry)
+    notes = str(item.get("vision_notes") or "")
+    return {
+        "task_id": task_id,
+        "count": len(entries),
+        "attachments": entries,
+        "vision_notes": notes[:4000] or None,
+        "note": "image_data_uri omitted when over the size budget; use path.",
+    }
+
+
 # ── Registry assembly ──────────────────────────────────────────────────
 
 def build_default_registry() -> ToolRegistry:
@@ -419,6 +465,12 @@ def build_default_registry() -> ToolRegistry:
                      "task_id": {"type": "string", "maxLength": 64}},
                   "additionalProperties": False},
                  "READ_ONLY", False, "G", _task_status, timeout_seconds=15),
+        ToolSpec("task_attachments",
+                 "Вложения изображений задачи: метаданные, путь, vision-заметки.",
+                 {"type": "object", "properties": {
+                     "task_id": {"type": "string", "maxLength": 64}},
+                  "additionalProperties": False},
+                 "READ_ONLY", False, "G", _task_attachments, timeout_seconds=15),
     ]
     for spec in specs:
         registry.register(spec)

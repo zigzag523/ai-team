@@ -1,7 +1,9 @@
 # Статус автономной разработки AI TEAM
 
 Документ фиксирует **фактическое** состояние на 2026-12-19 (ветка
-`arena/2d8a206c-ai-team`, PR #28). Обновляется по мере этапов; статусы
+`arena/2d8a206c-ai-team`; PR #28 СЛИТ в `main` → `e769b59`, CI main зелёный;
+текущая итерация — Vision 1.0, PR из этой ветки в `main` создаётся отдельно).
+Обновляется по мере этапов; статусы
 различают CODE COMPLETE / TESTS PASSED / DEPLOYMENT READY / DEPLOYED AND
 RUNNING. Последнего статуса без реального запуска на устройстве не заявляется.
 
@@ -16,7 +18,8 @@ RUNNING. Последнего статуса без реального запу�
 | D. Tool Calling | **CODE COMPLETE + TESTS PASSED** | единый контракт сообщений, нормализация tool_calls, Agent Tool Runtime, этапы A–G, лимиты/аудит; readiness-сценарий на mock-провайдере через реальный ModelRouter зелёный |
 | E. Автономная разработка | **CODE COMPLETE + TESTS PASSED** (контролы и восстановление) | checkpoint = TaskStore + runtime_monitor + этот документ; Telegram-контролы start/pause/resume/stop/backlog/current/history/resources/limits есть; локальная остановка — `service stop` |
 | Part-7 безопасность/финансы/git | **CODE COMPLETE + TESTS PASSED** | paid-guard включён до диспетчеризации, AGENTS.md узко разрешён (только этот репозиторий под задание), профили согласованы |
-| Слияние PR #28 | OPEN | по условиям Part-7 §10 в конце цикла |
+| Слияние PR #28 | **MERGED** → `main` `e769b59` | CI main `50513107394` success; условия Part-7 §10 выполнялись на момент слияния |
+| F. Vision 1.0 (изображения) | **CODE COMPLETE + TESTS PASSED** (локально) | `ai_team/attachments.py` (приватный стор), vision-gate в Router/адаптере, Telegram-интейк photo/document + caption/текст-сценарии, `vision`/`attachments` CLI, инструмент `task_attachments`; 555 passed/105 subtests (стабильно, health_check OK); **живой e2e с реальной vision-моделью в песочнице не выполнялся** (нет ключей/сеть) — сценарий подготовлен в docs/VISION_FREE_MODEL_TEST.md |
 
 ## 2. Открытые задачи
 
@@ -72,24 +75,27 @@ RUNNING. Последнего статуса без реального запу�
   с уведомлением владельца (частично покрыто existing timeout-логикой
   Codex-задач; требуется общий паттерн для всех типов).
 
-## 3. Текущий эксперимент
+## 3. Текущий этап
 
-Следующий шаг по приоритету — **O3** (интеграция tool-runtime в
-исполнение задач оркестратора): после неё O4, затем O2 на устройстве
-владельца (параллельно с O1).
+**Vision 1.0** доставлен (код+тесты+документация); открытые задачи —
+O1 (запуск на устройстве), O2 (живой tool-loop), O3-часть «авто-включение
+tool-runtime в plan/run», O5, O6. Живой прогон vision-сценария на
+бесплатной модели — на устройстве/окружении владельца
+(docs/VISION_FREE_MODEL_TEST.md).
 
 ## 4. Результаты тестов (последний полный прогон)
 
 ```
-python scripts/health_check.py → [OK] (14 required files, 67 files syntax)
-python -m pytest -q            → 500 passed, 91 subtests passed, 0 warnings
+python scripts/health_check.py → [OK] (14 required files, 72 files syntax)
+python -m pytest -q            → 555 passed, 105 subtests passed (повторные прогоны стабильны, 0 warnings)
 ```
 
-Компонентные: telegram 73, service 13, tool runtime 36, registry 10,
-github host 11, agent-policy docs 4; релизные регрессии зелёные.
-CI PR #28: 3.11/3.12/3.13 — зелёный на последней до-коммитной ревизии;
-после коммитов `d3d61cb…974943b` прогон выполняется GitHub при следующем
-push (статус проверяется отдельно в финальном отчёте).
+Компонентные: telegram 73 + telegram-vision 18, attachments 14,
+vision-router 13, vision-cli 6, service 13, tool runtime 36, registry 10,
+github host 11, orchestrator 62, agent-policy docs 4; релизные регрессии
+зелёные. CI main на PR #28: 3.11/3.12/3.13 зелёный (`50513107394`); CI
+текущего Vision-PR проверяется GitHub после push и отражается в финальном
+отчёте.
 
 ## 5. Ограничения (честно)
 
@@ -99,16 +105,22 @@ push (статус проверяется отдельно в финальном
   выполняет владелец; все тесты codex-путей моковые/офлайн.
 - Tool-loop на живой модели не прогонялся (см. O2); платные вызовы
   запрещены и не выполнялись нигде.
+- **Vision-анализ живой моделью не прогонялся**: в песочнице нет ключей
+  Gemini/OpenRouter и сеть ограничена allowlist — тесты vision используют
+  mock-провайдер. Готовность Vision 1.0 на живой бесплатной модели
+  подтверждается только прогоном docs/VISION_FREE_MODEL_TEST.md
+  владельцем; моковые тесты сами по себе готовность НЕ подтверждают.
 - GitHub App не реализован (этап 2 по плану).
 - VPS/remote executors — вне текущего приоритета (P3), не начаты.
 - Инструментов уровней EXTERNAL_MUTATION/HIGH_RISK нет намеренно.
 
 ## 6. Следующие действия
 
-1. O3 — интеграция tool-runtime с задачами оркестратора (+ тесты).
-2. O4 — синхронизация checkout-state в реестре.
-3. Полный прогон + обновление ARCHITECTURE/PROVIDER_PLATFORM/SECURITY под
-   новые модули; статус CI PR #28.
-4. Финальный отчёт по фиксированным секциям; решение о merge по Part-7 §10.
-5. После — O1/O2 на устройстве владельца (статусы DEPLOYMENT READY →
+1. Vision-PR: push → CI GitHub → ревью → merge только по условиям Part-7 §10
+   (без подмены required CI локальными прогонами).
+2. Живой vision-сценарий на бесплатной модели у владельца
+   (docs/VISION_FREE_MODEL_TEST.md) — единственный путь к честному
+   «Vision работает на живой модели».
+3. O1/O2 на устройстве владельца (статусы DEPLOYMENT READY →
    DEPLOYED AND RUNNING только по факту).
+4. Остаток O3 (авто-включение tool-runtime в plan/run), O5, O6 — по плану.

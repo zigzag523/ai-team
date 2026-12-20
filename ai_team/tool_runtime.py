@@ -104,6 +104,8 @@ class ToolContext:
     grants: Mapping[str, Any] = field(default_factory=dict)
     deadline: float | None = None
     cancel: Callable[[], bool] | None = None
+    # Vision 1.0: task whose attachments the tools may inspect (none = no task).
+    task_id: str | None = None
 
     def cancelled(self) -> bool:
         return bool(self.cancel and self.cancel())

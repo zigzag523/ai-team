@@ -308,7 +308,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
     supports_cancellation = False
     supports_dispatch_guard = True
     supported_request_capabilities = frozenset(
-        {"chat", "structured_output", "json_mode", "tools"}
+        {"chat", "structured_output", "json_mode", "tools", "vision"}
     )
 
     @staticmethod
@@ -392,17 +392,36 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             if allowed is False:
                 raise AdapterError("Dispatch guard denied the request.", category="dispatch_denied")
         messages: list[dict[str, Any]] = []
+        has_images = False
         if request.messages:
             # Unified contract: caller supplies the full role sequence.
             for item in request.messages:
                 if not isinstance(item, dict) or not isinstance(item.get("role"), str):
                     raise AdapterError("Invalid message in unified message contract.",
                                        category="invalid_request")
-                messages.append(dict(item))
+                normalized = dict(item)
+                content = normalized.get("content")
+                if isinstance(content, list):
+                    parts, part_has_image = self._validate_content_parts(content)
+                    normalized["content"] = parts
+                    has_images = has_images or part_has_image
+                messages.append(normalized)
         else:
             if request.system:
                 messages.append({"role": "system", "content": request.system})
             messages.append({"role": "user", "content": request.prompt})
+        if has_images:
+            # The catalogue flag alone is never enough: the concrete model
+            # must declare vision and the request must require it.
+            if "vision" not in set(request.required_capabilities):
+                raise AdapterError(
+                    "Image content requires the 'vision' request capability.",
+                    category="invalid_request")
+            if "vision" not in set(model.capabilities):
+                raise AdapterError(
+                    f"Model '{provider.get('id', request.model)}/{request.model}' "
+                    "is not declared vision-capable.",
+                    category="incompatible_model")
         payload: dict[str, Any] = {
             "model": request.model, "messages": messages,
             "max_tokens": request.max_output_tokens, "stream": False,
@@ -453,6 +472,53 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             content, token_count(inp), token_count(out), token_count(total),
             finish, request_id, tool_calls=tool_calls, raw=raw_message,
         )
+
+    @staticmethod
+    def _validate_content_parts(parts: list[Any]) -> tuple[list[dict[str, Any]], bool]:
+        """Validate unified text/image parts; returns (parts, has_images)."""
+        MAX_IMAGE_URL_CHARS = 9_000_000  # ≈6.7 MiB base64 payload
+        IMAGE_DATA_RE = re.compile(
+            r"^data:image/(?:jpeg|png|webp|gif);base64,[A-Za-z0-9+/=\s]+$")
+        normalized: list[dict[str, Any]] = []
+        has_images = False
+        if len(parts) > 32:
+            raise AdapterError("Too many content parts in one message.",
+                               category="invalid_request")
+        for part in parts:
+            if not isinstance(part, dict):
+                raise AdapterError("Content part must be an object.",
+                                   category="invalid_request")
+            kind = part.get("type")
+            if kind == "text":
+                text = part.get("text")
+                if not isinstance(text, str) or len(text) > 64_000:
+                    raise AdapterError("Invalid text content part.",
+                                       category="invalid_request")
+                normalized.append({"type": "text", "text": text})
+            elif kind == "image_url":
+                image = part.get("image_url")
+                url = image.get("url") if isinstance(image, dict) else None
+                if not isinstance(url, str) or not url or len(url) > MAX_IMAGE_URL_CHARS:
+                    raise AdapterError("Invalid image_url content part.",
+                                       category="invalid_request")
+                if url.startswith("https://"):
+                    pass
+                elif url.startswith("data:"):
+                    if not IMAGE_DATA_RE.match(url):
+                        raise AdapterError(
+                            "Only jpeg/png/webp/gif base64 data URIs are allowed.",
+                            category="invalid_request")
+                else:
+                    raise AdapterError(
+                        "Image URLs must be https:// or base64 data URIs.",
+                        category="invalid_request")
+                normalized.append({"type": "image_url", "image_url": {"url": url}})
+                has_images = True
+            else:
+                raise AdapterError(
+                    f"Unsupported content part type: {str(kind)[:40]}",
+                    category="invalid_request")
+        return normalized, has_images
 
     @staticmethod
     def _normalize_tool_calls(message: Any) -> tuple[Mapping[str, Any], ...]:
