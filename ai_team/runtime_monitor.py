@@ -290,6 +290,7 @@ class RuntimeMonitor:
         self.control_lock = self.runtime_directory / "dispatcher-control.lock"
         self.runtime_path = self.runtime_directory / "dispatcher-runtime.json"
         self.runtime_lock = self.runtime_directory / "dispatcher-runtime.lock"
+        self.workers_path = self.runtime_directory / "workers.json"
 
     def read_control(self) -> dict[str, Any]:
         with _file_lock(self.control_lock, shared=True):
@@ -341,6 +342,162 @@ class RuntimeMonitor:
             _atomic_json(self.runtime_path, value)
             return value
 
+    # ── Worker registry (AUTONOMY 2.0 / O6) ──────────────────────────
+    WORKER_KINDS = frozenset({"cli", "dispatcher"})
+
+    @staticmethod
+    def _worker_key(kind: str, task_id: str | None) -> str:
+        return f"{kind}:{task_id or '-'}"
+
+    def upsert_worker(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Register/refresh one worker slot (B1 lifecycle record).
+
+        Raises on malformed records — callers that only observe must catch.
+        The pid + start_token pair is the anti-reuse identity: liveness is
+        always re-checked against the real process at read time.
+        """
+        if not isinstance(record, dict):
+            raise ValueError("Worker record must be a dict.")
+        kind = record.get("kind")
+        if kind not in self.WORKER_KINDS:
+            raise ValueError("Unknown worker kind.")
+        task_id = record.get("task_id")
+        if task_id is not None and (
+            not isinstance(task_id, str) or not re.fullmatch(r"[a-f0-9]{10}", task_id)
+        ):
+            raise ValueError("Invalid worker task_id.")
+        pid = record.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            raise ValueError("Invalid worker pid.")
+        start_token = record.get("start_token")
+        if start_token is not None and not isinstance(start_token, str):
+            raise ValueError("Invalid worker start_token.")
+        stage = str(record.get("stage") or "")[:40]
+        for stamp_key in ("heartbeat_at", "started_at"):
+            value = record.get(stamp_key)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"Invalid worker {stamp_key}.")
+        clean = {
+            "kind": kind,
+            "task_id": task_id,
+            "pid": pid,
+            "start_token": start_token,
+            "heartbeat_at": record["heartbeat_at"],
+            "started_at": record["started_at"],
+            "stage": stage,
+            "lock_held": bool(record.get("lock_held", False)),
+        }
+        key = self._worker_key(kind, task_id)
+        with _file_lock(self.runtime_lock):
+            data = _read_json(self.workers_path, {"schema_version": 1, "workers": {}})
+            if data.get("schema_version") != 1 or not isinstance(data.get("workers"), dict):
+                raise RuntimeError("Файл реестра workers повреждён.")
+            existing = data["workers"].get(key)
+            if (
+                isinstance(existing, dict)
+                and existing.get("pid") == pid
+                and existing.get("start_token") == start_token
+                and isinstance(existing.get("started_at"), str)
+            ):
+                # Same live process keeps its original start time.
+                clean["started_at"] = existing["started_at"]
+            data["workers"][key] = clean
+            _atomic_json(self.workers_path, data)
+            return dict(clean)
+
+    def drop_worker(self, kind: str, task_id: str | None) -> None:
+        if kind not in self.WORKER_KINDS:
+            raise ValueError("Unknown worker kind.")
+        key = self._worker_key(kind, task_id)
+        with _file_lock(self.runtime_lock):
+            data = _read_json(self.workers_path, {"schema_version": 1, "workers": {}})
+            if not isinstance(data.get("workers"), dict) or key not in data["workers"]:
+                return
+            data["workers"].pop(key, None)
+            _atomic_json(self.workers_path, data)
+
+    def read_workers(self) -> list[dict[str, Any]]:
+        """Worker records annotated with LIVE process/lock truth (B1/B2)."""
+        try:
+            with _file_lock(self.runtime_lock, shared=True):
+                data = _read_json(self.workers_path,
+                                  {"schema_version": 1, "workers": {}})
+        except RuntimeError:
+            return []  # corrupt registry must not break the dashboard
+        workers = data.get("workers")
+        if not isinstance(workers, dict):
+            return []
+        result: list[dict[str, Any]] = []
+        for key in sorted(workers):
+            record = workers[key]
+            if not isinstance(record, dict):
+                continue
+            item = dict(record)
+            pid = item.get("pid")
+            start_token = item.get("start_token")
+            alive = _pid_alive(pid, start_token)
+            item["alive"] = alive
+            item["heartbeat_age_seconds"] = _age_seconds(item.get("heartbeat_at"))
+            item["duration_seconds"] = _age_seconds(item.get("started_at"))
+            task_id = item.get("task_id")
+            item["lock_held"] = bool(
+                _task_lock_held(self.directory, task_id)
+                if isinstance(task_id, str) else False
+            )
+            age = item.get("heartbeat_age_seconds")
+            if not alive:
+                item["status"] = "dead"
+            elif age is None:
+                item["status"] = "unknown"
+            elif age > 600:
+                item["status"] = "stale_heartbeat"
+            elif age > 120:
+                item["status"] = "slow"
+            else:
+                item["status"] = "working"
+            item["key"] = key
+            result.append(item)
+        return result
+
+    def note_dispatcher_stall(self, *, stale_after_seconds: int = 60,
+                              reemit_seconds: int = 3600) -> bool:
+        """Emit `dispatcher.stalled` at most once per reemit window (B5).
+
+        A stall = the runtime claims the dispatcher is up (running/paused/
+        starting) while the real process is dead or its heartbeat is stale.
+        Deliberate stops/disabled states never count. Deduplication uses the
+        durable event journal (once per window), never a runtime rewrite —
+        rewriting the heartbeat would erase the stall evidence itself.
+        """
+        runtime = self.read_runtime()
+        state = str(runtime.get("state") or "")
+        if state not in {"running", "paused", "starting"}:
+            return False
+        alive = _pid_alive(runtime.get("pid"), runtime.get("pid_start_token"))
+        age = _age_seconds(runtime.get("heartbeat_at"))
+        stale = not alive or age is None or age > stale_after_seconds
+        if not stale:
+            return False
+        try:
+            recent = self.events.tail(50)
+        except (OSError, RuntimeError, ValueError):
+            recent = []
+        for event in reversed(recent):
+            if event.get("type") == "dispatcher.stalled":
+                if (_age_seconds(event.get("at")) or 0.0) < reemit_seconds:
+                    return False
+                break
+        try:
+            self.events.emit("dispatcher.stalled", payload={
+                "heartbeat_age_seconds": int(age) if age is not None else None,
+                "pid": runtime.get("pid"),
+                "process_alive": bool(alive),
+                "state": state,
+            })
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return True
+
     def snapshot(self, tasks: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         runtime = self.read_runtime()
         control = self.read_control()
@@ -384,10 +541,12 @@ class RuntimeMonitor:
         )
         stale_tasks = []
         long_running_tasks = []
+        pending_recovery = []
+        hung_tasks = []
         for item in active:
             updated_age = _age_seconds(item.get("updated_at"))
+            lock_held = _task_lock_held(self.directory, item.get("id"))
             if updated_age is not None and updated_age > 900:
-                lock_held = _task_lock_held(self.directory, item.get("id"))
                 detail = {
                     "id": item.get("id"),
                     "title": str(item.get("title") or "")[:100],
@@ -398,7 +557,23 @@ class RuntimeMonitor:
                 long_running_tasks.append(detail)
                 if not lock_held:
                     stale_tasks.append(detail)
+                else:
+                    hung_tasks.append(detail)
+            if not lock_held:
+                # Active status but nobody holds the task lock: the owning
+                # process is gone (kernel truth) — reconcile will recover it.
+                pending_recovery.append({
+                    "id": item.get("id"),
+                    "title": str(item.get("title") or "")[:100],
+                    "stage": item.get("active_stage") or item.get("status"),
+                    "age_seconds": int(updated_age) if updated_age is not None else None,
+                })
+        workers_detail = self.read_workers()
         return {
+            "workers_detail": workers_detail,
+            "pending_recovery": pending_recovery,
+            "hung_tasks": hung_tasks,
+            "recovery": runtime.get("recovery"),
             "state": state,
             "pid": pid if alive else None,
             "heartbeat_at": runtime.get("heartbeat_at"),

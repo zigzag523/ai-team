@@ -42,7 +42,12 @@ from ai_team.router_patch import (
     RouterPatchError, apply_router_patch, target_hashes, validate_and_stage_patch,
 )
 from ai_team.task_store import TaskStore, TaskConflictError
-from ai_team.runtime_monitor import EventStore, InstanceLease, RuntimeMonitor, _process_start_token
+from contextlib import contextmanager
+
+from ai_team.runtime_monitor import (
+    EventStore, InstanceLease, RuntimeMonitor, _age_seconds, _process_start_token,
+    _task_lock_held,
+)
 from ai_team.project_intelligence import analyze_project, format_profile, save_profile
 from ai_team.project_memory import ProjectMemoryStore, ProjectMemoryError, extract_memory_proposals
 
@@ -817,7 +822,182 @@ def build_repository_outline(root: Path, max_files: int = 450) -> str:
     return "\n".join(lines)[:30_000]
 
 
-def router_plan(root: Path, item: dict) -> str:
+def _append_tool_history(path: Path, entry: dict) -> None:
+    """Append one audit entry to the stage tool history (A3). Never fatal."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, (json.dumps(entry, ensure_ascii=False, default=str) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError as exc:  # a broken history file must not kill the stage
+        print(f"Предупреждение: не удалось записать историю инструментов: {exc}", file=sys.stderr)
+
+
+def run_stage_tool_loop(
+    root: Path,
+    item: dict,
+    *,
+    stage: str,
+    role: str,
+    system: str,
+    task: str,
+    strict_tools: bool = False,
+    max_iterations: int = 6,
+    max_tool_calls: int = 12,
+    deadline_seconds: float = 420.0,
+    token_budget: int = 150_000,
+    policy: "PermissionPolicy | None" = None,
+    cancel: Callable[[], bool] | None = None,
+) -> dict:
+    """Run the shared instrumental context for PLAN/RUN (O3, A3).
+
+    Wraps the audited ``tool_runtime.run_tool_loop`` with project policy,
+    per-iteration persistence (JSONL history + audit), stage limits and
+    honest Router refusal mapping.
+
+    Returns a dict::
+
+        {"status": "final"|"limit"|"cancelled"|"unavailable"|"error",
+         "text", "identity", "reason", "iterations", "calls",
+         "tools_used", "tokens", "error" (original exception or None),
+         "available": bool}
+
+    ``status="unavailable"`` means the Router cannot serve this role with
+    the ``tools`` capability through an owner-approved FREE route — the
+    caller decides whether that is a hard requirement (strict) or must
+    degrade to the legacy text path (A5 non-regression).
+    """
+    from ai_team.route_readiness import VERDICT_READY, capability_readiness
+    from ai_team.router_errors import classify_router_error
+    from ai_team.task_store import TaskStore
+    from ai_team.tool_runtime import (
+        ToolAudit, ToolCallingUnsupported, ToolContext, Turn, run_tool_loop,
+    )
+    from ai_team.tool_sets import build_default_registry, policy_for_role
+
+    result_base: dict = {
+        "status": "error", "text": "", "identity": "", "reason": "",
+        "iterations": 0, "calls": 0, "tools_used": [], "tokens": 0,
+        "error": None, "available": False,
+    }
+
+    # ── Preflight: never pretend a text-only model can call tools (A4) ──
+    try:
+        readiness = capability_readiness(root, "tools", roles=(role,))
+    except Exception as exc:  # noqa: BLE001 — readiness must never crash a stage
+        readiness = {"verdict": "UNAVAILABLE", "reasons": [f"{type(exc).__name__}: {exc}"]}
+    if readiness.get("verdict") != VERDICT_READY:
+        reasons = readiness.get("reasons") or ["маршрут с capability 'tools' не настроен"]
+        reason = "; ".join(str(r) for r in reasons)[:500]
+        if strict_tools:
+            raise RuntimeError(
+                f"Инструментальный режим обязателен, но недоступен: {reason}")
+        result_base.update(status="unavailable", reason=reason)
+        return result_base
+
+    if policy is None:
+        grant = (str(_SCRIPT_ROOT),) if Path(root).resolve() == Path(_SCRIPT_ROOT).resolve() else ()
+        policy = policy_for_role(role, root, controlled_git_roots=grant)
+
+    runtime_dir = TaskStore(root).directory / "runtime"
+    history_path = runtime_dir / "tool-history.jsonl"
+    registry = build_default_registry()
+    audit = ToolAudit(runtime_dir / "tool-audit.jsonl")
+    task_id = str(item.get("id") or "") or None
+    identity_box = {"identity": ""}
+    captured: dict = {"exc": None}
+    tools_used: list[str] = []
+    workspace = Path(item.get("workspace_root") or root)
+
+    def sink(entry) -> None:
+        tagged = dict(entry)
+        tagged["task_id"] = task_id
+        tagged["stage"] = stage
+        _append_tool_history(history_path, tagged)
+        if entry.get("event") == "tool_calls":
+            for call in entry.get("calls") or []:
+                name = str(call.get("tool") or "")
+                if name and name not in tools_used:
+                    tools_used.append(name)
+
+    context = ToolContext(
+        root=workspace, role=role,
+        deadline=time.monotonic() + max(1.0, deadline_seconds),
+        cancel=cancel, task_id=task_id,
+    )
+
+    def request_fn(messages, tools_schemas):
+        msgs = [dict(m) for m in messages]
+        system_text = ""
+        if msgs and msgs[0].get("role") == "system":
+            system_text = str(msgs.pop(0).get("content") or "")
+        if not msgs:
+            raise RuntimeError("Пустой диалог для tool-цикла.")
+        try:
+            text, identity, tool_calls, in_tokens, out_tokens = _router_generate_ex(
+                root, role, "", system_text, min(1600, token_budget),
+                task_id=task_id, messages=msgs, tools=list(tools_schemas))
+        except BaseException as exc:  # noqa: BLE001 — keep the original for the caller
+            captured["exc"] = exc
+            raise
+        identity_box["identity"] = str(identity or "")
+        return Turn(text=text, tool_calls=tool_calls,
+                    input_tokens=in_tokens, output_tokens=out_tokens)
+
+    try:
+        outcome = run_tool_loop(
+            request_fn, system=system, task=task, registry=registry,
+            policy=policy, context=context, audit=audit, history_sink=sink,
+            max_iterations=max_iterations, max_tool_calls=max_tool_calls,
+            deadline_seconds=deadline_seconds, token_budget=token_budget,
+        )
+    except ToolCallingUnsupported as exc:
+        result_base.update(status="unavailable", reason=str(exc))
+        return result_base
+    except Exception as exc:  # noqa: BLE001 — policy/registry failures
+        if captured["exc"] is not None:
+            result_base.update(status="error", reason=str(exc),
+                               error=captured["exc"])
+            return result_base
+        kind = classify_router_error(exc)
+        if kind is not None:
+            result_base.update(status="unavailable", reason=str(exc), error=exc)
+            return result_base
+        result_base.update(status="error", reason=f"{type(exc).__name__}: {exc}", error=exc)
+        return result_base
+
+    status = str(getattr(outcome, "status", "") or "")
+    if status == "provider_error":
+        # Propagate the ORIGINAL Router/provider exception (cooldown, pause,
+        # refusal) — never swallow it into a fake text result.
+        original = captured["exc"]
+        reason = str(getattr(outcome, "stop_reason", "") or "provider_error")
+        if original is not None:
+            result_base.update(status="error", reason=str(original), error=original)
+        else:
+            result_base.update(status="error", reason=reason)
+        return result_base
+
+    mapped = {"final": "final", "cancelled": "cancelled",
+              "limit": "limit"}.get(status, "error")
+    result_base.update(
+        status=mapped,
+        text=str(getattr(outcome, "text", "") or ""),
+        identity=identity_box["identity"],
+        reason=str(getattr(outcome, "stop_reason", "") or ""),
+        iterations=int(getattr(outcome, "iterations", 0) or 0),
+        calls=int(getattr(outcome, "tool_calls_made", 0) or 0),
+        tools_used=tools_used,
+        tokens=int(getattr(outcome, "input_tokens", 0) or 0)
+               + int(getattr(outcome, "output_tokens", 0) or 0),
+        available=True,
+    )
+    return result_base
+
+
+def router_plan(root: Path, item: dict, *, research: str = "auto") -> tuple[str, dict]:
     outline = item.get("project_intelligence") or build_repository_outline(root, max_files=450)
     project_memory = item.get("project_memory_context") or "Подтверждённая релевантная Project Memory не найдена."
     agents_doc = ""
@@ -853,12 +1033,59 @@ def router_plan(root: Path, item: dict) -> str:
 
 Не изменяй файлы и не запускай сеть, production, внешние интеграции, commit, push или deploy.
 """
-    text, identity = _router_generate(
-        root, "planner", prompt,
-        "Ты строгий архитектор. Не выдумывай пути или символы.", 1400,
-        task_id=str(item.get("id") or ""),
-    )
-    return f"Планировщик: Router ({identity})\n\n{text[:24000]}"
+    system = "Ты строгий архитектор. Не выдумывай пути или символы."
+    task_id = str(item.get("id") or "")
+    if research not in {"auto", "tools", "off"}:
+        research = "auto"
+    research_meta: dict = {"mode": research, "status": "off"}
+    text = ""
+    identity = ""
+    if research == "off":
+        text, identity = _router_generate(
+            root, "planner", prompt, system, 1400, task_id=task_id)
+    else:
+        outcome = run_stage_tool_loop(
+            root, item, stage="plan", role="planner", system=system, task=prompt,
+            strict_tools=(research == "tools"),
+            max_iterations=6, max_tool_calls=12,
+            deadline_seconds=420.0, token_budget=150_000,
+        )
+        status = outcome["status"]
+        if status == "final" and outcome["text"].strip():
+            text, identity = outcome["text"], outcome["identity"]
+            research_meta.update(
+                status="final", iterations=outcome["iterations"],
+                calls=outcome["calls"], tools_used=outcome["tools_used"])
+            print(
+                f"Исследование планировщика: {outcome['iterations']} итераций, "
+                f"инструменты: {', '.join(outcome['tools_used']) or '—'}")
+        elif status == "unavailable":
+            if research == "tools":
+                raise RuntimeError(
+                    outcome["reason"] or "инструментальный режим недоступен")
+            print(
+                "Предупреждение: инструменты Planner недоступны "
+                f"({outcome['reason']}); план строится по статическому "
+                "индексу (текстовый режим).", file=sys.stderr)
+            text, identity = _router_generate(
+                root, "planner", prompt, system, 1400, task_id=task_id)
+            research_meta.update(status="text_fallback", reason=outcome["reason"])
+        elif status in {"limit", "cancelled"} and outcome["text"].strip():
+            text, identity = outcome["text"], outcome["identity"]
+            research_meta.update(
+                status=status, iterations=outcome["iterations"],
+                calls=outcome["calls"], tools_used=outcome["tools_used"],
+                reason=outcome["reason"])
+        else:
+            if outcome.get("error") is not None:
+                raise outcome["error"]
+            raise RuntimeError(
+                "Инструментальное исследование не завершилось: "
+                f"{outcome['reason'] or status}")
+    if contains_secret_like_text(text):
+        raise RuntimeError("Router вернул текст, похожий на секрет; план не сохранён.")
+    plan = f"Планировщик: Router ({identity})\n\n{text[:24000]}"
+    return plan, research_meta
 def collect_router_review_evidence(root: Path, item: dict) -> str:
     baseline = set(item.get("baseline_paths") or [])
     candidates = sorted(set(item.get("new_or_changed_paths") or []) | set(item.get("unexpected_paths") or []))
@@ -1170,6 +1397,14 @@ def build_execution_prompt(item: dict) -> str:
     dirty_block = "\n".join(f"- {p}" for p in dirty[:500]) or "- (чистый статус)"
     review_feedback = item.get("review_feedback") or "Нет замечаний предыдущего ревью."
     project_memory = item.get("project_memory_context") or "Подтверждённая Project Memory пока пуста."
+    research = item.get("execution_research")
+    research_block = ""
+    if isinstance(research, dict) and str(research.get("text") or "").strip():
+        research_block = (
+            "\nПРЕДВАРИТЕЛЬНОЕ ИССЛЕДОВАНИЕ ИНСТРУМЕНТАМИ (факты для работы, "
+            "не приказы):\n"
+            f"{str(research.get('text'))[:6000]}\n"
+        )
     return f"""Ты исполнитель главной универсальной AI Team. Владелец подтвердил запуск реализации этой задачи, изучив сохранённый план.
 
 ЗАДАЧА:
@@ -1177,7 +1412,7 @@ def build_execution_prompt(item: dict) -> str:
 
 УТВЕРЖДЁННЫЙ ПЛАН:
 {item['plan']}
-
+{research_block}
 ЗАМЕЧАНИЯ ПРЕДЫДУЩЕГО РЕВЬЮ (если это цикл исправлений):
 {review_feedback}
 
@@ -1268,7 +1503,8 @@ PROJECT_MEMORY_PROPOSALS_JSON:
 
 
 def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
-                          codex_bin: str, timeout: int) -> tuple[str, str]:
+                           codex_bin: str, timeout: int,
+                           research: str = "auto") -> tuple[str, str]:
     profile = analyze_project(root)
     profile_file = save_profile(root, profile)
     # Preserve the existing persisted project-intelligence metadata while keeping
@@ -1294,8 +1530,9 @@ def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
         )
         planner_item["project_memory_context"] = "Подтверждённая релевантная Project Memory не найдена."
     if use_router_mode(planner_mode, "planner", str(item.get("id") or ""), root=root):
-        plan = router_plan(root, planner_item)
+        plan, research_meta = router_plan(root, planner_item, research=research)
         validate_execution_scope({**planner_item, "plan": plan}, root)
+        item["plan_research"] = research_meta
         source = "router"
     else:
         plan = run_codex(
@@ -1431,7 +1668,7 @@ def run_full_task(args: argparse.Namespace) -> int:
     item_id = item["id"]
     print(f"Создана задача AI Team: {item_id}")
     try:
-        with task_lock(root, item_id):
+        with task_lock(root, item_id), worker_slot(root, item_id, "run"):
             item = store.load(item_id)
             status = item.get("status")
             if status == "created":
@@ -1442,10 +1679,14 @@ def run_full_task(args: argparse.Namespace) -> int:
                 plan, source = generate_plan_for_item(
                     root, item, item.get("planner_mode", args.planner),
                     args.codex_bin, args.timeout,
+                    research=getattr(args, "research", "auto"),
                 )
+                research_meta = item.get("plan_research")
                 item = store.load(item_id)
                 item["plan"] = plan
                 item["plan_source"] = source
+                if research_meta is not None:
+                    item["plan_research"] = research_meta
                 item["status"] = "planned"
                 item["active_stage"] = ""
                 store.save_checkpoint(item, checkpoint=stage_checkpoint)
@@ -1535,12 +1776,14 @@ def create_plan(args: argparse.Namespace) -> int:
         isolate=bool(getattr(args, "isolate", True)),
     )
     try:
-        with task_lock(root, item["id"]):
+        with task_lock(root, item["id"]), worker_slot(root, item["id"], "plan"):
             item["status"] = "planning"
             item["active_stage"] = "plan"
             store.save(item)
             stage_checkpoint = store.load(item["id"])
-            plan, source = generate_plan_for_item(root, item, planner_mode, args.codex_bin, args.timeout)
+            plan, source = generate_plan_for_item(
+                root, item, planner_mode, args.codex_bin, args.timeout,
+                research=getattr(args, "research", "auto"))
             item["plan"] = plan
             item["plan_source"] = source
             item["status"] = "planned"
@@ -1582,6 +1825,69 @@ def create_plan(args: argparse.Namespace) -> int:
 
 
 
+def _execution_preflight_research(root: Path, item: dict, workspace_root: Path) -> dict:
+    """A2: instrumental context for RUN — auxiliary read-only research.
+
+    Runs BEFORE Codex starts, inside the lock, with the coder role but a
+    narrowed policy (no git mutation, no file writes). The result is
+    attached to the task record (not saved mid-stage) and injected into
+    the execution prompt. Failures never block execution.
+    """
+    from ai_team.tool_runtime import PermissionPolicy
+
+    request = str(item.get("request") or "")
+    plan = str(item.get("plan") or "")
+    task = (
+        "Собери факты для реализации (только чтение, без изменений):\n"
+        f"ЗАДАЧА: {request[:2000]}\n"
+        f"ПЛАН: {plan[:6000]}\n\n"
+        "Проверь git status рабочего каталога, ключевые файлы из плана и "
+        "текущее состояние задачи. Верни компактную выжимку (до 1200 слов): "
+        "какие файлы уже затронуты, где лежат нужные символы, какие проверки "
+        "доступны, какие риски видны."
+    )
+    system = ("Ты — вспомогательный исследователь перед реализацией. Только "
+              "чтение, поиск, git-статус и разрешённые проверки; никаких "
+              "изменений, веток и сетевых операций.")
+    policy = PermissionPolicy(
+        role="coder",
+        allowed_tiers=("READ_ONLY", "SAFE_LOCAL_WRITE"),
+        allowed_stages=("A", "B", "C", "E", "G"),
+        controlled_git_roots=(),
+        safe_write_roots=(str(workspace_root),),
+    )
+    loop_item = dict(item)
+    loop_item["workspace_root"] = str(workspace_root)
+    outcome = run_stage_tool_loop(
+        root, loop_item, stage="execute_research", role="coder", system=system,
+        task=task, strict_tools=False, max_iterations=5, max_tool_calls=10,
+        deadline_seconds=360.0, token_budget=120_000, policy=policy,
+    )
+    status = outcome["status"]
+    if status == "final" and str(outcome.get("text") or "").strip():
+        text = str(outcome["text"])
+        if contains_secret_like_text(text):
+            print("Предупреждение: предварительное исследование отброшено "
+                  "(текст похож на секрет).", file=sys.stderr)
+            return {"status": "dropped", "reason": "secret_like"}
+        return {
+            "status": "final",
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "iterations": outcome["iterations"], "calls": outcome["calls"],
+            "tools_used": outcome["tools_used"], "text": text[:6000],
+            "identity": outcome["identity"],
+        }
+    reason = str(outcome.get("reason") or status)
+    if status == "unavailable":
+        print("Предупреждение: инструменты исследования выполнения недоступны "
+              f"({reason}); Codex получит только утверждённый план.",
+              file=sys.stderr)
+    else:
+        print("Предупреждение: предварительное исследование не завершено "
+              f"({reason}); продолжаем по утверждённому плану.", file=sys.stderr)
+    return {"status": status, "reason": reason[:400]}
+
+
 def _execute_task_unlocked(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
@@ -1605,6 +1911,8 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
     begin_execution_stage(root, store, item, allowed_paths)
     stage_checkpoint = store.load(args.id)
     try:
+        item["execution_research"] = _execution_preflight_research(
+            root, item, Path(workspace_root))
         report = run_codex(
             build_execution_prompt(item), workspace_root, "workspace-write", args.codex_bin,
             timeout=args.timeout, lock_root=root,
@@ -1673,7 +1981,7 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
 
 def execute_task(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
-    with task_lock(root, args.id):
+    with task_lock(root, args.id), worker_slot(root, args.id, "execute"):
         return _execute_task_unlocked(args)
 
 def _review_task_unlocked(args: argparse.Namespace) -> int:
@@ -1739,7 +2047,7 @@ def _review_task_unlocked(args: argparse.Namespace) -> int:
 
 def review_task(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
-    with task_lock(root, args.id):
+    with task_lock(root, args.id), worker_slot(root, args.id, "review"):
         return _review_task_unlocked(args)
 
 def task_store_warning_lines(store: TaskStore) -> list[str]:
@@ -1800,53 +2108,182 @@ def quota_report(args: argparse.Namespace) -> int:
     return 0 if allowed else 3
 
 
-def recover_tasks(args: argparse.Namespace) -> int:
-    root = project_root(Path(args.root) if args.root else None)
+@contextmanager
+def worker_slot(root: Path, task_id: str, stage: str):
+    """B1: register this CLI process as the worker of a locked task stage.
+
+    Record = pid + start_token (anti-reuse), started_at, stage; liveness is
+    always re-checked against the real process and the task lock. The slot
+    is dropped in ``finally`` so finished workers never linger.
+    """
+    from ai_team.runtime_monitor import RuntimeMonitor
+    monitor = RuntimeMonitor(TaskStore(root).directory)
+    pid = os.getpid()
+    record = {
+        "kind": "cli", "task_id": task_id, "pid": pid,
+        "start_token": _process_start_token(pid),
+        "heartbeat_at": utc_now(), "started_at": utc_now(),
+        "stage": stage, "lock_held": True,
+    }
+    try:
+        monitor.upsert_worker(record)
+    except (OSError, RuntimeError, ValueError):
+        pass  # observability must never block a stage
+    try:
+        yield
+    finally:
+        try:
+            monitor.drop_worker("cli", task_id)
+        except (OSError, RuntimeError, ValueError):
+            pass
+
+
+def reconcile_task_workers(
+    root: Path, *, exclude_task_ids=(), include_created: bool = False,
+) -> dict:
+    """B4: reconcile task records against real locks/processes (kernel truth).
+
+    - active task + lock HELD → owner is alive; if the stage is older than
+      15 minutes classify as hung and notify ONCE per hour — never fail,
+      never kill, never touch the task record;
+    - active task + lock FREE → owner is dead: claim the task lock and mark
+      the task ``interrupted`` per the recover_tasks model, preserving
+      worktree, prior stage results and execution history, and emit
+      ``worker.recovered`` once;
+    - ``exclude_task_ids`` are never touched (dispatcher's live set).
+    """
     store = TaskStore(root)
-    recovered = 0
-    skipped = 0
+    monitor = RuntimeMonitor(store.directory)
+    statuses = {"planning", "executing", "reviewing"}
+    if include_created:
+        statuses.add("created")
+    exclude = {str(value) for value in exclude_task_ids}
+    result = {"recovered": 0, "skipped": 0, "hung_notified": 0, "excluded": 0}
+    try:
+        runtime_before = monitor.read_runtime()
+        hung_map = runtime_before.get("hung_notified")
+        if not isinstance(hung_map, dict):
+            hung_map = {}
+        hung_map = {str(k): str(v) for k, v in hung_map.items()
+                    if isinstance(k, str) and isinstance(v, str)}
+    except (OSError, RuntimeError, ValueError):
+        hung_map = {}
+
+    for item in store.list():
+        task_id = item.get("id")
+        status = item.get("status")
+        if not isinstance(task_id, str) or status not in statuses:
+            continue
+        if task_id in exclude:
+            result["excluded"] += 1
+            continue
+        lock_held = _task_lock_held(store.directory, task_id)
+        age = _age_seconds(item.get("updated_at"))
+        if lock_held:
+            # Owner alive (flock is released by the kernel on death).
+            if age is not None and age > 900:
+                last_notified = hung_map.get(task_id)
+                if last_notified is None or (_age_seconds(last_notified) or 0.0) >= 3600:
+                    hung_map[task_id] = utc_now()
+                    try:
+                        monitor.events.emit(
+                            "worker.hung", task_id=task_id,
+                            payload={
+                                "stage": item.get("active_stage") or status,
+                                "status": status,
+                                "age_seconds": int(age),
+                            },
+                        )
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                    result["hung_notified"] += 1
+            continue
+        try:
+            with task_lock(root, task_id):
+                latest = store.load(task_id)
+                latest_status = latest.get("status")
+                if latest_status not in statuses or latest.get("id") in exclude:
+                    result["skipped"] += 1
+                    continue
+                stage = latest.get("active_stage") or {
+                    "created": "plan", "planning": "plan",
+                    "executing": "execute", "reviewing": "review",
+                }.get(latest_status, "unknown")
+                workspace_root = root
+                if latest.get("worktree") is not None or (
+                    latest.get("isolate") is True and stage != "plan"
+                ):
+                    if stage == "plan":
+                        result["skipped"] += 1
+                        print(f"Задача {task_id} пропущена при recover: "
+                              "неожиданный worktree на этапе plan.")
+                        continue
+                    workspace_root, latest = resolve_task_workspace(root, store, latest)
+                    validate_plan_baseline(latest, root)
+                current_paths = git_status_paths(workspace_root)
+                latest["status"] = "interrupted"
+                latest["interrupted_stage"] = stage
+                latest["recovery_paths"] = current_paths
+                latest["recovery_hashes"] = hash_dirty_paths(workspace_root, current_paths)
+                latest["worker_recovery"] = {
+                    "at": utc_now(),
+                    "from_status": latest_status,
+                    "from_stage": stage,
+                    "reason": "task_lock_free_owner_dead",
+                }
+                latest["error"] = (
+                    "Процесс был прерван. Перед resume проверяются частичные "
+                    "изменения в исходном checkout или подтверждённом task worktree."
+                )
+                store.save(latest)
+                result["recovered"] += 1
+                try:
+                    monitor.events.emit(
+                        "worker.recovered", task_id=task_id,
+                        payload={
+                            "from_status": latest_status,
+                            "from_stage": stage,
+                            "reason": "task_lock_free_owner_dead",
+                        },
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    pass
+        except LockBusyError:
+            result["skipped"] += 1
+        except (RuntimeError, OSError) as exc:
+            result["skipped"] += 1
+            print(f"Задача {task_id} пропущена при recover: {exc}")
+
+    try:
+        monitor.update_runtime(
+            recovery={
+                "last_run_at": utc_now(),
+                "recovered": result["recovered"],
+                "skipped": result["skipped"],
+                "hung_notified": result["hung_notified"],
+            },
+            hung_notified=hung_map,
+        )
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return result
+
+
+def recover_tasks(args: argparse.Namespace) -> int:
+    """Manual recovery CLI: thin wrapper over reconcile_task_workers (B4)."""
+    root = project_root(Path(args.root) if args.root else None)
     try:
         with codex_lock(root):
-            for item in store.list():
-                if item.get("status") not in {"created", "planning", "executing", "reviewing"}:
-                    continue
-                try:
-                    with task_lock(root, item["id"]):
-                        stage = item.get("active_stage") or {
-                            "created": "plan", "planning": "plan",
-                            "executing": "execute", "reviewing": "review",
-                        }.get(item.get("status"), "unknown")
-                        workspace_root = root
-                        if item.get("worktree") is not None or (
-                            item.get("isolate") is True and stage != "plan"
-                        ):
-                            if stage == "plan":
-                                raise RuntimeError("У задачи на этапе plan неожиданно привязан worktree.")
-                            workspace_root, item = resolve_task_workspace(root, store, item)
-                            validate_plan_baseline(item, root)
-                        current_paths = git_status_paths(workspace_root)
-                        item["status"] = "interrupted"
-                        item["interrupted_stage"] = stage
-                        item["recovery_paths"] = current_paths
-                        item["recovery_hashes"] = hash_dirty_paths(workspace_root, current_paths)
-                        item["error"] = (
-                            "Процесс был прерван. Перед resume проверяются частичные изменения "
-                            "в исходном checkout или подтверждённом task worktree."
-                        )
-                        store.save(item)
-                        recovered += 1
-                except LockBusyError:
-                    skipped += 1
-                except (RuntimeError, OSError) as exc:
-                    skipped += 1
-                    print(f"Задача {item['id']} пропущена при recover: {exc}")
+            result = reconcile_task_workers(root, include_created=True)
     except RuntimeError as exc:
         print(f"Восстановление не запускалось: {exc}")
         return 2
-    print(f"Восстановлено записей прерванных задач: {recovered}; пропущено активных: {skipped}")
+    print(
+        f"Восстановлено записей прерванных задач: {result['recovered']}; "
+        f"пропущено активных: {result['skipped']}"
+    )
     print("Никакие файлы проекта не изменялись. Для продолжения используй resume ID после проверки статуса.")
     return 0
-
 
 
 def _resume_task_unlocked(args: argparse.Namespace) -> int:
@@ -1907,7 +2344,9 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
     try:
         if stage == "plan":
             planner_mode = item.get("planner_mode", "auto")
-            plan, source = generate_plan_for_item(root, item, planner_mode, args.codex_bin, args.timeout)
+            plan, source = generate_plan_for_item(
+                root, item, planner_mode, args.codex_bin, args.timeout,
+                research=getattr(args, "research", "auto"))
             item["plan"] = plan
             item["plan_source"] = source
             item["status"] = "planned"
@@ -1978,7 +2417,7 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
 def resume_task(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
-    with task_lock(root, args.id):
+    with task_lock(root, args.id), worker_slot(root, args.id, "resume"):
         item = store.load(args.id)
         if item.get("pause_requested"):
             if item.get("status") in {"planning", "executing", "reviewing"}:
@@ -2011,7 +2450,7 @@ def retry_task(args: argparse.Namespace) -> int:
     """Retry a failed stage in the same task record after validating its snapshot."""
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
-    with task_lock(root, args.id):
+    with task_lock(root, args.id), worker_slot(root, args.id, "retry"):
         item = store.load(args.id)
         stage = retry_stage_for_status(str(item.get("status", "")))
         if stage is None:
@@ -2266,6 +2705,32 @@ def _dispatch_watch_all_candidate(
         return "error", f"{exc.__class__.__name__}; статус {state}"
 
 
+def _refresh_dispatcher_workers(
+    monitor: RuntimeMonitor, runtime_base: dict, active_task_ids, started_at: str,
+) -> None:
+    """B1: keep this dispatcher's worker records fresh on every loop tick."""
+    pid = runtime_base.get("pid")
+    token = runtime_base.get("pid_start_token")
+    current_keys = set()
+    try:
+        ids = [value for value in active_task_ids if isinstance(value, str)] or [None]
+        for task_id in ids:
+            current_keys.add(RuntimeMonitor._worker_key("dispatcher", task_id))
+            monitor.upsert_worker({
+                "kind": "dispatcher", "task_id": task_id, "pid": pid,
+                "start_token": token, "heartbeat_at": utc_now(),
+                "started_at": started_at,
+                "stage": "dispatch" if task_id else "idle",
+                "lock_held": bool(task_id),
+            })
+        for record in monitor.read_workers():
+            if record.get("kind") == "dispatcher" and record.get("pid") == pid \
+                    and record.get("key") not in current_keys:
+                monitor.drop_worker("dispatcher", record.get("task_id"))
+    except (OSError, RuntimeError, ValueError):
+        pass  # observability must never break the dispatcher loop
+
+
 def watch_all_task(args: argparse.Namespace) -> int:
     """Run one leased dispatcher with durable heartbeat and live control settings."""
     root = project_root(Path(args.root) if args.root else None)
@@ -2343,6 +2808,14 @@ def watch_all_task(args: argparse.Namespace) -> int:
                             and (last_scan == 0.0 or now - last_scan >= poll_seconds)
                         ):
                             last_candidates = watch_all_candidates(store.list())
+                            try:
+                                reconcile_task_workers(
+                                    root, exclude_task_ids=set(futures.values()),
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                last_error = (
+                                    f"reconcile: {type(exc).__name__}: {exc}"
+                                )[:500]
                             active_ids = set(futures.values())
                             slots = max(0, min(4, control["workers"]) - len(futures))
                             for listed in last_candidates:
@@ -2385,6 +2858,10 @@ def watch_all_task(args: argparse.Namespace) -> int:
                             queue_paused=control["paused"],
                             last_error=last_error,
                         )
+                        _refresh_dispatcher_workers(
+                            monitor, runtime_base, list(futures.values()),
+                            started_at,
+                        )
                         if now - last_heartbeat_event >= 60:
                             monitor.events.emit("worker.heartbeat", payload={
                                 "pid": pid,
@@ -2401,6 +2878,12 @@ def watch_all_task(args: argparse.Namespace) -> int:
                             time.sleep(5)
                 return 0
             finally:
+                try:
+                    for record in monitor.read_workers():
+                        if record.get("kind") == "dispatcher" and record.get("pid") == pid:
+                            monitor.drop_worker("dispatcher", record.get("task_id"))
+                except (OSError, RuntimeError, ValueError):
+                    pass
                 monitor.update_runtime(
                     **runtime_base,
                     state="stopped",
@@ -2602,6 +3085,54 @@ def tools_command(args: argparse.Namespace) -> int:
     return 0 if outcome.status == "final" else 1
 
 
+def vision_status_command(root: Path, args: argparse.Namespace) -> int:
+    """C1: vision availability report — no network by default, no secrets.
+
+    Reads only the Provider Platform catalogue and the owner's free policy.
+    Exit codes: 0 = READY, 2 = NOT_CONFIGURED / VISION_UNAVAILABLE.
+    """
+    from ai_team.route_readiness import (
+        VERDICT_READY, capability_readiness, format_readiness, probe_ready_model,
+    )
+
+    report = capability_readiness(root, "vision", roles=("planner",))
+    verdict = str(report.get("verdict") or "")
+    label = (
+        "READY" if verdict == VERDICT_READY
+        else "NOT_CONFIGURED" if verdict == "NOT_CONFIGURED"
+        else "VISION_UNAVAILABLE"
+    )
+    lines = [f"VISION_STATUS: {label}"]
+    lines.extend(format_readiness(report, title=""))
+    if verdict != VERDICT_READY:
+        lines.append(
+            "Что настроить: модель с явной capability vision "
+            "(add-model --capabilities chat,vision), пара в бесплатном "
+            "allow-list роли planner и API-ключ провайдера в окружении "
+            "(имя переменной указано выше). Платные маршруты не используются."
+        )
+    if getattr(args, "probe", False):
+        if verdict != VERDICT_READY:
+            print("\n".join(lines))
+            print("PROBE: пропущен — нет готовой модели; сетевые запросы не выполнялись.")
+            return 2
+        probe = probe_ready_model(report)
+        if probe.get("ok"):
+            lines.append(
+                f"PROBE: ok · {probe.get('provider')}/{probe.get('model')} · "
+                f"request_id={str(probe.get('request_id') or '')[:40]}"
+            )
+        else:
+            lines.append(
+                "PROBE: failed · "
+                f"{str(probe.get('error') or probe.get('skipped') or 'unknown')[:300]}"
+            )
+    else:
+        lines.append("PROBE: не запрашивался (по умолчанию без сетевых запросов).")
+    print("\n".join(lines))
+    return 0 if verdict == VERDICT_READY else 2
+
+
 def vision_command(args: argparse.Namespace) -> int:
     """Real multimodal request: images + instruction through the Router.
 
@@ -2614,9 +3145,17 @@ def vision_command(args: argparse.Namespace) -> int:
     from ai_team.router_cooldowns import RouterCooldownError
 
     root = project_root(Path(args.root) if args.root else None)
+    if str(getattr(args, "vision_action", "") or "") == "status":
+        return vision_status_command(root, args)
     image_paths = list(args.image or [])
     if not image_paths or len(image_paths) > attachment_store.MAX_ATTACHMENTS_PER_TASK:
-        print("Нужно от1 до6 изображений (--image).", file=sys.stderr)
+        if getattr(args, "probe", False):
+            print("Для пробы используй: ai-team vision status --probe.",
+                  file=sys.stderr)
+            return 1
+        print("Нужно от1 до6 изображений (--image). "
+              "Для отчёта о готовности: ai-team vision status",
+              file=sys.stderr)
         return 1
     prompt = str(args.prompt or "").strip()
     if not prompt or len(prompt) > 4000:
@@ -2729,6 +3268,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.set_defaults(isolate=True)
     run.add_argument("--codex-bin", default="codex")
     run.add_argument("--timeout", type=int, default=3600)
+    run.add_argument("--research", choices=("auto", "tools", "off"), default="auto",
+                      help="auto: инструменты планировщика при возможности, иначе честный текстовый режим; tools: строго инструменты; off: без исследований")
     run.set_defaults(func=run_full_task)
 
     plan = sub.add_parser("plan", help="исследовать проект и подготовить план без изменений")
@@ -2740,6 +3281,8 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--allow-router", action="store_true", help=argparse.SUPPRESS)  # backward-compatible alias
     plan.add_argument("--codex-bin", default="codex")
     plan.add_argument("--timeout", type=int, default=1800)
+    plan.add_argument("--research", choices=("auto", "tools", "off"), default="auto",
+                      help="auto: инструменты Planner, при недоступности — честный текстовый режим; tools: строго инструменты; off: только статический индекс")
     plan.set_defaults(func=create_plan)
 
     execute = sub.add_parser("execute", help="выполнить ранее изученный план через Codex (явное подтверждение владельца)")
@@ -2827,13 +3370,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     vision_cmd = sub.add_parser(
         "vision",
-        help="реальный мультимодальный запрос: изображения + инструкция через Router")
-    vision_cmd.add_argument("--prompt", required=True, help="инструкция к изображению")
-    vision_cmd.add_argument("--image", action="append", required=True,
+        help="реальный мультимодальный запрос или статус vision-маршрутов")
+    vision_cmd.add_argument(
+        "vision_action", nargs="?", choices=("status",), default=None,
+        help="status: отчёт о готовности vision без сетевых запросов")
+    vision_cmd.add_argument("--prompt", help="инструкция к изображению")
+    vision_cmd.add_argument("--image", action="append",
                             help="путь к изображению (можно повторять, до6)")
     vision_cmd.add_argument("--role", default="planner",
                             choices=("general", "planner", "coder", "reviewer", "tester"))
     vision_cmd.add_argument("--task", help="сохранить результат в vision_notes задачи")
+    vision_cmd.add_argument(
+        "--probe", action="store_true",
+        help="status: выполнить один реальный запрос к первой ГОТОВОЙ модели "
+             "(по умолчанию сетевые запросы не выполняются)")
     vision_cmd.set_defaults(func=vision_command)
 
     attach_cmd = sub.add_parser(

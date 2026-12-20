@@ -599,6 +599,69 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         self.assertIn("coder/execute", text)
         self.assertIn(item["id"], text)
 
+    def test_worker_recovery_events_notify_owner_once(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller.events.emit(
+            "worker.hung", task_id="0123456789",
+            payload={"stage": "execute", "age_seconds": 1200},
+        )
+        controller.events.emit(
+            "worker.recovered", task_id="0123456789",
+            payload={"reason": "task_lock_free_owner_dead"},
+        )
+        controller.events.emit(
+            "dispatcher.stalled", payload={"heartbeat_age_seconds": 180},
+        )
+        controller._poll_system_events()
+        self.assertEqual(len(controller.api.messages), 1)
+        text = controller.api.messages[0][1]
+        self.assertIn("worker.hung", text)
+        self.assertIn("worker.recovered", text)
+        self.assertIn("dispatcher.stalled", text)
+        # cursor: a second poll must not re-notify (single-shot per event)
+        controller._poll_system_events()
+        self.assertEqual(len(controller.api.messages), 1)
+
+    def test_dashboard_shows_worker_registry_and_pending_recovery(self):
+        from ai_team.runtime_monitor import _process_start_token
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        store = MODULE.TaskStore(self.root)
+        item = store.create(
+            "Pending recovery", "Owner died before finishing", [],
+            auto_pipeline=True, isolate=True,
+        )
+        item["status"] = "executing"
+        item["active_stage"] = "execute"
+        store.save(item)
+        controller.monitor.upsert_worker({
+            "kind": "cli", "task_id": item["id"], "pid": os.getpid(),
+            "start_token": _process_start_token(os.getpid()),
+            "heartbeat_at": MODULE.utc_now() if hasattr(MODULE, "utc_now")
+            else __import__("ai_team.runtime_monitor", fromlist=["utc_now"]).utc_now(),
+            "started_at": __import__("ai_team.runtime_monitor", fromlist=["utc_now"]).utc_now(),
+            "stage": "execute", "lock_held": False,
+        })
+        controller._show_dashboard(12345)
+        text = controller.api.messages[-1][1]
+        self.assertIn("Воркеры:", text)
+        self.assertIn("cli", text)
+        self.assertIn("Ожидают восстановления", text)
+        self.assertIn(item["id"], text)
+        # no secret material ever appears in the dashboard
+        self.assertNotIn("sk-", text)
+
+    def test_dashboard_shows_vision_status_without_secrets(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller._show_dashboard(12345)
+        text = controller.api.messages[-1][1]
+        self.assertIn("Vision:", text)
+        self.assertTrue(any(
+            label in text
+            for label in ("READY", "NOT_CONFIGURED", "VISION_UNAVAILABLE")
+        ), text)
+        self.assertNotIn("sk-", text)
+        self.assertNotIn("api_key=", text)
+
     def test_autonomy_callback_changes_shared_dispatcher_control(self):
         controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
         controller.handle_callback(
