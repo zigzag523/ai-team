@@ -1,0 +1,182 @@
+"""AUTONOMOUS QUALITY ENGINE (Milestone 2.1, Part C + E): acceptance tests.
+
+Covers: offline acceptance, live acceptance without keys, secret redaction,
+safe diagnostic ZIP build, Android-reboot honesty, full-mode summary parsing.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from ai_team import acceptance
+
+
+class AcceptanceTestCase(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.env = patch.dict(os.environ, {
+            "XDG_CONFIG_HOME": str(self.base / "config"),
+            "XDG_STATE_HOME": str(self.base / "state"),
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.root = self.base / "repo"
+        (self.root / ".codex").mkdir(parents=True)
+        (self.root / "scripts").mkdir()
+        (self.root / "AGENTS.md").write_text("Local test rules.", encoding="utf-8")
+        (self.root / "scripts" / "health_check.py").write_text(
+            "print('[OK] health')\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.out = self.base / "out"
+
+    def _args(self, **overrides):
+        data = {"root": str(self.root), "full": False, "live": False,
+                "zip": False, "out": str(self.out)}
+        data.update(overrides)
+        return SimpleNamespace(**data)
+
+
+class OfflineAcceptanceTests(AcceptanceTestCase):
+    # ── E: offline acceptance runs without network and reports 16 checks ──
+    def test_offline_acceptance_writes_reports(self):
+        with patch.object(acceptance, "_run",
+                          wraps=acceptance._run) as run_spy:
+            rc = acceptance.run_acceptance(self._args(zip=True))
+        self.assertIn(rc, (0, 1))
+        json_path = self.out / "acceptance-report.json"
+        txt_path = self.out / "acceptance-report.txt"
+        self.assertTrue(json_path.is_file())
+        self.assertTrue(txt_path.is_file())
+        report = json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(report["checks"]), 16)
+        allowed = {"PASS", "FAIL", "WARNING", "NOT_CONFIGURED", "NOT_TESTED"}
+        for check in report["checks"]:
+            self.assertIn(check["status"], allowed, check)
+            self.assertTrue(check["detail"])
+        # no network commands: only python/git/codex/health subprocesses
+        for call in run_spy.call_args_list:
+            cmd = call.args[0] if call.args else call.kwargs.get("cmd", [])
+            self.assertNotIn("curl", str(cmd))
+        # zip present and verified
+        self.assertTrue(report["zip"]["ok"])
+        self.assertTrue((self.out / "acceptance-diagnostics.zip").is_file())
+        # missing key is never masked as success
+        router_check = next(c for c in report["checks"] if c["id"] == "5")
+        self.assertIn(router_check["status"],
+                      {"NOT_CONFIGURED", "WARNING", "PASS"})
+
+    # ── E: missing key → NOT_CONFIGURED, never PASS ───────────────────
+    def test_missing_keys_are_not_reported_as_pass(self):
+        status, detail = acceptance.check_free_routes_and_keys()
+        self.assertEqual(status, "NOT_CONFIGURED")
+        self.assertIn("не заданы", detail)
+
+
+class LiveAcceptanceTests(AcceptanceTestCase):
+    # ── E: live acceptance without keys → honest statuses, no router ──
+    def test_live_without_keys_never_calls_router(self):
+        # Load the orchestrator the same way acceptance does, then forbid calls.
+        orchestrator = acceptance._load_orchestrator()
+        with patch.object(orchestrator, "_router_generate_ex",
+                          side_effect=AssertionError("router must not be called")):
+            live = acceptance.run_live_checks(self.root, timeout_seconds=5)
+        self.assertEqual(live["tool_calling"]["status"],
+                         acceptance.NOT_CONFIGURED)
+        self.assertEqual(live["vision"]["status"], acceptance.NOT_CONFIGURED)
+        # physical Android reboot is never claimed verified from software
+        self.assertEqual(live["android_reboot"]["status"],
+                         acceptance.NOT_TESTED)
+        self.assertIn("НЕ проверялось", live["android_reboot"]["detail"])
+
+
+class RedactionAndZipTests(AcceptanceTestCase):
+    # ── E: secret redaction ───────────────────────────────────────────
+    def test_secret_patterns_are_redacted(self):
+        samples = [
+            "ключ sk-abcdefghijklmnop1234567890 в отчёте",
+            "token=ghp_abcdefghijklmnoprstuvwxyz123456",
+            "bot 123456789:AAHdqTcvCH1vGWJxfSe4S1K7FA8HW1k1ZQ",
+            "OPENROUTER_API_KEY=sk-or-v1-abcdef1234567890abcdef",
+        ]
+        for sample in samples:
+            cleaned = acceptance._redact(sample)
+            self.assertIsNone(acceptance._find_secret(cleaned), cleaned)
+
+    # ── E: ZIP refuses to be written when a secret would leak ────────
+    def test_zip_refuses_secret_content(self):
+        report = {
+            "schema_version": 1, "root": str(self.root),
+            "generated_at": "2026-01-01T00:00:00+00:00",
+            "mode": {"full": False, "live": False},
+            "checks": [], "overall": "PASS",
+            "debug": "leaked key sk-abcdefghijklmnop1234567890",
+        }
+        out = self.out / "diagnostics.zip"
+        result = acceptance.build_diagnostics_zip(report, out)
+        self.assertFalse(result["ok"])
+        self.assertFalse(out.exists(), "zip must not be saved on secret hit")
+
+    # ── E: safe ZIP build — only sanitized reports, verified ─────────
+    def test_zip_build_is_sanitized_and_verified(self):
+        report = {
+            "schema_version": 1, "root": str(self.root),
+            "generated_at": "2026-01-01T00:00:00+00:00",
+            "mode": {"full": False, "live": False},
+            "checks": [{"id": "1", "name": "Python", "status": "PASS",
+                        "detail": "ok"}],
+            "overall": "PASS",
+        }
+        # plant a secret in the workspace: it must NOT reach the archive
+        (self.root / "private.env").write_text(
+            "OPENROUTER_API_KEY=sk-supersecretvalue1234567890\n",
+            encoding="utf-8")
+        out = self.out / "diagnostics.zip"
+        result = acceptance.build_diagnostics_zip(report, out)
+        self.assertTrue(result["ok"], result)
+        import zipfile
+        with zipfile.ZipFile(out) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(
+                set(archive.namelist()),
+                {"acceptance-report.json", "acceptance-report.txt",
+                 "env-facts.json"})
+            blob = b"".join(archive.read(name) for name in archive.namelist())
+        self.assertNotIn(b"sk-supersecretvalue", blob)
+        self.assertNotIn(b"private.env", blob)
+
+    # ── E: full-mode summary parsing (counts, exit code) ──────────────
+    def test_full_summary_parsing(self):
+        fake_output = (
+            "............\n"
+            "607 passed, 105 subtests passed, 3 skipped in 19.41s\n"
+        )
+        with patch.object(acceptance, "_run", return_value=(0, fake_output)):
+            data = acceptance.run_full_checks(self.root)
+        self.assertEqual(data["exit_code"], 0)
+        self.assertEqual(data["counts"]["passed"], 607)
+        self.assertEqual(data["counts"]["skipped"], 3)
+        self.assertEqual(data["counts"]["failed"], 0)
+        self.assertIn("607 passed", data["summary"])
+
+    def test_full_failure_surfaces_failures(self):
+        fake_output = (
+            "FAILED tests/test_x.py::test_a - assert 1 == 2\n"
+            "1 failed, 606 passed in 20.00s\n"
+        )
+        with patch.object(acceptance, "_run", return_value=(1, fake_output)):
+            data = acceptance.run_full_checks(self.root)
+        self.assertEqual(data["exit_code"], 1)
+        self.assertEqual(data["counts"]["failed"], 1)
+        self.assertEqual(data["failures"], ["tests/test_x.py::test_a"])
+
+
+if __name__ == "__main__":
+    unittest.main()

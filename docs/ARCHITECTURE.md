@@ -4,19 +4,25 @@
 
 1. `.codex/tools/ai_team_orchestrator.py` — CLI и конечный автомат задач: `plan`, `execute`, `review`, `resume`, `watch`, `status`, `inspect`, `doctor`.
 2. `ai_team/project_intelligence.py` — read-only статический анализ целевого проекта, профиль архитектуры, зависимостей, точек входа, тестов и Python import graph.
-3. `llm_router.py` — текстовые вызовы провайдеров. Это не клиент с tool-calling и не замена Codex CLI.
+3. `llm_router.py` — вызовы провайдеров: текстовый режим и режим tool-calling (Router **запрашивает** tool calls через `Result.tool_calls`, но не исполняет их). Не замена Codex CLI.
 4. `ai_team/router_policy.py` — локальный allow-list разрешённых пар provider/model.
 5. `ai_team/router_budget.py`, `router_cooldowns.py`, `codex_usage.py` — локальные ограничения, backoff и снимок квоты Codex.
 6. `ai_team/router_patch.py` — проверка подготовленных unified diff до применения.
 7. `ai_team/agent_registry.py`, `stats.py` — состояния агентов и статистика.
-8. `ai_team/telegram_controller.py` — необязательная внешняя панель управления, запускаемая только вручную.
+8. `ai_team/telegram_controller.py` — внешняя панель управления; запускается вручную или через сервис.
+9. `ai_team/service.py` + `scripts/ai-team-service` — единый жизненный цикл `start|stop|restart|status|logs|doctor|install-autostart` для Telegram и dispatcher: pid+start_token от дублей, кооперативная остановка, ротация логов, Termux:Boot.
+10. `ai_team/project_registry.py`, `github_host.py` — реестр подключённых проектов (XDG, атомарно, без секретов) и операции GitHub через `gh` (без `gh auth token`); раздел «📁 Репозитории».
+11. `ai_team/tool_runtime.py`, `tool_sets.py` — Agent Tool Runtime: реестр, permission-тиры, валидация, аудит, лимиты цикла и инструменты этапов A–G (см. docs/AGENT_TOOLS.md).
+12. `ai_team/attachments.py` — приватное per-project хранилище вложений-изображений (Vision 1.0): magic-byte проверка, лимиты, атомарные 600/700-файлы вне Git-дерева, pending-записи для рестартов, перенос в каталог задачи, очистка с защитой активных задач.
 
 ## Потоки
 
 - Планирование и анализ могут выполняться Router только для явно разрешённой роли/модели; в противном случае применяется определённый CLI-путь.
 - Изменения файлов выполняются Codex CLI в sandbox с явным разрешением владельца.
 - Результат проходит отдельное ревью; применение Router diff повторно проверяется локально.
-- Данные задач привязаны к хешу абсолютного пути Git-проекта, поэтому состояние разных рабочих проектов разделяется.
+- Данные задач привязаны к хешу абсолютного пути Git-проекта, поэтому состояние разных рабочих проектов разделяется. Переключение активного проекта в реестре меняет корень при следующем старте сервиса; во время выполнения активных задач переключение отклоняется.
+- Tool-цикл (`run_tool_loop`): Router возвращает tool calls → Runtime валидирует схему и права, исполняет через зарегистрированный handler, пишет secret-free аудит и `tool`-сообщение обратно; каждая итерация персистится. Лимиты: итерации, число вызовов, дедлайн, token-бюджет, отмена, детект циклов.
+- Vision 1.0: изображение из Telegram → `attachments` (staging) → job `vision` → `ai-team vision` (Router c `vision`-capability, адаптер+модель проверяют явно) → анализ в запрос плана → вложения переносятся в запись задачи. Без подтверждённой бесплатной vision-модели — явный отказ, без текстового/платного fallback (см. docs/TELEGRAM_CONTROLLER.md, docs/PROVIDER_PLATFORM.md).
 
 ## Хранилища
 
@@ -24,7 +30,7 @@
 
 ## Ограничения
 
-Router принимает только обычный текст и не предоставляет инструментов Codex. В текущем релизе ключи провайдеров читаются только из переменных окружения. Router не импортирует `api_manager.py` из целевого проекта или глобального Python path; локальное зашифрованное хранилище ключей не поставляется.
+Router сам не исполняет OS-команды: выполнение инструментов вынесено в Agent Tool Runtime (`tool_runtime`/`tool_sets`), который не имеет универсального `run_shell` — только allowlist-команды с grant-правами. Codex CLI остаётся основным исполнителем кода. В текущем релизе ключи провайдеров читаются только из переменных окружения. Router не импортирует `api_manager.py` из целевого проекта или глобального Python path; локальное зашифрованное хранилище ключей не поставляется.
 
 
 ## Разделение установки и рабочего проекта
@@ -45,6 +51,37 @@ Router принимает только обычный текст и не пре�
 
 Это предотвращает потерю изменений при одновременной работе CLI и Telegram и даёт проверяемую историю состояния без смены формата schema v1.
 
+
+## Реестр воркеров и восстановление (AUTONOMY 2.0)
+
+`ai_team/runtime_monitor.py` дополнительно ведёт `runtime/workers.json` —
+записи per-worker: `kind` (cli/dispatcher), `task_id`, `pid` +
+`pid_start_token` (защита от переиспользования PID), `heartbeat_at`,
+`started_at`, `stage`. Регистрация: `worker_slot` вокруг task_lock в
+`create_plan/execute/review/resume/retry`; dispatcher обновляет свои записи
+каждый цикл и снимает их при выходе. Живость всегда перепроверяется по
+реальному процессу и task_lock при чтении (working/slow/stale/dead).
+
+`reconcile_task_workers` (общий для `ai-team recover` и dispatcher):
+активная задача со **свободным** lock → владелец мёртв (kernel-истина) →
+`interrupted` + поля `recovery_*`/`worker_recovery` + событие
+`worker.recovered` (worktree и история сохраняются); активная задача с
+занятым lock старше 15 минут → событие `worker.hung` не чаще раза в час,
+задача не валяется и процессы не убиваются. События `worker.recovered`,
+`worker.hung`, `dispatcher.stalled` входят в уведомления Telegram
+(одноразово через cursor журнала). Snapshot dashboard дополнительно
+содержит `workers_detail`, `pending_recovery`, `hung_tasks`, `recovery`.
+
+## Диагностика готовности маршрутов (VISION 1.1 / O3)
+
+`ai_team/route_readiness.py` — единый диагностика «может ли проект сейчас
+отправлять запросы с capability X через подтверждённый бесплатный маршрут»:
+каталог Provider Platform (явная capability, адаптер, enabled, billing
+free), пара в `router_free_routes` нужных ролей, наличие API-ключа по
+**имени переменной** (значение не читается в отчёт). Verdict'ы READY /
+NOT_CONFIGURED / UNAVAILABLE; сеть по умолчанию нет, `--probe` — один
+реальный запрос только к первой READY-модели. Используется преflight'ом
+plan/run и командой `ai-team vision status` (второго каталога моделей нет).
 
 ## Диагностика повреждённых записей
 
@@ -97,3 +134,36 @@ check-supervisor|check-dispatcher}`, Termux:Boot — `scripts/termux/`.
 принудительные остановки приложений ОС не могут быть предотвращены программно —
 после любого убийства процесса состояние восстанавливается, но работа
 приостанавливается до следующего разрешённого запуска.
+## Автономный Quality Engine (MILESTONE 2.1)
+
+Независимая проверка качества внутри общего TaskStore и Tool Runtime
+(без второго оркестратора и без новых прав агентов):
+
+- **Tester (этап теста внутри review)** — `run_tester_stage` в
+  `.codex/tools/ai_team_orchestrator.py`: tool-loop роли `tester`
+  (стейджи A,B,C,E,G — **без D**, запись в проект запрещена политикой),
+  bounded лимиты (итерации/вызовы/таймаут/токены), контракт отчёта
+  `TESTER_VERDICT: PASS|FAIL` + `CHECK:` + `FINDING:`. PASS без
+  подтверждённых CHECK — не успех (`inavailable`-статусы честные:
+  `unavailable` при отсутствии tools-маршрута, `error` при сбое провайдера).
+- **Reviewer (A2/A3)** — `router_review` сначала пытается пройти
+  инструментальный цикл (чтение diff/файлов, аудит в
+  `runtime/tool-history.jsonl`); без маршрута с capability `tools` —
+  прежний текстовый режим через `_router_generate`. Вердикт всегда
+  привязан к задаче и snapshot (`review_snapshot`).
+- **Gate (B1/B2)** — APPROVE при `tester_status ∈ {fail,error,incomplete}`
+  конвертируется в один ограниченный цикл исправления с структурированным
+  списком ошибок в `review_feedback`; `MAX_REPAIR_CYCLES = 2` не меняется;
+  COMPLETE при неразрешённых ошибках запрещён.
+- **Snapshot (B3/B4)** — `tester_snapshot`/`review_snapshot` в TaskStore
+  (bounded-поля, валидация при сохранении): идентичный snapshot после
+  рестарта переиспользует результат, изменение файлов делает прежний
+  вердикт недействительным; результаты Tester сохраняются до ревью, поэтому падение
+  Reviewer/рестарт не теряют их; пауза Router возобновляется через
+  `resume`.
+- **Worktree lifecycle** — цикл исправления может вернуть статус `planned`
+  только с точным набором `after_paths` исполнителя; посторонние
+  изменения по-прежнему уводят запись в `needs_review`.
+- **Приёмка** — `ai_team/acceptance.py` + команда `ai-team acceptance`
+  (офлайн 1–16, `--full`, `--live` только free allow-list, `--zip` с
+  проверкой архива и сканом на секреты).

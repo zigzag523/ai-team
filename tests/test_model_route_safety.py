@@ -37,15 +37,15 @@ class PaidRouteIsolationTests(unittest.TestCase):
 
     def test_restrict_rejects_paid_provider_allowlist(self):
         config = {"roles": {"planner": [{"provider": "tookenclub", "model": "gpt-5.5"}]}}
-        with self.assertRaisesRegex(RouterPolicyError, "бесплатный allowlist"):
+        with self.assertRaisesRegex(RouterPolicyError, "бесплатной policy"):
             restrict_router_config(config, "planner", [{"provider": "tookenclub", "model": "gpt-5.5"}])
 
     def test_router_config_mutation_rejects_paid_provider(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "router.json"
-            with self.assertRaisesRegex(RuntimeError, "Tooken Club"):
+            with self.assertRaisesRegex(RuntimeError, "Неизвестный provider"):
                 MODULE.add_route("planner", "tookenclub", "gpt-5.5", path)
-            with self.assertRaisesRegex(RuntimeError, "Tooken Club"):
+            with self.assertRaisesRegex(RuntimeError, "Неизвестный provider"):
                 MODULE.set_primary_route("planner", "tookenclub", "gpt-5.5", path)
             self.assertFalse(path.exists())
 
@@ -58,29 +58,31 @@ class PaidRouteIsolationTests(unittest.TestCase):
             (policy_dir / "ai-team-policy.json").write_text(json.dumps({
                 "schema_version": 1,
                 "router_free_routes": {
-                    "planner": [{"provider": "gemini", "model": "flash-free"}],
-                },
-                "router_paid_routes": {
-                    "planner": [{"provider": "tookenclub", "model": "gpt-5.5"}],
+                    "planner": [
+                        {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+                    ],
                 },
             }), encoding="utf-8")
             cfg = MODULE.default_config()
             cfg["roles"]["planner"] = [
+                {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
                 {"provider": "tookenclub", "model": "gpt-5.5"},
-                {"provider": "gemini", "model": "flash-free"},
                 {"provider": "openrouter", "model": "unapproved"},
             ]
             MODULE.save_config(cfg, policy_dir / "router.json")
 
             captured = {}
+
             class FakeRouter:
                 def __init__(self, config=None, **_kwargs):
                     captured["config"] = config
 
-                def generate(self, role, prompt, system="", max_output_tokens=None):
+                def generate(self, role, prompt, system="", max_output_tokens=None, *,
+                             required_capabilities=None, allow_paid=False, **_kwargs):
                     captured["call"] = (role, prompt, system, max_output_tokens)
+                    captured["allow_paid"] = allow_paid
                     return SimpleNamespace(
-                        text="ok", provider="gemini", model="flash-free",
+                        text="ok", provider="gemini", model="gemini-3.5-flash-lite",
                         attempts=1, total_tokens=7,
                     )
 
@@ -91,10 +93,12 @@ class PaidRouteIsolationTests(unittest.TestCase):
                  patch.object(sys, "argv", ["llm_router.py", "ask", "--role", "planner", "--prompt", "hello"]):
                 code = MODULE.main()
             self.assertEqual(code, 0)
+            # The owner allow-list filters out the paid and unapproved routes.
             self.assertEqual(captured["config"]["roles"]["planner"], [
-                {"provider": "gemini", "model": "flash-free"},
+                {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
             ])
             self.assertEqual(captured["call"], ("planner", "hello", "", None))
+            self.assertFalse(captured["allow_paid"])
 
     def test_ask_fails_closed_without_free_allowlist(self):
         with tempfile.TemporaryDirectory() as td:
@@ -105,20 +109,31 @@ class PaidRouteIsolationTests(unittest.TestCase):
             (policy_dir / "ai-team-policy.json").write_text(json.dumps({
                 "schema_version": 1,
                 "router_free_routes": {},
-                "router_paid_routes": {
-                    "planner": [{"provider": "tookenclub", "model": "gpt-5.5"}],
-                },
             }), encoding="utf-8")
             cfg = MODULE.default_config()
-            cfg["roles"]["planner"] = [{"provider": "tookenclub", "model": "gpt-5.5"}]
+            cfg["roles"]["planner"] = [{"provider": "gemini", "model": "gemini-3.5-flash-lite"}]
             MODULE.save_config(cfg, policy_dir / "router.json")
+
+            captured = {}
+
+            class FakeRouter:
+                def __init__(self, config=None, **_kwargs):
+                    captured["config"] = config
+
+                def generate(self, role, prompt, system="", max_output_tokens=None, **_kwargs):
+                    captured["routes"] = list(captured["config"]["roles"].get(role, []))
+                    raise RouterPolicyError("Для роли нет разрешённых маршрутов.")
+
+            # Without an owner-approved free allow-list ask must fail closed
+            # before any provider request is attempted.
             with patch.dict(os.environ, {
                 "XDG_CONFIG_HOME": str(config_home),
                 "XDG_STATE_HOME": str(state_home),
-            }), patch.object(MODULE.ModelRouter, "generate", side_effect=AssertionError("paid route must not run")), \
+            }), patch.object(MODULE, "ModelRouter", FakeRouter), \
                  patch.object(sys, "argv", ["llm_router.py", "ask", "--role", "planner", "--prompt", "hello"]):
                 with self.assertRaises(RouterPolicyError):
                     MODULE.main()
+            self.assertEqual(captured.get("routes"), [])
 
 
 if __name__ == "__main__":

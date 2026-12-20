@@ -51,11 +51,11 @@ class RouterMoveRouteTests(unittest.TestCase):
             cfg["roles"]["planner"] = [
                 {"provider": "gemini", "model": "a"},
                 {"provider": "openrouter", "model": "b"},
-                {"provider": "groq", "model": "c"},
+                {"provider": "gemini", "model": "c"},
             ]
             ROUTER.save_config(cfg, path)
             moved = ROUTER.move_route("planner", 3, "up", path)
-            self.assertEqual(moved, {"provider": "groq", "model": "c"})
+            self.assertEqual(moved, {"provider": "gemini", "model": "c"})
             routes = ROUTER.load_config(path)["roles"]["planner"]
             self.assertEqual([item["model"] for item in routes], ["a", "c", "b"])
             ROUTER.move_route("planner", 1, "down", path)

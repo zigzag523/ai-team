@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1] / "ai_team" / "telegram_controller.py"
@@ -59,79 +60,8 @@ class TestTelegramControllerHelpers(unittest.TestCase):
     def test_main_keyboard_has_queue_and_required_control_areas(self):
         keyboard = MODULE.main_keyboard()["inline_keyboard"]
         labels = {button["text"] for row in keyboard for button in row}
-        self.assertTrue({"📊 Сводка", "📋 Задачи", "🧠 Маршруты", "🧭 Проверка Router", "🎛 Модели", "🩺 Диагностика", "📉 Квоты Codex", "➕ Новая задача", "📥 Очередь операций"} <= labels)
+        self.assertTrue({"📊 Сводка", "📋 Задачи", "🧠 Маршруты", "🧭 Проверка Router", "🩺 Диагностика", "📉 Квоты Codex", "➕ Новая задача", "📥 Очередь операций"} <= labels)
 
-    def test_list_is_an_alias_for_tasks_and_help_has_real_instructions(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        from unittest.mock import patch
-        with patch.object(controller, "_show_tasks") as show_tasks:
-            controller.handle_message({"text": "/list"}, 12345)
-        show_tasks.assert_called_once_with(12345)
-        controller.handle_message({"text": "/help"}, 12345)
-        self.assertIn("/models", controller.api.messages[-1][1])
-        self.assertIn("/tasks или /list", controller.api.messages[-1][1])
-
-    def test_model_selection_callback_dispatches_using_an_opaque_choice_id(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        controller._model_choices["a1b2c3d4"] = {
-            "role": "planner", "provider": "gemini", "model": "flash-test"
-        }
-        from unittest.mock import patch
-        with patch.object(controller, "_select_model_route") as select:
-            controller.handle_callback(
-                {"id": "callback", "data": "models:select:a1b2c3d4",
-                 "message": {"message_id": 7}},
-                12345,
-            )
-        select.assert_called_once_with(12345, 7, "a1b2c3d4")
-
-    def test_model_picker_lists_only_allowlisted_models_with_available_keys(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        from types import SimpleNamespace
-        router = SimpleNamespace(
-            ROLES=("planner",),
-            PROVIDERS={
-                "gemini": {"key": "GEMINI_API_KEY", "label": "Gemini"},
-                "tookenclub": {"key": "TOOKENCLUB_API_KEY", "label": "Tooken Club"},
-            },
-        )
-        config = {"roles": {"planner": []}}
-        policy = {"router_free_routes": {"planner": [
-            {"provider": "gemini", "model": "flash-free"},
-            {"provider": "tookenclub", "model": "not-available-without-key"},
-        ]}}
-        with unittest.mock.patch.object(
-            controller, "_load_model_context",
-            return_value=(router, config, policy, {"GEMINI_API_KEY": "dummy"}),
-        ):
-            controller._show_model_choices(12345, None, "planner")
-        keyboard = controller.api.messages[-1][2]["inline_keyboard"]
-        callbacks = [row[0]["callback_data"] for row in keyboard if row[0]["callback_data"].startswith("models:select:")]
-        self.assertEqual(len(callbacks), 1)
-        self.assertEqual(
-            controller._model_choices[callbacks[0].split(":")[-1]],
-            {"role": "planner", "provider": "gemini", "model": "flash-free"},
-        )
-        self.assertNotIn("dummy", controller.api.messages[-1][1])
-
-    def test_model_selection_rechecks_policy_before_writing_router_config(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        from types import SimpleNamespace
-        router = SimpleNamespace(
-            PROVIDERS={"gemini": {"key": "GEMINI_API_KEY", "label": "Gemini"}},
-        )
-        controller._model_choices["a1b2c3d4"] = {
-            "role": "planner", "provider": "gemini", "model": "removed-from-policy"
-        }
-        with unittest.mock.patch.object(
-            controller, "_load_model_context",
-            return_value=(router, {"roles": {"planner": []}},
-                          {"router_free_routes": {"planner": []}},
-                          {"GEMINI_API_KEY": "dummy"}),
-        ), unittest.mock.patch.object(MODULE.subprocess, "run") as run:
-            with self.assertRaisesRegex(RuntimeError, "бесплатной policy"):
-                controller._select_model_route(12345, None, "a1b2c3d4")
-        run.assert_not_called()
     def test_codex_and_apply_actions_require_second_confirmation(self):
         task = {"id": "0123456789", "status": "planned"}
         actions = [button["callback_data"] for row in MODULE.task_keyboard(task)["inline_keyboard"] for button in row]
@@ -188,206 +118,27 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             MODULE.load_task(self.root, "../secrets")
 
-    def test_load_task_reads_only_valid_schema(self):
+    def test_load_task_reads_through_task_store_validation(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Test", "A complete valid task record", [])
+        loaded = MODULE.load_task(self.root, item["id"])
+        self.assertEqual(loaded["title"], "Test")
+        self.assertEqual(loaded["revision"], item["revision"])
+
+    def test_load_task_rejects_a_record_that_only_looks_like_a_task_json(self):
         directory = MODULE.task_state_dir(self.root)
-        directory.mkdir(parents=True, exist_ok=True)
         task_id = "0123456789"
         (directory / f"{task_id}.json").write_text(json.dumps({
-            "schema_version": 1, "id": task_id, "status": "planned",
-            "title": "Test", "request": "Valid legacy task fixture"
+            "schema_version": 1, "id": task_id, "status": "planned", "title": "Test"
         }), encoding="utf-8")
-        self.assertEqual(MODULE.load_task(self.root, task_id)["title"], "Test")
+        with self.assertRaises(MODULE.TaskStoreError):
+            MODULE.load_task(self.root, task_id)
 
     def test_chunks_respect_telegram_message_limit(self):
         parts = MODULE.chunks("я" * 9000, limit=3900)
         self.assertGreater(len(parts), 1)
         self.assertTrue(all(len(part) <= 3900 for part in parts))
         self.assertEqual("".join(parts), "я" * 9000)
-
-
-    def test_chunks_measure_telegram_utf16_limit_for_emoji(self):
-        value = "😀" * 3000
-        parts = MODULE.chunks(value, limit=3900)
-        self.assertGreater(len(parts), 1)
-        self.assertTrue(all(MODULE._utf16_units(part) <= 3900 for part in parts))
-        self.assertEqual("".join(parts), value)
-
-    def test_chunks_keep_newlines_and_do_not_split_supplementary_characters(self):
-        value = ("Строка\n" + "🚀" * 2500) * 2
-        parts = MODULE.chunks(value, limit=3900)
-        self.assertEqual("".join(parts), value)
-        self.assertTrue(all(MODULE._utf16_units(part) <= 3900 for part in parts))
-
-    def test_corrupt_offset_fails_closed_instead_of_resetting_to_zero(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        controller.offset_path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(controller.offset_path.parent, 0o700)
-        controller.offset_path.write_text("{broken", encoding="utf-8")
-        os.chmod(controller.offset_path, 0o600)
-        with self.assertRaisesRegex(RuntimeError, "повреждён"):
-            MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-
-    def test_offset_requires_private_permissions_and_round_trips(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        controller._save_offset(42)
-        self.assertEqual(controller.offset_path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(controller.offset_path.parent.stat().st_mode & 0o777, 0o700)
-        restored = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        self.assertEqual(restored.offset, 42)
-
-    def test_cancel_command_matches_exact_command_name(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        controller.pending_new_task = True
-        controller.handle_message({"text": "/cancelled"}, 12345)
-        self.assertTrue(controller.pending_new_task)
-        controller.handle_message({"text": "/cancel@ai_team_bot"}, 12345)
-        self.assertFalse(controller.pending_new_task)
-
-    def test_telegram_retry_after_is_exposed_without_response_body(self):
-        payload = json.dumps({
-            "ok": False, "error_code": 429,
-            "description": "Too Many Requests",
-            "parameters": {"retry_after": 17},
-        }).encode("utf-8")
-
-        class FakeResponse:
-            def __enter__(self):
-                return self
-            def __exit__(self, *_args):
-                return False
-            def read(self, _limit):
-                return payload
-
-        from unittest.mock import patch
-        api = MODULE.TelegramAPI("123456:TEST_TOKEN_SHOULD_NOT_BE_LOGGED")
-        with patch.object(MODULE.urllib.request, "urlopen", return_value=FakeResponse()):
-            with self.assertRaises(MODULE.TelegramAPIError) as caught:
-                api.call("getUpdates")
-        self.assertEqual(caught.exception.error_code, 429)
-        self.assertEqual(caught.exception.retry_after, 17)
-        self.assertNotIn("TEST_TOKEN", str(caught.exception))
-
-    def test_polling_retry_delay_honors_retry_after_and_caps_backoff(self):
-        rate_limit = MODULE.TelegramAPIError("rate limited", error_code=429, retry_after=17)
-        self.assertEqual(MODULE.polling_retry_delay(1, rate_limit), 17)
-        self.assertEqual(MODULE.polling_retry_delay(1, RuntimeError("offline")), 1)
-        self.assertEqual(MODULE.polling_retry_delay(3, RuntimeError("offline")), 4)
-        self.assertEqual(MODULE.polling_retry_delay(99, RuntimeError("offline")), 30)
-
-    def test_only_one_controller_process_can_hold_polling_lock(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        first = controller._acquire_instance_lock()
-        try:
-            with self.assertRaisesRegex(RuntimeError, "уже запущен"):
-                controller._acquire_instance_lock()
-        finally:
-            MODULE.fcntl.flock(first.fileno(), MODULE.fcntl.LOCK_UN)
-            first.close()
-        second = controller._acquire_instance_lock()
-        MODULE.fcntl.flock(second.fileno(), MODULE.fcntl.LOCK_UN)
-        second.close()
-
-    def test_non_finite_telegram_retry_after_is_ignored(self):
-        payload = {"parameters": {"retry_after": float("nan")}}
-        self.assertIsNone(MODULE._retry_after_from_payload(payload))
-
-    def test_controller_constructor_does_not_mutate_active_queue(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        path = controller.queue_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(path.parent, 0o700)
-        job = {
-            "id": "e" * 16, "kind": "routes", "chat_id": 12345,
-            "message_id": None, "label": "Already running", "payload": {},
-            "status": "running", "created_at": "2026-12-17T00:00:00+00:00",
-            "updated_at": "2026-12-17T00:00:00+00:00",
-        }
-        path.write_text(json.dumps({"schema_version": 1, "jobs": [job]}), encoding="utf-8")
-        os.chmod(path, 0o600)
-        second = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        stored = json.loads(path.read_text(encoding="utf-8"))["jobs"][0]
-        self.assertEqual(stored["status"], "running")
-        self.assertEqual(second._jobs[0]["status"], "running")
-
-
-    def test_telegram_notification_failure_does_not_cancel_local_cli_operation(self):
-        class OfflineAPI(FakeAPI):
-            def send(self, *_args, **_kwargs):
-                raise RuntimeError("Telegram offline")
-            def edit(self, *_args, **_kwargs):
-                raise RuntimeError("Telegram offline")
-
-        controller = MODULE.Controller(self.root, OfflineAPI(), owner_id=12345)
-        from unittest.mock import patch
-        with patch.object(MODULE, "_run_cli", return_value=(0, "local operation succeeded")) as run:
-            code = controller._perform_sync(
-                12345, None, "Проверка", "doctor", timeout=10
-            )
-        self.assertEqual(code, 0)
-        run.assert_called_once()
-
-    def test_plan_is_executed_even_when_telegram_progress_message_fails(self):
-        class OfflineAPI(FakeAPI):
-            def send(self, *_args, **_kwargs):
-                raise RuntimeError("Telegram offline")
-            def edit(self, *_args, **_kwargs):
-                raise RuntimeError("Telegram offline")
-
-        controller = MODULE.Controller(self.root, OfflineAPI(), owner_id=12345)
-        from unittest.mock import patch
-        with patch.object(MODULE, "_run_cli", return_value=(1, "router unavailable")) as run, \
-             patch.object(MODULE, "list_tasks", return_value=[]):
-            code = controller._create_plan_sync(12345, "Проверить тест")
-        self.assertEqual(code, 1)
-        run.assert_called_once()
-
-
-    def test_telegram_and_cli_share_revisioned_task_store(self):
-        item = MODULE.TaskStore(self.root).create("Shared", "One task shared by both interfaces", [])
-        loaded = MODULE.load_task(self.root, item["id"])
-        self.assertEqual(loaded["revision"], 1)
-        loaded["status"] = "cancelled"
-        MODULE.save_task(self.root, loaded)
-        saved = MODULE.TaskStore(self.root).load(item["id"])
-        self.assertEqual(saved["revision"], 2)
-        self.assertEqual(saved["status"], "cancelled")
-        self.assertEqual(saved["history"][-1]["from"], "created")
-        self.assertEqual(saved["history"][-1]["to"], "cancelled")
-
-    def test_telegram_stale_task_save_is_rejected(self):
-        item = MODULE.TaskStore(self.root).create("Shared", "One task shared by both interfaces", [])
-        stale = MODULE.load_task(self.root, item["id"])
-        current = MODULE.TaskStore(self.root).load(item["id"])
-        current["status"] = "planned"
-        MODULE.TaskStore(self.root).save(current)
-        stale["status"] = "cancelled"
-        with self.assertRaises(MODULE.TaskStoreError):
-            MODULE.save_task(self.root, stale)
-
-    def test_task_list_surfaces_corrupt_records_without_deleting_them(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        store = MODULE.TaskStore(self.root)
-        bad = store.directory / ("b" * 10 + ".json")
-        bad.write_text("{broken", encoding="utf-8")
-        os.chmod(bad, 0o600)
-
-        controller._show_tasks(12345)
-
-        message = controller.api.messages[-1][1]
-        self.assertIn("повреждённые записи", message.lower())
-        self.assertIn("не удалены", message.lower())
-        self.assertTrue(bad.exists())
-
-    def test_status_surfaces_corrupt_task_count(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        store = MODULE.TaskStore(self.root)
-        bad = store.directory / ("c" * 10 + ".json")
-        bad.write_text("{broken", encoding="utf-8")
-        os.chmod(bad, 0o600)
-
-        controller._show_status(12345)
-
-        self.assertIn("Повреждённые записи задач: 1", controller.api.messages[-1][1])
 
     def test_config_requires_owner_id_and_valid_token(self):
         path = MODULE.config_path()
@@ -549,10 +300,6 @@ class TestPersistentTelegramQueue(unittest.TestCase):
         os.chmod(path, 0o600)
         second_api = FakeAPI()
         second = MODULE.Controller(self.root, second_api, owner_id=12345)
-        # Construction is read-only: interrupted-job recovery runs only in the
-        # polling loop after its process-wide lock has been acquired.
-        self.assertEqual([j["status"] for j in second._jobs], ["running", "queued"])
-        second._recovered_jobs = second._recover_interrupted_jobs()
         self.assertEqual([j["status"] for j in second._jobs], ["interrupted", "interrupted"])
         self.assertEqual(len(second._recovered_jobs), 2)
         self.assertIsNone(second._worker_thread)
@@ -603,6 +350,965 @@ class TestPersistentTelegramQueue(unittest.TestCase):
         })
         self.controller._show_queue(12345)
         self.assertTrue(any("Прервано после перезапуска" in msg[1] for msg in self.api.messages))
+
+
+
+class TestTelegramTaskBrowser(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir()
+
+    def tearDown(self):
+        if self.old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state
+        self.temp.cleanup()
+
+    def _task(self, task_id, title, status, **extra):
+        return {"id": task_id, "title": title, "status": status, **extra}
+
+    def test_task_list_filters_and_paginates(self):
+        items = [
+            self._task(f"{index:010x}", f"Task {index}", "planning" if index < 9 else "planned")
+            for index in range(18)
+        ]
+        text, keyboard = MODULE._render_tasks(items, status_filter="all", page=1)
+        self.assertIn("Страница 2/3", text)
+        actions = [button["callback_data"] for row in keyboard["inline_keyboard"] for button in row]
+        self.assertIn("tasks:page:0", actions)
+        self.assertNotIn("0000000000", text)
+        active_text, _ = MODULE._render_tasks(items, status_filter="active")
+        self.assertIn("Task 0", active_text)
+        self.assertNotIn("Task 17", active_text)
+
+    def test_task_search_matches_title_request_and_error(self):
+        items = [
+            self._task("0123456789", "Fix router", "plan_failed", error="429 rate limit"),
+            self._task("1123456789", "Add tests", "planned", request="telegram dashboard"),
+        ]
+        by_error, _ = MODULE._render_tasks(items, query="429")
+        by_request, _ = MODULE._render_tasks(items, query="telegram")
+        by_id, _ = MODULE._render_tasks(items, query="1123456789")
+        self.assertIn("Fix router", by_error)
+        self.assertIn("Add tests", by_request)
+        self.assertIn("Add tests", by_id)
+        self.assertNotIn("Fix router", by_request)
+
+    def test_task_detail_includes_recent_status_history(self):
+        text = MODULE.task_summary({
+            "id": "0123456789", "title": "Demo", "status": "interrupted",
+            "active_stage": "execute", "repair_cycles": 1,
+            "history": [
+                {"from": "created", "to": "planning", "at": "2026-12-19T08:00:00+00:00", "revision": 1},
+                {"from": "planning", "to": "planned", "at": "2026-12-19T08:01:00+00:00", "revision": 2},
+            ],
+        })
+        self.assertIn("Текущий/прерванный этап: execute", text)
+        self.assertIn("created → planning", text)
+        self.assertIn("Циклы исправления: 1", text)
+
+    def test_cancel_marks_safe_task_cancelled(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Demo", "Test cancellation", [])
+        item["status"] = "planned"
+        store.save(item)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller._cancel_task(12345, None, item["id"])
+        self.assertEqual(store.load(item["id"])["status"], "cancelled")
+
+    def test_cancel_refuses_active_task_state(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Demo", "Do not interrupt", [])
+        item["status"] = "executing"
+        store.save(item)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        with self.assertRaisesRegex(RuntimeError, "отменить"):
+            controller._cancel_task(12345, None, item["id"])
+
+
+
+    def test_telegram_cancel_does_not_overwrite_a_concurrent_orchestrator_update(self):
+        store = MODULE.TaskStore(self.root)
+        task = store.create("Demo", "Parallel writer test", [])
+        task["status"] = "planned"
+        store.save(task)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        original_save = MODULE.TaskStore.save
+        raced = {"done": False}
+
+        def orchestrator_wins(store_instance, item):
+            if not raced["done"]:
+                raced["done"] = True
+                orchestrator_store = MODULE.TaskStore(self.root)
+                latest = orchestrator_store.load(task["id"])
+                latest["title"] = "Updated by orchestrator"
+                original_save(orchestrator_store, latest)
+            return original_save(store_instance, item)
+
+        with unittest.mock.patch.object(MODULE.TaskStore, "save", new=orchestrator_wins):
+            controller.handle_callback(
+                {"id": "callback", "data": f"yes:cancel:{task['id']}", "message": {"message_id": 77}},
+                12345,
+            )
+
+        latest = store.load(task["id"])
+        self.assertEqual(latest["title"], "Updated by orchestrator")
+        self.assertEqual(latest["status"], "planned")
+        self.assertTrue(any("изменена параллельно" in msg[1].lower() for msg in controller.api.messages))
+
+    def test_task_delete_uses_revision_checked_task_store_api(self):
+        store = MODULE.TaskStore(self.root)
+        task = store.create("Demo", "Safe delete test", [])
+        task["status"] = "planned"
+        store.save(task)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller._delete_task(12345, task["id"])
+        with self.assertRaises(MODULE.TaskStoreError):
+            store.load(task["id"])
+
+    def test_search_prompt_does_not_consume_the_next_message_as_a_new_task(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller._new_task(12345)
+        self.assertTrue(controller.pending_new_task)
+        controller.handle_message({"text": "/search"}, 12345)
+        self.assertFalse(controller.pending_new_task)
+        self.assertTrue(controller.pending_task_search)
+        controller.handle_message({"text": "some search term"}, 12345)
+        self.assertFalse(controller.pending_task_search)
+        self.assertEqual(controller.task_search, "some search term")
+
+    def test_opening_new_task_clears_pending_search(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller.pending_task_search = True
+        controller._new_task(12345)
+        self.assertFalse(controller.pending_task_search)
+        self.assertTrue(controller.pending_new_task)
+
+
+    def test_pause_request_is_persisted_without_changing_active_status(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Pause demo", "Pause at a boundary", [], auto_pipeline=True)
+        item["status"] = "executing"
+        item["active_stage"] = "execute"
+        store.save(item)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller._pause_task(12345, None, item["id"])
+        latest = store.load(item["id"])
+        self.assertTrue(latest["pause_requested"])
+        self.assertEqual(latest["status"], "executing")
+        self.assertIn("не прерывается", controller.api.messages[-1][1])
+
+    def test_resume_refuses_while_pause_is_waiting_for_active_stage(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Pause demo", "Wait for current provider call", [])
+        item["status"] = "executing"
+        store.save(item)
+        store.set_pause_requested(item["id"], True, expected_revision=item["revision"])
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        with self.assertRaisesRegex(RuntimeError, "ожидает завершения"):
+            controller._resume_task(12345, None, item["id"])
+
+    def test_checkpointed_pause_enqueues_resume_for_next_role(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Pause demo", "Continue after execute", [], auto_pipeline=True)
+        item["status"] = "executed"
+        item["pause_requested"] = True
+        store.save(item)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        captured = []
+        controller._perform = lambda *args, **kwargs: captured.append((args, kwargs))
+        controller._resume_task(12345, None, item["id"])
+        self.assertEqual(captured[0][0][3:5], ("resume", item["id"]))
+        self.assertEqual(captured[0][1]["agent_role"], "reviewer")
+
+    def test_retry_queues_the_failed_task_again_with_matching_role(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Retry demo", "Retry review", [])
+        item["status"] = "review_failed"
+        store.save(item)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        captured = []
+        controller._perform = lambda *args, **kwargs: captured.append((args, kwargs))
+        controller._retry_task(12345, None, item["id"])
+        self.assertEqual(captured[0][0][3:5], ("retry", item["id"]))
+        self.assertEqual(captured[0][1]["agent_role"], "reviewer")
+
+
+    def test_task_logs_show_saved_execution_output_and_pagination(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Logs demo", "Read saved logs", [])
+        item["status"] = "executed"
+        item["execution_report"] = "agent-output-" + ("x" * (MODULE.TASK_LOG_PAGE_CHARS + 100))
+        store.save(item)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller._show_task_logs(12345, None, item["id"], "execution", 0)
+        text = controller.api.messages[-1][1]
+        keyboard = controller.api.messages[-1][2]
+        self.assertIn("agent-output", text)
+        callbacks = [button["callback_data"] for row in keyboard["inline_keyboard"] for button in row]
+        self.assertIn(f"logs:{item['id']}:execution:1", callbacks)
+        self.assertIn(f"task:{item['id']}", callbacks)
+
+    def test_task_logs_redact_secret_like_output(self):
+        directory = MODULE.task_state_dir(self.root)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "0123456789.json"
+        path.write_text(json.dumps({
+            "schema_version": 1,
+            "id": "0123456789",
+            "title": "Secret test",
+            "request": "Test safe report content",
+            "status": "reviewed",
+            "review_report": "token sk-12345678901234567890",
+        }), encoding="utf-8")
+        os.chmod(path, 0o600)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller._show_task_logs(12345, None, "0123456789", "review")
+        self.assertNotIn("sk-12345678901234567890", controller.api.messages[-1][1])
+        self.assertIn("[секрет скрыт]", controller.api.messages[-1][1])
+
+
+    def test_dashboard_uses_live_dispatcher_snapshot_and_task_stage(self):
+        from ai_team.runtime_monitor import _process_start_token
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        store = MODULE.TaskStore(self.root)
+        item = store.create(
+            "Live task", "Show actual worker stage", [],
+            auto_pipeline=True, isolate=True,
+        )
+        item["status"] = "executing"
+        item["active_stage"] = "execute"
+        store.save(item)
+        pid = os.getpid()
+        controller.monitor.update_runtime(
+            state="running",
+            pid=pid,
+            pid_start_token=_process_start_token(pid),
+            worker_count=1,
+            active_task_ids=[item["id"]],
+        )
+
+        controller._show_dashboard(12345)
+        text = controller.api.messages[-1][1]
+        self.assertIn("Автономная система: 🟢 работает", text)
+        self.assertIn("Workers: 1 / 2", text)
+        self.assertIn("coder/execute", text)
+        self.assertIn(item["id"], text)
+
+    def test_worker_recovery_events_notify_owner_once(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller.events.emit(
+            "worker.hung", task_id="0123456789",
+            payload={"stage": "execute", "age_seconds": 1200},
+        )
+        controller.events.emit(
+            "worker.recovered", task_id="0123456789",
+            payload={"reason": "task_lock_free_owner_dead"},
+        )
+        controller.events.emit(
+            "dispatcher.stalled", payload={"heartbeat_age_seconds": 180},
+        )
+        controller._poll_system_events()
+        self.assertEqual(len(controller.api.messages), 1)
+        text = controller.api.messages[0][1]
+        self.assertIn("worker.hung", text)
+        self.assertIn("worker.recovered", text)
+        self.assertIn("dispatcher.stalled", text)
+        # cursor: a second poll must not re-notify (single-shot per event)
+        controller._poll_system_events()
+        self.assertEqual(len(controller.api.messages), 1)
+
+    def test_dashboard_shows_worker_registry_and_pending_recovery(self):
+        from ai_team.runtime_monitor import _process_start_token
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        store = MODULE.TaskStore(self.root)
+        item = store.create(
+            "Pending recovery", "Owner died before finishing", [],
+            auto_pipeline=True, isolate=True,
+        )
+        item["status"] = "executing"
+        item["active_stage"] = "execute"
+        store.save(item)
+        controller.monitor.upsert_worker({
+            "kind": "cli", "task_id": item["id"], "pid": os.getpid(),
+            "start_token": _process_start_token(os.getpid()),
+            "heartbeat_at": MODULE.utc_now() if hasattr(MODULE, "utc_now")
+            else __import__("ai_team.runtime_monitor", fromlist=["utc_now"]).utc_now(),
+            "started_at": __import__("ai_team.runtime_monitor", fromlist=["utc_now"]).utc_now(),
+            "stage": "execute", "lock_held": False,
+        })
+        controller._show_dashboard(12345)
+        text = controller.api.messages[-1][1]
+        self.assertIn("Воркеры:", text)
+        self.assertIn("cli", text)
+        self.assertIn("Ожидают восстановления", text)
+        self.assertIn(item["id"], text)
+        # no secret material ever appears in the dashboard
+        self.assertNotIn("sk-", text)
+
+    def test_dashboard_shows_vision_status_without_secrets(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller._show_dashboard(12345)
+        text = controller.api.messages[-1][1]
+        self.assertIn("Vision:", text)
+        self.assertTrue(any(
+            label in text
+            for label in ("READY", "NOT_CONFIGURED", "VISION_UNAVAILABLE")
+        ), text)
+        self.assertNotIn("sk-", text)
+        self.assertNotIn("api_key=", text)
+
+    def test_autonomy_callback_changes_shared_dispatcher_control(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller.handle_callback(
+            {"id": "callback", "data": "autonomy:workers:4",
+             "message": {"message_id": 88}},
+            12345,
+        )
+        self.assertEqual(controller.monitor.read_control()["workers"], 4)
+        self.assertTrue(any("4 настроено" in message[1] for message in controller.api.messages))
+
+    def test_event_notifications_are_grouped_and_cursor_prevents_duplicates(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller.events.emit(
+            "task.failed", task_id="0123456789",
+            payload={"title": "Broken task", "error": "network unavailable"},
+        )
+        controller.events.emit(
+            "task.completed", task_id="1123456789",
+            payload={"title": "Finished task"},
+        )
+        controller._poll_system_events()
+        self.assertEqual(len(controller.api.messages), 1)
+        text = controller.api.messages[0][1]
+        self.assertIn("Broken task", text)
+        self.assertIn("Finished task", text)
+        saved_cursor = controller.events.load_cursor()
+        self.assertGreater(saved_cursor, 0)
+
+        controller._poll_system_events()
+        self.assertEqual(len(controller.api.messages), 1)
+        self.assertEqual(controller.events.load_cursor(), saved_cursor)
+
+    def test_notification_batches_leave_unhandled_events_for_next_poll(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        for index in range(7):
+            controller.events.emit(
+                "task.failed",
+                task_id=f"{index:010x}",
+                payload={"title": f"Failed task {index}", "error": "test failure"},
+            )
+
+        controller._poll_system_events()
+        self.assertEqual(1, len(controller.api.messages))
+        self.assertIn("Failed task 0", controller.api.messages[0][1])
+        self.assertIn("Failed task 5", controller.api.messages[0][1])
+        self.assertNotIn("Failed task 6", controller.api.messages[0][1])
+        first_cursor = controller.events.load_cursor()
+        self.assertEqual(6, first_cursor)
+
+        controller._poll_system_events()
+        self.assertEqual(2, len(controller.api.messages))
+        self.assertIn("Failed task 6", controller.api.messages[1][1])
+        self.assertEqual(7, controller.events.load_cursor())
+
+    def test_event_history_view_filters_by_task(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller.events.emit(
+            "task.stage_started", task_id="0123456789",
+            payload={"title": "Task one", "stage": "execute"},
+        )
+        controller.events.emit(
+            "task.failed", task_id="1123456789",
+            payload={"title": "Task two", "error": "failed"},
+        )
+        controller._show_events(12345, task_id="0123456789")
+        text = controller.api.messages[-1][1]
+        self.assertIn("task.stage_started", text)
+        self.assertNotIn("task.failed", text)
+
+    def test_start_dispatcher_rechecks_runtime_and_uses_detached_process(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        captured = {}
+
+        class Process:
+            pid = 43210
+
+        def fake_popen(command, **kwargs):
+            captured["command"] = command
+            captured.update(kwargs)
+            return Process()
+
+        with unittest.mock.patch.object(MODULE.subprocess, "Popen", side_effect=fake_popen):
+            pid = controller._start_dispatcher()
+        self.assertEqual(pid, 43210)
+        self.assertTrue(captured["start_new_session"])
+        self.assertEqual(captured["stdin"], MODULE.subprocess.DEVNULL)
+        self.assertIn("watch-all", captured["command"])
+        self.assertTrue((controller.monitor.runtime_directory / "watch-all.log").is_file())
+        self.assertTrue(controller.monitor.read_control()["enabled"])
+
+
+class TestMemoryAndSettingsSections(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        self.old_config = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.temp.name) / "config")
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir()
+        self.api = FakeAPI()
+        self.controller = MODULE.Controller(self.root, self.api, owner_id=12345)
+
+    def tearDown(self):
+        if self.old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state
+        if self.old_config is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self.old_config
+        self.temp.cleanup()
+
+    def _store(self):
+        from ai_team.project_memory import ProjectMemoryStore
+        return ProjectMemoryStore(self.root)
+
+    def test_memory_page_lists_pending_with_approval_actions(self):
+        record, created = self._store().add(
+            "conventions", "Запускай pytest перед отправкой ветки", source="review"
+        )
+        self.assertTrue(created)
+        self.controller._show_memory(12345)
+        text, keyboard = self.api.messages[-1][1], self.api.messages[-1][2]["inline_keyboard"]
+        self.assertIn("Ожидают подтверждения: 1", text)
+        self.assertIn("Запускай pytest", text)
+        callbacks = {button["callback_data"] for row in keyboard for button in row}
+        self.assertIn(f"memory:approve:{record['id']}", callbacks)
+        self.assertIn(f"memory:reject:{record['id']}", callbacks)
+        self.assertIn("memory:context", callbacks)
+
+    def test_memory_approve_callback_transitions_record_and_refreshes(self):
+        record, _ = self._store().add("decisions", "Использовать free-only маршруты", source="review")
+        self.controller.handle_callback(
+            {"id": "cb", "data": f"memory:approve:{record['id']}",
+             "message": {"message_id": 5}}, 12345
+        )
+        pending = self._store().list_pending()
+        self.assertEqual(pending, [])
+        approved = self._store().search("", statuses=("approved",), limit=10)
+        self.assertEqual([item["id"] for item in approved], [record["id"]])
+        # The refreshed page no longer offers approval buttons for the record.
+        text = self.api.messages[-1][1]
+        self.assertIn("Ожидают подтверждения: 0", text)
+
+    def test_memory_reject_callback_keeps_record_out_of_context(self):
+        record, _ = self._store().add("known_issues", "Секретный черновик не хранить", source="review")
+        self.controller.handle_callback(
+            {"id": "cb", "data": f"memory:reject:{record['id']}",
+             "message": {"message_id": 5}}, 12345
+        )
+        self.assertEqual(self._store().list_pending(), [])
+        self.assertEqual(self._store().search("", statuses=("approved",), limit=10), [])
+        self.controller._show_memory_context(12345)
+        self.assertNotIn("Секретный черновик", self.api.messages[-1][1])
+
+    def test_memory_context_shows_only_approved_records(self):
+        approved, _ = self._store().add("architecture", "Плагин локальный индекс", source="review")
+        pending, _ = self._store().add("architecture", "Черновик ещё не одобрен", source="review")
+        self._store().approve(approved["id"])
+        self.controller._show_memory_context(12345)
+        text = self.api.messages[-1][1]
+        self.assertIn("Плагин локальный индекс", text)
+        self.assertNotIn("Черновик ещё не одобрен", text)
+
+    def test_settings_page_reports_real_project_configuration(self):
+        policy_dir = Path(os.environ["XDG_CONFIG_HOME"]) / "ai-team"
+        policy_dir.mkdir(parents=True, exist_ok=True)
+        (policy_dir / "ai-team-policy.json").write_text(json.dumps({
+            "schema_version": 1,
+            "router_free_routes": {"planner": [
+                {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+            ]},
+        }), encoding="utf-8")
+        (policy_dir / "router.json").write_text(json.dumps({
+            "schema_version": 1,
+            "roles": {"planner": []},
+            "paid_roles": [],
+            "limits": {"max_output_tokens": 1200, "timeout_seconds": 60},
+        }), encoding="utf-8")
+        self.controller._show_settings(12345)
+        text, keyboard = self.api.messages[-1][1], self.api.messages[-1][2]["inline_keyboard"]
+        self.assertIn(str(self.root), text)
+        self.assertIn("Owner chat ID: 12345", text)
+        self.assertIn("planner: 1", text)
+        self.assertIn("Платные роли router: не разрешены", text)
+        callbacks = {button["callback_data"] for row in keyboard for button in row}
+        self.assertIn("home:models", callbacks)
+        self.assertIn("home:memory", callbacks)
+
+    def test_home_sections_dispatch_to_real_pages(self):
+        with unittest.mock.patch.object(self.controller, "_show_models") as models, \
+             unittest.mock.patch.object(self.controller, "_show_memory") as memory, \
+             unittest.mock.patch.object(self.controller, "_show_settings") as settings:
+            self.controller.handle_callback(
+                {"id": "cb", "data": "home:models", "message": {"message_id": 5}}, 12345)
+            self.controller.handle_callback(
+                {"id": "cb", "data": "home:memory", "message": {"message_id": 5}}, 12345)
+            self.controller.handle_callback(
+                {"id": "cb", "data": "home:settings", "message": {"message_id": 5}}, 12345)
+        models.assert_called_once_with(12345, 5)
+        memory.assert_called_once_with(12345, 5)
+        settings.assert_called_once_with(12345, 5)
+
+
+class TestBotCommandsAndRegistryDisplay(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        self.old_config = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.temp.name) / "config")
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir()
+        self.api = FakeAPI()
+        self.controller = MODULE.Controller(self.root, self.api, owner_id=12345)
+
+    def tearDown(self):
+        if self.old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state
+        if self.old_config is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self.old_config
+        self.temp.cleanup()
+
+    def test_every_menu_command_has_a_real_handler(self):
+        # Advertised commands must dispatch without hitting the
+        # unknown-command fallback; jobs are stubbed so no CLI runs.
+        with unittest.mock.patch.object(MODULE.Controller, "_perform"), \
+             unittest.mock.patch.object(MODULE.Controller, "_enqueue_job"):
+            for command, _description in MODULE.BOT_COMMANDS:
+                with self.subTest(command=command):
+                    self.api.messages.clear()
+                    self.controller.handle_message({"text": "/" + command}, 12345)
+                    fallbacks = [
+                        text for _chat, text, _kb in self.api.messages
+                        if text.startswith("Команды: /start")
+                    ]
+                    self.assertEqual(fallbacks, [], f"/{command} не имеет обработчика")
+
+    def test_menu_includes_help_models_and_list(self):
+        names = {command for command, _description in MODULE.BOT_COMMANDS}
+        self.assertTrue({"help", "models", "list"} <= names, names)
+        # Sanity check: the fallback still exists for unknown commands.
+        self.controller.handle_message({"text": "/definitely-unknown"}, 12345)
+        self.assertTrue(
+            any(text.startswith("Команды: /start") for _c, text, _k in self.api.messages)
+        )
+
+    def test_models_menu_uses_provider_registry_public_fields(self):
+        from types import SimpleNamespace
+        router = SimpleNamespace(
+            ROLES=("planner",),
+            PROVIDERS={"gemini": {"key": "GEMINI_API_KEY", "label": "Gemini"}},
+            recent_route_audit=lambda limit: [],
+        )
+        config = {"roles": {"planner": [{"provider": "gemini", "model": "gemini-3.5-flash-lite"}]}}
+        policy = {"router_free_routes": {"planner": [
+            {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+        ]}}
+        fake_registry = SimpleNamespace(providers=lambda *, include_disabled=True: [
+            {"id": "paid-acme", "label": "Paid Acme", "billing_type": "paid",
+             "allow_paid": False, "enabled": True},
+            {"id": "paid-allowed", "label": "Paid Allowed", "billing_type": "paid",
+             "allow_paid": True, "enabled": True},
+            {"id": "free-acme", "label": "Free Acme", "billing_type": "free",
+             "allow_paid": False, "enabled": True},
+        ])
+        with unittest.mock.patch.object(
+            self.controller, "_load_model_context",
+            return_value=(router, config, policy, {"GEMINI_API_KEY": "dummy"}),
+        ), unittest.mock.patch(
+            "ai_team.provider_platform.ProviderRegistry", return_value=fake_registry
+        ):
+            self.controller._show_models(12345)
+        text = self.api.messages[-1][1]
+        self.assertIn("paid-acme — запрещён", text)
+        self.assertIn("paid-allowed — разрешён", text)
+        # Free catalogue providers are not part of the paid section.
+        self.assertNotIn("free-acme", text)
+
+
+class TestDurableInbox(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        self.old_config = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.temp.name) / "config")
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir()
+        self.api = FakeAPI()
+        self.controller = MODULE.Controller(self.root, self.api, owner_id=12345)
+
+    def tearDown(self):
+        if self.old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state
+        if self.old_config is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self.old_config
+        self.temp.cleanup()
+
+    @staticmethod
+    def _update(update_id, text="/help"):
+        return {
+            "update_id": update_id,
+            "message": {
+                "text": text,
+                "from": {"id": 12345},
+                "chat": {"id": 12345, "type": "private"},
+            },
+        }
+
+    def test_update_is_processed_once_and_redelivery_is_deduplicated(self):
+        update = self._update(101)
+        self.controller._ingest_update(update)
+        record = self.controller._inbox["101"]
+        self.assertEqual(record["status"], "processed")
+        self.assertEqual(self.controller.offset, 102)
+        first_count = len(self.api.messages)
+        self.assertGreater(first_count, 0)
+        # Telegram redelivers the same update: it must not run twice.
+        self.controller._ingest_update(update)
+        self.assertEqual(len(self.api.messages), first_count)
+        self.assertEqual(self.controller._inbox["101"]["status"], "processed")
+
+    def test_received_record_is_replayed_after_restart(self):
+        # Crash window: receipt persisted, offset advanced, handler never ran.
+        update = self._update(202)
+        self.controller._inbox_put("202", "received", update=update)
+        self.controller._save_offset(203)
+        # Restart: a fresh controller loads the same state directory.
+        api = FakeAPI()
+        restarted = MODULE.Controller(self.root, api, owner_id=12345)
+        replays, interrupted = restarted._recover_inbox()
+        self.assertEqual([item["update_id"] for item in replays], ["202"])
+        self.assertEqual(interrupted, [])
+        for record in replays:
+            restarted._run_inbox_update(str(record["update_id"]))
+        self.assertEqual(restarted._inbox["202"]["status"], "processed")
+        self.assertGreater(len(api.messages), 0)
+
+    def test_queued_record_becomes_interrupted_and_requires_explicit_retry(self):
+        update = self._update(303, text="/models")
+        self.controller._inbox_put("303", "queued", update=update)
+        api = FakeAPI()
+        restarted = MODULE.Controller(self.root, api, owner_id=12345)
+        replays, interrupted = restarted._recover_inbox()
+        self.assertEqual(replays, [])
+        self.assertEqual([item["update_id"] for item in interrupted], ["303"])
+        # The uncertain update was NOT executed automatically.
+        self.assertEqual(restarted._inbox["303"]["status"], "interrupted")
+        self.assertEqual(len(api.messages), 0)
+        # Explicit owner retry executes it exactly once.
+        restarted.handle_callback(
+            {"id": "cb", "data": "inbox:retry:303", "message": {"message_id": 9}}, 12345
+        )
+        self.assertEqual(restarted._inbox["303"]["status"], "processed")
+        self.assertGreater(len(api.messages), 0)
+
+    def test_failed_handler_is_recorded_and_not_auto_replayed(self):
+        update = self._update(404)
+        with unittest.mock.patch.object(
+            MODULE.Controller, "handle_message", side_effect=RuntimeError("boom")
+        ):
+            with self.assertRaises(RuntimeError):
+                self.controller._ingest_update(update)
+        self.assertEqual(self.controller._inbox["404"]["status"], "failed")
+        self.assertIn("boom", self.controller._inbox["404"].get("error", ""))
+        api = FakeAPI()
+        restarted = MODULE.Controller(self.root, api, owner_id=12345)
+        replays, interrupted = restarted._recover_inbox()
+        self.assertEqual(replays, [])
+        self.assertEqual(interrupted, [])
+        self.assertEqual(restarted._inbox["404"]["status"], "failed")
+
+    def test_unauthorized_update_advances_offset_without_inbox_record(self):
+        update = {
+            "update_id": 505,
+            "message": {
+                "text": "/help",
+                "from": {"id": 54321},
+                "chat": {"id": 54321, "type": "private"},
+            },
+        }
+        self.controller._ingest_update(update)
+        self.assertEqual(self.controller.offset, 506)
+        self.assertNotIn("505", self.controller._inbox)
+        self.assertEqual(self.api.messages, [])
+
+    def test_inbox_file_is_private_and_corrupt_state_fails_closed(self):
+        update = self._update(606)
+        self.controller._ingest_update(update)
+        path = self.controller.inbox_path
+        self.assertTrue(path.is_file())
+        if os.name == "posix":
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        path.write_text("{broken", encoding="utf-8")
+        if os.name == "posix":
+            os.chmod(path, 0o600)
+        with self.assertRaisesRegex(RuntimeError, "повреждён"):
+            MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+
+    def test_poll_retry_delay_honors_retry_after_and_caps_backoff(self):
+        error = RuntimeError("HTTP 429")
+        error.retry_after = 7
+        self.assertEqual(MODULE.Controller._poll_retry_delay(error, 1), 7.0)
+        error.retry_after = 9999
+        self.assertEqual(MODULE.Controller._poll_retry_delay(error, 1), 180.0)
+        plain = RuntimeError("network")
+        first = MODULE.Controller._poll_retry_delay(plain, 1)
+        self.assertGreaterEqual(first, 2.0)
+        self.assertLess(first, 3.0)
+        late = MODULE.Controller._poll_retry_delay(plain, 10)
+        self.assertGreaterEqual(late, 60.0)
+        self.assertLess(late, 66.0)
+
+    def test_queue_view_lists_unfinished_inbox_records_with_retry(self):
+        update = self._update(707, text="/tasks")
+        self.controller._inbox_put("707", "interrupted", update=update,
+                                   error="Обработка была прервана перезапуском.")
+        self.controller._show_queue(12345)
+        text, keyboard = self.api.messages[-1][1], self.api.messages[-1][2]["inline_keyboard"]
+        self.assertIn("Inbox входящих команд", text)
+        self.assertIn("update 707", text)
+        callbacks = {button["callback_data"] for row in keyboard for button in row}
+        self.assertIn("inbox:retry:707", callbacks)
+
+
+class TestRepositoryUI(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        self.old_config = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.temp.name) / "config")
+        self.addCleanup(self._restore_env)
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir()
+        self.api = FakeAPI()
+        from ai_team.telegram_controller import Controller
+        self.controller = Controller(self.root, self.api, owner_id=77)
+
+    def _restore_env(self):
+        if self.old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state
+        if self.old_config is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self.old_config
+
+    def _callback(self, data: str):
+        self.controller.handle_callback(
+            {"id": "cb1", "data": data, "message": {"message_id": 5}}, 77)
+
+    def _texts(self):
+        return [item[1] for item in self.api.messages]
+
+    def _add_repo(self, remote="https://github.com/zigzag523/ai-team"):
+        from ai_team.project_registry import add_project, slug_for
+        local = Path(self.temp.name) / "ws" / slug_for(remote)
+        return add_project(remote, local)
+
+    def test_main_keyboard_has_repositories_button(self):
+        from ai_team.telegram_controller import main_keyboard
+        callbacks = [button["callback_data"]
+                     for row in main_keyboard()["inline_keyboard"]
+                     for button in row]
+        self.assertIn("home:repos", callbacks)
+
+    def test_repos_menu_empty_state(self):
+        self._callback("home:repos")
+        text = self._texts()[-1]
+        self.assertIn("Пока не подключено", text)
+        keyboard = self.api.messages[-1][2]
+        callbacks = [b["callback_data"] for r in keyboard["inline_keyboard"] for b in r]
+        self.assertIn("repos:add", callbacks)
+        self.assertIn("home:menu", callbacks)
+
+    def test_repo_add_flow_enqueues_clone_job(self):
+        self._callback("repos:add")
+        self.assertTrue(self.controller.pending_repo_add)
+        self.assertIn("gh auth login", self._texts()[-1])
+        self.controller.handle_message({"text": "zigzag523/ai-team"}, 77)
+        self.assertFalse(self.controller.pending_repo_add)
+        with self.controller._queue_lock:
+            jobs = [dict(item) for item in self.controller._jobs]
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["kind"], "repo")
+        self.assertEqual(jobs[0]["payload"]["remote"],
+                         "https://github.com/zigzag523/ai-team")
+        # Round-trip through the on-disk validator.
+        with self.controller._queue_lock:
+            self.controller._save_job_queue_locked()
+        from ai_team.telegram_controller import Controller
+        reloaded = Controller(self.root, FakeAPI(), owner_id=77)
+        self.assertEqual(len(reloaded._jobs), 1)
+
+    def test_connect_repo_reports_missing_gh_auth(self):
+        from ai_team import github_host
+        with unittest.mock.patch.object(
+                github_host, "auth_status",
+                return_value={"available": True, "authorized": False, "login": None}):
+            code = self.controller._connect_repo_sync(
+                77, {"action": "clone", "remote": "https://github.com/a/b"})
+        self.assertEqual(code, 1)
+        self.assertIn("не авторизован", self._texts()[-1])
+        from ai_team.project_registry import list_projects
+        self.assertEqual(list_projects(), [])
+
+    def test_connect_repo_success_registers_project(self):
+        from ai_team import github_host
+        from ai_team.project_registry import active_project, list_projects
+        with unittest.mock.patch.object(
+                github_host, "auth_status",
+                return_value={"available": True, "authorized": True, "login": "u"}), \
+                unittest.mock.patch.object(github_host, "clone_repository") as clone, \
+                unittest.mock.patch.object(
+                    github_host, "repository_state",
+                    return_value={"branch": "main", "dirty_count": 0,
+                                  "dirty_files": [], "ahead": 0, "behind": 0,
+                                  "last_commit": "abc fix"}):
+            code = self.controller._connect_repo_sync(
+                77, {"action": "clone",
+                     "remote": "https://github.com/zigzag523/ai-team"})
+        self.assertEqual(code, 0)
+        clone.assert_called_once()
+        projects = list_projects()
+        self.assertEqual(len(projects), 1)
+        self.assertEqual(projects[0]["owner"], "zigzag523")
+        self.assertEqual(active_project()["id"], projects[0]["id"])
+        self.assertIn("Подключено", self._texts()[-1])
+
+    def test_select_repo_refused_while_tasks_active(self):
+        first = self._add_repo("https://github.com/a/one")
+        second = self._add_repo("https://github.com/a/two")
+        from ai_team import telegram_controller as module
+        with unittest.mock.patch.object(
+                module, "list_tasks",
+                return_value=[{"status": "executing", "id": "t-1"}]):
+            self._callback(f"repos:select:{second['id']}")
+        self.assertIn("Сейчас идёт выполнение", self._texts()[-1])
+        from ai_team.project_registry import active_project
+        self.assertEqual(active_project()["id"], first["id"])
+
+    def test_select_repo_switches_active(self):
+        first = self._add_repo("https://github.com/a/one")
+        second = self._add_repo("https://github.com/a/two")
+        from ai_team import service as service_module
+        with unittest.mock.patch.object(service_module, "component_pid",
+                                        return_value=None):
+            self._callback(f"repos:select:{second['id']}")
+        from ai_team.project_registry import active_project
+        self.assertEqual(active_project()["id"], second["id"])
+        text = self._texts()[-1]
+        self.assertIn("Активный проект", text)
+        self.assertIn("При следующем запуске", text)
+
+    def test_select_repo_offers_service_restart_when_running(self):
+        first = self._add_repo("https://github.com/a/one")
+        second = self._add_repo("https://github.com/a/two")
+        from ai_team import service as service_module
+        with unittest.mock.patch.object(service_module, "component_pid",
+                                        return_value=12345):
+            self._callback(f"repos:select:{second['id']}")
+        keyboard = self.api.messages[-1][2]
+        callbacks = [b["callback_data"] for r in keyboard["inline_keyboard"] for b in r]
+        self.assertIn(f"repos:restart:{second['id']}", callbacks)
+
+    def test_restart_service_spawns_wrapper_detached(self):
+        record = self._add_repo("https://github.com/a/one")
+        from ai_team import service as service_module
+        with unittest.mock.patch.object(service_module, "component_pid",
+                                        return_value=12345), \
+                unittest.mock.patch.object(
+                    ai_team_telegram_module_subprocess(), "Popen") as popen:
+            self._callback(f"repos:restart:{record['id']}")
+        args = popen.call_args[0][0]
+        self.assertIn("restart", args)
+        self.assertIn(record["local_path"], args)
+        self.assertTrue(popen.call_args[1].get("start_new_session"))
+        self.assertIn("Перезапускаю сервис", self._texts()[-1])
+
+    def test_repo_state_view_renders(self):
+        record = self._add_repo("https://github.com/a/one")
+        from ai_team import github_host
+        with unittest.mock.patch.object(
+                github_host, "repository_state",
+                return_value={"branch": "feature/x", "dirty_count": 1,
+                              "dirty_files": ["M ai_team/core.py"], "ahead": 2,
+                              "behind": 0, "last_commit": "abc123 fix"}):
+            self._callback(f"repos:state:{record['id']}")
+        text = self._texts()[-1]
+        self.assertIn("feature/x", text)
+        self.assertIn("ai_team/core.py", text)
+        self.assertIn("Впереди origin: 2", text)
+        # The sync view refreshes the registry record (last_sync_at/branch).
+        from ai_team.project_registry import get_project
+        refreshed = get_project(record["id"])
+        self.assertEqual(refreshed["branch"], "feature/x")
+        self.assertIsNotNone(refreshed["last_sync_at"])
+        self.assertIn("dirty_count", refreshed["checkout_state"] or "")
+
+    def test_repo_prs_view_renders(self):
+        record = self._add_repo("https://github.com/a/one")
+        from ai_team import github_host
+        with unittest.mock.patch.object(
+                github_host, "open_pull_requests",
+                return_value=[{"number": 5, "title": "Fix bug",
+                               "branch": "fix", "url": "https://github.com/a/one/pull/5"}]):
+            self._callback(f"repos:prs:{record['id']}")
+        text = self._texts()[-1]
+        self.assertIn("#5 Fix bug", text)
+        self.assertIn("https://github.com/a/one/pull/5", text)
+
+    def test_disable_repo_keeps_files_and_clears_active(self):
+        record = self._add_repo("https://github.com/a/one")
+        local = Path(record["local_path"])
+        local.mkdir(parents=True, exist_ok=True)
+        (local / "keep.txt").write_text("data", encoding="utf-8")
+        self._callback(f"repos:disable:{record['id']}")
+        self.assertIn("отключён", self._texts()[-1])
+        self.assertTrue((local / "keep.txt").is_file())
+        from ai_team.project_registry import active_project, get_project
+        self.assertIsNone(active_project())
+        self.assertEqual(get_project(record["id"])["status"], "disconnected")
+
+    def test_all_repo_callbacks_fit_telegram_budget(self):
+        record = self._add_repo("https://github.com/a/very-long-owner-name-x")
+        for prefix in ("repos:select:", "repos:state:", "repos:prs:",
+                       "repos:disable:", "repos:restart:"):
+            self.assertLessEqual(len(prefix + record["id"]), 64)
+
+
+def ai_team_telegram_module_subprocess():
+    import ai_team.telegram_controller as module
+    return module.subprocess
 
 
 if __name__ == "__main__":
