@@ -76,7 +76,7 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("help", "Список команд и краткая справка"),
     ("dashboard", "Реальное состояние автономной системы"),
     ("events", "История событий проекта"),
-    ("autonomy", "Управление dispatcher"),
+    ("autonomy", "Состояние Supervisor и Dispatcher AUTONOMY 3.0"),
     ("status", "Сводка AI Team"),
     ("supervisor", "Состояние автономной системы (Supervisor/Dispatcher)"),
     ("tasks", "Список задач с фильтрами"),
@@ -249,36 +249,24 @@ def _repos_back_keyboard(project_id: str | None = None) -> dict[str, Any]:
     return {"inline_keyboard": rows}
 
 
-def autonomy_keyboard(control: dict[str, Any], state: str) -> dict[str, Any]:
-    enabled = bool(control.get("enabled", True))
-    paused = bool(control.get("paused", False))
-    notifications = bool(control.get("notifications", True))
-    rows: list[list[dict[str, str]]] = [
+def autonomy_keyboard(refresh_callback: str = "home:autonomy") -> dict[str, Any]:
+    """Read-only controls for AUTONOMY 3.0.
+
+    Dispatcher lifecycle is owned exclusively by the independent Supervisor.
+    The legacy watch-all launcher must never be exposed in Telegram.
+    """
+    return {"inline_keyboard": [
         [
-            {"text": "▶️ Запустить", "callback_data": "autonomy:ask:start"},
-            {"text": "⏹ Остановить", "callback_data": "autonomy:ask:stop"},
+            {"text": "🔄 Обновить", "callback_data": refresh_callback},
+            {"text": "📊 Dashboard", "callback_data": "home:dashboard"},
         ],
         [
-            {"text": ("✅ Автообработка: вкл." if enabled else "⛔ Автообработка: выкл."),
-             "callback_data": f"autonomy:set:enabled:{0 if enabled else 1}"},
-            {"text": ("⏸ Очередь: пауза" if paused else "▶️ Очередь: активна"),
-             "callback_data": f"autonomy:set:paused:{0 if paused else 1}"},
+            {"text": "🛰 События", "callback_data": "home:events"},
         ],
-    ]
-    rows.append([{
-        "text": (f"✓ {count} workers" if count == control.get("workers") else f"{count} workers"),
-        "callback_data": f"autonomy:workers:{count}",
-    } for count in (1, 2, 3, 4)])
-    rows.append([{
-        "text": ("🔔 Уведомления: вкл." if notifications else "🔕 Уведомления: выкл."),
-        "callback_data": f"autonomy:set:notifications:{0 if notifications else 1}",
-    }])
-    rows.extend([
-        [{"text": "🛰 События", "callback_data": "home:events"},
-         {"text": "📊 Dashboard", "callback_data": "home:dashboard"}],
-        [{"text": "🏠 Главное меню", "callback_data": "home:menu"}],
-    ])
-    return {"inline_keyboard": rows}
+        [
+            {"text": "🏠 Главное меню", "callback_data": "home:menu"},
+        ],
+    ]}
 
 
 def task_keyboard(item: dict[str, Any]) -> dict[str, Any]:
@@ -1376,23 +1364,20 @@ class Controller:
             item.get("auto_pipeline") is not True or item.get("auto_pipeline_complete") is True
         ))
         errors = sum(1 for item in items if item.get("status") in TASK_RETRYABLE_STATUSES)
-        state_labels = {
-            "running": "🟢 работает", "paused": "⏸ очередь на паузе",
-            "disabled": "⛔ автообработка выключена", "stopping": "🟠 останавливается",
-            "starting": "🟠 запускается", "stale": "⚠️ heartbeat устарел",
-            "stopped": "⚫ остановлен", "never_started": "⚫ не запускался",
-        }
         lines = [
             "📊 AI TEAM · DASHBOARD", "",
             f"Проект: {self.root.name}",
             f"Путь: {self.root}",
-            f"Автономная система: {state_labels.get(snapshot['state'], snapshot['state'])}",
-            f"Workers: {snapshot['workers']} / {snapshot['configured_workers']}",
-            f"Ожидают запуска: {snapshot['queued']}",
+        ]
+        lines.extend(format_autonomy_report(collect_autonomy_status(self.root)).splitlines())
+        lines.extend([
+            "",
             f"Активные задачи: {len(active)}",
             f"Завершённые: {completed}",
             f"Ошибки: {errors}",
-        ]
+            "",
+            "Дополнительная диагностика старого RuntimeMonitor (не источник статуса AUTONOMY 3.0):",
+        ])
         heartbeat = snapshot.get("heartbeat_at")
         if heartbeat:
             lines.append(
@@ -1514,11 +1499,6 @@ class Controller:
             lines.extend(["", f"Последнее событие: #{latest.get('id')} {latest.get('type')} · {str(summary)[:120]}"])
         else:
             lines.extend(["", "Системных событий пока нет."])
-        try:
-            lines.append("")
-            lines.extend(format_autonomy_report(collect_autonomy_status(self.root)).splitlines())
-        except Exception:  # noqa: BLE001 — панель не должна падать без состояния
-            lines.append("Состояние автономии недоступно.")
         keyboard = {"inline_keyboard": [
             [{"text": "🔄 Обновить", "callback_data": "home:dashboard"},
              {"text": "🛰 События", "callback_data": "home:events"}],
@@ -1530,74 +1510,19 @@ class Controller:
         self._reply(chat_id, message_id, "\n".join(lines), keyboard)
 
     def _show_autonomy(self, chat_id: int, message_id: int | None = None) -> None:
-        snapshot = self.monitor.snapshot(list_tasks(self.root))
-        control = snapshot["control"]
+        status = collect_autonomy_status(self.root)
         lines = [
-            "⚙️ УПРАВЛЕНИЕ АВТОНОМНОСТЬЮ", "",
-            f"Dispatcher: {snapshot['state']}",
-            f"PID: {snapshot.get('pid') or '—'}",
-            f"Последний heartbeat: {str(snapshot.get('heartbeat_at') or 'нет данных')[:19]}",
-            f"Workers: {snapshot['workers']} работают / {control['workers']} настроено",
-            f"Автообработка: {'включена' if control['enabled'] else 'отключена'}",
-            f"Очередь: {'приостановлена' if control['paused'] else 'активна'}",
-            f"Уведомления: {'включены' if control['notifications'] else 'отключены'}", "",
-            "Пауза очереди прекращает запуск новых задач; уже работающие этапы не убиваются.",
-            "Остановка dispatcher — graceful: процесс дождётся завершения уже запущенных workers.",
-            "Количество workers применяется динамически, допустимый диапазон 1–4.",
+            "⚙️ АВТОНОМНОСТЬ · AUTONOMY 3.0",
+            "",
+            format_autonomy_report(status),
+            "",
+            "Состояние берётся из единого Supervisor state; PID и heartbeat проверяются по процессам.",
+            "Запуск, остановка и перезапуск выполняются локально на устройстве:",
+            "./scripts/ai-team-service start | stop | restart",
+            "",
+            "Старые кнопки watch-all отключены: они не должны запускать второй Dispatcher.",
         ]
-        self._reply(chat_id, message_id, "\n".join(lines), autonomy_keyboard(control, snapshot["state"]))
-
-    def _confirm_autonomy(self, chat_id: int, message_id: int | None, action: str) -> None:
-        snapshot = self.monitor.snapshot(list_tasks(self.root))
-        if action == "start" and snapshot["state"] in {"running", "paused", "disabled", "stopping", "starting"}:
-            raise RuntimeError("Dispatcher уже существует или ещё завершает работу. Обнови панель.")
-        if action == "stop" and not snapshot.get("pid"):
-            raise RuntimeError("Нет подтверждённого живого процесса dispatcher для остановки.")
-        label = "запустить один экземпляр watch-all" if action == "start" else "graceful-остановку watch-all"
-        keyboard = {"inline_keyboard": [
-            [{"text": "✅ Подтвердить", "callback_data": f"autonomy:confirm:{action}"}],
-            [{"text": "Отмена", "callback_data": "home:autonomy"}],
-        ]}
-        self._reply(chat_id, message_id,
-                    f"⚠️ Подтверждение владельца\n\nПодтверди {label} для проекта {self.root.name}.",
-                    keyboard)
-
-    def _start_dispatcher(self) -> int:
-        snapshot = self.monitor.snapshot(list_tasks(self.root))
-        if snapshot.get("pid") or snapshot["state"] in {"running", "paused", "disabled", "stopping", "starting"}:
-            raise RuntimeError("Нельзя запустить второй экземпляр dispatcher для этого проекта.")
-        script = TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py"
-        if not script.is_file():
-            raise RuntimeError("Файл оркестратора не найден; dispatcher не запущен.")
-        control = self.monitor.update_control(enabled=True, paused=False, stop_requested=False)
-        log_path = self.monitor.runtime_directory / "watch-all.log"
-        if log_path.is_symlink():
-            raise RuntimeError("Файл журнала dispatcher не должен быть symlink.")
-        descriptor = os.open(
-            log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600,
-        )
-        try:
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, "ab", closefd=True) as log_stream:
-                process = subprocess.Popen(
-                    [sys.executable, str(script), "--root", str(self.root),
-                     "watch-all", "--workers", str(control["workers"])],
-                    cwd=str(self.root), stdin=subprocess.DEVNULL,
-                    stdout=log_stream, stderr=subprocess.STDOUT,
-                    close_fds=True, start_new_session=True,
-                )
-        except Exception:
-            self.monitor.update_control(enabled=False)
-            raise
-        self.events.emit("dispatcher.start_requested", payload={"pid": process.pid})
-        return int(process.pid)
-
-    def _stop_dispatcher(self) -> None:
-        snapshot = self.monitor.snapshot(list_tasks(self.root))
-        if not snapshot.get("pid"):
-            raise RuntimeError("Dispatcher уже остановлен или процесс не подтверждён.")
-        self.monitor.update_control(stop_requested=True)
-        self.events.emit("dispatcher.stop_requested", payload={"pid": snapshot["pid"]})
+        self._reply(chat_id, message_id, "\n".join(lines), autonomy_keyboard())
 
     def _show_events(
         self, chat_id: int, message_id: int | None = None, page: int = 0,
@@ -1741,7 +1666,7 @@ class Controller:
             "\n\nКоманды: /status — полная сводка, /queue — очередь операций. "
             "Локально: scripts/ai-team-service status | doctor | logs"
         )
-        self._reply(chat_id, message_id, text, main_keyboard())
+        self._reply(chat_id, message_id, text, autonomy_keyboard("home:supervisor"))
 
     def _show_tasks(
         self, chat_id: int, message_id: int | None = None, *, reset: bool = False,
@@ -3180,32 +3105,12 @@ class Controller:
                 self._show_events(chat_id, message_id, int(parts[2]))
             elif len(parts) == 4 and parts[0] == "events" and parts[1] == "task":
                 self._show_events(chat_id, message_id, int(parts[3]), parts[2])
-            elif len(parts) == 3 and parts[0] == "autonomy" and parts[1] == "ask":
-                if parts[2] not in {"start", "stop"}:
-                    raise RuntimeError("Неизвестная операция dispatcher.")
-                self._confirm_autonomy(chat_id, message_id, parts[2])
-            elif len(parts) == 3 and parts[0] == "autonomy" and parts[1] == "confirm":
-                if parts[2] == "start":
-                    pid = self._start_dispatcher()
-                    self._reply(chat_id, message_id, f"▶️ Dispatcher запускается, PID {pid}. Heartbeat появится после старта процесса.", autonomy_keyboard(self.monitor.read_control(), "starting"))
-                elif parts[2] == "stop":
-                    self._stop_dispatcher()
-                    self._reply(chat_id, message_id, "⏹ Запрошена graceful-остановка. Уже запущенные workers завершат работу; новые задачи запускаться не будут.", main_keyboard())
-                else:
-                    raise RuntimeError("Неизвестное подтверждение dispatcher.")
-            elif len(parts) == 4 and parts[0] == "autonomy" and parts[1] == "set":
-                key = parts[2]
-                if key not in {"enabled", "paused", "notifications"} or parts[3] not in {"0", "1"}:
-                    raise RuntimeError("Некорректный параметр автономности.")
-                value = parts[3] == "1"
-                self.monitor.update_control(**{key: value})
-                self.events.emit("dispatcher.control_changed", payload={"setting": key, "value": value})
-                self._show_autonomy(chat_id, message_id)
-            elif len(parts) == 3 and parts[0] == "autonomy" and parts[1] == "workers":
-                count = int(parts[2])
-                self.monitor.update_control(workers=count)
-                self.events.emit("dispatcher.workers_changed", payload={"workers": count})
-                self._show_autonomy(chat_id, message_id)
+            elif parts and parts[0] == "autonomy":
+                raise RuntimeError(
+                    "Старые команды управления watch-all отключены. "
+                    "AUTONOMY 3.0 управляется Supervisor; используй "
+                    "./scripts/ai-team-service start | stop | restart на устройстве."
+                )
             elif data == "home:tasks":
                 self._show_tasks(chat_id, message_id)
             elif len(parts) == 3 and parts[0] == "inbox" and parts[1] == "retry":
