@@ -18,7 +18,7 @@ import types
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from ai_team import config_health
 from ai_team.router_policy import FREE_ROLES, RouterPolicyError
@@ -687,7 +687,6 @@ class AskPolicyGateTests(EnvIsolation):
 
     def _run_ask(self, config: dict, registry, captured: dict, *extra: str):
         router = load_llm_router()
-        import types
 
         class FakeResult:
             text = "ok"

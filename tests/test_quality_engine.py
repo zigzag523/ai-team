@@ -8,9 +8,7 @@ capability (honest text fallback); no regressions of the old text mode.
 """
 from __future__ import annotations
 
-import contextlib
 import importlib.util
-import io
 import json
 import os
 import subprocess

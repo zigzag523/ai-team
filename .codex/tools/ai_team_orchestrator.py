@@ -20,9 +20,7 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
@@ -41,7 +39,7 @@ from ai_team.codex_usage import (
 from ai_team.router_patch import (
     RouterPatchError, apply_router_patch, target_hashes, validate_and_stage_patch,
 )
-from ai_team.task_store import TaskStore, TaskConflictError
+from ai_team.task_store import TaskStore
 from contextlib import contextmanager
 
 from ai_team.runtime_monitor import (
