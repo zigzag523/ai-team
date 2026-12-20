@@ -149,6 +149,13 @@ def save_env_value(name: str, value: str) -> str:
             os.unlink(tmp_name)
         except FileNotFoundError:
             pass
+    # Сбросить кэш loader'а: следующий available_keys()/preflight в ЭТОМ
+    # процессе подхватит новую запись (уже заданные переменные окружения
+    # по-прежнему не перезаписываются).
+    global _env_loaded, _env_files_loaded
+    with _lock:
+        _env_loaded = False
+        _env_files_loaded = ()
     return "saved"
 
 

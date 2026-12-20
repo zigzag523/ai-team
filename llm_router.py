@@ -1518,9 +1518,33 @@ def sync_routes_with_policy(path: Path | None = None) -> dict[str, Any]:
     не могут: policy их не содержит, а ``load_policy`` их отклоняет.
     Возвращает отчёт ``{"path", "roles": {role: {added, removed, total}}}``.
     """
-    from ai_team.router_policy import FREE_ROLES, load_policy
-    policy = load_policy()
+    from ai_team.router_policy import (
+        FREE_ROLES, RouterPolicyError, load_policy, policy_path,
+    )
     target = path or config_path()
+    if not policy_path().exists():
+        raise RouterPolicyError(
+            f"Файл policy отсутствует ({policy_path()}). Синхронизация "
+            "отклонена, чтобы не затереть router.json: сначала подтверди "
+            "пары командой allow-route."
+        )
+    policy = load_policy()
+    configured_any = False
+    if target.exists():
+        try:
+            existing = load_config(target)
+            configured_any = any(existing["roles"].get(role)
+                                 for role in FREE_ROLES)
+        except RuntimeError:
+            configured_any = True  # нечитаемый конфиг — не трогаем молча
+    if configured_any and not any(
+        policy.get("router_free_routes", {}).get(role) for role in FREE_ROLES
+    ):
+        raise RouterPolicyError(
+            "policy пуста, а в router.json маршруты есть: синхронизация "
+            "отклонена, чтобы не затереть настройки. Подтверди пары "
+            "командой allow-route и повтори sync-routes."
+        )
     report: dict[str, Any] = {"path": str(target), "roles": {}}
     changes: list[tuple[str, str, str, str]] = []  # (action, role, provider, model)
 
@@ -2227,7 +2251,8 @@ def main() -> int:
             return 1
         print(f"Добавлено в бесплатную policy [{args.role}]: "
               f"{entry['provider']}/{entry['model']}")
-        print("Проверь, что пара также присутствует в router.json (set-route).")
+        print("Затем выполни `python llm_router.py sync-routes`, "
+              "чтобы пара попала в router.json по всем ролям.")
         return 0
     if args.cmd == "revoke-route":
         from ai_team.router_policy import RouterPolicyError, revoke_route
@@ -2237,6 +2262,9 @@ def main() -> int:
             print(f"Не удалось удалить: {exc}")
             return 1
         print("Пара удалена из policy." if removed else "Пары не было в policy.")
+        if removed:
+            print("Затем выполни `python llm_router.py sync-routes`, "
+                  "чтобы убрать пару и из router.json.")
         return 0
     if args.cmd == "policy-repair":
         from ai_team.router_policy import RouterPolicyError, repair_policy_file

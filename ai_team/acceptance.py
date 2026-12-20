@@ -558,6 +558,13 @@ def _format_txt(report: dict[str, Any]) -> str:
 
 def _env_facts(root: Path) -> dict[str, Any]:
     """Sanitized environment facts for the diagnostics ZIP (no secrets)."""
+    try:
+        # Единый discovery ключей: сохранённые .env участвуют в проверке
+        # присутствия (только имена переменных, значения не читаются).
+        from ai_team.config_health import load_local_env
+        load_local_env()
+    except Exception:  # noqa: BLE001 — диагностика не должна падать
+        pass
     return {
         "generated_at": _utc_now(),
         "root": str(root),

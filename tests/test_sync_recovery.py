@@ -595,5 +595,90 @@ class PaidSwitchProtectionTests(EnvIsolation):
         self.assertEqual(config["paid_roles"], ["planner"])
 
 
+# ---------------------------------------------------------------------------
+# 7. Разрозненные источники ключей: readiness, acceptance-диагностика,
+#    защита sync от затирания, видимость сохранённого ключа в процессе
+# ---------------------------------------------------------------------------
+
+class DistributedKeySourceFixesTests(EnvIsolation):
+
+    def test_route_readiness_sees_saved_env_key(self):
+        from ai_team.route_readiness import _key_presence
+        # Без файла ключ честно отсутствует.
+        present, name = _key_presence({"api_key_env": "GEMINI_API_KEY"})
+        self.assertFalse(present)
+        self.assertEqual(name, "GEMINI_API_KEY")
+        # С сохранённым .env — присутствует (загрузчик поднимает файл).
+        self.write_env_file(f"GEMINI_API_KEY={SECRET_VALUE}\n")
+        config_health._env_loaded = False
+        config_health._env_files_loaded = ()
+        present, name = _key_presence({"api_key_env": "GEMINI_API_KEY"})
+        self.assertTrue(present, "readiness не увидел сохранённый ключ")
+        self.assertEqual(name, "GEMINI_API_KEY")
+
+    def test_acceptance_env_facts_sees_saved_env_key(self):
+        from ai_team.acceptance import _env_facts
+        self.write_env_file(f"GEMINI_API_KEY={SECRET_VALUE}\n")
+        config_health._env_loaded = False
+        config_health._env_files_loaded = ()
+        facts = _env_facts(Path(self.temp.name))
+        self.assertIn("GEMINI_API_KEY", facts.get("env_keys_present", []))
+        # Только имена: значения в фактах нет.
+        self.assertNotIn(SECRET_VALUE, json.dumps(facts))
+
+    def test_sync_refuses_missing_policy_and_keeps_router_json(self):
+        # Регрессия: sync без policy не должен молча затирать router.json
+        # (инцидент реального запуска на машине).
+        self.ai_config.mkdir(parents=True, exist_ok=True)
+        keep = json.dumps({"schema_version": 1, "roles": {"coder": [
+            {"provider": "gemini", "model": "gemini-3.5-flash-lite"}]},
+            "limits": {}, "paid_roles": []})
+        self.router_file.write_text(keep, encoding="utf-8")
+        router = load_llm_router()
+        with self.assertRaises(RouterPolicyError) as ctx:
+            router.sync_routes_with_policy()
+        self.assertIn("allow-route", str(ctx.exception))
+        self.assertEqual(self.router_file.read_text(encoding="utf-8"), keep)
+
+    def test_sync_refuses_empty_policy_that_would_wipe_routes(self):
+        self.ai_config.mkdir(parents=True, exist_ok=True)
+        self.policy_file.write_text(json.dumps({
+            "schema_version": 1, "router_free_routes": {},
+        }), encoding="utf-8")
+        keep = json.dumps({"schema_version": 1, "roles": {"planner": [
+            {"provider": "gemini", "model": "gemini-3.5-flash-lite"}]},
+            "limits": {}, "paid_roles": []})
+        self.router_file.write_text(keep, encoding="utf-8")
+        router = load_llm_router()
+        with self.assertRaises(RouterPolicyError):
+            router.sync_routes_with_policy()
+        self.assertEqual(self.router_file.read_text(encoding="utf-8"), keep)
+
+    def test_sync_with_empty_policy_and_no_routes_is_allowed(self):
+        # Пустая policy + пустой конфиг — синхронизация безопасна (no-op).
+        self.ai_config.mkdir(parents=True, exist_ok=True)
+        self.policy_file.write_text(json.dumps({
+            "schema_version": 1, "router_free_routes": {},
+        }), encoding="utf-8")
+        router = load_llm_router()
+        report = router.sync_routes_with_policy()
+        self.assertEqual(report["roles"]["planner"]["total"], 0)
+
+    def test_save_env_value_makes_key_visible_in_same_process(self):
+        # До сохранения: загрузчик закэширован (файла нет).
+        config_health._env_loaded = False
+        config_health._env_files_loaded = ()
+        router = load_llm_router()
+        self.assertIsNone(router.available_keys().get("GEMINI_API_KEY"))
+        # Сохранение сбрасывает кэш → тот же процесс видит ключ без force.
+        config_health.save_env_value("GEMINI_API_KEY", SECRET_VALUE)
+        self.assertEqual(router.available_keys().get("GEMINI_API_KEY"),
+                         SECRET_VALUE)
+        # Окружение не перезаписано, если переменная уже задана иначе.
+        os.environ["OPENROUTER_API_KEY"] = "pre-set-value"
+        config_health.save_env_value("OPENROUTER_API_KEY", "from-file-value")
+        self.assertEqual(os.environ["OPENROUTER_API_KEY"], "pre-set-value")
+
+
 if __name__ == "__main__":
     unittest.main()

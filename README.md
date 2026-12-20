@@ -185,7 +185,7 @@ cd /путь/к/ai-team
 
 При наличии verified pricing source можно задать цену модели; неизвестные характеристики и цены не придумываются. По умолчанию платный доступ отключён. Ошибки авторизации не повторяются бесконечно, 429/временные сбои учитываются cooldown, а paid timeout с неопределённым результатом не запускается повторно.
 
-Дополнительные команды: \`providers\`, \`models\`, \`configure-provider\`, \`configure-model\`, \`discover-provider\`, \`disable-provider\`, \`disable-model\`, \`usage\`, \`errors\`, \`set-route\`, \`set-primary\`, \`move-route\`, \`remove-route\`, \`allow-route\`, \`revoke-route\`, \`policy-repair\`.
+Дополнительные команды: \`providers\`, \`models\`, \`configure-provider\`, \`configure-model\`, \`discover-provider\`, \`disable-provider\`, \`disable-model\`, \`usage\`, \`errors\`, \`set-route\`, \`set-primary\`, \`move-route\`, \`remove-route\`, \`allow-route\`, \`revoke-route\`, \`policy-repair\`, \`sync-routes\`, \`check-gemini\`.
 
 `set-route` пишет только `router.json`; чтобы задачи не вставали на паузу,
 подтверди пару в бесплатной policy командой

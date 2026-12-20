@@ -3868,6 +3868,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        # Единый discovery ключей для автономного запуска оркестратора
+        # (при старте из Supervisor окружение уже унаследовано).
+        from ai_team.config_health import load_local_env
+        load_local_env()
+    except Exception:  # noqa: BLE001 — loader не должен ломать CLI
+        pass
     args = build_parser().parse_args(argv)
     try:
         if args.command in {"router-patch", "apply-router-patch"}:
