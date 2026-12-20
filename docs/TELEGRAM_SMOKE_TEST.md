@@ -2,6 +2,13 @@
 
 This is a **manual, owner-run integration checklist**. It is not run by CI and must not use a production bot, production XDG state, or production project checkout. No Telegram API calls have been made by the development sandbox.
 
+## Sandbox verification snapshot (2026-12-20, offline only)
+
+- `python scripts/telegram_smoke_test.py --preflight` in the sandbox: offline mode, **zero network calls**, the live gates correctly refuse to start (missing `AI_TEAM_TELEGRAM_SMOKE` acknowledgement, isolated `XDG_*`, disposable `--project-root`, bot config) and the 9-point owner checklist is printed. Exit code 0 for the offline preflight; the live `--run` mode was **not** executed.
+- Offline persistence soak: `python scripts/telegram_controller_soak.py --run --iterations 2000` → `OFFLINE SOAK PASSED: 2000 unique updates; ... no network calls.` (verified again at commit `3c2c8ff`, CI run `50696933467` = `success` on `arena/8b36a793-ai-team`).
+- Local suite around the controller (`tests/test_ai_team_telegram_controller.py`, `tests/test_ai_team_service.py`, `tests/test_telegram_smoke_script.py`) is green inside the full run of **1000 passed, 241 subtests**; `Retry-After` handling in the controller is overflow-safe as of `3c2c8ff` (huge/negative/non-numeric hints fall back to the bounded 180s poll delay).
+- The live 9-point checklist below remains **owner-run only**; until it is performed and recorded, no live `INTEGRATION TESTED` is claimed.
+
 ## Default: offline regression tests
 
 Use the normal isolated test suite first; it uses fixtures and fake Telegram APIs and never contacts Telegram:

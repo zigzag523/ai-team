@@ -107,6 +107,6 @@ cd ~/ai-team
 - **IMPLEMENTED** — Supervisor, Dispatcher, `scripts/ai-team-service`, `50-ai-team.sh`, `install-boot.sh` и `install-autostart` реализованы и интегрированы.
 - **UNIT TESTED** — контрактные тесты скриптов и сервиса (`tests/test_autonomy3_integration.py`, `tests/test_ai_team_service.py`).
 - **INTEGRATION TESTED** — локальные интеграционные тесты Linux (`sh`, права, `service.env`, `AI_TEAM_PROJECT_ROOT`, read-only `status`/`doctor` и `health_check.py`) в `tests/test_termux_scenarios_matrix.py` (18 локальных сценариев); с живым Telegram API/LLM не проводились.
-- **CI VERIFIED** — только по факту зелёного GitHub Actions run текущего commit ветки `arena/26417c08-ai-team` (фиксируется в `docs/ARENA_CONTINUATION_STATUS.md`).
+- **CI VERIFIED** — только по факту зелёного GitHub Actions run текущего commit ветки `arena/8b36a793-ai-team`: run `50696933467` для `3c2c8ff` = `success` (все 4 jobs: `static-checks`, `test (3.11)`, `test (3.12)`, `test (3.13)`); базовое содержимое `7a0eb3c` — run `50650002478` = `success` (детали в `docs/ARENA_CONTINUATION_STATUS.md`).
 - **DEVICE VERIFIED** — `DEVICE VERIFIED=нет` (реального Android-устройства в среде разработки нет).
 - **PRODUCTION READY** — не заявляется: 18 сценариев на реальном устройстве (`docs/TERMUX_18_SCENARIOS.md`) должен выполнить владелец.

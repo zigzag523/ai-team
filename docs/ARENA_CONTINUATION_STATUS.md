@@ -1,15 +1,17 @@
 # Arena continuation status
 
-Снимок на **2026-12-20 (UTC)** для сессионной ветки **`arena/26417c08-ai-team`**.
+Снимок на **2026-12-20 (UTC)** для сессионной ветки **`arena/8b36a793-ai-team`**
+(содержимое выровнено с `arena/26417c08-ai-team` на `7a0eb3c` и продолжено новыми коммитами).
 Это журнал фактов и уровней проверки, а не заявление о готовности к эксплуатации.
 
 ## Git и границы действий
 
 - Репозиторий: `zigzag523/ai-team` (`origin` — `https://github.com/zigzag523/ai-team.git`).
-- Активная ветка сессии: `arena/26417c08-ai-team` (переключения веток не было, новые ветки не создавались).
+- Активная ветка сессии: `arena/8b36a793-ai-team` (переключения веток не было, новые ветки не создавались; обычная работа только в этой ветке).
 - Базовый commit ветки от `main`: `f11c237d6fc6e196513429b7c35b868c3bd645af` (`f11c237`). Ветки `main` и `origin/main` равны `f11c237` и **не изменялись**.
-- Предыдущий пуш сессии: `5fa6153b6de44d8e506cddb24bda1851da06e45c` (merge `07c0523` + PR #33/#34); для него GitHub Actions run `50646211179` (`push` ветки `arena/26417c08-ai-team`) завершился `success`.
-- Правки, описанные в разделах ниже, сначала проверяются локально (полный `pytest -q` и `scripts/health_check.py`), затем отправляются обычным `git push origin arena/26417c08-ai-team` (без force-push). Актуальные ID CI-run последнего пуша записаны в блоке «Уровни подтверждения».
+- Начальное содержимое ветки выровнено с `arena/26417c08-ai-team` = `7a0eb3c3b40fa8babd16ffa75a8edafc9a92c5a1` (быстрое перемещение `--ff-only`, без force-push и без изменения других веток); зелёный baseline-запуск для этого содержимого — GitHub Actions run **`50650002478`** (`push` ветки `arena/26417c08-ai-team`, `success`).
+- Текущий пуш сессии: `3c2c8ff6ef33c0a07c2d865936f01f1f51d0ea58` (`3c2c8ff`, исправление класса числовых переполнений Router/BudgetLedger); для него GitHub Actions run **`50696933467`** (`push` ветки `arena/8b36a793-ai-team`) завершился `success` (все 4 jobs: `static-checks`, `test (3.11)`, `test (3.12)`, `test (3.13)`).
+- Правки, описанные в разделах ниже, сначала проверяются локально (полный `pytest -q` и `scripts/health_check.py`), затем отправляются обычным `git push origin arena/8b36a793-ai-team` (без force-push). Актуальные ID CI-run последнего пуша записаны в блоке «Уровни подтверждения».
 - **PR:** агент не создавал, не закрывал, не сливал и не перенацеливал ни один PR и не менял удалённые ветки PR. Классификация открытых PR ниже — аналитическая рекомендация владельцу, решения принимает только владелец.
 - Платные маршруты (`allow_paid`, провайдер Tooken Club) нигде не включались; Router остаётся строго free-only.
 
@@ -64,6 +66,57 @@ PR: **#4, #5, #6, #7, #8, #9, #10, #11, #12, #13, #14, #15, #16, #18** (14 шт�
 
 ### Router free-only, cooldowns, бюджет и провайдеры
 - `ai_team/router_cooldowns.py`: fail-closed поведение при битых значениях `failures`/`retry_at` (`corrupt`, `NaN`/`inf`/`1e20`, отрицательные и гигантские целые): нормализация `failures` в `[1..16]`, отказ записи при `NaN` часов (`RouterCooldownError`), ограничение верхней границы ожидания cooldown (`MAX_BACKOFF_SECONDS`), защита файла (`flock` через `.lock`, атомарная замена).
+
+### Числовой overflow: `float(10**1000)` и лимит цифровой длины `json.loads` (коммит `3c2c8ff`)
+Класс дефектов закрыт целиком, а не точечно: `float()` на гигантском JSON-целом
+(`10**1000` > ~1.8e308) бросает `OverflowError`, а `json.loads` на целом длиннее
+4300 цифр (CPython int-string limit) бросает **обычный `ValueError`**, а не
+`JSONDecodeError`. До исправления эти исключения либо падали наружу в
+Telegram-панели/status/watch-цикле, либо считались вызывающими «cooldown нет»
+(обход охлаждения), либо оставляли `flock` неподнятым в `_LedgerLock.__enter__`
+(дедлок последующих операций ledger).
+- `ai_team/router_cooldowns.py`: overflow-safe `_safe_float` в `_active_retry_at`
+  и проверке часов `_mark_route`; валидация `retry_after` с проверкой знака на
+  `int` **до** `float()` (отрицательные гиганты → `ValueError`, положительные
+  гиганты `10**1000`/`10**9` → зажим к `MAX_BACKOFF_SECONDS`, как раньше
+  `10**9`); `_read_locked` ловит `ValueError`+`RecursionError` и превращает в
+  `RouterCooldownError` (файл-лок при этом снимается); не-конечные поля
+  соседних записей вычищаются при чтении, чтобы `allow_nan=False` не блокировал
+  запись легитимного cooldown другой маршрута (раньше — молчаливый обход).
+- `ai_team/router_errors.py`: overflow-safe `to_record()`/`retry_after_of()`
+  (`10**1000` → зажим к 24 ч, `NaN`/`inf`/`bool`/строки → `None`) и защита
+  `__str__` от `{10**1000:g}` (`OverflowError` при форматировании сообщения).
+- `llm_router.py` `BudgetLedger`: `_is_finite_number`/`_ledger_count`/
+  `_ledger_money`; `reserve`/`settle`/`release` проверяют **все** поля,
+  прочитанные из файла, **до** мутаций (повреждение → `RuntimeError` fail-closed,
+  прежний JSON не перезаписывается); `actual_tokens`/`actual_cost_usd` и
+  денежные поля с `10**1000`/`inf`/`NaN`/строками → `ValueError`/`RuntimeError`
+  вместо `OverflowError`; `_LedgerLock.__enter__` снимает `flock` при **любом**
+  исключении (`BaseException`) и оборачивает `ValueError` в fail-closed
+  `RuntimeError`; `summary()` сделан read-only (`persist=False`) и не падает на
+  `NaN`/гигантских `cost_usd` (нечисловые значения пропускаются).
+- `ai_team/router_budget.py`: `json.loads`-`ValueError` → `RouterBudgetError`,
+  `_coerce_count` (bool/строки/`inf`/`NaN`/`10**1000` → `RouterBudgetError`),
+  `allow_nan=False` в `_save_and_unlock`.
+- Отказоустойчивость вызывающих: Dispatcher `_router_decision` и
+  `_watch_delay` оркестратора при нечитаемом cooldown-файле больше не resumes
+  остывшие маршруты и не роняют цикл — ограниченное ожидание (`≤900 c`) с
+  уведомлением владельца раз в час и автовосстановлением после починки файла;
+  `llm_router.generate` при нечитаемом cooldown-файле не делает HTTP-запрос
+  (fail-closed `RouterCooldownError`); `config_health` показывает проблему
+  вместо ложной «готовности»; `telegram_controller` — overflow-safe
+  `Retry-After` из тела ответа и `_poll_retry_delay` (потолок 180 c);
+  разбор заголовка `Retry-After` отбрасывает не-конечные подсказки, чтобы
+  локальный backoff всё равно записывался (раньше подсказка `1e400` → `inf` →
+  `ValueError` в `mark_route_failed` молча глушился → cooldown не записывался).
+- Регрессионные тесты: `tests/test_numeric_overflow_regressions.py`
+  (**24 теста, 118 подтестов**): `retry_at` = `Infinity`/`NaN`/`1e20`/`10**1000`,
+  JSON-целые на 4301+ цифр (`RouterCooldownError` + снятие `flock`),
+  `retry_after` = `10**1000`/отрицательные/`bool`/строки, битый объект `routes`,
+  переполнение финансовых полей `BudgetLedger`/`router_budget` (fail-closed,
+  прежний JSON цел, `flock` свободен), fail-closed Dispatcher/watch/generate,
+  overflow-safe Telegram/`Retry-After`. Итог локального прогона: **1000 passed,
+  241 subtests passed**.
 - `llm_router.py`:
   - Атомарная запись `_atomic_json` (`allow_nan=False` — `NaN` невозможно сериализовать в ledger/конфиг, файл остаётся прежним).
   - `_LedgerLock.__exit__` перезаписывает файл **только** при отсутствии исключения (`exc_type is None`); при любой ошибке в транзакции блокировка снимается (`LOCK_UN` + close), а исходный JSON остаётся нетронутым.
@@ -156,10 +209,10 @@ PR: **#4, #5, #6, #7, #8, #9, #10, #11, #12, #13, #14, #15, #16, #18** (14 шт�
 
 ## Уровни подтверждения на момент пуша (строго 6)
 
-- **IMPLEMENTED** — перечисленный выше код, скрипты и тесты внесены в ветку `arena/26417c08-ai-team` и отправлены в `origin`. Ветка включает интеграцию PR #33 и PR #34, но не заменяет решение владельца о их судьбе на GitHub.
-- **UNIT TESTED** — локально (`/home/user/ai-team/.venv/bin/python`, Python 3.11.2, pytest 9.2.0): полный набор `pytest -q` зелёный (976 passed, 123 subtests passed), `python scripts/health_check.py` успешен (22 обязательных файла, 109 Python-файлов синтаксиса, офлайн), `ruff check ai_team scripts .codex/tools llm_router.py tests` проходит без замечаний.
+- **IMPLEMENTED** — перечисленный выше код, скрипты и тесты внесены в ветку `arena/8b36a793-ai-team` (содержимое включает интеграцию PR #33 и PR #34 из `arena/26417c08-ai-team`) и отправлены в `origin`. Ветка не заменяет решение владельца о судьбе PR на GitHub.
+- **UNIT TESTED** — локально (`/home/user/ai-team/.venv/bin/python`, Python 3.11.2, pytest 9.2.0): полный набор `pytest -q` зелёный (**1000 passed, 241 subtests passed**; baseline на `7a0eb3c` — 976 passed, 123 subtests), `python scripts/health_check.py` успешен (22 обязательных файла, **110** Python-файлов синтаксиса, офлайн), `ruff check .` проходит без замечаний, `python -m compileall` чист, `git diff --check` чист, секрет-скан diff чист (0 secret-подобных добавленных строк), офлайн-соаки: `telegram_controller_soak.py --run --iterations 2000` → `OFFLINE SOAK PASSED`, `pytest -m soak -q` → 1 passed.
 - **INTEGRATION TESTED** — подтверждён только для **локальных** интеграционных сценариев на Linux без внешних сервисов (реальные процессы, `SIGKILL`, `fcntl.flock`, межпроцессный `BudgetLedger`, Git, `sh`-скрипты Termux, полный прогон `TaskStore`/`resume`/`watch` с фейковыми провайдерами, offline soak на 2,000 fake updates: `OFFLINE SOAK PASSED: 2000 unique updates`). Живой Telegram Bot API и живые LLM/Codex здесь **не вызывались** — `INTEGRATION TESTED` для живых сервисов не заявляется.
-- **CI VERIFIED** — подтверждён для коммита `1b669a7d3d78d6bc58b0c42d24adc50b6d72a395` (`arena/26417c08-ai-team`, GitHub Actions `Tests` push run **`50649693504` = `success`**; все 4 jobs завершились `success`: `static-checks` (job `156288217370`), `test (3.11)` (`156288217495`), `test (3.12)` (`156288217832`), `test (3.13)` (`156288217829`); проверялось через метаданные `gh api` без скачивания логов) и для предыдущего `5fa6153` (run `50646211179`, `success`). Последующий commit с обновлением этих статусных цифр и одного bounded-теста маркера `soak` также пушится в `arena/26417c08-ai-team` после локального зелёного `pytest -q` и `health_check.py`; его собственный CI-run проверяется по факту на GitHub.
+- **CI VERIFIED** — подтверждён для коммита `3c2c8ff6ef33c0a07c2d865936f01f1f51d0ea58` (`3c2c8ff`, ветка `arena/8b36a793-ai-team`, GitHub Actions `Tests` push run **`50696933467` = `success`**; все 4 jobs `success`: `static-checks`, `test (3.11)`, `test (3.12)`, `test (3.13)`), а для базового содержимого `7a0eb3c` ветки `arena/26417c08-ai-team` — run **`50650002478` = `success`** (плюс предыдущие `50649693504` и `50646211179` = `success`). Проверялось через `gh run view`/`gh run watch` по метаданным без скачивания логов.
 - **DEVICE VERIFIED** — `DEVICE VERIFIED=нет` (Android/Termux устройства у песочницы нет).
 - **PRODUCTION READY** — не заявляется.
 
