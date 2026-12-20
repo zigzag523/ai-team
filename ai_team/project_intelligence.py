@@ -431,7 +431,7 @@ def analyze_project(root: Path, max_files: int = DEFAULT_MAX_FILES) -> dict[str,
             except OSError:
                 continue
             suffix = path.suffix.lower()
-            if suffix not in SAFE_SUFFIXES and filename not in MANIFESTS and filename not in {"Dockerfile", "Makefile", " justfile"}:
+            if suffix not in SAFE_SUFFIXES and filename not in MANIFESTS and filename not in {"Dockerfile", "Makefile", "justfile"}:
                 continue
             if size > MAX_MANIFEST_BYTES:
                 skipped_oversize += 1
