@@ -211,6 +211,40 @@ python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py watch-all --wor
 
 После закрытия/перезапуска Termux повторно запускай ту же команду. Частичные изменения остаются в worktree задачи. Вызовы общего Codex CLI сериализованы блокировкой проекта; Router-этапы и подготовка независимых задач могут работать параллельно. Пересекающиеся file scopes ожидают освобождения; dispatcher не объединяет ветки автоматически.
 
+## Автономный Quality Engine (MILESTONE 2.1)
+
+Система сама проверяет качество: после `execute` независимый **Tester**
+(Tool Runtime, только чтение + `run_check`, без права на запись) изучает
+реальный diff, ищет подходящие тесты, выполняет разрешённые проверки и
+пишет структурированный отчёт (`TESTER_VERDICT`/`CHECK`/`FINDING`).
+**Reviewer** при наличии free-маршрута с capability `tools` читает код и
+diff настоящими инструментами; без такого маршрута работает прежний
+безопасный текстовый режим (никакого имитирования tool-calling).
+
+Замкнутый цикл: PLAN → EXECUTE → TEST → REVIEW → FIX → TEST → REVIEW →
+COMPLETE. APPROVE не завершает задачу, пока Tester зафиксировал
+неразрешённые ошибки (`fail`/`error`/`incomplete`): в Codex уходит
+структурированный список ошибок (файл/место/вывод проверки/ожидание),
+лимит циклов исправления остаётся **2**. Результаты Tester привязаны к
+snapshot рабочего дерева: после рестарта идентичный snapshot переиспользует
+проверенный результат, любое изменение файлов делает прежний вердикт
+недействительным.
+
+Приёмка (офлайн, без сети):
+
+```bash
+python .codex/tools/ai_team_orchestrator.py acceptance          # проверки 1–16
+python .codex/tools/ai_team_orchestrator.py acceptance --full   # + полный pytest и health_check
+python .codex/tools/ai_team_orchestrator.py acceptance --zip    # санитаризированная диагностика
+python .codex/tools/ai_team_orchestrator.py acceptance --live   # явный opt-in: только free allow-list
+```
+
+Отчёт: `acceptance-report.json` + `.txt` (+ `acceptance-diagnostics.zip` —
+только отчёты, без секретов, ключей, логов и текстов задач). Статусы:
+PASS / FAIL / WARNING / NOT_CONFIGURED / NOT_TESTED; отсутствие API-ключа
+никогда не маскируется под успех. Подробный сценарий — в
+docs/ACCEPTANCE_QUALITY_ENGINE_21.md.
+
 ## Project Memory
 
 Project Memory хранит долговременные сведения отдельно для каждого проекта. AI-предложения сначала попадают в pending и не используются Planner до подтверждения владельцем. Доступны поиск, архивирование устаревших записей и фильтрация секретов.
@@ -260,6 +294,7 @@ python /путь/к/ai-team/ai_team/telegram_controller.py --root "$PWD"
 ```bash
 python scripts/health_check.py
 python -m pytest -q
+python .codex/tools/ai_team_orchestrator.py acceptance --full   # приёмка: pytest + health со счётчиками
 ```
 
 GitHub Actions запускает те же проверки на Python 3.11, 3.12 и 3.13.

@@ -104,3 +104,37 @@ TaskStore не удаляет повреждённые task JSON и не вкл�
 ## Инкрементальный кэш Project Intelligence
 
 `ai_team/project_intelligence.py` сохраняет результаты Python AST в приватном `XDG_STATE_HOME/ai-team/projects/<digest>/project-index-cache.json`. Для неизменившихся файлов повторно используются только имена импортов/символов, счётчики AST и признак main guard; содержимое исходников не сохраняется. Сигнатура включает размер, `mtime_ns`, `ctime_ns` и inode. При изменении сигнатуры файл разбирается заново; удалённые и недоступные файлы исключаются из следующего cache snapshot. Файл кэша записывается атомарно с правами `0600`, каталог — `0700`. Повреждение, отсутствие или невозможность записи кэша не блокируют полный анализ: система пересобирает метаданные без кэша. `analysis_cache.hits/misses` в профиле позволяют измерять повторное использование.
+
+## Автономный Quality Engine (MILESTONE 2.1)
+
+Независимая проверка качества внутри общего TaskStore и Tool Runtime
+(без второго оркестратора и без новых прав агентов):
+
+- **Tester (этап теста внутри review)** — `run_tester_stage` в
+  `.codex/tools/ai_team_orchestrator.py`: tool-loop роли `tester`
+  (стейджи A,B,C,E,G — **без D**, запись в проект запрещена политикой),
+  bounded лимиты (итерации/вызовы/таймаут/токены), контракт отчёта
+  `TESTER_VERDICT: PASS|FAIL` + `CHECK:` + `FINDING:`. PASS без
+  подтверждённых CHECK — не успех (`inavailable`-статусы честные:
+  `unavailable` при отсутствии tools-маршрута, `error` при сбое провайдера).
+- **Reviewer (A2/A3)** — `router_review` сначала пытается пройти
+  инструментальный цикл (чтение diff/файлов, аудит в
+  `runtime/tool-history.jsonl`); без маршрута с capability `tools` —
+  прежний текстовый режим через `_router_generate`. Вердикт всегда
+  привязан к задаче и snapshot (`review_snapshot`).
+- **Gate (B1/B2)** — APPROVE при `tester_status ∈ {fail,error,incomplete}`
+  конвертируется в один ограниченный цикл исправления с структурированным
+  списком ошибок в `review_feedback`; `MAX_REPAIR_CYCLES = 2` не меняется;
+  COMPLETE при неразрешённых ошибках запрещён.
+- **Snapshot (B3/B4)** — `tester_snapshot`/`review_snapshot` в TaskStore
+  (bounded-поля, валидация при сохранении): идентичный snapshot после
+  рестарта переиспользует результат, изменение файлов делает прежний
+  вердикт недействительным; результаты Tester сохраняются до ревью, поэтому падение
+  Reviewer/рестарт не теряют их; пауза Router возобновляется через
+  `resume`.
+- **Worktree lifecycle** — цикл исправления может вернуть статус `planned`
+  только с точным набором `after_paths` исполнителя; посторонние
+  изменения по-прежнему уводят запись в `needs_review`.
+- **Приёмка** — `ai_team/acceptance.py` + команда `ai-team acceptance`
+  (офлайн 1–16, `--full`, `--live` только free allow-list, `--zip` с
+  проверкой архива и сканом на секреты).

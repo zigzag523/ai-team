@@ -24,6 +24,7 @@ RUNNING. Последнего статуса без реального запу�
 | AUTONOMY 2.0 Part B (O6 — детекция/восстановление зависших workers) | **CODE COMPLETE + TESTS PASSED** (локально) | реестр workers (pid+start_token, heartbeat, lock) в runtime, `worker_slot` для CLI-этапов, `reconcile_task_workers` (lock-free → interrupted + `worker.recovered`; lock-held >15 мин → `worker.hung` раз в час, без убийства задач), вызов из dispatcher каждый цикл, dashboard-блоки и события в Telegram; 14 тестов `test_worker_recovery.py` + telegram-тесты |
 | VISION 1.1 (C — управление доступностью) | **CODE COMPLETE + TESTS PASSED** (локально) | `ai-team vision status [--probe]` (по умолчанию без сети; READY / NOT_CONFIGURED / VISION_UNAVAILABLE; только каталог+allow-list, без секретов), строка `Vision:` в Telegram-dashboard, общий модуль `ai_team/route_readiness.py`; 10 новых тестов в `test_vision_cli.py` |
 
+| MILESTONE 2.1 «AUTONOMOUS QUALITY ENGINE» (Parts A–E) | **CODE COMPLETE + TESTS PASSED** (локально) | независимый Tester (read-only + run_check, без stage D) и Reviewer с инструментальным циклом/честным текстовым fallback, gate APPROVE↔TESTER, лимит 2 цикла сохранён, snapshot-инвалидация и resume, `ai-team acceptance` (16 офлайн-чеков + --full/--live/--zip, санитаризированная диагностика), аудит открытых PR: закрыто 8 полностью интегрированных (#2,3,20,21,22,23,24,27 — ancestor+пустой diff), 16 с уникальными изменениями оставлены; 615 passed/105 subtests, health OK |
 ## 2. Открытые задачи
 
 ### O1. Реальный запуск на устройстве Android (Termux)
@@ -87,20 +88,28 @@ RUNNING. Последнего статуса без реального запу�
 
 ## 3. Текущий этап
 
-**AUTONOMY 2.0 + VISION 1.1** доставлены (код+тесты+документация):
-инструментальный контекст plan/run (O3), восстановление зависших workers
-(O6), управление доступностью Vision (C). Открытые задачи —
-O1 (запуск на устройстве), O2 (живой tool-loop), O5, живые прогоны:
-vision-сценарий (docs/VISION_FREE_MODEL_TEST.md) и единый сценарий
-приёмки AUTONOMY 2.0 + VISION 1.1 (docs/ACCEPTANCE_AUTONOMY2_VISION11.md)
-— на устройстве/окружении владельца.
+**MILESTONE 2.1 «AUTONOMOUS QUALITY ENGINE»** доставлен (код+тесты+docs):
+независимый Tester/Reviewer с инструментами (A1–A4), ограниченный цикл
+исправлений (B1–B4), команда приёмки `ai-team acceptance` (C1–C4),
+аудит и закрытие интегрированных stale-PR + документация (D), тесты
+Part E. Открытые прежние задачи — O1 (запуск на устройстве), O2 (живой
+tool-loop), O5; живые прогоны: `acceptance --live` (только free routes)
+и acceptance-сценарий docs/ACCEPTANCE_QUALITY_ENGINE_21.md — на
+окружении/устройстве владельца.
 
 ## 4. Результаты тестов (последний полный прогон)
 
 ```
-python scripts/health_check.py → [OK] (14 required files, 72 files syntax)
-python -m pytest -q            → 595 passed, 105 subtests passed (повторные прогоны стабильны, 0 warnings)
+python scripts/health_check.py → [OK] (14 required files, 77 files syntax)
+python -m pytest -q            → 615 passed, 105 subtests passed (повторные прогоны стабильны, 0 warnings)
 ```
+
+Компонентные: quality-engine 12 + acceptance 8 (MILESTONE 2.1), telegram 75 +
+telegram-vision 18, attachments 14, vision-router 13, vision-cli 16,
+service 13, tool runtime 36, registry 10, github host 11, orchestrator 62,
+stage-tool-research 13, worker-recovery 14, agent-policy docs 4; релизные
+регрессии зелёные. CI: перепроверяется GitHub на PR этого milestone
+(3.11/3.12/3.13).
 
 Компонентные: telegram 75 + telegram-vision 18, attachments 14,
 vision-router 13, vision-cli 16, service 13, tool runtime 36, registry 10,
