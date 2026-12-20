@@ -2,7 +2,7 @@
 
 Документ фиксирует **фактическое** состояние на 2026-12-19 (ветка
 `arena/2d8a206c-ai-team`; PR #28 СЛИТ → `e769b59`, PR #29 (Vision 1.0) СЛИТ →
-`78cb606`, CI main зелёный).
+`78cb606`, CI main зелёный; веха AUTONOMY 2.0 + VISION 1.1 — см. §1).
 Обновляется по мере этапов; статусы
 различают CODE COMPLETE / TESTS PASSED / DEPLOYMENT READY / DEPLOYED AND
 RUNNING. Последнего статуса без реального запуска на устройстве не заявляется.
@@ -20,6 +20,9 @@ RUNNING. Последнего статуса без реального запу�
 | Part-7 безопасность/финансы/git | **CODE COMPLETE + TESTS PASSED** | paid-guard включён до диспетчеризации, AGENTS.md узко разрешён (только этот репозиторий под задание), профили согласованы |
 | Слияние PR #28 | **MERGED** → `main` `e769b59` | CI main `50513107394` success; условия Part-7 §10 выполнялись на момент слияния |
 | F. Vision 1.0 (изображения) | **CODE COMPLETE + TESTS PASSED** (локально) | `ai_team/attachments.py` (приватный стор), vision-gate в Router/адаптере, Telegram-интейк photo/document + caption/текст-сценарии, `vision`/`attachments` CLI, инструмент `task_attachments`; 555 passed/105 subtests (стабильно, health_check OK); **живой e2e с реальной vision-моделью в песочнице не выполнялся** (нет ключей/сеть) — сценарий подготовлен в docs/VISION_FREE_MODEL_TEST.md; PR #29 слит в `main` `78cb606` после зелёного CI по Part-7 §10 |
+| AUTONOMY 2.0 Part A (O3 — Tool Runtime в plan/run) | **CODE COMPLETE + TESTS PASSED** (локально) | общий `run_stage_tool_loop` (аудит/история/лимиты), `--research {auto,tools,off}` для plan/run, преflight по `capability_readiness` (честный текстовый fallback A5), пред-исследование execute + инъекция в промпт, метаданные `plan_research`/`execution_research` в TaskStore; 13 тестов `test_stage_tool_research.py` |
+| AUTONOMY 2.0 Part B (O6 — детекция/восстановление зависших workers) | **CODE COMPLETE + TESTS PASSED** (локально) | реестр workers (pid+start_token, heartbeat, lock) в runtime, `worker_slot` для CLI-этапов, `reconcile_task_workers` (lock-free → interrupted + `worker.recovered`; lock-held >15 мин → `worker.hung` раз в час, без убийства задач), вызов из dispatcher каждый цикл, dashboard-блоки и события в Telegram; 14 тестов `test_worker_recovery.py` + telegram-тесты |
+| VISION 1.1 (C — управление доступностью) | **CODE COMPLETE + TESTS PASSED** (локально) | `ai-team vision status [--probe]` (по умолчанию без сети; READY / NOT_CONFIGURED / VISION_UNAVAILABLE; только каталог+allow-list, без секретов), строка `Vision:` в Telegram-dashboard, общий модуль `ai_team/route_readiness.py`; 10 новых тестов в `test_vision_cli.py` |
 
 ## 2. Открытые задачи
 
@@ -48,16 +51,18 @@ RUNNING. Последнего статуса без реального запу�
   `Result.tool_calls` → цикл завершается финальным текстом; без
   инструментов — явный отказ.
 
-### O3. Авто-включение tool-runtime в stages plan/run
-- **Статус 2026-12-19**: CLI-вход `ai-team tools` реализован и протестирован
-  (4 новых теста: путь исполнения, forbidden-инструмент, ошибка провайдера,
-  парсер); glue `_router_generate_ex` возвращает tool_calls.
-- **Осталось**: автоматически использовать инструменты внутри
-  `plan`/`execute` (исследование репозитория ролью перед планированием),
-  не ломая текущие текстовые потоки и лимиты ledger.
-- **Критерий**: задача «исследуй репозиторий» выполняется ролью с
-  инструментами A–C внутри plan; каждая итерация пишется в историю задачи;
-  регрессионные тесты plan/run зелёные.
+### O3. Авто-включение tool-runtime в stages plan/run — ЗАКРЫТА (2026-12-19)
+- CLI-вход `ai-team tools` реализован и протестирован; glue
+  `_router_generate_ex` возвращает tool_calls.
+- **Доставлено в вехе AUTONOMY 2.0**: общий контекст
+  `run_stage_tool_loop` внутри `plan` (исследование ролью planner) и
+  `execute` (преflight ролью coder с суженной политикой: без git-мутаций и
+  записи файлов), `--research {auto,tools,off}`; каждая итерация пишется в
+  `runtime/tool-history.jsonl` (тег task_id/stage), лимиты итераций/вызовов/
+  времени/токенов и циклозащита — из существующего Tool Runtime; отказ
+  capability маскируется до вызова Router (честный текстовый fallback в
+  `auto`, явный отказ в `tools`), ошибки Router проходят как оригинальное
+  исключение; регрессионные тесты plan/run зелёные (595 passed).
 
 ### O4. Синхронизация `last_sync_at` и checkout-state в реестре — ЗАКРЫТА
 - Просмотр «🔍 Состояние» теперь обновляет `branch`, `last_sync_at` и
@@ -68,32 +73,39 @@ RUNNING. Последнего статуса без реального запу�
 - Только по решению владельца (саморегистрация, минимальные permissions).
   Этап 1 покрывает рабочие сценарии; внедрение не требуется для готовности.
 
-### O6. Мониторинг зависших workers
-- **Проблема**: heartbeat/stale видны в `status`, но автоматической
-  замены зависшего worker'а нет (dispatcher дожидается timeout задачи).
-- **Критерий**: по прошествии timeout задача помечается failed/interrupted
-  с уведомлением владельца (частично покрыто existing timeout-логикой
-  Codex-задач; требуется общий паттерн для всех типов).
+### O6. Мониторинг зависших workers — ЗАКРЫТА (2026-12-19)
+- **Доставлено в вехе AUTONOMY 2.0**: per-worker жизненный цикл
+  (pid + start_token против переиспользования PID, heartbeat, stage, lock),
+  классификация working/slow/stale/dead/interrupted/stuck-dispatcher;
+  восстановление по kernel-истине task_lock: lock свободен у активной
+  задачи → `interrupted` + `worker_recovery` + событие `worker.recovered`
+  (worktree и история сохраняются); lock занят >15 мин → событие
+  `worker.hung` не чаще раза в час, задача НЕ валяется и процессы не
+  убиваются; dispatcher вызывает reconcile каждый цикл (без двойного
+  исполнения), Telegram-dashboard показывает воркеров/heartbeat/причины/
+  состояние восстановления, уведомления одноразовые (cursor событий).
 
 ## 3. Текущий этап
 
-**Vision 1.0** доставлен (код+тесты+документация); открытые задачи —
-O1 (запуск на устройстве), O2 (живой tool-loop), O3-часть «авто-включение
-tool-runtime в plan/run», O5, O6. Живой прогон vision-сценария на
-бесплатной модели — на устройстве/окружении владельца
-(docs/VISION_FREE_MODEL_TEST.md).
+**AUTONOMY 2.0 + VISION 1.1** доставлены (код+тесты+документация):
+инструментальный контекст plan/run (O3), восстановление зависших workers
+(O6), управление доступностью Vision (C). Открытые задачи —
+O1 (запуск на устройстве), O2 (живой tool-loop), O5, живые прогоны:
+vision-сценарий (docs/VISION_FREE_MODEL_TEST.md) и единый сценарий
+приёмки AUTONOMY 2.0 + VISION 1.1 (docs/ACCEPTANCE_AUTONOMY2_VISION11.md)
+— на устройстве/окружении владельца.
 
 ## 4. Результаты тестов (последний полный прогон)
 
 ```
 python scripts/health_check.py → [OK] (14 required files, 72 files syntax)
-python -m pytest -q            → 555 passed, 105 subtests passed (повторные прогоны стабильны, 0 warnings)
+python -m pytest -q            → 595 passed, 105 subtests passed (повторные прогоны стабильны, 0 warnings)
 ```
 
-Компонентные: telegram 73 + telegram-vision 18, attachments 14,
-vision-router 13, vision-cli 6, service 13, tool runtime 36, registry 10,
-github host 11, orchestrator 62, agent-policy docs 4; релизные регрессии
-зелёные. CI main на PR #28: 3.11/3.12/3.13 зелёный (`50513107394`); CI
+Компонентные: telegram 75 + telegram-vision 18, attachments 14,
+vision-router 13, vision-cli 16, service 13, tool runtime 36, registry 10,
+github host 11, orchestrator 62, stage-tool-research 13, worker-recovery 14,
+agent-policy docs 4; релизные регрессии зелёные. CI main на PR #28: 3.11/3.12/3.13 зелёный (`50513107394`); CI
 PR #29 (Vision): 3.11/3.12/3.13 — зелёный (run `50568084711`), слит по
 Part-7 §10.
 
@@ -120,7 +132,10 @@ Part-7 §10.
    3.11/3.12/3.13 (без подмены required CI локальными прогонами).
 2. Живой vision-сценарий на бесплатной модели у владельца
    (docs/VISION_FREE_MODEL_TEST.md) — единственный путь к честному
-   «Vision работает на живой модели».
+   «Vision работает на живой модели»; перед прогоном —
+   `ai-team vision status` (новая команда, без сети).
 3. O1/O2 на устройстве владельца (статусы DEPLOYMENT READY →
    DEPLOYED AND RUNNING только по факту).
-4. Остаток O3 (авто-включение tool-runtime в plan/run), O5, O6 — по плану.
+4. Единый сценарий приёмки AUTONOMY 2.0 + VISION 1.1 —
+   docs/ACCEPTANCE_AUTONOMY2_VISION11.md (команды + ожидаемые результаты).
+5. O5 — по плану владельца.

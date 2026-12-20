@@ -1397,6 +1397,51 @@ class Controller:
             )
         if snapshot.get("last_error"):
             lines.extend(["", "Последняя ошибка dispatcher:", snapshot["last_error"][:350]])
+        try:
+            from ai_team.route_readiness import vision_status_lines
+            lines.extend(vision_status_lines(self.root))
+        except Exception:  # noqa: BLE001 — dashboard must not fail on config
+            lines.append("Vision: VISION_UNAVAILABLE (диагностика недоступна)")
+        workers_detail = snapshot.get("workers_detail") or []
+        if workers_detail:
+            lines.extend(["", "Воркеры:"])
+            status_marks = {
+                "working": "🟢", "slow": "🟠", "stale_heartbeat": "🟡",
+                "dead": "⚫", "unknown": "❓",
+            }
+            for rec in workers_detail[:8]:
+                mark = status_marks.get(str(rec.get("status")), "•")
+                task_ref = str(rec.get("task_id") or "—")
+                lines.append(
+                    f"{mark} {rec.get('kind')} {task_ref} · "
+                    f"{str(rec.get('stage') or '?')} · "
+                    f"пульс {format_duration(rec.get('heartbeat_age_seconds'))} · "
+                    f"живёт {format_duration(rec.get('duration_seconds'))} · "
+                    f"lock {'да' if rec.get('lock_held') else 'нет'}"
+                )
+        pending_recovery = snapshot.get("pending_recovery") or []
+        if pending_recovery:
+            lines.extend(["", "Ожидают восстановления (lock свободен):"])
+            for entry in pending_recovery[:5]:
+                lines.append(
+                    f"• {entry.get('id')} · {entry.get('stage')} · "
+                    f"{format_duration(entry.get('age_seconds'))}"
+                )
+        hung_tasks = snapshot.get("hung_tasks") or []
+        if hung_tasks:
+            lines.extend(["", "Долгие этапы с живым lock (slow/stuck):"])
+            for entry in hung_tasks[:3]:
+                lines.append(
+                    f"• {entry.get('id')} · {entry.get('stage')} · "
+                    f"{format_duration(entry.get('age_seconds'))}"
+                )
+        recovery = snapshot.get("recovery")
+        if isinstance(recovery, dict) and recovery.get("last_run_at"):
+            lines.append(
+                f"Последнее восстановление: {str(recovery.get('last_run_at'))[:19].replace('T', ' ')} "
+                f"(восстановлено {recovery.get('recovered', 0)}, "
+                f"уведомлений о зависших: {recovery.get('hung_notified', 0)})"
+            )
         lines.extend(["", "Текущая работа:"])
         for item in active[:5]:
             stage = str(item.get("active_stage") or item.get("status"))
@@ -1629,6 +1674,10 @@ class Controller:
 
     def _poll_system_events(self) -> None:
         control = self.monitor.read_control()
+        try:
+            self.monitor.note_dispatcher_stall()
+        except (OSError, RuntimeError, ValueError):
+            pass
         events = self.events.read_events(self.event_cursor, limit=100)
         if not events:
             return
@@ -1637,7 +1686,10 @@ class Controller:
         if control.get("notifications"):
             important = [
                 event for event in events
-                if event.get("type") in {"task.failed", "task.completed", "task.paused", "router.failed"}
+                if event.get("type") in {
+                    "task.failed", "task.completed", "task.paused", "router.failed",
+                    "worker.recovered", "worker.hung", "dispatcher.stalled",
+                }
             ]
             if important:
                 # Keep a Telegram post compact. Unsent events remain behind the durable
@@ -1650,6 +1702,8 @@ class Controller:
                     icon = (
                         "❌" if kind in {"task.failed", "router.failed"}
                         else "✅" if kind == "task.completed"
+                        else "🔄" if kind == "worker.recovered"
+                        else "⚠️" if kind in {"worker.hung", "dispatcher.stalled"}
                         else "⏸"
                     )
                     title = str(payload.get("title") or event.get("task_id") or "Задача")

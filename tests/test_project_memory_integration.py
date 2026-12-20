@@ -58,9 +58,10 @@ class ProjectMemoryPlannerIntegrationTests(unittest.TestCase):
         self._records()
         captured = {}
 
-        def fake_router_plan(root, item):
+        def fake_router_plan(root, item, **kwargs):
             captured.update(item)
-            return "Read-only research; no files for modification."
+            return ("Read-only research; no files for modification.",
+                    {"mode": kwargs.get("research", "auto"), "status": "off"})
 
         self._patch_index(
             use_router_mode=lambda *a, **k: True,

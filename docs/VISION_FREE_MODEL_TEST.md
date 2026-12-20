@@ -36,8 +36,14 @@ vision-модели и анализ используется в задаче. П
 
    ```bash
    python llm_router.py show-routes
+   ai-team vision status          # ожидаемо: VISION_STATUS: READY (код 0)
    python scripts/health_check.py && python -m pytest -q
    ```
+
+   `vision status` — диагностика VISION 1.1: без готовой модели печатает
+   `NOT_CONFIGURED`/`VISION_UNAVAILABLE` с причиной и подсказкой (код 2) и
+   не выполняет сетевых запросов; `--probe` добавляет ровно один реальный
+   запрос к первой READY-модели.
 
 ## 1. Сценарий A — CLI `ai-team vision` (прямой прогон)
 

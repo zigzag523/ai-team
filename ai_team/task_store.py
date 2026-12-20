@@ -137,6 +137,26 @@ class TaskStore:
             raise TaskCorruptError("В записи задачи указан неизвестный режим planner/reviewer.")
         if type(repair_cycles) is not int or not 0 <= repair_cycles <= 100:
             raise TaskCorruptError("В записи задачи некорректное число циклов исправления.")
+        # AUTONOMY 2.0 (O3): bounded, optional instrumental-context metadata.
+        for field_name in ("plan_research", "execution_research"):
+            meta = value.get(field_name)
+            if meta is None:
+                continue
+            if not isinstance(meta, dict) or not isinstance(meta.get("status", ""), str):
+                raise TaskCorruptError(
+                    f"В записи задачи некорректные метаданные {field_name}.")
+            try:
+                encoded = json.dumps(meta, ensure_ascii=False)
+            except (TypeError, ValueError) as exc:
+                raise TaskCorruptError(
+                    f"В записи задачи несериализуемые метаданные {field_name}.") from exc
+            if len(encoded) > 40_000:
+                raise TaskCorruptError(
+                    f"Слишком большие метаданные {field_name} в записи задачи.")
+            text = meta.get("text")
+            if text is not None and (not isinstance(text, str) or len(text) > 20_000):
+                raise TaskCorruptError(
+                    f"В записи задачи некорректный текст {field_name}.")
         revision = value.get("revision", 0)
         if type(revision) is not int or revision < 0:
             raise TaskCorruptError("В записи задачи некорректная ревизия.")

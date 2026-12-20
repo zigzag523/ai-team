@@ -52,6 +52,37 @@ Router сам не исполняет OS-команды: выполнение и
 Это предотвращает потерю изменений при одновременной работе CLI и Telegram и даёт проверяемую историю состояния без смены формата schema v1.
 
 
+## Реестр воркеров и восстановление (AUTONOMY 2.0)
+
+`ai_team/runtime_monitor.py` дополнительно ведёт `runtime/workers.json` —
+записи per-worker: `kind` (cli/dispatcher), `task_id`, `pid` +
+`pid_start_token` (защита от переиспользования PID), `heartbeat_at`,
+`started_at`, `stage`. Регистрация: `worker_slot` вокруг task_lock в
+`create_plan/execute/review/resume/retry`; dispatcher обновляет свои записи
+каждый цикл и снимает их при выходе. Живость всегда перепроверяется по
+реальному процессу и task_lock при чтении (working/slow/stale/dead).
+
+`reconcile_task_workers` (общий для `ai-team recover` и dispatcher):
+активная задача со **свободным** lock → владелец мёртв (kernel-истина) →
+`interrupted` + поля `recovery_*`/`worker_recovery` + событие
+`worker.recovered` (worktree и история сохраняются); активная задача с
+занятым lock старше 15 минут → событие `worker.hung` не чаще раза в час,
+задача не валяется и процессы не убиваются. События `worker.recovered`,
+`worker.hung`, `dispatcher.stalled` входят в уведомления Telegram
+(одноразово через cursor журнала). Snapshot dashboard дополнительно
+содержит `workers_detail`, `pending_recovery`, `hung_tasks`, `recovery`.
+
+## Диагностика готовности маршрутов (VISION 1.1 / O3)
+
+`ai_team/route_readiness.py` — единый диагностика «может ли проект сейчас
+отправлять запросы с capability X через подтверждённый бесплатный маршрут»:
+каталог Provider Platform (явная capability, адаптер, enabled, billing
+free), пара в `router_free_routes` нужных ролей, наличие API-ключа по
+**имени переменной** (значение не читается в отчёт). Verdict'ы READY /
+NOT_CONFIGURED / UNAVAILABLE; сеть по умолчанию нет, `--probe` — один
+реальный запрос только к первой READY-модели. Используется преflight'ом
+plan/run и командой `ai-team vision status` (второго каталога моделей нет).
+
 ## Диагностика повреждённых записей
 
 TaskStore не удаляет повреждённые task JSON и не включает их как валидные задачи. CLI-команды `list` и `status`, а также разделы Telegram «Задачи» и «Сводка» показывают предупреждение и количество. Восстановление или удаление выполняется только после ручной проверки локального файла.
