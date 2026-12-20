@@ -18,20 +18,34 @@ def destination() -> Path:
     return base / "ai-team" / "telegram-controller.json"
 
 
+USAGE = (
+    "Использование: python scripts/configure_telegram.py\n"
+    "Интерактивный мастер настройки пульта Telegram (токен вводится скрыто).\n"
+    "Аргументы не поддерживаются; для справки запусти с --help."
+)
+
+
 def main() -> int:
+    if any(arg in {"-h", "--help"} for arg in sys.argv[1:]):
+        print(USAGE)
+        return 0
     path = destination()
     print("Настройка отдельного Telegram-пульта AI TEAM")
     print(f"Файл настроек: {path}")
-    token = getpass.getpass("Bot API token (ввод скрыт): ").strip()
-    if not TOKEN_RE.fullmatch(token):
-        print("Некорректный формат Bot API token.", file=sys.stderr)
-        return 2
-    raw_owner = input("Числовой Telegram ID владельца: ").strip()
-    if not raw_owner.isdigit() or int(raw_owner) <= 0:
-        print("Telegram ID должен быть положительным целым числом.", file=sys.stderr)
-        return 2
-    if path.exists() and input("Настройки уже существуют. Перезаписать? [y/N]: ").strip().lower() != "y":
-        print("Отменено; существующий файл не изменён.")
+    try:
+        token = getpass.getpass("Bot API token (ввод скрыт): ").strip()
+        if not TOKEN_RE.fullmatch(token):
+            print("Некорректный формат Bot API token.", file=sys.stderr)
+            return 2
+        raw_owner = input("Числовой Telegram ID владельца: ").strip()
+        if not raw_owner.isdigit() or int(raw_owner) <= 0:
+            print("Telegram ID должен быть положительным целым числом.", file=sys.stderr)
+            return 2
+        if path.exists() and input("Настройки уже существуют. Перезаписать? [y/N]: ").strip().lower() != "y":
+            print("Отменено; существующий файл не изменён.")
+            return 1
+    except EOFError:
+        print("Ввод завершён (закрыт stdin); настройка отменена.", file=sys.stderr)
         return 1
 
     payload = {"schema_version": 1, "bot_token": token, "owner_telegram_id": int(raw_owner)}
