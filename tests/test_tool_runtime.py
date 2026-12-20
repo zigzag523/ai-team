@@ -11,13 +11,11 @@ from unittest.mock import patch
 
 from ai_team.tool_runtime import (
     ExecutionBudget,
-    LoopOutcome,
     PermissionPolicy,
     ToolAudit,
     ToolCallingUnsupported,
     ToolContext,
     ToolRegistry,
-    ToolResult,
     ToolSpec,
     Turn,
     ensure_tool_supporting_route,

@@ -5,7 +5,6 @@ from pathlib import Path
 import shutil
 import subprocess
 
-import pytest
 
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 

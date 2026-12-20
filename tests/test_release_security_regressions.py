@@ -21,9 +21,7 @@ from unittest.mock import patch
 import llm_router
 from ai_team import router_cooldowns
 from ai_team.provider_platform import (
-    AdapterError,
     CallableSecretResolver,
-    MappingSecretResolver,
     ProviderAdapter,
     ProviderPlatformError,
     ProviderRegistry,

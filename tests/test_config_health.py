@@ -31,7 +31,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import ai_team.config_health as config_health
-from ai_team import supervision as sup
 from ai_team.task_store import TaskStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -699,7 +698,7 @@ class EndToEndRecoveryTests(ConfigRepairFixture):
 
 class PaidGuardOnNewWritersTests(ConfigRepairFixture):
     def test_allow_route_cannot_smuggle_paid_provider(self):
-        from ai_team.router_policy import RouterPolicyError, allow_route, load_policy
+        from ai_team.router_policy import RouterPolicyError, allow_route
         with self.assertRaises(RouterPolicyError):
             allow_route("general", "tookenclub", "anything")
         # Даже если легаси-файл содержал платную пару — load её не пропустит.

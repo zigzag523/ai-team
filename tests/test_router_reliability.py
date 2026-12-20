@@ -24,7 +24,6 @@ from ai_team.router_errors import (
     classify_router_error,
     retry_after_of,
 )
-from ai_team.router_selection import rank_free_routes
 
 
 def _http_error(status: int, retry_after: str | None = None) -> urllib.error.HTTPError:
