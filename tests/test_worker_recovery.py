@@ -100,6 +100,19 @@ class WorkerRecoveryTests(unittest.TestCase):
         self.assertEqual(result2["hung_notified"], 0)
         self.assertEqual(_event_types(self.root).count("worker.hung"), 1)
 
+    def test_failed_hung_event_write_is_retried_on_next_reconcile(self):
+        item = self._active_task()
+        _backdate(self.root, item["id"], 1200)
+        with team.task_lock(self.root, item["id"]):
+            with patch.object(EventStore, "emit", side_effect=OSError("event store unavailable")):
+                failed = team.reconcile_task_workers(self.root)
+            self.assertEqual(failed["hung_notified"], 0)
+            self.assertNotIn(item["id"], self.monitor.read_runtime().get("hung_notified", {}))
+
+            retried = team.reconcile_task_workers(self.root)
+        self.assertEqual(retried["hung_notified"], 1)
+        self.assertEqual(_event_types(self.root).count("worker.hung"), 1)
+
     # ── B5: hung re-emit after the1-hour window ───────────────────────
     def test_hung_notification_reemits_after_one_hour(self):
         item = self._active_task()

@@ -100,6 +100,54 @@ class PaidRouteIsolationTests(unittest.TestCase):
             self.assertEqual(captured["call"], ("planner", "hello", "", None))
             self.assertFalse(captured["allow_paid"])
 
+    def test_ask_does_not_reappend_unapproved_custom_free_route_after_policy_failure(self):
+        config = MODULE.default_config()
+        config["roles"]["planner"] = [{
+            "provider": "custom-free", "model": "no-policy-approval",
+        }]
+        captured = {}
+
+        class FakeRegistry:
+            provider_ids = {"custom-free"}
+
+            def __init__(self, **_kwargs):
+                pass
+
+            @staticmethod
+            def provider(_provider):
+                return {"billing_type": "free", "enabled": True}
+
+        class FakeRouter:
+            def __init__(self, config=None, **_kwargs):
+                captured["config"] = config
+
+            def generate(self, role, *_args, **_kwargs):
+                captured["routes"] = list(captured["config"]["roles"].get(role, []))
+                if not captured["routes"]:
+                    raise RouterPolicyError("Для роли нет разрешённых маршрутов.")
+                raise AssertionError("unapproved route reached request dispatch")
+
+        with (
+            patch.object(MODULE, "load_config", return_value=config),
+            patch.object(MODULE, "ProviderRegistry", FakeRegistry),
+            patch.object(MODULE, "available_keys", return_value={}),
+            patch.object(MODULE, "ModelRouter", FakeRouter),
+            patch.object(
+                MODULE, "free_route_decision",
+                side_effect=RouterPolicyError("invalid policy"),
+            ),
+            patch.object(
+                sys, "argv",
+                ["llm_router.py", "ask", "--role", "planner", "--prompt", "hello"],
+            ),
+        ):
+            with self.assertRaisesRegex(RouterPolicyError, "нет разрешённых маршрутов"):
+                MODULE.main()
+
+        # The legacy CLI used to append this configured route after the
+        # fail-closed policy decision. No custom free route may bypass it.
+        self.assertEqual(captured["routes"], [])
+
     def test_ask_fails_closed_without_free_allowlist(self):
         with tempfile.TemporaryDirectory() as td:
             config_home = Path(td) / "config"

@@ -2,15 +2,33 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
+import time as _stdlib_time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from ai_team import service
 from ai_team.runtime_monitor import RuntimeMonitor, _process_start_token
 from ai_team.task_store import TaskStore
+
+
+_ORIGINAL_TIME_SLEEP = _stdlib_time.sleep
+
+
+class _FakeServiceClock:
+    """Virtual monotonic clock for ai_team.service only (never global time.sleep)."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += max(0.0, float(seconds))
 
 
 class ServiceTestBase(unittest.TestCase):
@@ -46,6 +64,17 @@ class ServiceTestBase(unittest.TestCase):
 
 
 class ServiceStartStopTests(ServiceTestBase):
+    def test_legacy_service_cli_delegates_to_supervisor_when_available(self):
+        supervisor = SimpleNamespace(main=Mock(return_value=7))
+        with patch.dict("sys.modules", {"ai_team.supervisor": supervisor}), \
+                patch.object(service.subprocess, "Popen") as spawn:
+            result = service.main(["--project-root", str(self.project), "start"])
+        self.assertEqual(result, 7)
+        supervisor.main.assert_called_once_with([
+            "--root", str(self.project), "start", "--timeout", str(service.STOP_WAIT_SECONDS),
+        ])
+        spawn.assert_not_called()
+
     def test_start_spawns_both_components_once_and_skips_running(self):
         spawned: list[dict] = []
 
@@ -67,6 +96,51 @@ class ServiceStartStopTests(ServiceTestBase):
         for component in service.COMPONENTS:
             self.assertIsNotNone(service.component_pid(component))
             self.assertTrue(service.pid_path(component).is_file())
+
+    def test_start_terminates_new_process_if_pid_record_cannot_be_saved(self):
+        process = SimpleNamespace(pid=os.getpid())
+        process.terminate = Mock()
+        process.wait = Mock(return_value=0)
+        with patch.object(service.subprocess, "Popen", return_value=process), \
+                patch.object(service, "_write_json", side_effect=OSError("disk full")):
+            code = service.start(self.project, components=("telegram",))
+        self.assertEqual(code, 1)
+        process.terminate.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=5)
+        self.assertFalse(service.pid_path("telegram").exists())
+
+    def test_start_fails_closed_on_corrupt_pid_record_without_overwriting_it(self):
+        path = service.pid_path("telegram")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.write_text("{broken", encoding="utf-8")
+        os.chmod(path, 0o600)
+        with patch.object(service.subprocess, "Popen") as spawn:
+            with self.assertRaisesRegex(RuntimeError, "повреждён"):
+                service.start(self.project, components=("telegram",))
+        spawn.assert_not_called()
+        self.assertEqual(path.read_text(encoding="utf-8"), "{broken")
+
+    def test_service_refuses_symlinked_pid_state(self):
+        path = service.pid_path("telegram")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        target = Path(self.temp.name) / "outside-pid.json"
+        target.write_text("{}", encoding="utf-8")
+        os.chmod(target, 0o600)
+        path.symlink_to(target)
+        with self.assertRaisesRegex(RuntimeError, "не должен быть symlink"):
+            service.component_pid("telegram")
+        self.assertEqual(target.read_text(encoding="utf-8"), "{}")
+
+    def test_live_pid_record_without_start_token_is_not_trusted_on_linux(self):
+        if _process_start_token(os.getpid()) is None:
+            self.skipTest("process identity is unavailable on this platform")
+        path = self._pid_record("telegram", os.getpid())
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record.pop("start_token")
+        path.write_text(json.dumps(record), encoding="utf-8")
+        os.chmod(path, 0o600)
+        with self.assertRaisesRegex(RuntimeError, "отсутствует start_token"):
+            service.component_pid("telegram")
 
     def test_start_resurrects_stale_dead_pid_record(self):
         # A pid that no longer exists must not block a fresh start.
@@ -100,12 +174,25 @@ class ServiceStartStopTests(ServiceTestBase):
     def test_stop_writes_cooperative_signals_and_times_out_cleanly(self):
         self._pid_record("telegram", os.getpid())
         self._pid_record("dispatcher", os.getpid())
-        with patch.object(service.time, "sleep", lambda _s: None):
+        with patch.object(service, "time", _FakeServiceClock()):
             code = service.stop(timeout=1)
         self.assertEqual(code, 1)  # own pid cannot exit; must not SIGKILL
         self.assertTrue(service.telegram_stop_flag().is_file())
         monitor = RuntimeMonitor(TaskStore(self.project).directory)
         self.assertTrue(monitor.read_control()["stop_requested"])
+
+    def test_module_clock_patch_never_mutates_global_time_sleep(self):
+        clock = _FakeServiceClock()
+        with patch.object(service, "time", clock):
+            clock.sleep(0.5)
+            self.assertEqual(clock.monotonic(), 0.5)
+            self.assertIs(_stdlib_time.sleep, _ORIGINAL_TIME_SLEEP)
+            # Real subprocess sleep path is unaffected by service clock mock.
+            proc = subprocess.run(
+                ["python3", "-c", "import time; time.sleep(0.01)"],
+                capture_output=True, timeout=5, check=False,
+            )
+            self.assertEqual(proc.returncode, 0)
 
     def test_stop_without_running_processes_is_a_noop(self):
         code = service.stop()

@@ -7,6 +7,7 @@ import os
 import tempfile
 import threading
 import time
+import types
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -34,6 +35,9 @@ class FakeAPI:
 
     def answer_callback(self, callback_id, text=""):
         pass
+
+    def call(self, method, payload=None, timeout=30):
+        return {}
 
 
 class TestTelegramControllerHelpers(unittest.TestCase):
@@ -113,6 +117,19 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         self.assertTrue(controller.authorized(owner_dm)[0])
         self.assertFalse(controller.authorized(other_dm)[0])
         self.assertFalse(controller.authorized(owner_group)[0])
+
+        # JSON booleans are Python ints by subclassing; never accept True as
+        # Telegram user/chat ID 1. A private chat must also be the owner's chat.
+        id_one = MODULE.Controller(self.root, FakeAPI(), owner_id=1)
+        self.assertFalse(id_one.authorized({
+            "message": {"from": {"id": True}, "chat": {"id": 1, "type": "private"}},
+        })[0])
+        self.assertFalse(id_one.authorized({
+            "message": {"from": {"id": 1}, "chat": {"id": 2, "type": "private"}},
+        })[0])
+        self.assertFalse(id_one.authorized({
+            "message": {"from": {"id": 1}, "chat": {"id": True, "type": "private"}},
+        })[0])
 
     def test_load_task_rejects_invalid_id(self):
         with self.assertRaises(RuntimeError):
@@ -235,6 +252,19 @@ class TestPersistentTelegramQueue(unittest.TestCase):
             self.controller._execute_job = original
         self.assertTrue(self._wait_idle())
 
+    def test_enqueue_save_failure_restores_evicted_history(self):
+        original = [
+            {"id": f"{index:016x}", "status": "completed", "label": f"history {index}"}
+            for index in range(MODULE.MAX_QUEUE_RECORDS)
+        ]
+        self.controller._jobs = list(original)
+        with unittest.mock.patch.object(
+            self.controller, "_save_job_queue_locked", side_effect=OSError("disk full"),
+        ):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.controller._enqueue_job("routes", 12345, None, "Routes", {})
+        self.assertEqual(self.controller._jobs, original)
+
     def test_jobs_execute_fifo_without_parallel_workers(self):
         first_entered = threading.Event()
         release_first = threading.Event()
@@ -283,6 +313,33 @@ class TestPersistentTelegramQueue(unittest.TestCase):
             release.set()
         self.assertTrue(self._wait_idle())
 
+    def test_shutdown_finishes_running_job_but_does_not_start_queued_jobs(self):
+        entered = threading.Event()
+        release = threading.Event()
+        started = []
+
+        def execute(job):
+            request = job["payload"]["request"]
+            started.append(request)
+            if request == "first":
+                entered.set()
+                self.assertTrue(release.wait(2))
+            return 0
+
+        self.controller._execute_job = execute
+        first_id = self.controller._enqueue_job("plan", 12345, None, "first", {"request": "first"})
+        self.assertTrue(entered.wait(1))
+        second_id = self.controller._enqueue_job("plan", 12345, None, "second", {"request": "second"})
+        with self.controller._queue_lock:
+            self.controller._queue_shutdown.set()
+        release.set()
+        self.controller._shutdown_queue_worker()
+
+        states = {job["id"]: job["status"] for job in self.controller._jobs}
+        self.assertEqual(states[first_id], "completed")
+        self.assertEqual(states[second_id], "interrupted")
+        self.assertEqual(started, ["first"])
+
     def test_restart_marks_running_and_queued_jobs_interrupted_without_replay(self):
         path = self.controller.queue_path
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -299,7 +356,19 @@ class TestPersistentTelegramQueue(unittest.TestCase):
         path.write_text(json.dumps({"schema_version": 1, "jobs": jobs}), encoding="utf-8")
         os.chmod(path, 0o600)
         second_api = FakeAPI()
+        self.controller._acquire_polling_lock()
         second = MODULE.Controller(self.root, second_api, owner_id=12345)
+        # Merely constructing a competing instance must not mark an active
+        # controller's jobs interrupted before it can acquire the poll lock.
+        self.assertEqual([j["status"] for j in second._jobs], ["running", "queued"])
+        with self.assertRaisesRegex(RuntimeError, "Другой Telegram controller"):
+            second._acquire_polling_lock()
+        self.controller._release_polling_lock()
+        second._acquire_polling_lock()
+        try:
+            second._recovered_jobs = second._recover_interrupted_jobs()
+        finally:
+            second._release_polling_lock()
         self.assertEqual([j["status"] for j in second._jobs], ["interrupted", "interrupted"])
         self.assertEqual(len(second._recovered_jobs), 2)
         self.assertIsNone(second._worker_thread)
@@ -411,6 +480,66 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         self.assertIn("created → planning", text)
         self.assertIn("Циклы исправления: 1", text)
 
+    def test_task_confirmation_is_one_shot_and_legacy_task_id_callback_is_rejected(self):
+        store = MODULE.TaskStore(self.root)
+        task = store.create("Confirm", "Bound one-shot confirmation", [])
+        task["status"] = "planned"
+        store.save(task)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller.handle_callback(
+            {"id": "ask", "data": f"ask:exec:{task['id']}", "message": {"message_id": 7}},
+            12345,
+        )
+        keyboard = controller.api.messages[-1][2]
+        confirmation_data = keyboard["inline_keyboard"][0][0]["callback_data"]
+        token = confirmation_data.split(":", 2)[2]
+        self.assertNotEqual(token, task["id"])
+
+        with (
+            unittest.mock.patch.object(MODULE, "is_agent_paused", return_value=False),
+            unittest.mock.patch.object(controller, "_perform", return_value=0) as perform,
+        ):
+            controller.handle_callback(
+                {"id": "confirm", "data": f"yes:exec:{token}", "message": {"message_id": 7}},
+                12345,
+            )
+            controller.handle_callback(
+                {"id": "replay", "data": f"yes:exec:{token}", "message": {"message_id": 7}},
+                12345,
+            )
+            controller.handle_callback(
+                {"id": "legacy", "data": f"yes:exec:{task['id']}", "message": {"message_id": 7}},
+                12345,
+            )
+        perform.assert_called_once()
+        self.assertTrue(any("уже использовано" in msg[1].lower() for msg in controller.api.messages))
+
+    def test_task_confirmation_expires_when_task_revision_changes(self):
+        store = MODULE.TaskStore(self.root)
+        task = store.create("Confirm", "Invalidate old button", [])
+        task["status"] = "planned"
+        store.save(task)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller.handle_callback(
+            {"id": "ask", "data": f"ask:exec:{task['id']}", "message": {"message_id": 8}},
+            12345,
+        )
+        token = controller.api.messages[-1][2]["inline_keyboard"][0][0]["callback_data"].split(":", 2)[2]
+        changed = store.load(task["id"])
+        changed["title"] = "Updated after confirmation"
+        store.save(changed)
+
+        with (
+            unittest.mock.patch.object(MODULE, "is_agent_paused", return_value=False),
+            unittest.mock.patch.object(controller, "_perform") as perform,
+        ):
+            controller.handle_callback(
+                {"id": "stale", "data": f"yes:exec:{token}", "message": {"message_id": 8}},
+                12345,
+            )
+        perform.assert_not_called()
+        self.assertTrue(any("состояние задачи изменилось" in msg[1].lower() for msg in controller.api.messages))
+
     def test_cancel_marks_safe_task_cancelled(self):
         store = MODULE.TaskStore(self.root)
         item = store.create("Demo", "Test cancellation", [])
@@ -449,9 +578,15 @@ class TestTelegramTaskBrowser(unittest.TestCase):
                 original_save(orchestrator_store, latest)
             return original_save(store_instance, item)
 
+        controller.handle_callback(
+            {"id": "ask", "data": f"ask:cancel:{task['id']}", "message": {"message_id": 77}},
+            12345,
+        )
+        keyboard = controller.api.messages[-1][2]
+        token = keyboard["inline_keyboard"][0][0]["callback_data"].split(":", 2)[2]
         with unittest.mock.patch.object(MODULE.TaskStore, "save", new=orchestrator_wins):
             controller.handle_callback(
-                {"id": "callback", "data": f"yes:cancel:{task['id']}", "message": {"message_id": 77}},
+                {"id": "callback", "data": f"yes:cancel:{token}", "message": {"message_id": 77}},
                 12345,
             )
 
@@ -749,6 +884,22 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         self.assertEqual(len(controller.api.messages), 1)
         self.assertEqual(controller.events.load_cursor(), saved_cursor)
 
+    def test_failed_event_notification_does_not_advance_durable_cursor(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller.events.emit(
+            "task.failed", task_id="0123456789",
+            payload={"title": "Delivery retry", "error": "temporary Telegram failure"},
+        )
+        with unittest.mock.patch.object(controller.api, "send", side_effect=RuntimeError("send failed")):
+            with self.assertRaisesRegex(RuntimeError, "send failed"):
+                controller._poll_system_events()
+        self.assertEqual(controller.events.load_cursor(), 0)
+        self.assertEqual(controller.event_cursor, 0)
+
+        controller._poll_system_events()
+        self.assertEqual(len(controller.api.messages), 1)
+        self.assertGreater(controller.events.load_cursor(), 0)
+
     def test_notification_batches_leave_unhandled_events_for_next_poll(self):
         controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
         for index in range(7):
@@ -1017,6 +1168,119 @@ class TestDurableInbox(unittest.TestCase):
             },
         }
 
+    def test_stop_during_long_poll_does_not_start_returned_updates(self):
+        stop_flag = Path(os.environ["XDG_STATE_HOME"]) / "ai-team" / "telegram-controller" / "stop_requested"
+
+        def fake_call(method, _payload=None, timeout=30):
+            if method == "getUpdates":
+                stop_flag.parent.mkdir(parents=True, exist_ok=True)
+                stop_flag.write_text("stop", encoding="utf-8")
+                return [self._update(909, text="/help")]
+            return {}
+
+        original_shutdown = self.controller._shutdown_queue_worker
+
+        def assert_queue_was_closed_before_join():
+            self.assertTrue(self.controller._queue_shutdown.is_set())
+            original_shutdown()
+
+        with (
+            unittest.mock.patch.object(self.api, "call", side_effect=fake_call),
+            unittest.mock.patch.object(
+                self.controller, "_shutdown_queue_worker",
+                side_effect=assert_queue_was_closed_before_join,
+            ),
+        ):
+            self.controller.run()
+        self.assertEqual(self.controller._inbox, {})
+        self.assertEqual(self.controller.offset, 0)
+        self.assertFalse(stop_flag.exists())
+
+    def test_run_releases_polling_lock_on_shutdown_or_error(self):
+        with unittest.mock.patch.object(self.controller, "_run_locked", side_effect=RuntimeError("stop")):
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                self.controller.run()
+        second = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        second._acquire_polling_lock()
+        second._release_polling_lock()
+
+    def test_polling_lock_prevents_two_controller_instances(self):
+        self.controller._acquire_polling_lock()
+        self.addCleanup(self.controller._release_polling_lock)
+        second = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+
+        with self.assertRaisesRegex(RuntimeError, "Другой Telegram controller"):
+            second._acquire_polling_lock()
+
+        lock_path = self.controller.offset_path.parent / "polling.lock"
+        self.assertEqual(lock_path.stat().st_mode & 0o777, 0o600)
+        self.controller._release_polling_lock()
+        second._acquire_polling_lock()
+        second._release_polling_lock()
+
+    def test_updates_without_a_real_integer_id_are_rejected_before_processing(self):
+        for invalid_id in (None, True, -1, "101", 10**20):
+            with self.subTest(update_id=invalid_id):
+                update = self._update(101)
+                if invalid_id is None:
+                    update.pop("update_id")
+                else:
+                    update["update_id"] = invalid_id
+                with self.assertRaisesRegex(RuntimeError, "valid integer update_id"):
+                    self.controller._ingest_update(update)
+        self.assertEqual(self.controller.offset, 0)
+        self.assertEqual(self.controller._inbox, {})
+        self.assertEqual(self.api.messages, [])
+
+    def test_boolean_offset_value_fails_closed_instead_of_resetting(self):
+        self.controller.offset_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.controller.offset_path.parent, 0o700)
+        self.controller.offset_path.write_text('{"next_offset": true}', encoding="utf-8")
+        os.chmod(self.controller.offset_path, 0o600)
+        with self.assertRaisesRegex(RuntimeError, "некорректную схему"):
+            MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        self.assertEqual(self.controller.offset_path.read_text(encoding="utf-8"), '{"next_offset": true}')
+
+    def test_corrupt_offset_fails_closed_without_overwrite(self):
+        self.controller.offset_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.controller.offset_path.parent, 0o700)
+        self.controller.offset_path.write_text("{broken", encoding="utf-8")
+        os.chmod(self.controller.offset_path, 0o600)
+        with self.assertRaisesRegex(RuntimeError, "повреждён"):
+            MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        self.assertEqual(self.controller.offset_path.read_text(encoding="utf-8"), "{broken")
+
+    def test_symlink_offset_is_rejected(self):
+        self.controller.offset_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.controller.offset_path.parent, 0o700)
+        target = Path(self.temp.name) / "real-offset.json"
+        target.write_text('{"next_offset": 99}', encoding="utf-8")
+        self.controller.offset_path.symlink_to(target)
+        with self.assertRaisesRegex(RuntimeError, "не должен быть symlink"):
+            MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+
+    def test_symlink_offset_parent_is_rejected(self):
+        parent = self.controller.offset_path.parent
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        moved = parent.with_name(parent.name + "-saved")
+        parent.rename(moved)
+        parent.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, "каталог offset.*symlink"):
+            MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+
+    def test_stale_redelivery_after_inbox_eviction_cannot_replay_or_regress_offset(self):
+        self.controller._save_offset(900)
+        self.controller._ingest_update(self._update(899, text="/help"))
+        self.assertEqual(self.controller.offset, 900)
+        self.assertEqual(json.loads(self.controller.offset_path.read_text(encoding="utf-8")), {
+            "next_offset": 900,
+        })
+        self.assertNotIn("899", self.controller._inbox)
+        self.assertEqual(self.api.messages, [])
+        with self.assertRaisesRegex(RuntimeError, "Некорректное значение offset"):
+            self.controller._save_offset(True)
+        self.assertEqual(self.controller.offset, 900)
+
     def test_update_is_processed_once_and_redelivery_is_deduplicated(self):
         update = self._update(101)
         self.controller._ingest_update(update)
@@ -1029,6 +1293,29 @@ class TestDurableInbox(unittest.TestCase):
         self.controller._ingest_update(update)
         self.assertEqual(len(self.api.messages), first_count)
         self.assertEqual(self.controller._inbox["101"]["status"], "processed")
+
+    def test_inbox_receipt_write_failure_does_not_advance_offset_or_poison_memory(self):
+        update = self._update(201)
+        with unittest.mock.patch.object(self.controller, "_save_inbox", side_effect=OSError("disk unavailable")):
+            with self.assertRaisesRegex(OSError, "disk unavailable"):
+                self.controller._ingest_update(update)
+        self.assertEqual(self.controller._inbox, {})
+        self.assertEqual(self.controller.offset, 0)
+        self.assertFalse(self.controller.inbox_path.exists())
+
+        # A redelivery can now persist a genuine receipt before offset advance.
+        self.controller._ingest_update(update)
+        self.assertEqual(self.controller.offset, 202)
+        self.assertEqual(self.controller._inbox["201"]["status"], "processed")
+
+    def test_inbox_status_write_failure_restores_last_durable_state(self):
+        update = self._update(202)
+        self.controller._inbox_put("202", "received", update=update)
+        with unittest.mock.patch.object(self.controller, "_save_inbox", side_effect=OSError("disk unavailable")):
+            with self.assertRaisesRegex(OSError, "disk unavailable"):
+                self.controller._run_inbox_update("202")
+        self.assertEqual(self.controller._inbox["202"]["status"], "received")
+        self.assertEqual(self.api.messages, [])
 
     def test_received_record_is_replayed_after_restart(self):
         # Crash window: receipt persisted, offset advanced, handler never ran.
@@ -1106,6 +1393,63 @@ class TestDurableInbox(unittest.TestCase):
             os.chmod(path, 0o600)
         with self.assertRaisesRegex(RuntimeError, "повреждён"):
             MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+
+    def test_inbox_rejects_malformed_records_instead_of_dropping_dedup_state(self):
+        path = self.controller.inbox_path
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(path.parent, 0o700)
+        path.write_text(json.dumps({
+            "schema_version": MODULE.INBOX_SCHEMA_VERSION,
+            "records": {
+                "808": {
+                    "update_id": "808",
+                    "update": self._update(809),
+                    "status": "processed",
+                    "created_at": "now",
+                    "updated_at": "now",
+                },
+            },
+        }), encoding="utf-8")
+        os.chmod(path, 0o600)
+        with self.assertRaisesRegex(RuntimeError, "без потери dedup state"):
+            MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        self.assertIn('"808"', path.read_text(encoding="utf-8"))
+
+    def test_inbox_rejects_symlinked_parent_directory(self):
+        parent = self.controller.inbox_path.parent
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        moved = parent.with_name(parent.name + "-saved")
+        parent.rename(moved)
+        parent.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, "не должен быть symlink"):
+            self.controller._load_inbox()
+
+    def test_inbox_rejects_excess_active_records_instead_of_growing_unbounded(self):
+        self.controller._inbox = {
+            str(index): {
+                "update_id": str(index),
+                "update": self._update(index),
+                "status": "queued",
+                "created_at": "now",
+                "updated_at": "now",
+            }
+            for index in range(MODULE.INBOX_MAX_RECORDS + 1)
+        }
+        with self.assertRaisesRegex(RuntimeError, "Лимит inbox достигнут"):
+            self.controller._save_inbox()
+        self.assertEqual(len(self.controller._inbox), MODULE.INBOX_MAX_RECORDS + 1)
+
+    def test_poll_retry_wait_is_interruptible_by_service_stop(self):
+        stop_flag = Path(os.environ["XDG_STATE_HOME"]) / "ai-team" / "telegram-controller" / "stop_requested"
+
+        def create_stop_request(_delay):
+            stop_flag.parent.mkdir(parents=True, exist_ok=True)
+            stop_flag.write_text("stop", encoding="utf-8")
+
+        fake_clock = types.SimpleNamespace(monotonic=time.monotonic, sleep=create_stop_request)
+        with unittest.mock.patch.object(MODULE, "time", fake_clock):
+            self.assertTrue(self.controller._wait_for_retry(120.0))
+        self.assertFalse(stop_flag.exists())
 
     def test_poll_retry_delay_honors_retry_after_and_caps_backoff(self):
         error = RuntimeError("HTTP 429")
@@ -1268,21 +1612,71 @@ class TestRepositoryUI(unittest.TestCase):
     def test_select_repo_offers_service_restart_when_running(self):
         first = self._add_repo("https://github.com/a/one")
         second = self._add_repo("https://github.com/a/two")
-        from ai_team import service as service_module
-        with unittest.mock.patch.object(service_module, "component_pid",
-                                        return_value=12345):
+        # AUTONOMY 3.0: Supervisor status is the authoritative source (not legacy PID files).
+        with unittest.mock.patch.object(
+            self.controller, "_supervisor_autonomy_status",
+            return_value={"supervisor": {"alive": True}, "components": {}},
+        ):
             self._callback(f"repos:select:{second['id']}")
         keyboard = self.api.messages[-1][2]
         callbacks = [b["callback_data"] for r in keyboard["inline_keyboard"] for b in r]
         self.assertIn(f"repos:restart:{second['id']}", callbacks)
 
-    def test_restart_service_spawns_wrapper_detached(self):
+    def test_repo_restart_guidance_uses_existing_service_wrapper(self):
         record = self._add_repo("https://github.com/a/one")
         from ai_team import service as service_module
-        with unittest.mock.patch.object(service_module, "component_pid",
-                                        return_value=12345), \
+        with unittest.mock.patch.object(service_module, "component_pid", return_value=None):
+            self._callback(f"repos:restart:{record['id']}")
+        text = self._texts()[-1]
+        self.assertIn("scripts/ai-team-service", text)
+        self.assertIn("--project-root", text)
+        self.assertIn(record["local_path"], text)
+        self.assertNotIn("ai-team service start", text)
+
+    def test_repo_switch_detects_supervisor_process_without_legacy_pid_files(self):
+        self._add_repo("https://github.com/a/one")
+        second = self._add_repo("https://github.com/a/two")
+        status = {
+            "supervisor": {"alive": False},
+            "components": {"dispatcher": {"alive": True}, "telegram": {"alive": False}},
+        }
+        from ai_team import service as service_module
+        supervision = types.ModuleType("ai_team.supervision")
+        supervision.collect_autonomy_status = lambda root: status
+        with unittest.mock.patch.dict("sys.modules", {"ai_team.supervision": supervision}), \
+                unittest.mock.patch.object(
+                    service_module, "component_pid", side_effect=AssertionError("legacy PID queried")):
+            self._callback(f"repos:select:{second['id']}")
+        keyboard = self.api.messages[-1][2]
+        callbacks = [b["callback_data"] for row in keyboard["inline_keyboard"] for b in row]
+        self.assertIn(f"repos:restart:{second['id']}", callbacks)
+
+    def test_repo_restart_uses_supervisor_state_and_valid_service_command(self):
+        record = self._add_repo("https://github.com/a/one")
+        from ai_team import service as service_module
+        supervision = types.ModuleType("ai_team.supervision")
+        supervision.collect_autonomy_status = lambda root: {
+            "supervisor": {"alive": True}, "components": {},
+        }
+        with unittest.mock.patch.dict("sys.modules", {"ai_team.supervision": supervision}), \
+                unittest.mock.patch.object(
+                    service_module, "component_pid", side_effect=AssertionError("legacy PID queried")), \
                 unittest.mock.patch.object(
                     ai_team_telegram_module_subprocess(), "Popen") as popen:
+            self._callback(f"repos:restart:{record['id']}")
+        args = popen.call_args[0][0]
+        self.assertIn("restart", args)
+        self.assertIn(record["local_path"], args)
+        self.assertTrue(popen.call_args[1].get("start_new_session"))
+
+    def test_restart_service_spawns_wrapper_detached(self):
+        record = self._add_repo("https://github.com/a/one")
+        with unittest.mock.patch.object(
+            self.controller, "_supervisor_autonomy_status",
+            return_value={"supervisor": {"alive": True}, "components": {}},
+        ), unittest.mock.patch.object(
+            ai_team_telegram_module_subprocess(), "Popen"
+        ) as popen:
             self._callback(f"repos:restart:{record['id']}")
         args = popen.call_args[0][0]
         self.assertIn("restart", args)

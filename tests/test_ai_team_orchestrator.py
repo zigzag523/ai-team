@@ -7,6 +7,7 @@ import sys
 import types
 import subprocess
 import tempfile
+import time as real_time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -863,7 +864,14 @@ class OrchestratorTests(unittest.TestCase):
                 root=str(root), poll_seconds=15, max_wait_hours=0,
                 workers=2, codex_bin="codex", timeout=10,
             )
-            with patch.object(team.time, "sleep", side_effect=KeyboardInterrupt):
+            # Patch the orchestrator's module reference, not time.sleep on the
+            # shared global time module: subprocess.wait also sleeps while git
+            # commands run and must not receive the injected KeyboardInterrupt.
+            fake_clock = SimpleNamespace(
+                monotonic=real_time.monotonic,
+                sleep=lambda _seconds: (_ for _ in ()).throw(KeyboardInterrupt()),
+            )
+            with patch.object(team, "time", fake_clock):
                 result = team.watch_all_task(args)
             self.assertEqual(130, result)
             store = team.TaskStore(root)

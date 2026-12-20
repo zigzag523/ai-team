@@ -7,6 +7,7 @@ intentionally a separate Telegram bot/token, isolated from other bot sessions.
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -15,6 +16,7 @@ import os
 import random
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -47,6 +49,7 @@ TASK_ID_RE = re.compile(r"^[a-f0-9]{10}$")
 JOB_ID_RE = re.compile(r"^[a-f0-9]{16}$")
 JOB_SCHEMA_VERSION = 1
 MAX_QUEUE_RECORDS = 100
+MAX_TASK_CONFIRMATIONS = 200
 MAX_PENDING_JOBS = 50
 INBOX_SCHEMA_VERSION = 1
 INBOX_STATUSES = frozenset({"received", "queued", "processed", "failed", "interrupted"})
@@ -326,7 +329,7 @@ def agent_detail_keyboard(role: str, paused: bool) -> dict[str, Any]:
     ]}
 
 
-def confirm_keyboard(action: str, task_id: str) -> dict[str, Any]:
+def confirm_keyboard(action: str, task_id: str, token: str) -> dict[str, Any]:
     labels = {
         "exec": "Да, запустить Codex",
         "apply": "Да, применить проверенный diff",
@@ -334,7 +337,7 @@ def confirm_keyboard(action: str, task_id: str) -> dict[str, Any]:
         "cancel": "Да, отменить задачу",
     }
     return {"inline_keyboard": [
-        [{"text": labels[action], "callback_data": f"yes:{action}:{task_id}"}],
+        [{"text": labels[action], "callback_data": f"yes:{action}:{token}"}],
         [{"text": "Отмена", "callback_data": f"task:{task_id}"}],
     ]}
 
@@ -682,10 +685,14 @@ class Controller:
         # carries an opaque id and is re-validated against policy before use.
         self._model_actions: dict[str, dict[str, str]] = {}
         self._model_choices: dict[str, dict[str, str]] = {}
+        # One-shot, revision-bound confirmations. Tokens live only for this
+        # controller process; old Telegram messages fail closed after restart.
+        self._task_confirmations: dict[str, dict[str, Any]] = {}
         self.offset_path = state_base() / "ai-team" / "telegram-controller" / "offset.json"
         self.offset = self._load_offset()
         self.inbox_path = state_base() / "ai-team" / "telegram-controller" / "inbox.json"
         self._inbox: dict[str, dict[str, Any]] = self._load_inbox()
+        self._poll_lock_stream = None
         self.monitor = RuntimeMonitor(TaskStore(root).directory)
         self.events = self.monitor.events
         self.event_cursor = self.events.load_cursor()
@@ -696,9 +703,51 @@ class Controller:
                 self.events.save_cursor(self.event_cursor)
         self.queue_path = job_queue_path(root)
         self._queue_lock = threading.RLock()
+        self._queue_shutdown = threading.Event()
         self._worker_thread: threading.Thread | None = None
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread: threading.Thread | None = None
         self._jobs = self._load_job_queue()
-        self._recovered_jobs = self._recover_interrupted_jobs()
+        # Recovery changes persistent queue state and must run only after the
+        # controller has acquired the process-wide polling lock.
+        self._recovered_jobs: list[dict[str, Any]] = []
+
+    def _task_confirmation_keyboard(self, action: str, item: dict[str, Any]) -> dict[str, Any]:
+        task_id = str(item.get("id") or "")
+        revision = item.get("revision")
+        status = item.get("status")
+        if (
+            action not in {"exec", "apply", "delete", "cancel"}
+            or not task_id
+            or isinstance(revision, bool)
+            or not isinstance(revision, int)
+            or not isinstance(status, str)
+        ):
+            raise RuntimeError("Нельзя создать подтверждение для некорректного состояния задачи.")
+        while len(self._task_confirmations) >= MAX_TASK_CONFIRMATIONS:
+            self._task_confirmations.pop(next(iter(self._task_confirmations)))
+        token = secrets.token_urlsafe(9)
+        while token in self._task_confirmations:
+            token = secrets.token_urlsafe(9)
+        self._task_confirmations[token] = {
+            "action": action,
+            "task_id": task_id,
+            "revision": revision,
+            "status": status,
+        }
+        return confirm_keyboard(action, task_id, token)
+
+    def _consume_task_confirmation(self, action: str, token: str) -> dict[str, Any]:
+        confirmation = self._task_confirmations.pop(token, None)
+        if not isinstance(confirmation, dict) or confirmation.get("action") != action:
+            raise RuntimeError("Подтверждение устарело или уже использовано. Открой задачу заново.")
+        item = TaskStore(self.root).load(confirmation["task_id"])
+        if (
+            item.get("revision") != confirmation.get("revision")
+            or item.get("status") != confirmation.get("status")
+        ):
+            raise RuntimeError("Состояние задачи изменилось; подтверждение больше недействительно.")
+        return item
 
     def _load_job_queue(self) -> list[dict[str, Any]]:
         path = self.queue_path
@@ -839,6 +888,7 @@ class Controller:
             pending = sum(job.get("status") in {"queued", "running"} for job in self._jobs)
             if pending >= MAX_PENDING_JOBS:
                 raise RuntimeError("Очередь заполнена. Дождись завершения текущих операций.")
+            previous_jobs = list(self._jobs)
             while len(self._jobs) >= MAX_QUEUE_RECORDS:
                 removable = next((index for index, job in enumerate(self._jobs)
                                   if job.get("status") in {"completed", "failed", "interrupted"}), None)
@@ -860,7 +910,9 @@ class Controller:
             try:
                 self._save_job_queue_locked()
             except Exception:
-                self._jobs.pop()
+                # Restore history evictions as well as removing the new job: the
+                # durable file still contains the pre-enqueue snapshot.
+                self._jobs[:] = previous_jobs
                 raise
         notifier = threading.Thread(
             target=self._send_queue_notice,
@@ -905,6 +957,18 @@ class Controller:
     def _queue_worker(self) -> None:
         while True:
             with self._queue_lock:
+                if self._queue_shutdown.is_set():
+                    changed = False
+                    for queued in self._jobs:
+                        if queued.get("status") == "queued":
+                            queued["status"] = "interrupted"
+                            queued["updated_at"] = datetime.now(timezone.utc).isoformat()
+                            queued["error"] = "Контроллер останавливается; операция не запускалась. Повтор требует явного действия владельца."
+                            changed = True
+                    if changed:
+                        self._save_job_queue_locked()
+                    self._worker_thread = None
+                    return
                 job = next((item for item in self._jobs if item.get("status") == "queued"), None)
                 if job is None:
                     self._worker_thread = None
@@ -1033,22 +1097,72 @@ class Controller:
         except Exception as exc:  # noqa: BLE001
             print(f"Не удалось отправить уведомление о восстановлении очереди: {type(exc).__name__}.")
 
+    def _acquire_polling_lock(self) -> None:
+        """Enforce a single active poller before reading or processing updates."""
+        path = state_base() / "ai-team" / "telegram-controller" / "polling.lock"
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if path.parent.is_symlink() or path.is_symlink():
+            raise RuntimeError("Lock polling Telegram не должен находиться в symlink.")
+        os.chmod(path.parent, 0o700)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+            stream = os.fdopen(descriptor, "r+")
+        except Exception:
+            os.close(descriptor)
+            raise
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            stream.close()
+            if exc.errno in {errno.EACCES, errno.EAGAIN}:
+                raise RuntimeError("Другой Telegram controller уже выполняет polling.") from None
+            raise
+        self._poll_lock_stream = stream
+
+    def _release_polling_lock(self) -> None:
+        stream = self._poll_lock_stream
+        self._poll_lock_stream = None
+        if stream is None:
+            return
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        finally:
+            stream.close()
+
     def _load_offset(self) -> int:
         path = self.offset_path
-        if path.is_symlink() or not path.is_file():
+        if path.parent.is_symlink() or path.is_symlink():
+            raise RuntimeError("Файл или каталог offset Telegram не должен быть symlink.")
+        if not path.exists():
             return 0
+        if not path.is_file() or path.stat().st_size > 64 * 1024:
+            raise RuntimeError("Файл offset Telegram недоступен или слишком большой.")
+        if os.name == "posix":
+            if path.parent.stat().st_mode & 0o077 or path.stat().st_mode & 0o077:
+                raise RuntimeError("Небезопасные права offset Telegram; требуются каталог 700 и файл 600.")
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            value = data.get("next_offset", 0) if isinstance(data, dict) else 0
-            return value if isinstance(value, int) and value >= 0 else 0
         except (OSError, json.JSONDecodeError):
-            return 0
+            raise RuntimeError("Offset Telegram повреждён; polling остановлен без сброса offset.") from None
+        value = data.get("next_offset") if isinstance(data, dict) else None
+        if type(value) is not int or value < 0:
+            raise RuntimeError("Offset Telegram имеет некорректную схему; polling остановлен.")
+        return value
 
     def _save_offset(self, value: int) -> None:
+        if type(value) is not int or value < 0:
+            raise RuntimeError("Некорректное значение offset Telegram.")
+        if value < self.offset:
+            # Telegram offsets are a monotonic watermark. Never let a stale or
+            # reordered update move the durable cursor backwards.
+            return
         path = self.offset_path
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if path.parent.is_symlink() or path.is_symlink():
             raise RuntimeError("Небезопасный каталог состояния Telegram.")
+        os.chmod(path.parent, 0o700)
         fd, temp_name = tempfile.mkstemp(prefix=".offset-", dir=path.parent)
         try:
             os.fchmod(fd, 0o600)
@@ -1057,6 +1171,15 @@ class Controller:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temp_name, path)
+            try:
+                directory_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError:
+                # Some Android filesystems do not support directory fsync.
+                pass
         finally:
             if os.path.exists(temp_name):
                 os.unlink(temp_name)
@@ -1076,14 +1199,17 @@ class Controller:
 
     def _load_inbox(self) -> dict[str, dict[str, Any]]:
         path = self.inbox_path
-        if path.is_symlink():
-            raise RuntimeError("Файл inbox Telegram не должен быть symlink.")
+        if path.parent.is_symlink() or path.is_symlink():
+            raise RuntimeError("Файл или каталог inbox Telegram не должен быть symlink.")
         if not path.exists():
             return {}
         if not path.is_file() or path.stat().st_size > 1024 * 1024:
             raise RuntimeError("Файл inbox Telegram недоступен или слишком большой.")
-        if os.name == "posix" and path.stat().st_mode & 0o077:
-            raise RuntimeError("Небезопасные права файла inbox Telegram. Требуются права 600.")
+        if os.name == "posix":
+            if path.parent.stat().st_mode & 0o077:
+                raise RuntimeError("Небезопасные права каталога inbox Telegram. Требуются права 700.")
+            if path.stat().st_mode & 0o077:
+                raise RuntimeError("Небезопасные права файла inbox Telegram. Требуются права 600.")
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -1091,17 +1217,29 @@ class Controller:
         if not isinstance(data, dict) or data.get("schema_version") != INBOX_SCHEMA_VERSION:
             raise RuntimeError("Неподдерживаемая схема inbox Telegram.")
         records = data.get("records")
-        if not isinstance(records, dict):
-            raise RuntimeError("Файл inbox Telegram повреждён; автоматический запуск остановлен.")
-        cleaned: dict[str, dict[str, Any]] = {}
+        if not isinstance(records, dict) or len(records) > INBOX_MAX_RECORDS:
+            raise RuntimeError("Файл inbox Telegram повреждён или превышает лимит записей.")
+        validated: dict[str, dict[str, Any]] = {}
         for key, record in records.items():
+            update = record.get("update") if isinstance(record, dict) else None
+            update_id = update.get("update_id") if isinstance(update, dict) else None
             if (
-                isinstance(key, str) and isinstance(record, dict)
-                and record.get("status") in INBOX_STATUSES
-                and isinstance(record.get("update"), dict)
+                not isinstance(key, str) or len(key) > 20 or not key.isascii() or not key.isdigit()
+                or (len(key) > 1 and key.startswith("0"))
+                or not isinstance(record, dict)
+                or record.get("status") not in INBOX_STATUSES
+                or not isinstance(update, dict)
+                or type(update_id) is not int or update_id < 0 or str(update_id) != key
+                or record.get("update_id") != key
+                or not isinstance(record.get("created_at"), str)
+                or not isinstance(record.get("updated_at"), str)
+                or ("error" in record and (
+                    not isinstance(record.get("error"), str) or len(record["error"]) > 400
+                ))
             ):
-                cleaned[key] = record
-        return cleaned
+                raise RuntimeError("Некорректная запись inbox Telegram; запуск остановлен без потери dedup state.")
+            validated[key] = record
+        return validated
 
     def _save_inbox(self) -> None:
         path = self.inbox_path
@@ -1110,6 +1248,7 @@ class Controller:
             raise RuntimeError("Небезопасный каталог состояния Telegram.")
         # Bound the file: evict the oldest terminal records first, never
         # touch records that still require processing.
+        os.chmod(path.parent, 0o700)
         if len(self._inbox) > INBOX_MAX_RECORDS:
             evictable = sorted(
                 (key for key, record in self._inbox.items()
@@ -1118,6 +1257,8 @@ class Controller:
             )
             for key in evictable[: len(self._inbox) - INBOX_MAX_RECORDS]:
                 self._inbox.pop(key, None)
+            if len(self._inbox) > INBOX_MAX_RECORDS:
+                raise RuntimeError("Лимит inbox достигнут активными записями; новые updates остановлены без потери состояния.")
         fd, temp_name = tempfile.mkstemp(prefix=".inbox-", dir=path.parent)
         try:
             os.fchmod(fd, 0o600)
@@ -1129,6 +1270,15 @@ class Controller:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temp_name, path)
+            try:
+                directory_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError:
+                # Some Android filesystems do not support directory fsync.
+                pass
         finally:
             if os.path.exists(temp_name):
                 os.unlink(temp_name)
@@ -1136,6 +1286,10 @@ class Controller:
     def _inbox_put(self, key: str, status: str, *, update: dict[str, Any] | None = None,
                    error: str | None = None) -> dict[str, Any]:
         stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        # _save_inbox may evict terminal records before writing. Preserve a
+        # shallow snapshot so an I/O failure cannot leave memory claiming a
+        # receipt/status transition that was never durably committed.
+        snapshot = {item_key: dict(item) for item_key, item in self._inbox.items()}
         record = self._inbox.get(key)
         if record is None:
             if update is None:
@@ -1152,7 +1306,11 @@ class Controller:
             record["error"] = error[:400]
         elif status == "processed":
             record.pop("error", None)
-        self._save_inbox()
+        try:
+            self._save_inbox()
+        except Exception:
+            self._inbox = snapshot
+            raise
         return record
 
     def _recover_inbox(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1193,14 +1351,17 @@ class Controller:
 
     def _ingest_update(self, update: dict[str, Any]) -> None:
         raw_id = update.get("update_id")
-        if not isinstance(raw_id, int) or raw_id < 0:
-            # Defensive fallback for payloads without an id (tests/tools):
-            # no offset bookkeeping, plain authorization + processing.
-            ok, chat_id = self.authorized(update)
-            if ok and chat_id is not None:
-                self.process_update(update)
-            return
+        if type(raw_id) is not int or raw_id < 0 or len(str(raw_id)) > 20:
+            # Production updates must carry a genuine integer ID so durable
+            # receipt, replay detection and offset ordering remain effective.
+            # Never process an unidentifiable command outside the inbox.
+            raise RuntimeError("Telegram update lacks a valid integer update_id; update rejected.")
         key = str(raw_id)
+        if raw_id < self.offset:
+            # A previously acknowledged update may be redelivered after its
+            # terminal inbox record was evicted. The offset remains the durable
+            # dedup watermark; do not replay or regress it.
+            return
         record = self._inbox.get(key)
         if record is not None and record.get("status") in {
             "queued", "processed", "failed", "interrupted",
@@ -1225,7 +1386,13 @@ class Controller:
         chat = message.get("chat") or (message.get("message") or {}).get("chat") or {}
         user_id = user.get("id")
         chat_id = chat.get("id")
-        return user_id == self.owner_id and chat.get("type") == "private" and isinstance(chat_id, int), chat_id
+        authorized = (
+            type(self.owner_id) is int and self.owner_id > 0
+            and type(user_id) is int and type(chat_id) is int
+            and user_id == self.owner_id == chat_id
+            and chat.get("type") == "private"
+        )
+        return authorized, chat_id if type(chat_id) is int else None
 
     def _require_agent(self, role: str) -> None:
         if role not in AGENT_ROLES:
@@ -2933,6 +3100,36 @@ class Controller:
         self.api.send(chat_id, "\n".join(lines)[:MAX_TELEGRAM_TEXT],
                       keyboard=_repos_back_keyboard(project_id))
 
+    def _supervisor_autonomy_status(self) -> dict[str, Any] | None:
+        """Use the AUTONOMY 3.0 state source when installed, otherwise legacy service PIDs."""
+        try:
+            from ai_team.supervision import collect_autonomy_status
+        except ModuleNotFoundError as exc:
+            if exc.name == "ai_team.supervision":
+                return None
+            raise
+        status = collect_autonomy_status(self.root)
+        if not isinstance(status, dict):
+            raise RuntimeError("Supervisor вернул некорректное состояние.")
+        return status
+
+    def _managed_service_running(self) -> bool:
+        status = self._supervisor_autonomy_status()
+        if status is None:
+            from ai_team import service as service_module
+            return (
+                service_module.component_pid("telegram") is not None
+                or service_module.component_pid("dispatcher") is not None
+            )
+        supervisor = status.get("supervisor")
+        components = status.get("components")
+        if not isinstance(supervisor, dict) or not isinstance(components, dict):
+            raise RuntimeError("Состояние Supervisor не содержит сведения о процессах.")
+        return supervisor.get("alive") is True or any(
+            isinstance(record, dict) and record.get("alive") is True
+            for record in components.values()
+        )
+
     def _select_repo(self, chat_id: int, message_id: int | None, project_id: str) -> None:
         from ai_team import project_registry
         record = self._require_project_record(project_id)
@@ -2952,9 +3149,7 @@ class Controller:
         except project_registry.ProjectRegistryError as exc:
             self.api.send(chat_id, f"❌ {str(exc)[:300]}")
             return
-        from ai_team import service as service_module
-        under_service = service_module.component_pid("telegram") is not None or \
-            service_module.component_pid("dispatcher") is not None
+        under_service = self._managed_service_running()
         keyboard = None
         text = f"✅ Активный проект: <b>{record['name']}</b>"
         if under_service:
@@ -2972,14 +3167,16 @@ class Controller:
     def _restart_service_for_repo(self, chat_id: int, message_id: int | None,
                                   project_id: str) -> None:
         record = self._require_project_record(project_id)
-        from ai_team import service as service_module
-        running = (service_module.component_pid("telegram") is not None
-                   or service_module.component_pid("dispatcher") is not None)
+        running = self._managed_service_running()
         if not running:
+            command = (
+                f"sh {shlex.quote(str(TEAM_ROOT / 'scripts' / 'ai-team-service'))} start "
+                f"--project-root {shlex.quote(str(record['local_path']))}"
+            )
             self.api.send(
                 chat_id,
-                "Сервис не запущен через service manager. Запусти в терминале:\n"
-                f"<code>ai-team service start --project-root {record['local_path']}</code>",
+                "Сервис не запущен. Запусти его в терминале из этой установки AI Team:\n"
+                f"{command}",
             )
             return
         wrapper = Path(self.root).parent / "scripts" / "ai-team-service"
@@ -3170,18 +3367,20 @@ class Controller:
                     raise RuntimeError("Эту задачу нельзя отменить в текущем состоянии.")
                 self.api.edit(chat_id, message_id,
                               f"⛔ Отменить задачу {parts[2]}? Активные этапы не прерываются этой кнопкой; отмена доступна после завершения этапа.",
-                              confirm_keyboard("cancel", parts[2]))
+                              self._task_confirmation_keyboard("cancel", item))
             elif len(parts) == 3 and parts[0] == "yes" and parts[1] == "cancel":
-                self._cancel_task(chat_id, message_id, parts[2])
+                item = self._consume_task_confirmation("cancel", parts[2])
+                self._cancel_task(chat_id, message_id, item["id"])
             elif len(parts) == 3 and parts[0] == "ask" and parts[1] == "delete":
                 item = load_task(self.root, parts[2])
                 if item.get("status") in {"created", "planning", "executing", "reviewing"}:
                     raise RuntimeError("Нельзя удалить задачу в активном состоянии.")
                 self.api.edit(chat_id, message_id,
                               f"⚠️ Удаление задачи {parts[2]}.\n\nФайл задачи будет удалён безвозвратно. Изменения в проекте не откатываются.",
-                              confirm_keyboard("delete", parts[2]))
+                              self._task_confirmation_keyboard("delete", item))
             elif len(parts) == 3 and parts[0] == "yes" and parts[1] == "delete":
-                self._delete_task(chat_id, parts[2])
+                item = self._consume_task_confirmation("delete", parts[2])
+                self._delete_task(chat_id, item["id"])
             elif len(parts) == 3 and parts[0] == "view" and parts[1] == "diff":
                 item = load_task(self.root, parts[2])
                 if item.get("status") != "patch_ready" or not item.get("router_patch"):
@@ -3217,11 +3416,14 @@ class Controller:
                     warning = ("⚠️ Подтверждение применения diff\n\n"
                                "Оркестратор повторно проверит хэши и применит подготовленный diff локально к файлам проекта.\n"
                                "Провайдеру новый запрос не отправляется.")
-                self.api.edit(chat_id, message_id, warning, confirm_keyboard(action, parts[2]))
+                self.api.edit(
+                    chat_id, message_id, warning,
+                    self._task_confirmation_keyboard(action, item),
+                )
             elif len(parts) == 3 and parts[0] == "yes" and parts[1] in {"exec", "apply"}:
                 self._require_agent("coder")
-                item = load_task(self.root, parts[2])
                 action = parts[1]
+                item = self._consume_task_confirmation(action, parts[2])
                 expected = "planned" if action == "exec" else "patch_ready"
                 if item.get("status") != expected:
                     raise RuntimeError("Статус задачи изменился; действие заблокировано.")
@@ -3421,24 +3623,93 @@ class Controller:
         elif "callback_query" in update:
             self.handle_callback(update["callback_query"], chat_id)
 
+    def _consume_stop_request(self) -> bool:
+        stop_flag = state_base() / "ai-team" / "telegram-controller" / "stop_requested"
+        if not stop_flag.exists() or stop_flag.is_symlink():
+            return False
+        try:
+            stop_flag.unlink()
+        except OSError:
+            pass
+        return True
+
+    def _signal_queue_shutdown(self) -> None:
+        """Close the queue handoff at the stop decision's linearization point."""
+        with self._queue_lock:
+            self._queue_shutdown.set()
+
+    def _shutdown_queue_worker(self) -> None:
+        with self._queue_lock:
+            self._queue_shutdown.set()
+            worker = self._worker_thread
+        if worker is not None and worker is not threading.current_thread():
+            worker.join()
+        with self._queue_lock:
+            changed = False
+            for job in self._jobs:
+                if job.get("status") in {"queued", "running"}:
+                    job["status"] = "interrupted"
+                    job["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    job["error"] = "Контроллер завершился до фиксации результата; повтор требует явного действия владельца."
+                    changed = True
+            if changed:
+                self._save_job_queue_locked()
+            self._worker_thread = None
+
     def _start_heartbeat(self) -> None:
-        """Heartbeat для hang-детекта Supervisor (AUTONOMY 3.0)."""
+        """Heartbeat для hang-детекта Supervisor (AUTONOMY 3.0), останавливаемый при выходе."""
+        stop_event = getattr(self, "_heartbeat_stop", None)
+        if stop_event is None:
+            stop_event = self._heartbeat_stop = threading.Event()
+        thread = getattr(self, "_heartbeat_thread", None)
+        if thread is not None and thread.is_alive():
+            return
+
         def beat() -> None:
-            while True:
+            while not stop_event.is_set():
                 try:
                     write_heartbeat(self.root, "telegram", os.getpid())
                 except Exception:  # noqa: BLE001 — heartbeat не должен ломать polling
                     pass
-                time.sleep(15)
+                stop_event.wait(15)
+
+        stop_event.clear()
         try:
             write_heartbeat(self.root, "telegram", os.getpid())
-        except Exception:  # noqa: BLE001
-            return
-        threading.Thread(target=beat, name="ai-team-telegram-heartbeat",
-                         daemon=True).start()
+        except Exception:  # noqa: BLE001 — фоновый цикл повторит попытку
+            pass
+        thread = threading.Thread(
+            target=beat, name="ai-team-telegram-heartbeat", daemon=True
+        )
+        self._heartbeat_thread = thread
+        thread.start()
+
+    def _stop_heartbeat(self) -> None:
+        stop_event = getattr(self, "_heartbeat_stop", None)
+        if stop_event is not None:
+            stop_event.set()
+        thread = getattr(self, "_heartbeat_thread", None)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        self._heartbeat_thread = None
 
     def run(self) -> None:
+        self._acquire_polling_lock()
+        self._queue_shutdown.clear()
+        try:
+            self._run_locked()
+        finally:
+            try:
+                self._shutdown_queue_worker()
+            finally:
+                try:
+                    self._stop_heartbeat()
+                finally:
+                    self._release_polling_lock()
+
+    def _run_locked(self) -> None:
         self._start_heartbeat()
+        self._recovered_jobs = self._recover_interrupted_jobs()
         self.api.call("setMyCommands", {"commands": [
             {"command": command, "description": description}
             for command, description in BOT_COMMANDS
@@ -3466,12 +3737,8 @@ class Controller:
             try:
                 # Cooperative stop: ai-team service stop writes this flag; the
                 # controller exits between polls without starting new work.
-                stop_flag = state_base() / "ai-team" / "telegram-controller" / "stop_requested"
-                if stop_flag.exists() and not stop_flag.is_symlink():
-                    try:
-                        stop_flag.unlink()
-                    except OSError:
-                        pass
+                if self._consume_stop_request():
+                    self._signal_queue_shutdown()
                     print("AI Team Telegram controller остановлен по флагу сервиса.")
                     return
                 updates = self.api.call("getUpdates", {
@@ -3480,10 +3747,22 @@ class Controller:
                     "allowed_updates": ["message", "callback_query"],
                 }, timeout=40) or []
                 attempt = 0
+                # A stop flag may arrive while getUpdates is in its long poll.
+                # Do not begin work from that response; unchanged offset makes
+                # Telegram redeliver it safely to the next controller instance.
+                if self._consume_stop_request():
+                    self._signal_queue_shutdown()
+                    print("AI Team Telegram controller остановлен по флагу сервиса.")
+                    return
                 for update in updates:
+                    if self._consume_stop_request():
+                        self._signal_queue_shutdown()
+                        print("AI Team Telegram controller остановлен по флагу сервиса.")
+                        return
                     self._ingest_update(update)
                 self._poll_system_events()
             except KeyboardInterrupt:
+                self._signal_queue_shutdown()
                 print("AI Team Telegram controller остановлен.")
                 return
             except Exception as exc:  # noqa: BLE001
@@ -3493,7 +3772,21 @@ class Controller:
                     f"Ошибка Telegram controller: {type(exc).__name__}: {str(exc)[:200]} "
                     f"— повтор через {delay:.1f} с (попытка {attempt})."
                 )
-                time.sleep(delay)
+                if self._wait_for_retry(delay):
+                    self._signal_queue_shutdown()
+                    print("AI Team Telegram controller остановлен по флагу сервиса.")
+                    return
+
+    def _wait_for_retry(self, delay: float) -> bool:
+        """Wait with bounded stop checks so service stop interrupts long backoff."""
+        deadline = time.monotonic() + max(0.0, delay)
+        while True:
+            if self._consume_stop_request():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(1.0, remaining))
 
     @staticmethod
     def _poll_retry_delay(exc: BaseException, attempt: int) -> float:

@@ -2453,8 +2453,11 @@ def perform_review_with_tester(
     """A1: independent Tester, then Reviewer — shared by review and resume.
 
     Tester results are persisted mid-stage (survives a Reviewer crash, B4);
-    the Reviewer always re-reads the actual code/snapshot (A2).
+    the Reviewer always re-reads the actual code/snapshot (A2). The review result
+    is rejected if the Git-visible workspace changes during Tester/Reviewer.
     """
+    review_start_paths = list(current)
+    review_start_hashes = hash_dirty_paths(workspace_root, list(review_start_paths))
     try:
         tester_result = run_tester_stage(root, item, workspace_root)
     except Exception as exc:  # noqa: BLE001 — tester infra must not kill review
@@ -2484,6 +2487,16 @@ def perform_review_with_tester(
         workspace_root, item, current, reviewer_mode, codex_bin, timeout,
         lock_root=root,
     )
+    # The verdict only applies to the exact tree Tester/Reviewer examined.
+    # Without this check review_snapshot was only persisted and never enforced,
+    # allowing files changed mid-review to be marked reviewed / COMPLETE.
+    end_paths = git_status_paths(workspace_root)
+    end_hashes = hash_dirty_paths(workspace_root, list(end_paths))
+    if end_paths != review_start_paths or end_hashes != review_start_hashes:
+        raise RuntimeError(
+            "Рабочее дерево изменилось во время работы Tester/Reviewer; результат "
+            "ревью отклонён, status reviewed/COMPLETE заблокирован."
+        )
     return report, source, stage_checkpoint
 
 
@@ -2690,7 +2703,6 @@ def reconcile_task_workers(
             if age is not None and age > 900:
                 last_notified = hung_map.get(task_id)
                 if last_notified is None or (_age_seconds(last_notified) or 0.0) >= 3600:
-                    hung_map[task_id] = utc_now()
                     try:
                         monitor.events.emit(
                             "worker.hung", task_id=task_id,
@@ -2701,8 +2713,11 @@ def reconcile_task_workers(
                             },
                         )
                     except (OSError, RuntimeError, ValueError):
+                        # Keep the previous timestamp so a later reconcile can retry.
                         pass
-                    result["hung_notified"] += 1
+                    else:
+                        hung_map[task_id] = utc_now()
+                        result["hung_notified"] += 1
             continue
         try:
             with task_lock(root, task_id):

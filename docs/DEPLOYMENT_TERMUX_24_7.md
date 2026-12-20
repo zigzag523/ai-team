@@ -1,7 +1,7 @@
 # AI TEAM на Android / Termux: сервис 24/7
 
-Единая точка управления долгоживущими процессами — команда `ai-team service`.
-Она запускает и останавливает **Telegram-контроллер** и **dispatcher (watch-all)** как один сервис, защищает от дублирующихся экземпляров и показывает состояние.
+Единая точка управления долгоживущими процессами в текущем checkout — `./scripts/ai-team-service`.
+Она запускает и останавливает **Telegram-контроллер** и **dispatcher (watch-all)** как один сервис, защищает от дублирующихся экземпляров и показывает состояние. Если проект интегрирует AUTONOMY 3.0, этот же wrapper маршрутизирует lifecycle в Supervisor; `ai_team.service` остаётся только для compatibility/autostart support.
 
 ## Что запускается
 
@@ -24,7 +24,7 @@ python -m pip install -r requirements-dev.txt
 python scripts/health_check.py
 ```
 
-Codex CLI (основной исполнитель кода) устанавливается и авторизуется отдельно; проверка — `ai-team service doctor`.
+Codex CLI (основной исполнитель кода) устанавливается и авторизуется отдельно; проверка окружения — `./scripts/ai-team-service doctor`.
 
 ## Команды сервиса
 
@@ -45,7 +45,7 @@ Codex CLI (основной исполнитель кода) устанавли�
 Как это работает:
 
 - **start** — проверяет pid-файл с `start_token` (защита от переиспользования PID), при живом процессе не запускает второй; пишет pid-файлы с правами `600`, логи — в `$XDG_STATE_HOME/ai-team/logs/`.
-- **stop** — кооперативный: контроллер выходит по флагу `stop_requested` между опросами Telegram, dispatcher — по своему флагу в control-plane. Авто-kill не выполняется: если процесс не завершился за таймаут, сервис сообщает об этом и предлагает посмотреть логи.
+- **stop** — кооперативный: контроллер проверяет флаг `stop_requested` также сразу после возврата long poll, перед каждым update и не реже раза в секунду во время retry backoff; очередь после stop не начинает следующую job. Dispatcher проверяет свой флаг в control-plane. Авто-kill не выполняется: если процесс не завершился за таймаут, сервис сообщает об этом и предлагает посмотреть логи.
 - **status** — pid/heartbeat dispatcher (`state`, workers, возраст heartbeat), счётчики задач, непогашенные флаги остановки.
 - **doctor** — Python ≥3.11, git/gh/codex, Telegram-конфиг, boot-скрипт, права логов.
 
@@ -67,7 +67,7 @@ cd ~/ai-team
 - Логи: `$XDG_STATE_HOME/ai-team/logs/telegram.log` и `dispatcher.log` (ротация при >5 МБ, `.1`).
 - Состояние: `$XDG_STATE_HOME/ai-team/service/*.pid`, heartbeat — `status`.
 - Почему-то не работает: `doctor` → `status` → `logs <компонент>` → `python scripts/health_check.py`.
-- Повторный запуск после сбоя безопасен: очередь задач, inbox Telegram-обновлений и worktree-привязки сохраняются на диске; после рестарта выполняется reconciliation, затем продолжение.
+- После рестарта выполняются recovery/reconciliation сохранённых inbox и worktree-состояний. Telegram job со статусом `queued` или `running`, оставшийся при аварийном завершении, помечается `interrupted` после получения polling lock и **не повторяется автоматически**: владелец должен явно проверить результат и запросить retry, чтобы не задвоить внешние действия. Для отдельных worker/recovery потоков применяются их собственные правила продолжения.
 
 ## Честные ограничения Android
 

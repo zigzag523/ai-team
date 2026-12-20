@@ -48,6 +48,11 @@ PROVIDERS = {
 ROLES = ("general", "planner", "coder", "reviewer", "tester")
 TRANSIENT_HTTP = {408, 409, 425, 429, 500, 502, 503, 504}
 MAX_ROUTE_AUDIT_EVENTS = 200
+# A malformed or hand-edited local config must not turn one ask into an
+# effectively unbounded retry loop. Keep this deliberately small and finite.
+MAX_RETRY_ATTEMPTS = 5
+
+
 def config_path() -> Path:
     root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).expanduser()
     return root / "ai-team" / "router.json"
@@ -155,6 +160,11 @@ def load_config(path: Path | None = None) -> dict:
             continue
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise RuntimeError(f"Лимит {key} должен быть целым числом >= 0")
+        if key == "retry_attempts" and value > MAX_RETRY_ATTEMPTS:
+            raise RuntimeError(
+                f"retry_attempts не должен превышать {MAX_RETRY_ATTEMPTS}; "
+                "это ограничивает число повторов одного запроса."
+            )
         cfg["limits"][key] = value
     if cfg["limits"]["max_output_tokens"] < 1:
         raise RuntimeError("max_output_tokens должен быть не меньше 1")
@@ -1062,14 +1072,22 @@ class ModelRouter:
         complexity = classify_task_complexity(role, scan_text or prompt, system)
         requested = max_output_tokens if max_output_tokens is not None else limits["max_output_tokens"]
         max_output = cap_output_tokens(role, requested, configured=limits.get("max_output_tokens"))
-        # cap_timeout_seconds был написан, но не подключён: конфиг мог задать
-        # любой таймаут (set-limit ≥1), а MAX_TIMEOUT_SECONDS=60 не применялся.
-        # Ограничение: не выше конфига и никогда выше 60 с.
+        # cap_timeout_seconds подключён к generate(): лимит не выше конфига
+        # и никогда выше MAX_TIMEOUT_SECONDS (60 с).
         timeout = cap_timeout_seconds(
             limits["timeout_seconds"] if timeout_seconds is None else timeout_seconds,
             configured=limits["timeout_seconds"],
         )
-        retry_attempts = limits["retry_attempts"]
+        retry_attempts = limits.get("retry_attempts", 1)
+        if (
+            isinstance(retry_attempts, bool)
+            or not isinstance(retry_attempts, int)
+            or retry_attempts < 0
+            or retry_attempts > MAX_RETRY_ATTEMPTS
+        ):
+            raise RuntimeError(
+                f"retry_attempts должен быть целым числом от 0 до {MAX_RETRY_ATTEMPTS}."
+            )
         max_fallbacks = limits["max_fallbacks"]
         prompt_estimate = max(1, (len(scan_text) + len(system) + 1) // 2)
 
@@ -2367,11 +2385,6 @@ def main() -> int:
         # динамические бесплатные пары должны быть подтверждены в policy
         # (тот же двойной гейт, что у оркестратора/диспетчера). Платные
         # добавляются только явным флагом --allow-paid владельца.
-        policy_pairs = {
-            (str(entry.get("provider")), str(entry.get("model")))
-            for entry in policy.get("router_free_routes", {}).get(args.role, [])
-            if isinstance(entry, dict)
-        }
         selected = list(safe_config["roles"].get(args.role, []))
         seen_pairs = {(r.get("provider"), r.get("model")) for r in selected}
         for route in config.get("roles", {}).get(args.role, []):
@@ -2381,13 +2394,14 @@ def main() -> int:
             if pair in seen_pairs:
                 continue  # не дублируем пару, уже прошедшую restrict
             definition = registry.provider(route["provider"])
-            if definition.get("billing_type") == "free" and definition.get("enabled") is True:
-                if pair not in policy_pairs:
-                    continue  # неподтверждённая владельцем пара не используется
-                selected.append(dict(route))
-                seen_pairs.add(pair)
-            elif (
+            # Free routes (including dynamic providers) must already be present
+            # in the policy-filtered safe_config returned by free_route_decision
+            # via restrict_router_config — re-appending configured routes here
+            # could bypass that fail-closed owner allow-list. Only an explicitly
+            # requested --allow-paid call may add paid routes below.
+            if (
                 args.allow_paid and definition.get("billing_type") == "paid"
+                and definition.get("enabled") is True
                 and definition.get("allow_paid") is True
             ):
                 selected.append(dict(route))

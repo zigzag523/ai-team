@@ -35,6 +35,33 @@ class FakeResponse:
 
 
 class TestRouterUsageAccounting(unittest.TestCase):
+    def test_retry_attempts_from_config_are_hard_bounded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "router.json"
+            config = MODULE.default_config()
+            config["limits"]["retry_attempts"] = MODULE.MAX_RETRY_ATTEMPTS + 1
+            path.write_text(json.dumps(config), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "retry_attempts не должен превышать"):
+                MODULE.load_config(path)
+
+    def test_embedded_router_rejects_unbounded_retries_before_provider_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = MODULE.default_config()
+            config["roles"]["general"] = [{
+                "provider": "openrouter", "model": "openrouter/free",
+            }]
+            config["limits"]["retry_attempts"] = 10**9
+            opener = unittest.mock.Mock()
+            router = MODULE.ModelRouter(
+                config=config,
+                keys={"OPENROUTER_API_KEY": "unit-test-key"},
+                opener=opener,
+                ledger=MODULE.BudgetLedger(Path(directory) / "usage.json"),
+            )
+            with self.assertRaisesRegex(RuntimeError, "от 0 до"):
+                router.generate("general", "test")
+            opener.assert_not_called()
+
     def setUp(self):
         # Cooldowns are intentionally persistent in production. Give each test
         # an isolated state directory so a previous test's 429 cannot suppress

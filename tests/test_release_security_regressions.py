@@ -41,6 +41,22 @@ _COMPLETION = {
 }
 
 
+import time as _stdlib_time
+
+
+class _SleeplessRouterClock:
+    """Module-local llm_router clock proxy: suppresses sleep for llm_router only."""
+
+    def __init__(self) -> None:
+        self._wrapped = _stdlib_time
+
+    def sleep(self, _seconds: float) -> None:
+        return None
+
+    def __getattr__(self, name: str):
+        return getattr(self._wrapped, name)
+
+
 class _MockResponse:
     def __init__(self, body: bytes):
         self.body = body
@@ -428,7 +444,7 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
 
                 router, paid_id, free_id = self._paid_router(f"http{status}", opener)
                 caught = None
-                with patch("llm_router.time.sleep", lambda _seconds: None):
+                with patch("llm_router.time", _SleeplessRouterClock()):
                     try:
                         router.generate(
                             "planner", "synthetic paid-route test", allow_paid=True,
@@ -451,7 +467,7 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
 
         router, paid_id, free_id = self._paid_router("timeout", opener)
         caught = None
-        with patch("llm_router.time.sleep", lambda _seconds: None):
+        with patch("llm_router.time", _SleeplessRouterClock()):
             try:
                 router.generate("planner", "synthetic paid-route test", allow_paid=True)
             except Exception as exc:
@@ -472,7 +488,7 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
 
         router, paid_id, free_id = self._paid_router("malformed", opener)
         caught = None
-        with patch("llm_router.time.sleep", lambda _seconds: None):
+        with patch("llm_router.time", _SleeplessRouterClock()):
             try:
                 router.generate("planner", "synthetic paid-route test", allow_paid=True)
             except Exception as exc:
@@ -492,7 +508,7 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
 
         router, paid_id, free_id = self._paid_router("invalid-completion", opener)
         caught = None
-        with patch("llm_router.time.sleep", lambda _seconds: None):
+        with patch("llm_router.time", _SleeplessRouterClock()):
             try:
                 router.generate("planner", "synthetic paid-route test", allow_paid=True)
             except Exception as exc:
@@ -512,7 +528,7 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
 
         router, paid_id, free_id = self._paid_router("oversized", opener)
         caught = None
-        with patch("llm_router.time.sleep", lambda _seconds: None):
+        with patch("llm_router.time", _SleeplessRouterClock()):
             try:
                 router.generate("planner", "synthetic paid-route test", allow_paid=True)
             except Exception as exc:
@@ -1444,7 +1460,7 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
         ), opener=opener)
         config = self._config([(provider_id, "model-a")], max_fallbacks=0)
         router = self._router(config, registry, opener)
-        with patch("llm_router.time.sleep", lambda _seconds: None), patch(
+        with patch("llm_router.time", _SleeplessRouterClock()), patch(
             "ai_team.router_cooldowns.time.time", return_value=1000.0,
         ):
             with self.assertRaises(Exception):
@@ -1489,7 +1505,7 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
         config = self._config([(provider_id, "model-a")], max_fallbacks=0)
         config["limits"]["timeout_seconds"] = 3600  # как после set-limit
         router = self._router(config, registry, opener)
-        with patch("llm_router.time.sleep", lambda _seconds: None), patch(
+        with patch("llm_router.time", _SleeplessRouterClock()), patch(
             "ai_team.router_cooldowns.time.time", return_value=1000.0
         ):
             with self.assertRaises(Exception):
