@@ -3621,6 +3621,14 @@ def attachments_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def acceptance_command(args: argparse.Namespace) -> int:
+    """Part C: offline/live acceptance + sanitized diagnostics (no secrets)."""
+    from ai_team.acceptance import run_acceptance
+    root = project_root(Path(args.root) if getattr(args, "root", None) else None)
+    args.root = str(root)
+    return run_acceptance(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Универсальная AI Team: Router для текста, Codex для работы с репозиторием")
     parser.add_argument("--root", help="Git-репозиторий (по умолчанию текущий)")
@@ -3751,6 +3759,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="status: выполнить один реальный запрос к первой ГОТОВОЙ модели "
              "(по умолчанию сетевые запросы не выполняются)")
     vision_cmd.set_defaults(func=vision_command)
+
+    acceptance_cmd = sub.add_parser(
+        "acceptance",
+        help="приёмка AUTONOMOUS QUALITY ENGINE: офлайн-проверки 1–16, "
+             "--full (полный pytest + health), --live (только free allow-list), "
+             "--zip (санитаризированная диагностика)")
+    acceptance_cmd.add_argument(
+        "--full", action="store_true",
+        help="добавить полный python -m pytest -q и health_check со счётчиками")
+    acceptance_cmd.add_argument(
+        "--live", action="store_true",
+        help="явный opt-in: минимальные запросы ТОЛЬКО по одобренным free-маршрутам, "
+             "без paid и без обхода политики Router")
+    acceptance_cmd.add_argument(
+        "--zip", action="store_true",
+        help="собрать acceptance-diagnostics.zip (отчёты без секретов, "
+             "проверка архива перед сохранением)")
+    acceptance_cmd.add_argument(
+        "--out", default=None,
+        help="каталог отчёта (по умолчанию state/acceptance в каталоге задач)")
+    acceptance_cmd.set_defaults(func=acceptance_command)
 
     attach_cmd = sub.add_parser(
         "attachments", help="список/очистка приватных вложений изображений проекта")
