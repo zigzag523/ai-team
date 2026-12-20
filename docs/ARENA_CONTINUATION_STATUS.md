@@ -142,6 +142,7 @@ PR: **#4, #5, #6, #7, #8, #9, #10, #11, #12, #13, #14, #15, #16, #18** (14 шт�
   - `tests/test_telegram_autonomy_panel_regressions.py` (`fast`, 6 тестов панели: symlink state не падает, `stuck`/stale heartbeat не зелёные и т.д.).
   - `tests/test_dispatch_created_and_budget_hardening.py` (6 тестов: восстановление pre-plan `created` с задачей `auto_pipeline=True`, пропуск при чужом `task_lock`, ручная `created` без `auto_pipeline` не трогается, границы `BudgetLedger.reserve` и TPM-окно при отрицательном `tokens`, откат `_LedgerLock` при исключении).
   - `tests/test_status_docs_consistency.py` (`fast`) — закрепляет машинную проверку 6 статусов и `DEVICE VERIFIED=нет` в статусных документах.
+  - `tests/test_bounded_offline_soak.py` (`soak`, 1 тест) — ограниченный офлайн-soak `telegram_controller_soak.py` на 400 фейковых update с запретом сети.
 
 ## Статусная дисциплина в документах
 
@@ -156,9 +157,9 @@ PR: **#4, #5, #6, #7, #8, #9, #10, #11, #12, #13, #14, #15, #16, #18** (14 шт�
 ## Уровни подтверждения на момент пуша (строго 6)
 
 - **IMPLEMENTED** — перечисленный выше код, скрипты и тесты внесены в ветку `arena/26417c08-ai-team` и отправлены в `origin`. Ветка включает интеграцию PR #33 и PR #34, но не заменяет решение владельца о их судьбе на GitHub.
-- **UNIT TESTED** — локально (`/home/user/ai-team/.venv/bin/python`, Python 3.11.2, pytest 9.2.0): полный набор `pytest -q` зелёный (975 passed, 123 subtests passed), `python scripts/health_check.py` успешен (22 обязательных файла, 108 Python-файлов синтаксиса, офлайн), `ruff check ai_team scripts .codex/tools llm_router.py tests` проходит без замечаний.
+- **UNIT TESTED** — локально (`/home/user/ai-team/.venv/bin/python`, Python 3.11.2, pytest 9.2.0): полный набор `pytest -q` зелёный (976 passed, 123 subtests passed), `python scripts/health_check.py` успешен (22 обязательных файла, 109 Python-файлов синтаксиса, офлайн), `ruff check ai_team scripts .codex/tools llm_router.py tests` проходит без замечаний.
 - **INTEGRATION TESTED** — подтверждён только для **локальных** интеграционных сценариев на Linux без внешних сервисов (реальные процессы, `SIGKILL`, `fcntl.flock`, межпроцессный `BudgetLedger`, Git, `sh`-скрипты Termux, полный прогон `TaskStore`/`resume`/`watch` с фейковыми провайдерами, offline soak на 2,000 fake updates: `OFFLINE SOAK PASSED: 2000 unique updates`). Живой Telegram Bot API и живые LLM/Codex здесь **не вызывались** — `INTEGRATION TESTED` для живых сервисов не заявляется.
-- **CI VERIFIED** — подтверждён для ранее отправленного `5fa6153` (run `50646211179`, `success`). Для нового пуша этой ветки (этот diff): на момент создания этого снимка результат пуша проверяется в GitHub Actions после `git push` (ID run и `success` фиксируются в истории коммитов ветки; статус для текущего кода ставится только после фактического зелёного CI run).
+- **CI VERIFIED** — подтверждён для коммита `1b669a7d3d78d6bc58b0c42d24adc50b6d72a395` (`arena/26417c08-ai-team`, GitHub Actions `Tests` push run **`50649693504` = `success`**; все 4 jobs завершились `success`: `static-checks` (job `156288217370`), `test (3.11)` (`156288217495`), `test (3.12)` (`156288217832`), `test (3.13)` (`156288217829`); проверялось через метаданные `gh api` без скачивания логов) и для предыдущего `5fa6153` (run `50646211179`, `success`). Последующий commit с обновлением этих статусных цифр и одного bounded-теста маркера `soak` также пушится в `arena/26417c08-ai-team` после локального зелёного `pytest -q` и `health_check.py`; его собственный CI-run проверяется по факту на GitHub.
 - **DEVICE VERIFIED** — `DEVICE VERIFIED=нет` (Android/Termux устройства у песочницы нет).
 - **PRODUCTION READY** — не заявляется.
 
