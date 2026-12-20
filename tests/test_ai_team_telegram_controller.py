@@ -572,7 +572,7 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         self.assertIn("[секрет скрыт]", controller.api.messages[-1][1])
 
 
-    def test_dashboard_uses_live_dispatcher_snapshot_and_task_stage(self):
+    def test_dashboard_does_not_treat_legacy_runtime_snapshot_as_autonomy_state(self):
         from ai_team.runtime_monitor import _process_start_token
         controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
         store = MODULE.TaskStore(self.root)
@@ -594,8 +594,9 @@ class TestTelegramTaskBrowser(unittest.TestCase):
 
         controller._show_dashboard(12345)
         text = controller.api.messages[-1][1]
-        self.assertIn("Автономная система: 🟢 работает", text)
-        self.assertIn("Workers: 1 / 2", text)
+        self.assertIn("Supervisor: ⚪ не запущен", text)
+        self.assertNotIn("Автономная система:", text)
+        self.assertNotIn("Workers: 1 / 2", text)
         self.assertIn("coder/execute", text)
         self.assertIn(item["id"], text)
 
@@ -643,6 +644,7 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         })
         controller._show_dashboard(12345)
         text = controller.api.messages[-1][1]
+        self.assertIn("Дополнительная диагностика старого RuntimeMonitor", text)
         self.assertIn("Воркеры:", text)
         self.assertIn("cli", text)
         self.assertIn("Ожидают восстановления", text)
@@ -662,15 +664,68 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         self.assertNotIn("sk-", text)
         self.assertNotIn("api_key=", text)
 
-    def test_autonomy_callback_changes_shared_dispatcher_control(self):
+    def test_autonomy_view_uses_supervisor_state_and_only_safe_navigation(self):
         controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        controller.handle_callback(
-            {"id": "callback", "data": "autonomy:workers:4",
-             "message": {"message_id": 88}},
-            12345,
-        )
-        self.assertEqual(controller.monitor.read_control()["workers"], 4)
-        self.assertTrue(any("4 настроено" in message[1] for message in controller.api.messages))
+        status = {
+            "desired": "running",
+            "supervisor": {"alive": True, "pid": 1234},
+            "components": {
+                "dispatcher": {
+                    "alive": True, "status": "running",
+                    "heartbeat_age_seconds": 1.2, "restart_count": 0,
+                },
+                "telegram": {
+                    "alive": True, "status": "running",
+                    "heartbeat_age_seconds": 2.0, "restart_count": 0,
+                },
+            },
+            "tasks": {"queue": 1, "running": 2, "paused": 0, "attention": 0},
+            "active_processes": 3,
+            "intervention_required": False,
+        }
+        with unittest.mock.patch.object(MODULE, "collect_autonomy_status", return_value=status):
+            controller._show_autonomy(12345)
+
+        message = controller.api.messages[-1]
+        text, keyboard = message[1], message[2]
+        self.assertIn("AUTONOMY 3.0", text)
+        self.assertIn("Supervisor: 🟢 работает (PID 1234)", text)
+        self.assertIn("Диспетчер: 🟢 running, heartbeat 1.2 с назад", text)
+        self.assertIn("Telegram: 🟢 running, heartbeat 2 с назад", text)
+        self.assertNotIn("never_started", text)
+        self.assertNotIn("Workers:", text)
+        self.assertIn("ai-team-service start | stop | restart", text)
+
+        callbacks = [
+            button["callback_data"]
+            for row in keyboard["inline_keyboard"]
+            for button in row
+        ]
+        self.assertTrue(callbacks)
+        self.assertFalse(any(value.startswith("autonomy:") for value in callbacks))
+        self.assertIn("home:autonomy", callbacks)
+
+    def test_legacy_autonomy_callbacks_cannot_change_controls_or_start_watch_all(self):
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        before = controller.monitor.read_control()
+
+        with unittest.mock.patch.object(MODULE.subprocess, "Popen") as popen:
+            for data in (
+                "autonomy:workers:4",
+                "autonomy:confirm:start",
+                "autonomy:set:enabled:0",
+                "autonomy:confirm:stop",
+            ):
+                controller.handle_callback(
+                    {"id": "callback", "data": data,
+                     "message": {"message_id": 88}},
+                    12345,
+                )
+            popen.assert_not_called()
+
+        self.assertEqual(controller.monitor.read_control(), before)
+        messages = "\n".join(message[1] for message in controller.api.messages)
+        self.assertIn("Старые команды управления watch-all отключены", messages)
 
     def test_event_notifications_are_grouped_and_cursor_prevents_duplicates(self):
         controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
@@ -731,26 +786,6 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         self.assertIn("task.stage_started", text)
         self.assertNotIn("task.failed", text)
 
-    def test_start_dispatcher_rechecks_runtime_and_uses_detached_process(self):
-        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
-        captured = {}
-
-        class Process:
-            pid = 43210
-
-        def fake_popen(command, **kwargs):
-            captured["command"] = command
-            captured.update(kwargs)
-            return Process()
-
-        with unittest.mock.patch.object(MODULE.subprocess, "Popen", side_effect=fake_popen):
-            pid = controller._start_dispatcher()
-        self.assertEqual(pid, 43210)
-        self.assertTrue(captured["start_new_session"])
-        self.assertEqual(captured["stdin"], MODULE.subprocess.DEVNULL)
-        self.assertIn("watch-all", captured["command"])
-        self.assertTrue((controller.monitor.runtime_directory / "watch-all.log").is_file())
-        self.assertTrue(controller.monitor.read_control()["enabled"])
 
 
 class TestMemoryAndSettingsSections(unittest.TestCase):
