@@ -545,6 +545,40 @@ class GitWriteToolTests(unittest.TestCase):
             ToolContext(root=self.root, role="coder"), ExecutionBudget())
         self.assertEqual(result.error_kind, "forbidden")
 
+    def test_git_push_protected_default_branches_are_refused(self):
+        """Даже с CONTROLLED_GIT-грантом main/master не пушится напрямую."""
+        registry = build_default_registry()
+        policy = policy_for_role("coder", self.root,
+                                 controlled_git_roots=(str(self.root),))
+        for branch in ("main", "MASTER", "refs/heads/main", "origin/main"):
+            with self.subTest(branch=branch):
+                with patch("ai_team.tool_sets._git") as git:
+                    result = execute_call(
+                        registry, policy,
+                        {"id": "1", "name": "git_push",
+                         "arguments": {"branch": branch}},
+                        ToolContext(root=self.root, role="coder"),
+                        ExecutionBudget())
+                self.assertFalse(result.ok)
+                self.assertIn("запрещён", result.error)
+                git.assert_not_called()
+
+    def test_git_push_task_branch_reaches_git(self):
+        registry = build_default_registry()
+        policy = policy_for_role("coder", self.root,
+                                 controlled_git_roots=(str(self.root),))
+        with patch("ai_team.tool_sets._git",
+                   return_value=(0, "Everything up-to-date")) as git:
+            result = execute_call(
+                registry, policy,
+                {"id": "1", "name": "git_push",
+                 "arguments": {"branch": "ai-team/task-0123456789"}},
+                ToolContext(root=self.root, role="coder"), ExecutionBudget())
+        self.assertTrue(result.ok, result.error)
+        git.assert_called_once()
+        argv = git.call_args[0][1]
+        self.assertEqual(argv, ["push", "origin", "ai-team/task-0123456789"])
+
     def test_branch_name_validation(self):
         registry = build_default_registry()
         policy = policy_for_role("coder", self.root,
