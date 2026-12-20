@@ -1290,8 +1290,243 @@ def apply_saved_router_patch(args: argparse.Namespace) -> int:
     return 0
 
 
-def router_review(root: Path, item: dict, current_paths: list[str]) -> str:
+def _snapshot_fingerprint(root: Path) -> dict:
+    """B3: identity of the worktree state a quality check ran against."""
+    paths = git_status_paths(root)
+    return {
+        "head": git_head_commit(root) or "",
+        "paths": paths[:200],
+        "hashes": {key: value for key, value in
+                   list(hash_dirty_paths(root, paths).items())[:100]},
+    }
+
+
+def parse_tester_report(text: str) -> dict:
+    """Parse the Tester's strict report format (A1/A4).
+
+    Required lines::
+
+        TESTER_VERDICT: PASS|FAIL
+        CHECK: <name> -> PASS|FAIL|SKIP
+        FINDING: file=<path> | location=<...> | error=<...> | check=<...> | expected=<...>
+    """
+    verdicts = {
+        match.upper()
+        for match in re.findall(
+            r"(?im)^\s*TESTER_VERDICT\s*:\s*(PASS|FAIL)\s*$", text or "")
+    }
+    verdict = next(iter(verdicts)) if len(verdicts) == 1 else None
+    checks = [
+        {"name": name.strip()[:300], "result": result.upper()}
+        for name, result in re.findall(
+            r"(?im)^\s*CHECK\s*:\s*(.+?)\s*->\s*(PASS|FAIL|SKIP)\s*$",
+            text or "")
+    ][:50]
+    findings: list[dict] = []
+    for raw in re.findall(r"(?im)^\s*FINDING\s*:\s*(.+)$", text or ""):
+        parts = {
+            key.lower(): value.strip()[:1000]
+            for key, value in re.findall(
+                r"(file|location|error|check|expected)\s*=\s*([^|;]*)",
+                raw, flags=re.IGNORECASE)
+        }
+        if parts.get("error") or parts.get("file"):
+            for key in ("file", "location", "error", "check", "expected"):
+                parts.setdefault(key, "")
+            findings.append(parts)
+        if len(findings) >= 20:
+            break
+    return {"verdict": verdict, "checks": checks, "findings": findings}
+
+
+def format_tester_block(item: dict) -> str:
+    """Render persisted Tester results for Reviewer/Codex prompts (A2/B1)."""
+    status = str(item.get("tester_status") or "")
+    if not status:
+        return ""
+    lines = [f"ТЕСТЕР: {status}"]
+    reason = str(item.get("tester_reason") or "")
+    if reason:
+        lines.append(f"Причина: {reason[:400]}")
+    checks = item.get("tester_checks") or []
+    if checks:
+        lines.append("Выполненные проверки:")
+        for entry in checks[:50]:
+            lines.append(f"- {entry.get('name', '?')} -> {entry.get('result', '?')}")
+    findings = item.get("tester_findings") or []
+    if findings:
+        lines.append("Обнаруженные ошибки:")
+        for entry in findings[:20]:
+            lines.append(
+                f"- файл: {entry.get('file') or '?'}; место: {entry.get('location') or '?'}; "
+                f"ошибка: {entry.get('error') or '?'}; проверка: {entry.get('check') or '?'}; "
+                f"ожидаемое поведение: {entry.get('expected') or '?'}"
+            )
+    report = str(item.get("tester_report") or "")
+    if report:
+        lines.append("Отчёт тестера:")
+        lines.append(report[:4000])
+    return "\n".join(lines)
+
+
+def format_tester_findings_for_repair(item: dict) -> str:
+    """B1: structured fix list handed to Codex on a repair cycle."""
+    findings = item.get("tester_findings") or []
+    status = str(item.get("tester_status") or "")
+    header = f"ОШИБКИ ТЕСТЕРА (статус: {status}) — исправь каждую:"
+    if not findings:
+        reason = str(item.get("tester_reason") or "см. отчёт тестера")
+        return f"{header}\n- {reason[:600]}"
+    lines = [header]
+    for index, entry in enumerate(findings[:20], 1):
+        lines.append(
+            f"{entry.get('index', index)}. ошибка: {entry.get('error') or '?'}; "
+            f"файл: {entry.get('file') or '?'}; место: {entry.get('location') or '?'}; "
+            f"вывод проверки: {entry.get('check') or '?'}; "
+            f"ожидаемое поведение: {entry.get('expected') or '?'}"
+        )
+    return "\n".join(lines)
+
+
+def attach_tester_results(item: dict, result: dict) -> None:
+    """Persist bounded Tester results into the task record (A4)."""
+    status = str(result.get("status") or "error")
+    item["tester_status"] = status
+    item["tester_reason"] = str(result.get("reason") or "")[:600]
+    item["tester_report"] = str(result.get("report") or "")[:12_000]
+    item["tester_checks"] = [
+        {"name": str(entry.get("name", ""))[:300],
+         "result": str(entry.get("result", ""))[:30]}
+        for entry in (result.get("checks") or [])[:50]
+    ]
+    item["tester_findings"] = (result.get("findings") or [])[:20]
+    item["tester_files"] = [
+        str(path)[:400] for path in (result.get("files") or [])[:200]
+    ]
+    snapshot = result.get("snapshot")
+    item["tester_snapshot"] = dict(snapshot) if isinstance(snapshot, dict) else None
+    item["tester_iterations"] = int(result.get("iterations") or 0)
+
+
+def run_tester_stage(root: Path, item: dict, workspace_root: Path) -> dict:
+    """A1: independent Tester via the Tool Runtime (read-only + checks).
+
+    Never modifies project files (tester policy has no stage D). Results are
+    snapshot-bound: identical results are reused after a restart instead of
+    re-running the same checks (B2/B3). Unavailable tools are reported
+    honestly — never simulated (A3).
+    """
+    current = git_status_paths(workspace_root)
+    snapshot = {
+        "head": git_head_commit(workspace_root) or "",
+        "paths": current[:200],
+        "hashes": {key: value for key, value in
+                   list(hash_dirty_paths(workspace_root, current).items())[:100]},
+    }
+    previous = item.get("tester_snapshot")
+    previous_status = item.get("tester_status")
+    if (
+        isinstance(previous, dict)
+        and previous == snapshot
+        and previous_status in {"pass", "fail"}
+    ):
+        # Restart between stages: reuse the valid result for this snapshot.
+        return {
+            "status": previous_status, "reused": True,
+            "reason": str(item.get("tester_reason") or ""),
+            "report": str(item.get("tester_report") or ""),
+            "checks": list(item.get("tester_checks") or []),
+            "findings": list(item.get("tester_findings") or []),
+            "files": list(item.get("tester_files") or []),
+            "snapshot": snapshot,
+            "iterations": int(item.get("tester_iterations") or 0),
+            "tools_used": [],
+        }
+
+    task = f"""Проведи независимую проверку реализации (только чтение и разрешённые проверки; изменение файлов запрещено).
+
+ЗАДАЧА:
+{str(item.get('request', ''))[:2000]}
+
+ОТЧЁТ ИСПОЛНИТЕЛЯ:
+{str(item.get('execution_report', ''))[:4000]}
+
+ИЗМЕНЁННЫЕ ФАЙЛЫ (текущий git status):
+{chr(10).join('- ' + p for p in current[:200]) or '- нет'}
+
+Порядок работы:
+1. Получи фактический diff (git_diff/git_status) и определи затронутые участки.
+2. Найди соответствующие тесты (repo_search/repo_list_dir) и измени файлы тестов read-only.
+3. Выполни разрешённые проверки через run_check (pytest/health) и зафиксируй результат.
+4. Обнаружив ошибки или регрессии — зафиксируй каждую в формате FINDING.
+
+Строго формат (последний блок):
+TESTER_VERDICT: PASS  (только если проверки выполнены и прошли; отсутствие тестов — НЕ успех)
+или TESTER_VERDICT: FAIL
+CHECK: <название> -> PASS|FAIL|SKIP   (для каждой выполненной проверки)
+FINDING: file=<путь> | location=<место> | error=<описание ошибки> | check=<вывод проверки> | expected=<ожидаемое поведение>
+
+Если тестов, покрывающих изменения, нет — TESTER_VERDICT: FAIL и FINDING с error="нет тестов, покрывающих изменения". Не изменяй файлы проекта и не запускай сеть/production/commit/push."""
+
+    from ai_team.tool_sets import policy_for_role
+    loop_item = dict(item)
+    loop_item["workspace_root"] = str(workspace_root)
+    outcome = run_stage_tool_loop(
+        root, loop_item, stage="test", role="tester",
+        system=("Ты — независимый тестировщик AI TEAM. Работай только чтением "
+                "и разрешёнными проверками; никогда не изменяй файлы."),
+        task=task, strict_tools=False,
+        max_iterations=8, max_tool_calls=16,
+        deadline_seconds=600.0, token_budget=160_000,
+        policy=policy_for_role("tester", workspace_root),
+    )
+    base = {"snapshot": snapshot, "checks": [], "findings": [],
+            "files": [str(p)[:400] for p in
+                      (item.get("new_or_changed_paths") or [])[:100]],
+            "iterations": outcome.get("iterations", 0),
+            "tools_used": outcome.get("tools_used") or []}
+    status = outcome["status"]
+    if status == "unavailable":
+        return {**base, "status": "unavailable",
+                "reason": outcome.get("reason", ""), "report": ""}
+    if status == "error":
+        # Provider/quota problems surface through the review stage's own
+        # error handling; the Tester never silently pretends to have passed.
+        return {**base, "status": "error",
+                "reason": str(outcome.get("reason") or "")[:600], "report": ""}
+    text = str(outcome.get("text") or "")
+    if status != "final" or not text.strip():
+        return {**base, "status": "incomplete",
+                "reason": (outcome.get("reason") or status)[:600],
+                "report": text[:12_000]}
+    parsed = parse_tester_report(text)
+    if parsed["verdict"] is None:
+        result_status = "incomplete"
+        reason = "отчёт тестера не содержит единственного TESTER_VERDICT"
+    elif parsed["verdict"] == "PASS" and not parsed["checks"]:
+        # B2: a PASS with zero executed checks is not a successful check.
+        result_status = "incomplete"
+        reason = "PASS без единой подтверждённой CHECK-строки"
+    else:
+        result_status = "pass" if parsed["verdict"] == "PASS" else "fail"
+        reason = ""
+    return {**base, "status": result_status, "reason": reason,
+            "report": text[:12_000], "checks": parsed["checks"],
+            "findings": parsed["findings"]}
+
+
+def router_review(root: Path, item: dict, current_paths: list[str],
+                  runtime_root: Path | None = None) -> str:
+    """A2/A3: independent Reviewer with Tool Runtime, honest text fallback.
+
+    When a free reviewer route with explicit ``tools`` capability exists the
+    reviewer reads the actual code/diff through the audited tool loop;
+    otherwise the existing safe text-only reviewer runs — never a fake
+    tool-calling simulation.
+    """
     evidence = collect_router_review_evidence(root, item)
+    tester_block = format_tester_block(item)
+    tester_section = f"\nРЕЗУЛЬТАТЫ НЕЗАВИСИМОГО ТЕСТЕРА:\n{tester_block}\n" if tester_block else ""
     prompt = f"""Проведи независимое read-only ревью. Не редактируй файлы.
 
 Задача: {item['request']}
@@ -1300,7 +1535,7 @@ def router_review(root: Path, item: dict, current_paths: list[str]) -> str:
 Разрешённые пути: {', '.join(item.get('allowed_paths', [])[:100])}
 Новые пути: {', '.join(item.get('new_or_changed_paths', [])[:100])}
 Пути вне плана: {', '.join(item.get('unexpected_paths', [])[:100])}
-
+{tester_section}
 DIFF:
 {evidence}
 
@@ -1309,14 +1544,57 @@ DIFF:
 Вердикт: CHANGES_REQUIRED
 Вердикт: INCOMPLETE
 
-Проверь критерии, scope, безопасность, ошибки и регрессии. Не выдумывай запуск тестов.
+Проверь критерии, scope, безопасность, ошибки и регрессии по ФАКТИЧЕСКОМУ коду
+(читай файлы и diff доступными инструментами, если они есть). Если Tester
+зафиксировал неразрешённые ошибки — APPROVE невозможен. Не выдумывай запуск
+тестов.
 """
-    text, identity = _router_generate(
-        root, "reviewer", prompt,
-        "Ты строгий независимый code reviewer. Отделяй факты от предположений.", 900,
-        task_id=str(item.get("id") or ""),
+    system = "Ты строгий независимый code reviewer. Отделяй факты от предположений."
+    task_id = str(item.get("id") or "")
+    # Runtime/audit live in the MAIN project's state store; the workspace
+    # only bounds what the reviewer may touch.
+    from ai_team.tool_sets import policy_for_role
+    loop_item = dict(item)
+    loop_item["workspace_root"] = str(root)
+    outcome = run_stage_tool_loop(
+        runtime_root or root, loop_item, stage="review", role="reviewer",
+        system=system, task=prompt, strict_tools=False,
+        max_iterations=6, max_tool_calls=12,
+        deadline_seconds=480.0, token_budget=140_000,
+        policy=policy_for_role("reviewer", Path(root)),
     )
-    return f"Ревьюер: Router ({identity}); проверены пути: {len(current_paths)}\n\n{text}"
+    if outcome["status"] == "final" and str(outcome.get("text") or "").strip():
+        tools_used = ", ".join(outcome.get("tools_used") or []) or "—"
+        return (
+            f"Ревьюер: Router ({outcome.get('identity') or 'unknown'}); "
+            f"проверены пути: {len(current_paths)}; инструменты: {tools_used}\n\n"
+            f"{str(outcome['text'])[:24000]}"
+        )
+    if outcome["status"] == "unavailable":
+        print(
+            "Предупреждение: инструменты Reviewer недоступны "
+            f"({outcome.get('reason', '')}); используется текстовый ревьюер.",
+            file=sys.stderr,
+        )
+        text, identity = _router_generate(
+            root, "reviewer", prompt, system, 900, task_id=task_id,
+        )
+        return f"Ревьюер: Router ({identity}); проверены пути: {len(current_paths)}\n\n{text}"
+    if outcome.get("error") is not None:
+        raise outcome["error"]
+    if str(outcome.get("text") or "").strip():
+        return (
+            f"Ревьюер: Router ({outcome.get('identity') or 'unknown'}); "
+            f"проверены пути: {len(current_paths)} (неполный цикл: "
+            f"{outcome.get('reason') or outcome['status']})\n\n"
+            f"{str(outcome['text'])[:24000]}"
+        )
+    raise RuntimeError(
+        f"Инструментальное ревью не завершилось: "
+        f"{outcome.get('reason') or outcome['status']}"
+    )
+
+
 def use_router_mode(
     mode: str, role: str, task_id: str | None = None, root: Path | None = None,
 ) -> bool:
@@ -1397,6 +1675,16 @@ def build_execution_prompt(item: dict) -> str:
     dirty_block = "\n".join(f"- {p}" for p in dirty[:500]) or "- (чистый статус)"
     review_feedback = item.get("review_feedback") or "Нет замечаний предыдущего ревью."
     project_memory = item.get("project_memory_context") or "Подтверждённая Project Memory пока пуста."
+    tester_fix = ""
+    tester_findings = item.get("tester_findings") or []
+    tester_status = str(item.get("tester_status") or "")
+    if tester_status in {"fail", "error", "incomplete"} and (
+        tester_findings or item.get("tester_reason")
+    ):
+        tester_fix = (
+            "\nОШИБКИ НЕЗАВИСИМОГО ТЕСТЕРА — ОБЯЗАТЕЛЬНО ИСПРАВЬ:\n"
+            + format_tester_findings_for_repair(item)[:6000] + "\n"
+        )
     research = item.get("execution_research")
     research_block = ""
     if isinstance(research, dict) and str(research.get("text") or "").strip():
@@ -1412,7 +1700,7 @@ def build_execution_prompt(item: dict) -> str:
 
 УТВЕРЖДЁННЫЙ ПЛАН:
 {item['plan']}
-{research_block}
+{tester_fix}{research_block}
 ЗАМЕЧАНИЯ ПРЕДЫДУЩЕГО РЕВЬЮ (если это цикл исправлений):
 {review_feedback}
 
@@ -1446,6 +1734,11 @@ def build_execution_prompt(item: dict) -> str:
 
 
 def build_review_prompt(item: dict, current_paths: list[str]) -> str:
+    tester_raw = format_tester_block(item)
+    tester_block = (
+        f"РЕЗУЛЬТАТЫ НЕЗАВИСИМОГО ТЕСТЕРА:\n{tester_raw}\n"
+        if tester_raw else ""
+    )
     paths = "\n".join(f"- {p}" for p in current_paths[:500]) or "- Изменений не обнаружено"
     baseline = "\n".join(f"- {p}" for p in (item.get("baseline_paths") or [])[:500]) or "- (чистый статус)"
     changed = "\n".join(f"- {p}" for p in (item.get("new_or_changed_paths") or [])[:500]) or "- Новых путей со статусом Git нет"
@@ -1462,6 +1755,7 @@ def build_review_prompt(item: dict, current_paths: list[str]) -> str:
 ОТЧЁТ ИСПОЛНИТЕЛЯ:
 {item['execution_report']}
 
+{tester_block}
 ПУТИ, ИЗМЕНЁННЫЕ ДО НАЧАЛА ЗАДАЧИ (НЕ РЕВЬЮИТЬ И НЕ ТРОГАТЬ):
 {baseline}
 
@@ -1576,7 +1870,8 @@ def generate_review_for_item(
     codex_bin: str, timeout: int, lock_root: Path | None = None,
 ) -> tuple[str, str]:
     if use_router_mode(reviewer_mode, "reviewer", str(item.get("id") or ""), root=root):
-        report, source = router_review(root, item, current), "router"
+        report, source = router_review(
+            root, item, current, runtime_root=lock_root), "router"
     else:
         report = run_codex(
             build_review_prompt(item, current), root, "read-only", codex_bin,
@@ -1621,18 +1916,41 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
             return 0
         report = item.get("review_report", "")
         verdict = parse_review_verdict(report)
+        # B2: never COMPLETE while the Tester has unresolved mandatory errors —
+        # an APPROVE is converted into one bounded repair cycle instead.
+        tester_status = str(item.get("tester_status") or "")
+        tester_blocking = tester_status in {"fail", "error", "incomplete"}
+        tester_note = ""
+        if tester_blocking and verdict == "APPROVE":
+            verdict = "CHANGES_REQUIRED"
+            tester_note = (
+                f"Тестер ({tester_status}): неразрешённые ошибки проверки "
+                "запрещают завершение."
+            )
         if verdict == "CHANGES_REQUIRED":
             cycles = int(item.get("repair_cycles", 0))
             if cycles >= MAX_REPAIR_CYCLES:
                 item["status"] = "changes_required"
-                item["error"] = f"После {MAX_REPAIR_CYCLES} циклов исправления ревью всё ещё требует изменений."
+                suffix = f" Тестер: {tester_status}." if tester_blocking else ""
+                item["error"] = (
+                    f"После {MAX_REPAIR_CYCLES} циклов исправления ревью всё "
+                    f"ещё требует изменений.{suffix}"
+                )
                 store.save(item)
                 print(f"Задача {item_id}: достигнут лимит исправлений; требуется ручная проверка.")
                 return 1
-            item["review_feedback"] = report[:20_000]
+            feedback = report[:20_000]
+            if tester_blocking:
+                # B1: structured fix list for Codex (error/file/location/check/expected).
+                feedback = (
+                    format_tester_findings_for_repair(item) + "\n\n" + feedback
+                )
+            if tester_note:
+                feedback = tester_note + "\n" + feedback
+            item["review_feedback"] = feedback[:24_000]
             item["repair_cycles"] = cycles + 1
             item["status"] = "planned"
-            item["error"] = "Запущен ограниченный цикл исправления по замечаниям ревью."
+            item["error"] = "Запущен ограниченный цикл исправления по замечаниям ревью/тестера."
             store.save(item)
             continue
         if verdict != "APPROVE":
@@ -1984,6 +2302,48 @@ def execute_task(args: argparse.Namespace) -> int:
     with task_lock(root, args.id), worker_slot(root, args.id, "execute"):
         return _execute_task_unlocked(args)
 
+def perform_review_with_tester(
+    root: Path, store: TaskStore, item: dict, workspace_root: Path,
+    current: list[str], reviewer_mode: str, codex_bin: str, timeout: int,
+    stage_checkpoint: dict,
+) -> tuple[str, str, dict]:
+    """A1: independent Tester, then Reviewer — shared by review and resume.
+
+    Tester results are persisted mid-stage (survives a Reviewer crash, B4);
+    the Reviewer always re-reads the actual code/snapshot (A2).
+    """
+    try:
+        tester_result = run_tester_stage(root, item, workspace_root)
+    except Exception as exc:  # noqa: BLE001 — tester infra must not kill review
+        tester_result = {
+            "status": "error", "reason": f"{type(exc).__name__}: {exc}"[:600],
+            "report": "", "checks": [], "findings": [],
+            "files": list(item.get("new_or_changed_paths") or [])[:100],
+            "snapshot": _snapshot_fingerprint(workspace_root),
+            "iterations": 0, "tools_used": [],
+        }
+    attach_tester_results(item, tester_result)
+    item["review_snapshot"] = dict(tester_result.get("snapshot") or {})
+    store.save_checkpoint(item, checkpoint=stage_checkpoint)
+    stage_checkpoint = store.load(item["id"])
+    if tester_result.get("reused"):
+        print(f"Тестер: результат для этого snapshot уже есть "
+              f"({tester_result['status']}); повтор не выполнялся.")
+    elif tester_result["status"] == "unavailable":
+        print("Тестер: инструментальная проверка недоступна "
+              f"({tester_result.get('reason', '')}); честно зафиксировано "
+              "как unavailable.", file=sys.stderr)
+    else:
+        print(f"Тестер: {tester_result['status']} · "
+              f"проверок: {len(tester_result.get('checks') or [])} · "
+              f"ошибок: {len(tester_result.get('findings') or [])}")
+    report, source = generate_review_for_item(
+        workspace_root, item, current, reviewer_mode, codex_bin, timeout,
+        lock_root=root,
+    )
+    return report, source, stage_checkpoint
+
+
 def _review_task_unlocked(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
@@ -2011,7 +2371,10 @@ def _review_task_unlocked(args: argparse.Namespace) -> int:
         current_hashes = hash_dirty_paths(workspace_root, current)
         if current != item.get("after_paths", []) or current_hashes != item.get("after_hashes", {}):
             raise RuntimeError("Git status/файлы изменились после execute. Сначала проверь новые изменения; ревью остановлено, чтобы не смешать задачи.")
-        report, source = generate_review_for_item(workspace_root, item, current, reviewer_mode, args.codex_bin, args.timeout, lock_root=root)
+        report, source, stage_checkpoint = perform_review_with_tester(
+            root, store, item, Path(workspace_root), current, reviewer_mode,
+            args.codex_bin, args.timeout, stage_checkpoint,
+        )
         item["review_source"] = source
         if contains_secret_like_text(report):
             raise RuntimeError("В ревью обнаружен текст, похожий на секрет; отчёт не сохранён.")
@@ -2378,7 +2741,10 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             if item.get("after_paths", []) != current_paths or item.get("after_hashes", {}) != current_hashes:
                 raise RuntimeError("Рабочее состояние отличается от состояния после execute; ревью остановлено.")
             reviewer_mode = item.get("reviewer_mode", "auto")
-            report, source = generate_review_for_item(workspace_root, item, current_paths, reviewer_mode, args.codex_bin, args.timeout, lock_root=root)
+            report, source, stage_checkpoint = perform_review_with_tester(
+                root, store, item, workspace_root, current_paths,
+                reviewer_mode, args.codex_bin, args.timeout, stage_checkpoint,
+            )
             if contains_secret_like_text(report):
                 raise RuntimeError("В ревью обнаружен текст, похожий на секрет; отчёт не сохранён.")
             item["review_report"] = report
@@ -3255,6 +3621,14 @@ def attachments_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def acceptance_command(args: argparse.Namespace) -> int:
+    """Part C: offline/live acceptance + sanitized diagnostics (no secrets)."""
+    from ai_team.acceptance import run_acceptance
+    root = project_root(Path(args.root) if getattr(args, "root", None) else None)
+    args.root = str(root)
+    return run_acceptance(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Универсальная AI Team: Router для текста, Codex для работы с репозиторием")
     parser.add_argument("--root", help="Git-репозиторий (по умолчанию текущий)")
@@ -3385,6 +3759,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="status: выполнить один реальный запрос к первой ГОТОВОЙ модели "
              "(по умолчанию сетевые запросы не выполняются)")
     vision_cmd.set_defaults(func=vision_command)
+
+    acceptance_cmd = sub.add_parser(
+        "acceptance",
+        help="приёмка AUTONOMOUS QUALITY ENGINE: офлайн-проверки 1–16, "
+             "--full (полный pytest + health), --live (только free allow-list), "
+             "--zip (санитаризированная диагностика)")
+    acceptance_cmd.add_argument(
+        "--full", action="store_true",
+        help="добавить полный python -m pytest -q и health_check со счётчиками")
+    acceptance_cmd.add_argument(
+        "--live", action="store_true",
+        help="явный opt-in: минимальные запросы ТОЛЬКО по одобренным free-маршрутам, "
+             "без paid и без обхода политики Router")
+    acceptance_cmd.add_argument(
+        "--zip", action="store_true",
+        help="собрать acceptance-diagnostics.zip (отчёты без секретов, "
+             "проверка архива перед сохранением)")
+    acceptance_cmd.add_argument(
+        "--out", default=None,
+        help="каталог отчёта (по умолчанию state/acceptance в каталоге задач)")
+    acceptance_cmd.set_defaults(func=acceptance_command)
 
     attach_cmd = sub.add_parser(
         "attachments", help="список/очистка приватных вложений изображений проекта")

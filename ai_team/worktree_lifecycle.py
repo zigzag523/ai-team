@@ -53,6 +53,27 @@ def _source_has_uncommitted_changes(project_root: Path) -> bool:
     return bool(proc.stdout.strip())
 
 
+def _uncommitted_paths(worktree_path: Path) -> list[str]:
+    """Non-ignored uncommitted paths (gitignored artifacts never count)."""
+    try:
+        proc = subprocess.run(
+            [
+                "git", "-C", str(worktree_path), "status", "--porcelain=v1",
+                "--untracked-files=all",
+            ],
+            text=True, capture_output=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise WorktreeLifecycleError("Не удалось проверить полный статус worktree.") from None
+    if proc.returncode != 0:
+        raise WorktreeLifecycleError("Git не смог подтвердить состояние полного статуса.")
+    paths: list[str] = []
+    for line in proc.stdout.splitlines():
+        if len(line) >= 4:
+            paths.append(line[3:].strip().strip('"'))
+    return paths
+
+
 def _has_uncommitted_files(worktree_path: Path) -> bool:
     """Include ignored files when deciding whether a newly-created tree is safe."""
     try:
@@ -234,12 +255,26 @@ class WorktreeLifecycle:
             return ready
 
         # For an already-ready task, dirty files are expected after execution
-        # starts. A planned task, however, must still have a clean worktree.
+        # starts. A planned task must still be clean — except a repair cycle,
+        # which legitimately re-enters planned with the executor's own
+        # recorded changes in the worktree; anything else is foreign drift.
         if item.get("status") == "planned":
-            try:
-                has_changes = actual.get("dirty") or _has_uncommitted_files(Path(record["path"]))
-            except WorktreeLifecycleError:
-                return self._needs_review(task_id, "worktree_unverifiable")
-            if has_changes:
-                return self._needs_review(task_id, "unexpected_changes")
+            recorded = set(item.get("after_paths") or [])
+            if not recorded:
+                try:
+                    has_changes = (
+                        actual.get("dirty")
+                        or _has_uncommitted_files(Path(record["path"]))
+                    )
+                except WorktreeLifecycleError:
+                    return self._needs_review(task_id, "worktree_unverifiable")
+                if has_changes:
+                    return self._needs_review(task_id, "unexpected_changes")
+            else:
+                try:
+                    current = set(_uncommitted_paths(Path(record["path"])))
+                except WorktreeLifecycleError:
+                    return self._needs_review(task_id, "worktree_unverifiable")
+                if current != recorded:
+                    return self._needs_review(task_id, "unexpected_changes")
         return record
