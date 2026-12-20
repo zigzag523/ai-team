@@ -54,11 +54,16 @@ def _source_has_uncommitted_changes(project_root: Path) -> bool:
 
 
 def _uncommitted_paths(worktree_path: Path) -> list[str]:
-    """Non-ignored uncommitted paths (gitignored artifacts never count)."""
+    """Non-ignored uncommitted paths (gitignored artifacts never count).
+
+    Uses the NUL-terminated format so unicode names stay raw and match
+    ``orchestrator.git_status_paths`` exactly — reconcile compares these
+    lists against recorded ``after_paths``.
+    """
     try:
         proc = subprocess.run(
             [
-                "git", "-C", str(worktree_path), "status", "--porcelain=v1",
+                "git", "-C", str(worktree_path), "status", "--porcelain=v1", "-z",
                 "--untracked-files=all",
             ],
             text=True, capture_output=True, timeout=30, check=False,
@@ -67,11 +72,8 @@ def _uncommitted_paths(worktree_path: Path) -> list[str]:
         raise WorktreeLifecycleError("Не удалось проверить полный статус worktree.") from None
     if proc.returncode != 0:
         raise WorktreeLifecycleError("Git не смог подтвердить состояние полного статуса.")
-    paths: list[str] = []
-    for line in proc.stdout.splitlines():
-        if len(line) >= 4:
-            paths.append(line[3:].strip().strip('"'))
-    return paths
+    from ai_team.worktrees import porcelain_z_paths
+    return porcelain_z_paths(proc.stdout)
 
 
 def _has_uncommitted_files(worktree_path: Path) -> bool:

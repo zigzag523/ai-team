@@ -135,22 +135,18 @@ def git_head_commit(root: Path) -> str | None:
 
 
 def git_status_paths(root: Path) -> list[str]:
+    # -z keeps non-ASCII filenames raw: the line format C-quotes them
+    # ("\320\275..."), which broke every comparison against plan-authored
+    # paths (false "unexpected paths", no-op hashes) for Cyrillic names.
     proc = subprocess.run(
-        ["git", "-C", str(root), "status", "--porcelain=v1", "--untracked-files=all"],
+        ["git", "-C", str(root), "status", "--porcelain=v1", "-z",
+         "--untracked-files=all"],
         text=True, capture_output=True, timeout=20, check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError("Не удалось прочитать git status.")
-    paths: list[str] = []
-    for line in proc.stdout.splitlines():
-        if len(line) < 4:
-            continue
-        raw = line[3:]
-        if " -> " in raw:
-            raw = raw.split(" -> ", 1)[1]
-        # Git may quote unusual filenames. Keep the display form; do not open the path.
-        paths.append(raw)
-    return sorted(set(paths))
+    from ai_team.worktrees import porcelain_z_paths
+    return porcelain_z_paths(proc.stdout)
 
 
 def is_protected_path(relative_path: str) -> bool:

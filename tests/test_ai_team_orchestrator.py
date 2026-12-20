@@ -1341,5 +1341,49 @@ class ToolLoopCommandTests(unittest.TestCase):
             parser.parse_args(["tools"])
 
 
+class GitStatusUnicodePathsTests(unittest.TestCase):
+    """git status -z: unicode-имена сырые, rename → новый путь.
+
+    Раньше porcelain v1 C-квотировал кириллические имена
+    ("\\320\\275..."), из-за чего hash_dirty_paths не находил файл
+    («missing» — снапшот-защита не работала), а after_paths расходились
+    с именами из плана (ложные «пути вне утверждённого списка»).
+    """
+
+    def test_git_status_paths_keeps_unicode_raw_and_rename_destination(self):
+        with tempfile.TemporaryDirectory() as td, \
+                patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config",
+                            "user.email", "t@t"], check=True)
+            subprocess.run(["git", "-C", str(root), "config",
+                            "user.name", "t"], check=True)
+            (root / "файл.txt").write_text("x", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit",
+                            "-qm", "base"], check=True)
+            subprocess.run(["git", "-C", str(root), "mv",
+                            "файл.txt", "переименованный.txt"], check=True)
+            (root / "новый файл.txt").write_text("y", encoding="utf-8")
+
+            paths = team.git_status_paths(root)
+            self.assertIn("новый файл.txt", paths)
+            self.assertIn("переименованный.txt", paths)
+            self.assertNotIn("файл.txt", paths)
+            for path in paths:
+                self.assertNotIn('"', path, paths)
+                self.assertNotIn("\\", path, paths)
+
+            hashes = team.hash_dirty_paths(root, paths)
+            digest = hashes.get("новый файл.txt")
+            self.assertIsInstance(digest, str)
+            self.assertEqual(len(digest), 64)
+            (root / "новый файл.txt").write_text("changed", encoding="utf-8")
+            after = team.hash_dirty_paths(root, team.git_status_paths(root))
+            self.assertNotEqual(after.get("новый файл.txt"), digest)
+
+
 if __name__ == "__main__":
     unittest.main()

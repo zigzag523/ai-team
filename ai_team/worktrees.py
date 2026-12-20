@@ -19,6 +19,34 @@ from pathlib import Path
 from typing import Iterator
 
 TASK_ID_RE = re.compile(r"^[a-f0-9]{10}$")
+
+
+def porcelain_z_paths(output: str) -> list[str]:
+    """Extract repo-relative paths from ``git status --porcelain=v1 -z``.
+
+    The NUL-terminated format keeps non-ASCII filenames raw (no C-quoting),
+    which the line format cannot be trusted to do: ``git status`` quotes
+    Cyrillic/unicode paths like ``"\320\275..."``, breaking every later
+    path comparison against plan-authored (unquoted) names.  For renames
+    and copies the first field already carries the destination path and the
+    following NUL field holds the original — we keep the destination,
+    matching the historical ``split(" -> ")`` semantics.
+    """
+    paths: list[str] = []
+    fields = output.split("\0")
+    index = 0
+    while index < len(fields):
+        entry = fields[index]
+        index += 1
+        if len(entry) < 4:
+            continue
+        status = entry[:2]
+        relative = entry[3:]
+        if "R" in status or "C" in status:
+            index += 1  # original path field of a rename/copy
+        if relative:
+            paths.append(relative)
+    return sorted(set(paths))
 BRANCH_PREFIX = "ai-team/task-"
 SCHEMA_VERSION = 1
 GIT_TIMEOUT_SECONDS = 30
