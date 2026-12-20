@@ -206,21 +206,75 @@ def hash_dirty_paths(root: Path, paths: list[str]) -> dict[str, str]:
     return result
 
 
+# Заголовок раздела разрешённых путей: каноническое название (CLI и Telegram
+# используют один контракт) + легаси-формулировка старого промпта Router для
+# уже сохранённых планов. Нумерация раздела не жёсткая: безопасность
+# обеспечивают последующие проверки путей (validate_execution_scope),
+# а не номер в заголовке.
+PLAN_SECTION_TITLE_PATTERN = (
+    r"Разреш[её]нные к изменению файлы"
+    r"|Точный список разрешённых относительных файлов"
+)
+
+
+def _plan_section_heading(line: str) -> bool:
+    """Строка — заголовок раздела «Разрешённые к изменению файлы»."""
+    return re.match(
+        r"^\s*(?:#{1,6}\s*)?\**\s*(?:\d{1,2}[.)]\s*)?\**\s*(?:"
+        + PLAN_SECTION_TITLE_PATTERN + r")\b",
+        line, flags=re.IGNORECASE,
+    ) is not None
+
+
+def _single_path_token(text: str) -> str | None:
+    """Одиночный path-токен из элемента нумерованного списка (иначе None)."""
+    match = re.search(r"`([^`]+)`", text)
+    if match:
+        token = match.group(1).strip()
+    else:
+        parts = text.split()
+        token = parts[0].strip("`,;():") if parts else ""
+    if not token or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.\-/]*", token):
+        return None
+    if not ("/" in token or token.lower().startswith("readme")
+            or re.search(r"\.[A-Za-z0-9]{1,12}$", token)):
+        return None
+    return token
+
+
+def _plan_section_terminator(line: str) -> bool:
+    """Строка — начало следующего раздела, а не элемент списка путей."""
+    stripped = line.strip()
+    if re.match(r"^#{1,6}\s+\S", stripped):
+        return True
+    numbered = re.match(r"^\**\s*\d{1,2}[.)]\s+(.*)$", stripped)
+    if numbered is None:
+        return False
+    return _single_path_token(numbered.group(1)) is None
+
+
 def allowed_plan_paths(plan: str) -> list[str]:
-    """Parse exact writable paths or an explicit read-only declaration."""
+    """Parse exact writable paths or an explicit read-only declaration.
+
+    Формат терпим к вариациям вывода LLM (нумерация раздела, markdown-заголовки,
+    нумерованные списки путей), но контракт строг: раздел обязан быть, пути —
+    одиночные токены, каждый путь проходит полную проверку в
+    validate_execution_scope (защитные пути, '..', symlink, абсолютные пути,
+    baseline).
+    """
     lines = plan.splitlines()
-    start = None
+    start_index = None
     for index, line in enumerate(lines):
-        if re.match(r"^\s*(?:#{1,6}\s*)?\**\s*3[.)]\s*\**\s*Разреш[её]нные к изменению файлы", line, flags=re.IGNORECASE):
-            start = index + 1
+        if _plan_section_heading(line):
+            start_index = index + 1
             break
-    if start is None:
+    if start_index is None:
         raise RuntimeError("В плане нет отдельного раздела с разрешёнными к изменению файлами.")
 
     collected: list[str] = []
     read_only_declared = False
-    for line in lines[start:]:
-        if re.match(r"^\s*(?:#{1,6}\s*)?\**\s*4[.)]\s", line):
+    for line in lines[start_index:]:
+        if _plan_section_terminator(line):
             break
         stripped = line.strip()
         if not stripped or stripped.startswith("```"):
@@ -233,8 +287,14 @@ def allowed_plan_paths(plan: str) -> list[str]:
                 read_only_declared = True
                 continue
             match = re.search(r"`([^`]+)`", bullet)
-            token = match.group(1).strip() if match else bullet.split()[0].strip("`:,;()") if bullet.split() else ""
+            token = match.group(1).strip() if match else bullet.split()[0].strip("`,;()") if bullet.split() else ""
             if token and ("/" in token or "." in token or token.startswith("README")):
+                collected.append(token)
+            continue
+        numbered = re.match(r"^\**\s*\d{1,2}[.)]\s+(.*)$", stripped)
+        if numbered is not None:
+            token = _single_path_token(numbered.group(1))
+            if token:
                 collected.append(token)
 
     if read_only_declared:
@@ -244,6 +304,8 @@ def allowed_plan_paths(plan: str) -> list[str]:
     if not collected:
         raise RuntimeError("План не содержит точного списка файлов для реализации; execute запрещён.")
     return sorted(set(collected))
+
+
 def validate_plan_baseline(item: dict, root: Path) -> None:
     """Refuse execution when the workspace has drifted since the plan was created."""
     baseline_commit = item.get("baseline_commit")
@@ -997,7 +1059,8 @@ def run_stage_tool_loop(
     return result_base
 
 
-def router_plan(root: Path, item: dict, *, research: str = "auto") -> tuple[str, dict]:
+def router_plan(root: Path, item: dict, *, research: str = "auto",
+                correction: str = "") -> tuple[str, dict]:
     outline = item.get("project_intelligence") or build_repository_outline(root, max_files=450)
     project_memory = item.get("project_memory_context") or "Подтверждённая релевантная Project Memory не найдена."
     agents_doc = ""
@@ -1025,7 +1088,7 @@ def router_plan(root: Path, item: dict, *, research: str = "auto") -> tuple[str,
 Верни строго:
 1. Критерии готовности.
 2. Архитектура с подтверждёнными путями/символами.
-3. Точный список разрешённых относительных файлов, без каталогов/шаблонов.
+3. Разрешённые к изменению файлы — точный список относительных файлов; каждый путь отдельным пунктом вида - `путь/к/файлу.py`, без каталогов и шаблонов. Для read-only исследования выведи ровно одну строку - Нет файлов для изменения (read-only исследование).
 4. Шаги реализации.
 5. Локальные тесты.
 6. Риски и критерии остановки.
@@ -1033,6 +1096,8 @@ def router_plan(root: Path, item: dict, *, research: str = "auto") -> tuple[str,
 
 Не изменяй файлы и не запускай сеть, production, внешние интеграции, commit, push или deploy.
 """
+    if correction:
+        prompt += correction
     system = "Ты строгий архитектор. Не выдумывай пути или символы."
     task_id = str(item.get("id") or "")
     if research not in {"auto", "tools", "off"}:
@@ -1666,6 +1731,8 @@ def build_plan_prompt(item: dict) -> str:
 6. Риски и условия остановки.
 7. Что останется непроверенным.
 
+Заголовки разделов сохраняй дословно из шаблона: раздел 3 обязан называться «Разрешённые к изменению файлы», раздел 4 — «Этапы реализации». Каждый путь раздела 3 — отдельный пункт вида `- относительный/путь`.
+
 Если безопасный список файлов определить нельзя, не придумывай его: объясни блокер и запроси только одно необходимое уточнение.
 """
 
@@ -1796,6 +1863,24 @@ PROJECT_MEMORY_PROPOSALS_JSON:
 """
 
 
+def _plan_regeneration_note(error: str) -> str:
+    """Корректирующая подсказка для повторной генерации плана (без секретов)."""
+    return (
+        "\n\nПОВТОРНАЯ ПОПЫТКА: предыдущий ответ не прошёл локальную валидацию плана.\n"
+        f"Причина: {str(error)[:600]}\n"
+        "Составь план заново целиком и соблюдай формат дословно:\n"
+        "3. Разрешённые к изменению файлы\n"
+        "- `относительный/путь/к/файлу.py`\n"
+        "4. Этапы реализации\n"
+        "Требования раздела 3: заголовок начинается с «Разрешённые к изменению "
+        "файлы»; каждый путь — отдельным пунктом вида - `...`; без каталогов, "
+        "шаблонов, абсолютных путей и постороннего текста; не включай защищённые "
+        "файлы (.env, secret_store, базы, логи) и файлы, уже изменённые до задачи. "
+        "Если файлы менять не нужно — ровно одна строка: "
+        "- Нет файлов для изменения (read-only исследование).\n"
+    )
+
+
 def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
                            codex_bin: str, timeout: int,
                            research: str = "auto") -> tuple[str, str]:
@@ -1823,19 +1908,45 @@ def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
             file=sys.stderr,
         )
         planner_item["project_memory_context"] = "Подтверждённая релевантная Project Memory не найдена."
-    if use_router_mode(planner_mode, "planner", str(item.get("id") or ""), root=root):
-        plan, research_meta = router_plan(root, planner_item, research=research)
-        validate_execution_scope({**planner_item, "plan": plan}, root)
-        item["plan_research"] = research_meta
-        source = "router"
-    else:
-        plan = run_codex(
-            build_plan_prompt(planner_item), root, "read-only", codex_bin, timeout=timeout
-        )
-        source = "codex-explicit"
-    if contains_secret_like_text(plan):
-        raise RuntimeError("В плане обнаружен текст, похожий на секрет; план не сохранён.")
-    return plan, source
+    # Один контракт валидации для CLI, Telegram и resume: генерация и затем
+    # обязательная локальная проверка формата/области. Ошибка формата или
+    # области валидации исправляется ОДНИМ повтором с корректирующей
+    # подсказкой; каждый результат проходит полный validate_execution_scope
+    # (без ослабления проверок). Паузы Router/лимиты/таймауты не ретраятся.
+    correction = ""
+    last_validation_error: RuntimeError | None = None
+    for _attempt in range(2):
+        if use_router_mode(planner_mode, "planner", str(item.get("id") or ""), root=root):
+            plan, research_meta = router_plan(
+                root, planner_item, research=research, correction=correction
+            )
+            source = "router"
+        else:
+            prompt = build_plan_prompt(planner_item)
+            if correction:
+                prompt += correction
+            plan = run_codex(prompt, root, "read-only", codex_bin, timeout=timeout)
+            research_meta = None
+            source = "codex-explicit"
+        try:
+            validate_execution_scope({**planner_item, "plan": plan}, root)
+            if contains_secret_like_text(plan):
+                raise RuntimeError("В плане обнаружен текст, похожий на секрет; план не сохранён.")
+        except RuntimeError as exc:
+            last_validation_error = exc
+            correction = _plan_regeneration_note(str(exc))
+            print(
+                f"План не прошёл локальную валидацию: {exc}. "
+                "Повторная генерация плана с корректирующим требованием…",
+                file=sys.stderr,
+            )
+            continue
+        if research_meta is not None:
+            item["plan_research"] = research_meta
+        return plan, source
+    raise last_validation_error if last_validation_error else RuntimeError(
+        "План не удалось сгенерировать."
+    )
 
 
 def _persist_reviewer_memory_proposals(
