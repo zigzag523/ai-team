@@ -13,6 +13,7 @@
 9. `ai_team/service.py` + `scripts/ai-team-service` — единый жизненный цикл `start|stop|restart|status|logs|doctor|install-autostart` для Telegram и dispatcher: pid+start_token от дублей, кооперативная остановка, ротация логов, Termux:Boot.
 10. `ai_team/project_registry.py`, `github_host.py` — реестр подключённых проектов (XDG, атомарно, без секретов) и операции GitHub через `gh` (без `gh auth token`); раздел «📁 Репозитории».
 11. `ai_team/tool_runtime.py`, `tool_sets.py` — Agent Tool Runtime: реестр, permission-тиры, валидация, аудит, лимиты цикла и инструменты этапов A–G (см. docs/AGENT_TOOLS.md).
+12. `ai_team/attachments.py` — приватное per-project хранилище вложений-изображений (Vision 1.0): magic-byte проверка, лимиты, атомарные 600/700-файлы вне Git-дерева, pending-записи для рестартов, перенос в каталог задачи, очистка с защитой активных задач.
 
 ## Потоки
 
@@ -21,6 +22,7 @@
 - Результат проходит отдельное ревью; применение Router diff повторно проверяется локально.
 - Данные задач привязаны к хешу абсолютного пути Git-проекта, поэтому состояние разных рабочих проектов разделяется. Переключение активного проекта в реестре меняет корень при следующем старте сервиса; во время выполнения активных задач переключение отклоняется.
 - Tool-цикл (`run_tool_loop`): Router возвращает tool calls → Runtime валидирует схему и права, исполняет через зарегистрированный handler, пишет secret-free аудит и `tool`-сообщение обратно; каждая итерация персистится. Лимиты: итерации, число вызовов, дедлайн, token-бюджет, отмена, детект циклов.
+- Vision 1.0: изображение из Telegram → `attachments` (staging) → job `vision` → `ai-team vision` (Router c `vision`-capability, адаптер+модель проверяют явно) → анализ в запрос плана → вложения переносятся в запись задачи. Без подтверждённой бесплатной vision-модели — явный отказ, без текстового/платного fallback (см. docs/TELEGRAM_CONTROLLER.md, docs/PROVIDER_PLATFORM.md).
 
 ## Хранилища
 

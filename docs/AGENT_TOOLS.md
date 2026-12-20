@@ -78,12 +78,24 @@
 | D | `write_file` (create_only/overwrite, атомарно, без symlink-побегов) | SAFE_LOCAL_WRITE |
 | E | `run_check` (health / pytest только allowlist-argv) | SAFE_LOCAL_WRITE |
 | F | `git_create_branch`, `git_commit` (только указанные пути, без `add -A`), `git_push` (без force), `gh_pr_create` | CONTROLLED_GIT + grant корня |
-| G | `task_create`, `task_status` | SAFE_LOCAL_WRITE / READ_ONLY |
+| G | `task_create`, `task_status`, `task_attachments` | SAFE_LOCAL_WRITE / READ_ONLY |
 
 Роли (policy_for_role): planner — A,B,C,G; analyst'ы — A,B,C; tester —
 A,B,C,D,E,G; reviewer — A,B,C,E; coder — A–G, но F требует отдельного
 grant. **Coder сейчас работает через Codex CLI** — профиль не переписан,
 набор F задан для будущего подключения.
+
+## Вложения изображений (Vision 1.0)
+
+`task_attachments` (READ_ONLY, этап G) возвращает метаданные вложений задачи:
+id, MIME, размер, sha256, путь в приватном хранилище, `vision_notes` и — в
+пределах бюджета вывода (2 МБ) — сами изображения как `data:` URI для
+мультимодального диалога. Задача определяется аргументом `task_id` либо
+`ToolContext.task_id` (CLI `ai-team tools --task-id <id>`). Инструмент не
+пишет файлы и не читает ничего вне хранилища вложений текущего проекта.
+Анализ изображений выполняется vision-моделью на этапе постановки задачи
+(см. docs/TELEGRAM_CONTROLLER.md), поэтому planner видит готовый текст
+анализа в запросе задачи.
 
 ## Readiness-сценарий и негативы (тесты)
 

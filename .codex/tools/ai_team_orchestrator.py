@@ -2565,7 +2565,8 @@ def tools_command(args: argparse.Namespace) -> int:
     registry = build_default_registry()
     policy = policy_for_role(role, root, controlled_git_roots=grant)
     context = ToolContext(
-        root=root, role=role, deadline=_time.monotonic() + deadline_seconds)
+        root=root, role=role, deadline=_time.monotonic() + deadline_seconds,
+        task_id=(str(getattr(args, "task_id", "") or "").strip() or None))
 
     def request_fn(messages, tools_schemas):
         msgs = [dict(item) for item in messages]
@@ -2599,6 +2600,120 @@ def tools_command(args: argparse.Namespace) -> int:
         print(outcome.text[:3000])
     print(f"history={history_path}")
     return 0 if outcome.status == "final" else 1
+
+
+def vision_command(args: argparse.Namespace) -> int:
+    """Real multimodal request: images + instruction through the Router.
+
+    Requires a free vision-capable route (owner-configured). If none exists
+    the command exits with VISION_UNAVAILABLE — it never silently falls back
+    to a text-only or paid model.
+    """
+    import base64 as _base64
+    from ai_team import attachments as attachment_store
+    from ai_team.router_cooldowns import RouterCooldownError
+
+    root = project_root(Path(args.root) if args.root else None)
+    image_paths = list(args.image or [])
+    if not image_paths or len(image_paths) > attachment_store.MAX_ATTACHMENTS_PER_TASK:
+        print("Нужно от1 до6 изображений (--image).", file=sys.stderr)
+        return 1
+    prompt = str(args.prompt or "").strip()
+    if not prompt or len(prompt) > 4000:
+        print("Нужен текст инструкции до4000 символов (--prompt).", file=sys.stderr)
+        return 1
+    content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+    for raw_path in image_paths:
+        path = Path(raw_path).expanduser()
+        try:
+            data = path.read_bytes()
+        except OSError:
+            print(f"Изображение недоступно: {path.name}", file=sys.stderr)
+            return 1
+        mime = attachment_store.sniff_image(data)
+        if mime is None:
+            print(f"Файл не распознан как изображение: {path.name}", file=sys.stderr)
+            return 1
+        if len(data) > attachment_store.DATA_URI_IMAGE_BYTES:
+            print(f"Изображение слишком большое для модели: {path.name}", file=sys.stderr)
+            return 1
+        content.append({
+            "type": "image_url",
+            "image_url": {
+                "url": f"data:{mime};base64,"
+                       f"{_base64.b64encode(data).decode('ascii')}",
+            },
+        })
+    messages = [{"role": "user", "content": content}]
+    try:
+        text, identity, _tool_calls, _in_tokens, _out_tokens = _router_generate_ex(
+            root, str(args.role), "", "", 1200, messages=messages)
+    except RouterCooldownError as exc:
+        # Temporary condition: honest retry-later message, never a fallback.
+        print(f"VISION_ERROR: маршруты временно в cooldown; повтори позже. "
+              f"{str(exc)[:400]}")
+        return 1
+    except Exception as exc:  # noqa: BLE001 — router errors are already safe
+        message = str(exc)
+        lowered = message.lower()
+        if ("нет разрешённых маршрутов" in lowered
+                or "возможност" in lowered or "vision" in lowered):
+            print(f"VISION_UNAVAILABLE: подтверждённая бесплатная vision-модель "
+                  f"не настроена. {message[:400]}")
+            return 2
+        print(f"VISION_ERROR: {type(exc).__name__}: {message[:400]}")
+        return 1
+    print(text[:4000])
+    task_id = getattr(args, "task", None)
+    if task_id:
+        try:
+            store = TaskStore(root)
+            item = store.load(str(task_id))
+            notes = str(item.get("vision_notes") or "")
+            stamped = f"[{datetime.now(timezone.utc).isoformat(timespec='seconds')}] {text.strip()}"
+            item["vision_notes"] = (notes + "\n" + stamped).strip()[-8000:]
+            store.save(item)
+        except Exception as exc:  # noqa: BLE001
+            print(f"(заметка к задаче не сохранена: {type(exc).__name__})",
+                  file=sys.stderr)
+    print(f"route={identity}")
+    return 0
+
+
+def attachments_command(args: argparse.Namespace) -> int:
+    """List or clean private image attachments of the current project."""
+    from ai_team import attachments as attachment_store
+
+    root = project_root(Path(args.root) if args.root else None)
+    if getattr(args, "cleanup", False):
+        # Cleanup deletes only attachments of FINISHED tasks; everything
+        # else (planned, executing, paused, …) is protected by default.
+        finished_statuses = {"executed", "reviewed", "changes_required",
+                             "review_incomplete", "execution_failed",
+                             "review_failed", "plan_failed", "cancelled"}
+        keep = {item["id"] for item in TaskStore(root).list()
+                if item.get("status") not in finished_statuses}
+        removed = attachment_store.cleanup(root, keep_task_ids=keep)
+        print(f"Удалено устаревших вложений: {removed}; защищено активных задач: {len(keep)}")
+        return 0
+    base = attachment_store.store_dir(root)
+    total = 0
+    for task_dir in sorted(base.iterdir()):
+        if not task_dir.is_dir() or task_dir.is_symlink():
+            continue
+        files = [p for p in task_dir.glob("*") if p.is_file() and not p.is_symlink()]
+        total += len(files)
+        if files:
+            size = sum(p.stat().st_size for p in files)
+            print(f"{task_dir.name}: {len(files)} файл(ов), {size} байт")
+    try:
+        pending = attachment_store.load_pending(root)
+    except attachment_store.AttachmentError as exc:
+        pending = []
+        print(f"[!] отложенные вложения: {exc}")
+    print(f"Всего вложений: {total}; отложено без задачи: {len(pending)}")
+    print("Очистка: ai-team attachments --cleanup (активные задачи защищены)")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2701,12 +2816,31 @@ def build_parser() -> argparse.ArgumentParser:
         "tools",
         help="выполнить задачу роли через tool-цикл (инструменты A–G, Router запрашивает — runtime исполняет)")
     tools_cmd.add_argument("--task", required=True, help="задача обычным языком в кавычках")
+    tools_cmd.add_argument("--task-id",
+                           help="ID задачи: даёт инструментам доступ к её вложениям")
     tools_cmd.add_argument("--role", default="planner",
                            choices=("general", "planner", "coder", "reviewer", "tester"))
     tools_cmd.add_argument("--max-iterations", type=int, default=6)
     tools_cmd.add_argument("--max-tool-calls", type=int, default=12)
     tools_cmd.add_argument("--deadline-seconds", type=int, default=300)
     tools_cmd.set_defaults(func=tools_command)
+
+    vision_cmd = sub.add_parser(
+        "vision",
+        help="реальный мультимодальный запрос: изображения + инструкция через Router")
+    vision_cmd.add_argument("--prompt", required=True, help="инструкция к изображению")
+    vision_cmd.add_argument("--image", action="append", required=True,
+                            help="путь к изображению (можно повторять, до6)")
+    vision_cmd.add_argument("--role", default="planner",
+                            choices=("general", "planner", "coder", "reviewer", "tester"))
+    vision_cmd.add_argument("--task", help="сохранить результат в vision_notes задачи")
+    vision_cmd.set_defaults(func=vision_command)
+
+    attach_cmd = sub.add_parser(
+        "attachments", help="список/очистка приватных вложений изображений проекта")
+    attach_cmd.add_argument("--cleanup", action="store_true",
+                            help="удалить устаревшие вложения (активные задачи защищены)")
+    attach_cmd.set_defaults(func=attachments_command)
 
     ls = sub.add_parser("list", help="список сохранённых задач")
     ls.set_defaults(func=list_tasks)

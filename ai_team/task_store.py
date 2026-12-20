@@ -155,6 +155,27 @@ class TaskStore:
             or re.fullmatch(r"[0-9a-f]{40,64}", baseline_commit) is None
         ):
             raise TaskCorruptError("В записи задачи некорректный baseline commit.")
+        attachments = value.get("attachments", [])
+        if not isinstance(attachments, list) or len(attachments) > 6:
+            raise TaskCorruptError("В записи задачи повреждён список вложений.")
+        for attachment in attachments:
+            path_value = attachment.get("path") if isinstance(attachment, dict) else None
+            if (
+                not isinstance(attachment, dict)
+                or not isinstance(attachment.get("id"), str)
+                or re.fullmatch(r"[0-9a-f]{16}", attachment.get("id") or "") is None
+                or not isinstance(path_value, str)
+                or not path_value
+                or Path(path_value).is_absolute()
+                or ".." in Path(path_value).parts
+                or not isinstance(attachment.get("mime"), str)
+                or not 1 <= len(attachment.get("mime") or "") <= 40
+                or (attachment.get("bytes") is not None
+                    and (isinstance(attachment.get("bytes"), bool)
+                         or not isinstance(attachment.get("bytes"), int)
+                         or attachment.get("bytes") < 0))
+            ):
+                raise TaskCorruptError("В записи задачи некорректное вложение.")
         history = value.get("history", [])
         if not isinstance(history, list) or len(history) > MAX_HISTORY_EVENTS:
             raise TaskCorruptError("В записи задачи повреждена история переходов.")
@@ -605,6 +626,7 @@ class TaskStore:
             "planner_advice": "", "plan": "", "execution_report": "", "review_report": "",
             "after_hashes": {}, "allowed_paths": [], "unexpected_paths": [], "error": "",
             "revision": 0, "history": [],
+            "attachments": [],
             "auto_pipeline_complete": False,
             "auto_pipeline": auto_pipeline,
             "planner_mode": planner_mode,

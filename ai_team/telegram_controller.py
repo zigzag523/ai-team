@@ -424,6 +424,7 @@ def task_logs_keyboard(
 
 class TelegramAPI:
     def __init__(self, token: str):
+        self._token = token
         self._base = f"https://api.telegram.org/bot{token}/"
 
     def call(self, method: str, payload: dict[str, Any] | None = None, timeout: int = 45) -> Any:
@@ -451,6 +452,51 @@ class TelegramAPI:
                 error.retry_after = float(parameters["retry_after"])  # type: ignore[attr-defined]
             raise error
         return result.get("result")
+
+    def download(self, file_id: str, max_bytes: int) -> bytes:
+        """Download a Telegram file with a hard byte cap.
+
+        The bot token never appears in raised errors: failures are re-raised
+        as generic RuntimeErrors with `from None`.
+        """
+        if not isinstance(file_id, str) or not file_id or len(file_id) > 128:
+            raise RuntimeError("Некорректный file_id.")
+        body = json.dumps({"file_id": file_id}).encode("utf-8")
+        request = urllib.request.Request(
+            self._base + "getFile", data=body,
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=45) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            raise RuntimeError("Не удалось запросить файл у Telegram API.") from None
+        file_path = None
+        if isinstance(result, dict) and result.get("ok"):
+            payload = result.get("result")
+            if isinstance(payload, dict) and isinstance(payload.get("file_path"), str):
+                file_path = payload["file_path"]
+        if (not file_path or len(file_path) > 256
+                or ".." in file_path.split("/") or file_path.startswith("/")):
+            raise RuntimeError("Telegram API не вернул корректный путь файла.")
+        url = f"https://api.telegram.org/file/bot{self._token}/{file_path}"
+        try:
+            with urllib.request.urlopen(
+                    urllib.request.Request(url, method="GET"), timeout=60) as response:
+                chunks_list: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = response.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise RuntimeError("Файл превышает лимит размера.")
+                    chunks_list.append(chunk)
+        except RuntimeError:
+            raise
+        except (urllib.error.URLError, TimeoutError):
+            raise RuntimeError("Не удалось скачать файл из Telegram.") from None
+        return b"".join(chunks_list)
 
     @staticmethod
     def _retry_after_from_body(exc: urllib.error.HTTPError) -> float | None:
@@ -629,6 +675,12 @@ class Controller:
         self.pending_new_task = False
         self.pending_task_search = False
         self.pending_repo_add = False
+        # Images received but not yet bound to a task (staging store).
+        try:
+            from ai_team import attachments as _attachment_store
+            self.pending_images: list[dict[str, Any]] = _attachment_store.load_pending(root)
+        except Exception:  # noqa: BLE001 — a corrupt pending file must not kill the controller
+            self.pending_images = []
         self.task_filter = "all"
         self.task_page = 0
         self.task_search = ""
@@ -677,7 +729,7 @@ class Controller:
         jobs = data.get("jobs")
         if not isinstance(jobs, list) or len(jobs) > MAX_QUEUE_RECORDS:
             raise RuntimeError("Некорректный список операций в очереди Telegram.")
-        allowed_kinds = {"cli", "plan", "routes", "router-diagnose", "repo"}
+        allowed_kinds = {"cli", "plan", "routes", "router-diagnose", "repo", "vision"}
         allowed_statuses = {"queued", "running", "completed", "failed", "interrupted"}
         validated: list[dict[str, Any]] = []
         for item in jobs:
@@ -713,6 +765,16 @@ class Controller:
                 request = payload.get("request")
                 if not isinstance(request, str) or not request.strip() or len(request) > MAX_QUEUED_PLAN_CHARS:
                     raise RuntimeError("Некорректный текст задачи в очереди Telegram.")
+            elif kind == "vision":
+                instruction = payload.get("instruction")
+                paths = payload.get("paths")
+                if (set(payload) - {"instruction", "paths"}
+                        or not isinstance(instruction, str) or not instruction.strip()
+                        or len(instruction) > 4000
+                        or not isinstance(paths, list) or not 1 <= len(paths) <= 6
+                        or any(not isinstance(item, str) or not item or len(item) > 500
+                               for item in paths)):
+                    raise RuntimeError("Некорректная vision-запись в очереди Telegram.")
             elif kind in {"routes", "router-diagnose"} and payload:
                 raise RuntimeError("Некорректная запись локальной проверки Router в очереди Telegram.")
             elif kind == "repo":
@@ -908,6 +970,8 @@ class Controller:
         if kind == "plan":
             self._require_agent("planner")
             return self._create_plan_sync(chat_id, payload["request"])
+        if kind == "vision":
+            return self._vision_sync(chat_id, payload)
         if kind == "routes":
             return self._show_routes_sync(chat_id, message_id)
         if kind == "router-diagnose":
@@ -1760,6 +1824,14 @@ class Controller:
             record_agent_result("planner", code == 0, "" if code == 0 else output[:500])
             current = list_tasks(self.root)
             created = next((item for item in current if item["id"] not in before), None)
+            if created:
+                # Vision 1.0: staged images become part of the task record so
+                # they survive restarts and remain available to agents.
+                try:
+                    self._attach_pending_images(chat_id, created["id"])
+                except Exception as exc:  # noqa: BLE001
+                    self.api.send(chat_id, f"Изображения не прикреплены: "
+                                           f"{type(exc).__name__}: {str(exc)[:200]}")
             result = ("✅ Планирование завершено" if code == 0 else f"⚠️ Планирование остановлено (код {code})")
             if created:
                 final_text = result + "\n\n" + output[:1300] + "\n\n" + task_summary(created)[:1900]
@@ -1773,15 +1845,247 @@ class Controller:
             except OSError:
                 pass
 
+    # ------------------------------------------------------------------
+    # Vision 1.0: Telegram image intake → private staging store → Router
+    # vision analysis → plan with attached images. No text/paid fallback.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_image(message: dict[str, Any]) -> tuple[str, str | None, str] | None:
+        """Return (file_id, declared_mime, kind) for photo/ image documents."""
+        photo = message.get("photo")
+        if isinstance(photo, list) and photo:
+            chosen: tuple[int, dict[str, Any]] | None = None
+            for entry in photo:
+                if not isinstance(entry, dict) or not isinstance(entry.get("file_id"), str):
+                    continue
+                area = (entry.get("width") or 0) * (entry.get("height") or 0)
+                if chosen is None or area > chosen[0]:
+                    chosen = (area, entry)
+            if chosen is not None:
+                file_id = chosen[1]["file_id"]
+                if 0 < len(file_id) <= 128:
+                    return file_id, None, "photo"
+        document = message.get("document")
+        if isinstance(document, dict):
+            mime = document.get("mime_type")
+            file_id = document.get("file_id")
+            if (isinstance(mime, str) and mime.startswith("image/")
+                    and mime != "image/svg+xml"
+                    and isinstance(file_id, str) and 0 < len(file_id) <= 128):
+                return file_id, mime, "document"
+        return None
+
+    def _receive_image(self, message: dict[str, Any], chat_id: int) -> None:
+        from ai_team import attachments as attachment_store
+
+        extracted = self._extract_image(message)
+        if extracted is None:
+            return
+        file_id, declared_mime, kind = extracted
+        if len(self.pending_images) >= attachment_store.MAX_ATTACHMENTS_PER_TASK:
+            self.api.send(
+                chat_id,
+                f"Достигнут лимит изображений на задачу "
+                f"({attachment_store.MAX_ATTACHMENTS_PER_TASK}). Создай задачу "
+                "или /cancel.",
+                main_keyboard())
+            return
+        data = self.api.download(file_id, attachment_store.MAX_IMAGE_BYTES + 1)
+        if len(data) > attachment_store.MAX_IMAGE_BYTES:
+            self.api.send(
+                chat_id,
+                f"Изображение слишком большое "
+                f"(лимит {attachment_store.MAX_IMAGE_BYTES // (1024 * 1024)} МБ).")
+            return
+        actual_mime = attachment_store.sniff_image(data)
+        if actual_mime is None:
+            self.api.send(
+                chat_id,
+                "Файл не распознан как изображение (jpeg/png/webp/gif) "
+                "или повреждён.")
+            return
+        sender = message.get("from")
+        origin_id = sender.get("id") if isinstance(sender, dict) else "unknown"
+        record = attachment_store.save_image(
+            self.root, "staging", data,
+            declared_mime=declared_mime,
+            source="telegram",
+            origin=f"telegram:{origin_id}",
+            note=f"kind={kind};declared={declared_mime or 'photo'}",
+        )
+        self.pending_images.append(record)
+        attachment_store.save_pending(self.root, self.pending_images)
+        caption = str(message.get("caption") or "").strip()
+        size_kb = max(1, int(record["bytes"]) // 1024)
+        if caption:
+            self.api.send(
+                chat_id,
+                f"🖼 Изображение принято ({record['mime']}, {size_kb} КБ). "
+                "Анализирую через Router…")
+            paths = [str(attachment_store.pending_file(self.root, rec))
+                     for rec in self.pending_images]
+            self._enqueue_job(
+                "vision", chat_id, None, "Анализ изображения",
+                {"instruction": caption[:4000], "paths": paths},
+            )
+        else:
+            self.api.send(
+                chat_id,
+                f"🖼 Изображение принято ({record['mime']}, {size_kb} КБ; "
+                f"{len(self.pending_images)}/{attachment_store.MAX_ATTACHMENTS_PER_TASK}).\n"
+                "Пришли текстом, что с ним сделать — задача создастся с анализом "
+                "изображения. /cancel — отменить.",
+                main_keyboard())
+
+    def _begin_vision_with_instruction(self, chat_id: int, instruction: str) -> None:
+        from ai_team import attachments as attachment_store
+
+        if not self.pending_images:
+            return
+        paths = [str(attachment_store.pending_file(self.root, rec))
+                 for rec in self.pending_images]
+        try:
+            self._enqueue_job(
+                "vision", chat_id, None, "Анализ изображения",
+                {"instruction": instruction[:4000], "paths": paths},
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.api.send(chat_id, f"Не удалось поставить анализ в очередь: "
+                                   f"{type(exc).__name__}: {str(exc)[:200]}")
+            return
+        self.api.send(
+            chat_id,
+            f"🖼 Принял инструкцию к {len(paths)} изображению(ям). Анализ через "
+            "Router и создание задачи — отдельными сообщениями; очередь: /queue.")
+
+    def _vision_sync(self, chat_id: int, payload: dict[str, Any]) -> int:
+        from ai_team import attachments as attachment_store
+
+        instruction = str(payload.get("instruction") or "").strip()
+        # Payload paths are the enqueue-time snapshot; the staging store is
+        # the source of truth at execution time (images may have arrived
+        # after the job was queued).
+        paths = [str(item) for item in payload.get("paths") or []]
+        try:
+            for record in attachment_store.load_pending(self.root):
+                candidate = str(attachment_store.pending_file(self.root, record))
+                if candidate not in paths:
+                    paths.append(candidate)
+        except attachment_store.AttachmentError:
+            pass
+        paths = [path for path in paths if Path(path).is_file()][:6]
+        if not instruction or not paths:
+            self.api.send(chat_id, "Пустой vision-запрос. Изображения сохранены — "
+                                   "отправь инструкцию ещё раз или /cancel.")
+            return 1
+        progress = self.api.send(
+            chat_id, f"🖼 Анализирую {len(paths)} изображение(я) через Router…")
+        progress_id = progress.get("message_id") if isinstance(progress, dict) else None
+        image_args = [flag for path in paths for flag in ("--image", path)]
+        try:
+            code, output = _run_cli(
+                self.root, "vision",
+                "--prompt", instruction[:4000], "--role", "planner",
+                *image_args, timeout=600,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.api.send(chat_id, f"Не удалось запустить анализ изображений: "
+                                   f"{type(exc).__name__}: {str(exc)[:300]}")
+            return 1
+        output = _redact_secrets(output)
+        if code == 0:
+            analysis = output.strip()[:6000]
+            request = (
+                f"Задача из Telegram (изображений: {len(paths)})\n\n"
+                f"Инструкция владельца:\n{instruction[:2000]}\n\n"
+                f"АНАЛИЗ ИЗОБРАЖЕНИЙ (vision-модель Router):\n{analysis}")
+            self._reply(chat_id, progress_id,
+                        "✅ Анализ получен — создаю задачу с изображениями…",
+                        main_keyboard())
+            return self._create_plan(chat_id, request)
+        if code == 2:
+            self.api.send(
+                chat_id,
+                "🖼 Vision недоступен: подтверждённая бесплатная vision-модель "
+                "не настроена. Изображения и инструкция сохранены — повтори "
+                "позже. Перехода на текстовую или платную модель не выполняется. "
+                "/cancel — отменить.")
+            return code
+        self.api.send(
+            chat_id,
+            f"⚠️ Анализ изображений остановлен (код {code}). Изображения "
+            "сохранены; повтори позже или /cancel.")
+        return code
+
+    def _attach_pending_images(self, chat_id: int, task_id: str) -> int:
+        """Bind staged images to a newly created task record (never lost)."""
+        from ai_team import attachments as attachment_store
+        from ai_team.task_store import TaskStore as _TaskStore
+
+        if not self.pending_images:
+            return 0
+        store = _TaskStore(self.root)
+        item = store.load(task_id)
+        existing = list(item.get("attachments") or [])
+        moved: list[dict[str, Any]] = []
+        for record in list(self.pending_images):
+            if len(existing) + len(moved) >= attachment_store.MAX_ATTACHMENTS_PER_TASK:
+                break
+            try:
+                moved.append(attachment_store.rehome_record(
+                    self.root, record, task_id))
+            except attachment_store.AttachmentError:
+                continue
+        if not moved:
+            return 0
+        item["attachments"] = existing + moved
+        store.save(item)
+        moved_ids = {record["id"] for record in moved}
+        self.pending_images = [record for record in self.pending_images
+                               if record["id"] not in moved_ids]
+        attachment_store.save_pending(self.root, self.pending_images)
+        self.api.send(
+            chat_id,
+            f"🖼 Изображений прикреплено к задаче {task_id}: {len(moved)}.")
+        return len(moved)
+
     def handle_message(self, message: dict[str, Any], chat_id: int) -> None:
+        if self._extract_image(message) is not None:
+            # Image intake comes before text: photo/documents are stored in
+            # the private staging store and then chained to analysis/plan.
+            try:
+                self._receive_image(message, chat_id)
+            except Exception as exc:  # noqa: BLE001 — never crash the update loop
+                self.api.send(chat_id, f"Не удалось принять изображение: "
+                                       f"{type(exc).__name__}: {str(exc)[:300]}")
+            return
         text = str(message.get("text") or "").strip()
         if not text:
+            document = message.get("document")
+            if (isinstance(document, dict)
+                    and isinstance(document.get("mime_type"), str)
+                    and document["mime_type"].startswith("image/")):
+                self.api.send(chat_id, "Файл-изображение не распознан (SVG или "
+                                       "повреждён). Отправь обычное фото или PNG/JPEG/WebP/GIF.")
             return
         if text.startswith("/cancel"):
             self.pending_new_task = False
             self.pending_task_search = False
             self.pending_repo_add = False
-            self.api.send(chat_id, "Текущий ввод отменён.", main_keyboard())
+            cleared = len(self.pending_images)
+            self.pending_images = []
+            if cleared:
+                try:
+                    from ai_team import attachments as attachment_store
+                    attachment_store.discard_pending(self.root)
+                except Exception:  # noqa: BLE001
+                    pass
+            self.api.send(
+                chat_id,
+                "Текущий ввод отменён."
+                + (" Отложенные изображения удалены." if cleared else ""),
+                main_keyboard())
             return
         if text.startswith("/"):
             command = text.split()[0].split("@", 1)[0].lower()
@@ -1863,10 +2167,16 @@ class Controller:
             self._show_tasks(chat_id, self.task_view_message_id if self.task_view_chat_id == chat_id else None)
         elif self.pending_new_task:
             self.pending_new_task = False
-            try:
-                self._create_plan(chat_id, text)
-            except Exception as exc:  # noqa: BLE001
-                self.api.send(chat_id, f"Не удалось создать задачу: {type(exc).__name__}: {str(exc)[:300]}", main_keyboard())
+            if self.pending_images:
+                # Text after images = the instruction for those images.
+                self._begin_vision_with_instruction(chat_id, text)
+            else:
+                try:
+                    self._create_plan(chat_id, text)
+                except Exception as exc:  # noqa: BLE001
+                    self.api.send(chat_id, f"Не удалось создать задачу: {type(exc).__name__}: {str(exc)[:300]}", main_keyboard())
+        elif self.pending_images:
+            self._begin_vision_with_instruction(chat_id, text)
         else:
             self.api.send(chat_id, "Нажми «Новая задача» или отправь /start, чтобы открыть панель.", main_keyboard())
 

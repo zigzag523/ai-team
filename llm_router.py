@@ -965,6 +965,7 @@ class ModelRouter:
             raise ValueError("prompt не должен быть пустым")
         if type(allow_paid) is not bool:
             raise ValueError("allow_paid must be boolean")
+        has_image = False
         if messages is not None:
             if not isinstance(messages, (list, tuple)) or not messages:
                 raise ValueError("messages must be a non-empty sequence of message dicts")
@@ -972,6 +973,27 @@ class ModelRouter:
                 if (not isinstance(item, dict) or not isinstance(item.get("role"), str)
                         or item["role"] not in {"system", "developer", "user", "assistant", "tool"}):
                     raise ValueError("Нарушена контрактная схема сообщений (роли system/developer/user/assistant/tool)")
+                content = item.get("content")
+                if isinstance(content, list):
+                    if not content:
+                        raise ValueError("Пустой список частей сообщения")
+                    for part in content:
+                        if not isinstance(part, dict) or part.get("type") not in {"text", "image_url"}:
+                            raise ValueError(
+                                "Нарушена контрактная схема сообщений (части text/image_url)")
+                        if part["type"] == "text" and not isinstance(part.get("text"), str):
+                            raise ValueError("Некорректная текстовая часть сообщения")
+                        if part["type"] == "image_url":
+                            image = part.get("image_url")
+                            url = image.get("url") if isinstance(image, dict) else None
+                            if (not isinstance(url, str)
+                                    or not (url.startswith("data:image/")
+                                            or url.startswith("https://"))):
+                                raise ValueError(
+                                    "Некорректная часть изображения (image_url data:/https:)")
+                            has_image = True
+                elif content is not None and not isinstance(content, str):
+                    raise ValueError("Некорректное содержимое сообщения")
         if tools is not None:
             if not isinstance(tools, (list, tuple)) or not tools:
                 raise ValueError("tools must be a non-empty sequence of tool schemas")
@@ -1012,6 +1034,11 @@ class ModelRouter:
             # without verified support are rejected above with explicit
             # reasons — there is no silent text-model fallback.
             required = required | {"tools"}
+        if has_image:
+            # Images always require the vision capability. Routes without a
+            # verified vision-capable model are rejected above with explicit
+            # reasons — never a silent text-only or paid fallback.
+            required = required | {"vision"}
         configured_routes = self.config["roles"].get(role, [])
         limits = self.config["limits"]
         complexity = classify_task_complexity(role, scan_text or prompt, system)
