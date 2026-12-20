@@ -58,13 +58,26 @@ def redact(value: Any, key: str = "") -> Any:
     if isinstance(value, list):
         return [redact(v, key) for v in value[:100]]
     if isinstance(value, str):
-        result = value[:4000]
-        for pattern in _SECRET_PATTERNS:
-            result = pattern.sub("[секрет скрыт]", result)
-        return result
+        return redact_text(value, limit=4000)
     if value is None or isinstance(value, (bool, int, float)):
         return value
-    return str(value)[:500]
+    return redact_text(str(value), limit=500)
+
+
+def redact_text(text: str, limit: int | None = None) -> str:
+    """Redact secret patterns across the FULL text FIRST, then cap length.
+
+    Slicing before redaction is a security bug: a secret cut at char 4000 is too
+    short for its regex and leaks as a partial token (and newer log lines are lost).
+    """
+    if not isinstance(text, str):
+        text = str(text)
+    result = text
+    for pattern in _SECRET_PATTERNS:
+        result = pattern.sub("[секрет скрыт]", result)
+    if limit is not None and limit >= 0:
+        result = result[:limit]
+    return result
 
 
 def _ensure_directory(directory: Path) -> Path:

@@ -17,7 +17,6 @@ import random
 import re
 import secrets
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,16 +29,17 @@ from pathlib import Path
 from typing import Any
 
 from ai_team.agent_registry import (
-    AGENT_ROLES, AGENT_LABELS, AGENT_DESCRIPTIONS, AGENT_STAGE_MAP,
+    AGENT_ROLES, AGENT_LABELS, AGENT_STAGE_MAP,
     set_agent_paused, list_agent_summaries, agent_summary,
     record_agent_result, is_agent_paused, active_task_for_role,
 )
 from ai_team.stats import format_task_stats
-from ai_team.task_store import TaskConflictError, TaskStore, TaskStoreError
-from ai_team.runtime_monitor import RuntimeMonitor, event_metrics, format_duration, redact
+from ai_team.task_store import TaskConflictError, TaskStore
+from ai_team.task_store import TaskStoreError  # noqa: F401 — module-level re-export used by callers/tests
+from ai_team.runtime_monitor import RuntimeMonitor, event_metrics, format_duration
 from ai_team.router_policy import PAID_PROVIDERS, load_policy
 from ai_team.supervision import collect_autonomy_status, write_heartbeat
-from ai_team.supervisor import format_autonomy_report
+from ai_team.supervisor import format_autonomy_report, supervisor_log_path
 
 TEAM_ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "AI Team Control"
@@ -229,7 +229,7 @@ def main_keyboard() -> dict[str, Any]:
         [{"text": "📈 Аналитика", "callback_data": "home:stats"},
          {"text": "⚙️ Настройки", "callback_data": "home:settings"}],
         [{"text": "🛰 События системы", "callback_data": "home:events"},
-         {"text": "📜 Логи dispatcher", "callback_data": "home:syslogs"}],
+         {"text": "📜 Логи Supervisor", "callback_data": "home:syslogs"}],
         [{"text": "🧠 Маршруты", "callback_data": "home:routes"},
          {"text": "🧭 Проверка Router", "callback_data": "home:router-check"}],
         [{"text": "🩺 Диагностика", "callback_data": "home:doctor"},
@@ -581,12 +581,20 @@ def _run_cli(root: Path, *args: str, timeout: int = 1800) -> tuple[int, str]:
     return proc.returncode, output or "Команда завершилась без текстового вывода."
 
 
-def _redact_secrets(value: str) -> str:
-    """Hide common API-key and Telegram-token formats before Telegram output."""
-    value = re.sub(r"\bAIza[0-9A-Za-z_-]{20,}\b", "[секрет скрыт]", value)
-    value = re.sub(r"\bsk-[A-Za-z0-9_-]{16,}\b", "[секрет скрыт]", value)
-    value = re.sub(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b", "[секрет скрыт]", value)
-    return value
+def _redact_secrets(value: str, limit: int | None = None) -> str:
+    """Hide API-key and Telegram-token formats BEFORE applying any length limit."""
+    from ai_team.secret_scan import SECRET_PATTERNS
+    result = value
+    extra_patterns = (
+        re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+        re.compile(r"\bsk-[A-Za-z0-9_-]{12,}"),
+        re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b"),
+    )
+    for pattern in (*SECRET_PATTERNS, *extra_patterns):
+        result = pattern.sub("[секрет скрыт]", result)
+    if limit is not None and limit >= 0:
+        result = result[:limit]
+    return result
 
 
 def _render_tasks(
@@ -1519,6 +1527,25 @@ class Controller:
         else:
             self.api.edit(chat_id, message_id, text, main_keyboard())
 
+    def _autonomy_status_block(self) -> list[str]:
+        """Single read-only source for /supervisor, autonomy screen and dashboard.
+
+        Never substitutes legacy RuntimeMonitor state for Supervisor state; when
+        Supervisor state is unavailable the UI says so honestly and still opens.
+        """
+        try:
+            status = collect_autonomy_status(self.root)
+            report = format_autonomy_report(status)
+            if not isinstance(report, str) or not report.strip():
+                raise RuntimeError("пустой отчёт автономности")
+            return report.splitlines()
+        except Exception:  # noqa: BLE001 — панель обязана открываться при сбое state
+            return [
+                "🛰 Автономия AI Team", "",
+                "Состояние автономии временно недоступно (ошибка чтения Supervisor state).",
+                "Локально проверь: scripts/ai-team-service doctor",
+            ]
+
     def _show_status(self, chat_id: int, message_id: int | None = None) -> None:
         self._show_dashboard(chat_id, message_id)
 
@@ -1536,7 +1563,7 @@ class Controller:
             f"Проект: {self.root.name}",
             f"Путь: {self.root}",
         ]
-        lines.extend(format_autonomy_report(collect_autonomy_status(self.root)).splitlines())
+        lines.extend(self._autonomy_status_block())
         lines.extend([
             "",
             f"Активные задачи: {len(active)}",
@@ -1677,11 +1704,10 @@ class Controller:
         self._reply(chat_id, message_id, "\n".join(lines), keyboard)
 
     def _show_autonomy(self, chat_id: int, message_id: int | None = None) -> None:
-        status = collect_autonomy_status(self.root)
         lines = [
             "⚙️ АВТОНОМНОСТЬ · AUTONOMY 3.0",
             "",
-            format_autonomy_report(status),
+            "\n".join(self._autonomy_status_block()),
             "",
             "Состояние берётся из единого Supervisor state; PID и heartbeat проверяются по процессам.",
             "Запуск, остановка и перезапуск выполняются локально на устройстве:",
@@ -1737,26 +1763,67 @@ class Controller:
         self._reply(chat_id, message_id, "\n".join(lines), {"inline_keyboard": rows})
 
     def _show_system_log(self, chat_id: int, message_id: int | None = None) -> None:
-        status = collect_autonomy_status(self.root)
-        directory = Path(status["state_directory"])
-        path = directory / "supervisor.log"
-        if path.is_symlink():
-            raise RuntimeError("Журнал Supervisor не должен быть symlink.")
-        if not path.is_file():
-            content = "Журнал Supervisor ещё не создан. Проверь scripts/ai-team-service status и doctor."
-        else:
-            with path.open("r", encoding="utf-8", errors="replace") as stream:
-                stream.seek(max(0, path.stat().st_size - 9000))
-                content = stream.read()[-7000:]
-            content = redact(content)
-            if not content.strip():
-                content = "Журнал Supervisor пока пуст."
-        self._reply(chat_id, message_id, "📜 ЖУРНАЛ SUPERVISOR · AUTONOMY 3.0\n\n" + content[-3200:],
-                    {"inline_keyboard": [
-                        [{"text": "🔄 Обновить", "callback_data": "home:syslogs"},
-                         {"text": "🛰 Автономность", "callback_data": "home:autonomy"}],
-                        [{"text": "🏠 Меню", "callback_data": "home:menu"}],
-                    ]})
+        keyboard = {"inline_keyboard": [
+            [{"text": "🔄 Обновить", "callback_data": "home:syslogs"},
+             {"text": "🛰 Автономность", "callback_data": "home:autonomy"}],
+            [{"text": "🏠 Меню", "callback_data": "home:menu"}],
+        ]}
+        unavailable_text = (
+            "📜 ЖУРНАЛ SUPERVISOR · AUTONOMY 3.0\n\n"
+            "Журнал Supervisor недоступен: путь или каталог состояния небезопасны "
+            "(symlink) либо не читаются."
+        )
+        try:
+            path = supervisor_log_path(self.root)
+            if path.is_symlink() or path.parent.is_symlink():
+                self._reply(chat_id, message_id, unavailable_text, keyboard)
+                return
+            if not path.exists() and not path.is_symlink():
+                content = "Журнал Supervisor ещё не создан. Проверь scripts/ai-team-service status и doctor."
+                self._reply(chat_id, message_id, "📜 ЖУРНАЛ SUPERVISOR · AUTONOMY 3.0\n\n" + content, keyboard)
+                return
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(str(path), flags)
+            try:
+                st_info = os.fstat(fd)
+                import stat as _stat
+                if not _stat.S_ISREG(st_info.st_mode):
+                    self._reply(chat_id, message_id, unavailable_text, keyboard)
+                    return
+                size = st_info.st_size
+                if size == 0:
+                    content = "Журнал Supervisor пока пуст."
+                else:
+                    window = min(size, 16384)
+                    os.lseek(fd, size - window, os.SEEK_SET)
+                    raw = bytearray()
+                    while len(raw) < window:
+                        chunk_bytes = os.read(fd, window - len(raw))
+                        if not chunk_bytes:
+                            break
+                        raw.extend(chunk_bytes)
+                    decoded = bytes(raw).decode("utf-8", errors="replace")
+                    if size > window and "\n" in decoded:
+                        decoded = decoded.split("\n", 1)[1]
+                    safe_text = _redact_secrets(decoded)
+                    lines = [line for line in safe_text.splitlines() if line.strip()]
+                    chosen: list[str] = []
+                    total_chars = 0
+                    for line in reversed(lines):
+                        if len(line) > 1500:
+                            line = line[:1500] + "…"
+                        extra = len(line) + (1 if chosen else 0)
+                        if chosen and total_chars + extra > 3000:
+                            break
+                        chosen.append(line)
+                        total_chars += extra
+                    content = "\n".join(reversed(chosen)) if chosen else "Журнал Supervisor пока пуст."
+            finally:
+                os.close(fd)
+        except (OSError, RuntimeError):
+            self._reply(chat_id, message_id, unavailable_text, keyboard)
+            return
+        self._reply(chat_id, message_id, "📜 ЖУРНАЛ SUPERVISOR · AUTONOMY 3.0\n\n" + content[:3200], keyboard)
 
     def _show_stale_tasks(self, chat_id: int, message_id: int | None = None) -> None:
         snapshot = self.monitor.snapshot(list_tasks(self.root))
@@ -1829,8 +1896,7 @@ class Controller:
 
 
     def _show_supervisor(self, chat_id: int, message_id: int | None = None) -> None:
-        status = collect_autonomy_status(self.root)
-        text = format_autonomy_report(status)
+        text = "\n".join(self._autonomy_status_block())
         text += (
             "\n\nКоманды: /status — полная сводка, /queue — очередь операций. "
             "Локально: scripts/ai-team-service status | doctor | logs"
@@ -3838,7 +3904,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as exc:  # noqa: BLE001
-        print(f"Ошибка запуска AI Team Telegram: {type(exc).__name__}: {str(exc)[:400]}", file=sys.stderr)
+        print(f"Ошибка запуска AI Team Telegram: {type(exc).__name__}: {_redact_secrets(str(exc))[:400]}", file=sys.stderr)
         return 2
 
 

@@ -60,7 +60,11 @@ class AdapterError(ProviderPlatformError):
         retry_after: float | None = None,
         uncertain_result: bool = False,
     ) -> None:
-        super().__init__(message)
+        safe_message = (
+            "Provider operation failed with a redacted diagnostic."
+            if contains_secret_like_text(str(message)) else message
+        )
+        super().__init__(safe_message)
         self.category = category
         self.status = status
         self.transient = transient
@@ -676,7 +680,7 @@ class ProviderRegistry:
         protocol = item.get("protocol")
         if not isinstance(protocol, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{1,39}", protocol):
             raise ProviderPlatformError("Invalid provider protocol slug.")
-        base_url = _safe_base_url(item.get("base_url", ""))
+        _safe_base_url(item.get("base_url", ""))
         key_name = item.get("api_key_env")
         if not isinstance(key_name, str) or not ENV_NAME_RE.fullmatch(key_name):
             raise ProviderPlatformError("api_key_env must be an environment variable name.")
@@ -723,7 +727,7 @@ class ProviderRegistry:
             raise ProviderPlatformError("Model display_name must contain 1–120 characters.")
         if contains_secret_like_text(name):
             raise ProviderPlatformError("display_name must not contain credential-shaped text.")
-        caps = _validate_capabilities(value.get("capabilities", ["chat"]))
+        _validate_capabilities(value.get("capabilities", ["chat"]))
         for field_name in ("context_window", "max_output_tokens", "requests_per_minute", "tokens_per_minute"):
             number = value.get(field_name)
             if number is not None and (type(number) is not int or not 1 <= number <= 10_000_000):
@@ -1239,11 +1243,6 @@ class ProviderRegistry:
             provider["connection_state"] = state
             provider["last_checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
             self._write_locked(data)
-
-    def can_cancel(self, provider_id: str) -> bool:
-        provider = self.provider(provider_id)
-        return bool(getattr(self._adapter(provider), "supports_cancellation", False))
-
 
 def _clean_label(value: str) -> str:
     if not isinstance(value, str):

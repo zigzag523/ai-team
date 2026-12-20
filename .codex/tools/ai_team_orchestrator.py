@@ -24,7 +24,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence, TYPE_CHECKING
 
 # Direct execution via `python3 .codex/tools/ai_team_orchestrator.py` sets
 # sys.path[0] to .codex/tools, not the repository root. Make the new package
@@ -41,6 +41,9 @@ from ai_team.router_patch import (
 )
 from ai_team.task_store import TaskStore
 from contextlib import contextmanager
+
+if TYPE_CHECKING:
+    from ai_team.tool_runtime import PermissionPolicy
 
 from ai_team.runtime_monitor import (
     EventStore, InstanceLease, RuntimeMonitor, _age_seconds, _process_start_token,
@@ -2817,7 +2820,10 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
         raise RuntimeError(
             "Продолжить можно только задачу со статусом interrupted, quota_paused, "
             "router_paused или changes_required.")
-    stage = item.get("pause_stage") or item.get("interrupted_stage")
+    if item.get("status") == "interrupted":
+        stage = item.get("interrupted_stage") or item.get("pause_stage")
+    else:
+        stage = item.get("pause_stage") or item.get("interrupted_stage")
     if manual_repair:
         # Владелец подтвердил продолжение после лимита repair-циклов: новый
         # ограниченный цикл исправлений, контекст ревью и отчёты сохраняются.
@@ -2938,6 +2944,7 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             else:
                 latest["status"] = "interrupted"
                 latest["interrupted_stage"] = active_stage
+                latest["pause_stage"] = ""
                 latest["recovery_paths"] = git_status_paths(workspace_root)
                 latest["recovery_hashes"] = hash_dirty_paths(workspace_root, latest["recovery_paths"])
             latest["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
@@ -3108,7 +3115,10 @@ def watch_task(args: argparse.Namespace) -> int:
                     # A live task owns the lock; do not classify it as a crash.
                     time.sleep(poll_seconds)
                     continue
-            if status in terminal:
+            if item.get("auto_pipeline_complete") is True:
+                print(f"Watcher остановлен: автоконвейер задачи {args.id} уже завершён.")
+                return 0
+            if status in terminal and not (status == "reviewed" and item.get("auto_pipeline") is True):
                 print(f"Watcher остановлен: задача {args.id} завершилась со статусом {status}.")
                 return 0 if status == "reviewed" else 1
             if status in {"planned", "executed", "reviewed"} and not item.get("auto_pipeline"):
@@ -3136,7 +3146,7 @@ def watch_task(args: argparse.Namespace) -> int:
                 resume_args = SimpleNamespace(
                     root=str(root), id=args.id, codex_bin=args.codex_bin, timeout=args.timeout
                 )
-                if status == "planned" or status == "executed":
+                if status in {"planned", "executed", "reviewed"}:
                     continue_auto_pipeline(root, args.id, args.codex_bin, args.timeout)
                 else:
                     resume_task(resume_args)
@@ -3280,6 +3290,41 @@ def _refresh_dispatcher_workers(
         pass  # observability must never break the dispatcher loop
 
 
+@contextmanager
+def _legacy_watch_all_exclusive_lock(root: Path):
+    """Prevent legacy watch-all from running alongside AUTONOMY 3.0 Dispatcher/Supervisor.
+
+    Both ``ai_team.dispatcher`` and legacy ``watch-all`` now contend on the exact
+    same ``supervision_dir(root)/dispatcher.lock`` flock. Additionally, when a
+    live Supervisor holds ``supervisor.lock``, legacy ``watch-all`` refuses to
+    start so Supervisor never fights a foreign loop over its Dispatcher budget.
+    """
+    from ai_team.supervision import (
+        release_lock as _release_supervision_lock,
+        supervision_dir as _supervision_dir,
+        try_lock as _try_supervision_lock,
+    )
+    directory = _supervision_dir(root)
+    held = _try_supervision_lock(directory / "dispatcher.lock")
+    if held is None:
+        raise RuntimeError(
+            "Для этого проекта уже работает Dispatcher (занят dispatcher.lock AUTONOMY 3.0); "
+            "параллельный запуск legacy watch-all заблокирован."
+        )
+    try:
+        probe = _try_supervision_lock(directory / "supervisor.lock")
+        if probe is None:
+            raise RuntimeError(
+                "Для этого проекта уже работает Supervisor AUTONOMY 3.0 — диспетчером управляет он. "
+                "Используйте scripts/ai-team-service (start/stop/status); "
+                "legacy watch-all не запускается параллельно с Supervisor."
+            )
+        _release_supervision_lock(probe)
+        yield
+    finally:
+        _release_supervision_lock(held)
+
+
 def watch_all_task(args: argparse.Namespace) -> int:
     """Run one leased dispatcher with durable heartbeat and live control settings."""
     root = project_root(Path(args.root) if args.root else None)
@@ -3299,7 +3344,7 @@ def watch_all_task(args: argparse.Namespace) -> int:
     last_error = ""
     lease = InstanceLease(store.directory / "watch-all.instance.lock")
     try:
-        with lease:
+        with lease, _legacy_watch_all_exclusive_lock(root):
             pid = os.getpid()
             runtime_base = {
                 "pid": pid,

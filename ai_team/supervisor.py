@@ -49,6 +49,7 @@ from ai_team.supervision import (  # noqa: E402
     default_state,
     fresh_component,
     heartbeat_age,
+    read_heartbeat,
     iso_from_ts,
     pid_identity,
     process_matches,
@@ -334,7 +335,52 @@ class Supervisor:
                     events.append({"event": "retry_budget_exhausted", "component": name,
                                    "next_retry_at": record["next_retry_at"]})
                 return
+            if status == "never_started" and self._adopt_orphan(record, name, now, events):
+                return
             self._launch(record, name, now, events)
+
+    def _adopt_orphan(self, record: dict[str, Any], name: str,
+                      now: float, events: list[dict[str, Any]]) -> bool:
+        """Adopt a live component left running after state.json loss (fresh never_started record).
+
+        Only trusts a fresh heartbeat from a live process whose kernel starttime
+        matches ``identity`` (and never our own/parent PID). Skips normal
+        crash/backoff lifecycle entirely — used solely to avoid spawning a second
+        Dispatcher that immediately exits 3 (lock busy) and inflates crash budget.
+        """
+        try:
+            beat = read_heartbeat(self.root, name)
+        except SupervisionError:
+            return False
+        if not isinstance(beat, dict) or beat.get("component") != name:
+            return False
+        pid, identity = beat.get("pid"), beat.get("identity")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return False
+        if pid in {os.getpid(), os.getppid()}:
+            return False
+        if not isinstance(identity, str) or not identity:
+            return False
+        if not process_matches(pid, identity):
+            return False
+        stamp = ts_from_iso(beat.get("at"))
+        if stamp is None:
+            return False
+        if now - stamp < -5.0 or now - stamp > self.hang_threshold:
+            return False
+        record["pid"] = pid
+        record["identity"] = identity
+        record["status"] = "running"
+        record["next_retry_at"] = None
+        record["started_at"] = beat.get("at")
+        self.launcher.forget(name)
+        events.append({"event": "adopted_orphan", "component": name, "pid": pid})
+        self._notify(
+            "component_recovered",
+            f"AI Team: {name} уже работает (PID {pid}, восстановлен после сброса состояния); "
+            "Supervisor взял существующий процесс под наблюдение без повторного запуска.",
+        )
+        return True
 
     def _ensure_stopped(self, record: dict[str, Any], name: str, now: float,
                         events: list[dict[str, Any]]) -> None:
@@ -552,6 +598,8 @@ def _pid_exists(pid: Any) -> bool:
 
 def format_autonomy_report(status: dict[str, Any]) -> str:
     lines: list[str] = ["🛰 Автономия AI Team", ""]
+    if status.get("state_error"):
+        lines.append("⚠️ Состояние Supervisor не читается или повреждено — проверь doctor.")
     supervisor = status.get("supervisor", {})
     desired = status.get("desired", "running")
     if supervisor.get("alive"):
@@ -565,12 +613,41 @@ def format_autonomy_report(status: dict[str, Any]) -> str:
         lines.append("Компоненты: данные ещё не записаны")
     for name, record in components.items():
         label = "Диспетчер" if name == "dispatcher" else "Telegram" if name == "telegram" else name
-        mark = "🟢" if record.get("alive") else "⚪"
-        detail = record.get("status", "?")
-        if record.get("alive"):
-            age = record.get("heartbeat_age_seconds")
-            detail += ", heartbeat " + ("нет данных" if age is None else f"{age:g} с назад")
+        st = str(record.get("status") or "?")
+        alive = bool(record.get("alive"))
+        age = record.get("heartbeat_age_seconds")
+        age_text = "нет данных" if age is None else (f"{age:g} с назад" if isinstance(age, (int, float)) else str(age))
+        heartbeat_stale = record.get("heartbeat_stale")
+        if heartbeat_stale is None:
+            heartbeat_stale = bool(
+                alive and st == "running" and (
+                    age is None or (isinstance(age, (int, float)) and age > DEFAULT_HANG_THRESHOLD_SECONDS)
+                )
+            )
+
+        if alive and st == "running" and not heartbeat_stale:
+            mark = "🟢"
+            detail = f"{st}, heartbeat {age_text}"
+        elif alive and heartbeat_stale and st == "running":
+            # Alive OS process is NOT enough for 🟢: hung loop is still broken.
+            mark = "🟠"
+            detail = f"{st} (возможно завис: heartbeat {age_text})"
+        elif st in {"stuck", "intervention_required"}:
+            mark = "🔴"
+            detail = st if alive else f"{st} (процесс не жив, остановка не подтверждена)"
+        elif alive:
+            # Process exists, but state is not healthy running (crashed/backoff/etc.).
+            mark = "🟠"
+            detail = f"{st} (процесс жив, но не в штатном статусе)"
+        elif st in {"stopped", "graceful", "never_started"}:
+            mark = "⚪"
+            detail = st
+        else:
+            mark = "🟠" if st not in {"running"} else "🔴"
+            detail = f"{st} (не запущен)"
         lines.append(f"{label}: {mark} {detail}")
+        if record.get("last_error"):
+            lines.append(f"  ошибка: {str(record['last_error'])[:200]}")
         if record.get("restart_count"):
             lines.append(f"  перезапусков: {record['restart_count']}")
         if record.get("last_exit_reason"):
@@ -586,12 +663,11 @@ def format_autonomy_report(status: dict[str, Any]) -> str:
         f"на паузе {tasks.get('paused', 0)}, требуют вмешательства {tasks.get('attention', 0)}"
     )
     lines.append(f"Активных процессов: {status.get('active_processes', 0)}")
-    if status.get("intervention_required"):
+    if status.get("intervention_required") or status.get("state_error"):
         lines.append("⚠️ Требуется вмешательство владельца.")
     else:
         lines.append("Вмешательство не требуется.")
     return "\n".join(lines)
-
 
 # ---------------------------------------------------------------------------
 # CLI

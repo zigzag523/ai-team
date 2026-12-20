@@ -146,7 +146,7 @@ class RouterPatchTests(unittest.TestCase):
 
     def test_rejects_symlink_and_submodule_index_modes(self):
         for mode in ("120000", "160000"):
-            bad = self.patch.replace("diff --git", f"diff --git", 1).replace(
+            bad = self.patch.replace("diff --git", "diff --git", 1).replace(
                 "--- a/module.py", f"index aaaaaaa..bbbbbbb {mode}\n--- a/module.py", 1
             )
             with self.assertRaisesRegex(RouterPatchError, "symlink и Git submodule"):

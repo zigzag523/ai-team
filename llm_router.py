@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ai_team.router_selection import classify_task_complexity, rank_free_routes
 from ai_team.router_policy import confirmed_free_route
@@ -92,7 +92,7 @@ def _atomic_json(path: Path, obj: dict, mode: int = 0o600) -> None:
     try:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(obj, stream, ensure_ascii=False, indent=2)
+            json.dump(obj, stream, ensure_ascii=False, indent=2, allow_nan=False)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
@@ -314,22 +314,48 @@ class BudgetLedger:
                 requests_per_minute: int | None = None,
                 tokens_per_minute: int | None = None) -> str:
         reservation = f"{os.getpid()}-{time.time_ns()}"
+        if (
+            isinstance(estimate_tokens, bool)
+            or not isinstance(estimate_tokens, int)
+            or estimate_tokens < 0
+            or estimate_tokens > 100_000_000
+        ):
+            raise ValueError("estimate_tokens must be an integer in [0, 100000000].")
         if cost_estimate_usd is not None and (
             isinstance(cost_estimate_usd, bool)
             or not isinstance(cost_estimate_usd, (int, float))
             or not math.isfinite(float(cost_estimate_usd))
+            or float(cost_estimate_usd) < 0.0
+            or float(cost_estimate_usd) > 1_000_000.0
         ):
-            raise ValueError("cost_estimate_usd must be a finite number.")
+            raise ValueError("cost_estimate_usd must be a finite number in [0, 1000000].")
         if daily_budget_usd is not None and (
             isinstance(daily_budget_usd, bool)
             or not isinstance(daily_budget_usd, (int, float))
             or not math.isfinite(float(daily_budget_usd))
+            or float(daily_budget_usd) < 0.0
+            or float(daily_budget_usd) > 1_000_000_000_000.0
         ):
-            raise ValueError("daily_budget_usd must be a finite number.")
+            raise ValueError("daily_budget_usd must be a non-negative finite number.")
         with self._locked() as data:
             day = data.setdefault(today_key(), {"requests": 0, "used_tokens": 0, "reserved_tokens": 0, "used_cost_usd": 0.0, "reserved_cost_usd": 0.0, "events": []})
-            day.setdefault("used_cost_usd", 0.0)
-            day.setdefault("reserved_cost_usd", 0.0)
+            for counter_name in ("used_cost_usd", "reserved_cost_usd", "requests", "used_tokens", "reserved_tokens"):
+                day.setdefault(counter_name, 0)
+            for money_field in ("used_cost_usd", "reserved_cost_usd"):
+                money_value = day[money_field]
+                if (
+                    isinstance(money_value, bool) or not isinstance(money_value, (int, float))
+                    or not math.isfinite(float(money_value)) or money_value < 0
+                ):
+                    raise RuntimeError(
+                        f"Повреждено финансовое поле ledger Router ({money_field}); "
+                        "запрос заблокирован до восстановления ledger.")
+            for count_field in ("requests", "used_tokens", "reserved_tokens"):
+                count_value = day[count_field]
+                if isinstance(count_value, bool) or not isinstance(count_value, int) or count_value < 0:
+                    raise RuntimeError(
+                        f"Повреждён счётчик ledger Router ({count_field}); "
+                        "запрос заблокирован до восстановления ledger.")
             req_limit, token_limit = limits["daily_request_limit"], limits["daily_token_limit"]
             if req_limit and day["requests"] >= req_limit:
                 raise RuntimeError(f"Достигнут дневной лимит запросов: {req_limit}")
@@ -366,10 +392,21 @@ class BudgetLedger:
                     raise ProviderRateLimitExceeded(
                         f"{provider}/{model} достиг локального лимита {requests_per_minute} запросов в минуту."
                     )
-                recent_tokens = sum(
-                    int(item.get("tokens") if isinstance(item.get("tokens"), int) else item.get("reserved_tokens", 0))
-                    for item in recent
-                )
+                def _positive_int_token_value(raw: Any) -> int:
+                    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                        return 0
+                    if isinstance(raw, float) and not math.isfinite(raw):
+                        return 0
+                    value = int(raw)
+                    return value if value > 0 else 0
+
+                def _event_token_weight(item: dict) -> int:
+                    return (
+                        _positive_int_token_value(item.get("tokens"))
+                        or _positive_int_token_value(item.get("reserved_tokens", 0))
+                    )
+
+                recent_tokens = sum(_event_token_weight(item) for item in recent)
                 if tokens_per_minute and recent_tokens + estimate_tokens > tokens_per_minute:
                     raise ProviderRateLimitExceeded(
                         f"{provider}/{model} достиг локального лимита {tokens_per_minute} токенов в минуту."
@@ -595,7 +632,12 @@ class ProviderError(Exception):
         status = f" HTTP {self.status}" if self.status else ""
         reason = _safe_finish_reason(self.finish_reason)
         finish = f" (finish_reason={reason})" if reason else ""
-        return f"{self.provider}{status} [{self.category}]: {self.message}{finish}"
+        message = (
+            "сообщение ошибки скрыто (похоже на секрет)"
+            if contains_secret_like_text(str(self.message))
+            else self.message
+        )
+        return f"{self.provider}{status} [{self.category}]: {message}{finish}"
 
 
 def _http_error_category(status: int, body: bytes | str = b"") -> tuple[str, str]:

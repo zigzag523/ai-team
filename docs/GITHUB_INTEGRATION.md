@@ -69,9 +69,11 @@
   добавляются без изменения схемы;
 - до реализации этапа 2 ничего из этого не используется.
 
-## Проверено в этой сборке
+## Статусы проверки (строго 6)
 
-- Юнит-тесты: `tests/test_project_registry.py` (10), `tests/test_github_host.py` (11),
-  Telegram-интерфейс репозиториев в `tests/test_ai_team_telegram_controller.py` (13) —
-  все вызовы `gh` замоканы, реальных сетевых запросов и оплат нет.
-- Реальные вызовы `gh` выполняются только на устройстве владельца (`doctor`, подключение).
+- **IMPLEMENTED** — реестр проектов (`ai_team/project_registry.py`), интеграция с `gh` (`ai_team/github_host.py`) и меню «📁 Репозитории» в Telegram-контроллере реализованы.
+- **UNIT TESTED** — покрыто тестами `tests/test_project_registry.py`, `tests/test_github_host.py` и блоком репозиториев в `tests/test_ai_team_telegram_controller.py` (все вызовы `gh` там замоканы, сетевых запросов и оплат нет).
+- **INTEGRATION TESTED** — реальные обращения к GitHub через `gh` на целевом проекте владельца в среде разработки не выполнялись (кроме чтения метаданных репозитория AI Team самим владельцем/агентом через `gh pr list`).
+- **CI VERIFIED** — только по факту зелёного GitHub Actions run конкретного commit (`docs/ARENA_CONTINUATION_STATUS.md`).
+- **DEVICE VERIFIED** — `DEVICE VERIFIED=нет`; проверку `doctor`, подключения репозитория и работы с `gh` на Android выполняет владелец.
+- **PRODUCTION READY** — не заявляется.

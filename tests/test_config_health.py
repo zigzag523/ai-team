@@ -538,7 +538,7 @@ class DispatcherAuthRecoveryTests(ConfigRepairFixture):
 
     def test_stale_401_keeps_intervention_until_config_fixed(self):
         dispatcher = self._make_dispatcher()
-        item = self._paused_task("RouterPausedError: HTTP 401 unauthorized")
+        self._paused_task("RouterPausedError: HTTP 401 unauthorized")
         result = dispatcher.step()
         self.assertEqual(result["action"], "idle")
         self.assertEqual(self.runner.calls, [])

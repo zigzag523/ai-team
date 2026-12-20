@@ -52,6 +52,7 @@ class TelegramAutonomyTests(unittest.TestCase):
         self.root = Path(self.temp.name) / "project"
         self.root.mkdir()
         self.controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        self.addCleanup(self.controller._stop_heartbeat)
 
     def test_supervisor_command_reports_autonomy_state(self):
         self.controller.handle_message({"text": "/supervisor"}, 12345)

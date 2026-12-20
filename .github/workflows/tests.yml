@@ -8,6 +8,25 @@ permissions:
   contents: read
 
 jobs:
+  static-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pinned dev tools
+        run: python -m pip install -r requirements-dev.txt
+      - name: Ruff (Pyflakes and syntax rules, offline)
+        run: python -m ruff check ai_team scripts .codex/tools llm_router.py tests
+      - name: Compile all Python sources (syntax check)
+        run: python -m compileall -q -f ai_team scripts .codex/tools llm_router.py tests
+      - name: Offline CLI parsers load cleanly
+        run: |
+          python llm_router.py --help >/dev/null
+          python -m ai_team.supervisor --help >/dev/null
+          python -m ai_team.dispatcher --help >/dev/null
+
   test:
     runs-on: ubuntu-latest
     strategy:

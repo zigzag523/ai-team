@@ -123,6 +123,9 @@ echo "rc=$?"
 | B1..B5 | … | … | … | … |
 | C | … | … | … | … |
 
-Секция LIVE TEST STATUS финального отчёта заполняется строго по этой
-таблице. Без её заполнения Vision 1.0 считается CODE COMPLETE + TESTS
-PASSED (mock), но **не** «работает на живой модели».
+Секция LIVE TEST STATUS финального отчёта заполняется строго по этой таблице и
+использует только 6 строгих статусов: IMPLEMENTED, UNIT TESTED, CI VERIFIED,
+INTEGRATION TESTED, DEVICE VERIFIED, PRODUCTION READY. Без её заполнения для Vision 1.0
+подтверждены только IMPLEMENTED и UNIT TESTED (mock-тесты; CI VERIFIED — по зелёному CI
+соответствующего commit), а живой статус «работает на живой модели» и PRODUCTION READY
+не заявляются; DEVICE VERIFIED=нет.

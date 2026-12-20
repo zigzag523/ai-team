@@ -1,14 +1,14 @@
 # AI TEAM на Android / Termux: сервис 24/7
 
 Единая точка управления долгоживущими процессами в текущем checkout — `./scripts/ai-team-service`.
-Она запускает и останавливает **Telegram-контроллер** и **dispatcher (watch-all)** как один сервис, защищает от дублирующихся экземпляров и показывает состояние. Если проект интегрирует AUTONOMY 3.0, этот же wrapper маршрутизирует lifecycle в Supervisor; `ai_team.service` остаётся только для compatibility/autostart support.
+При наличии AUTONOMY 3.0 обёртка передаёт lifecycle в независимый **Supervisor** (`ai_team.supervisor`), который запускает и контролирует ровно два дочерних компонента — **Dispatcher** (`python -m ai_team.dispatcher ... run`) и **Telegram-контроллер** (`ai_team/telegram_controller.py`), — защищая каждый single-instance flock и следя за heartbeat. Прямой legacy `watch-all` параллельно с Dispatcher не запускается (`ai_team.service` сохраняется для совместимости PID-state и генерации autostart через Supervisor).
 
 ## Что запускается
 
 | Компонент | Процесс | Назначение |
 |---|---|---|
 | telegram | `ai_team/telegram_controller.py` | личный Telegram-пульт владельца |
-| dispatcher | `.codex/tools/ai_team_orchestrator.py watch-all` | автономный цикл: очередь задач, workers, восстановление |
+| dispatcher | `python -m ai_team.dispatcher --root <проект> run` (управляет отдельными задачами через оркестратор `resume`/`watch` под leases/locks, а не монолитным legacy `watch-all`) | автономный цикл: очередь задач, детект зависших этапов, восстановление |
 
 Оба процесса используют общий `TaskStore`, события `RuntimeMonitor` и mechanism'ы single-instance (файловая блокировка polling у контроллера, `InstanceLease` у dispatcher). Повторный `service start` не создаёт второй экземпляр.
 
@@ -39,8 +39,9 @@ Codex CLI (основной исполнитель кода) устанавли�
 ./scripts/ai-team-service install-autostart  # Termux:Boot скрипт + service.env
 ```
 
-Корень проекта: `--project-root /путь/к/проекту` или переменная `AI_TEAM_PROJECT_ROOT`
-(по умолчанию — текущий каталог). Тот же флаг используется всеми командами.
+Корень целевого проекта: `--project-root /путь/к/проекту` или переменная `AI_TEAM_PROJECT_ROOT`
+(иначе `$PWD`; `scripts/ai-team-service` передаёт его в Supervisor как `--root`, а Supervisor — в Dispatcher и Telegram-контроллер).
+Важно различать каталог установки (`AI_TEAM_ROOT` = `~/ai-team`, код AI TEAM) и целевой Git-проект (`AI_TEAM_PROJECT_ROOT`, проект, над которым работает очередь).
 
 Как это работает:
 
@@ -62,6 +63,26 @@ cd ~/ai-team
 
 Создаётся `~/.termux/boot/ai-team-service` (права `700`) и `~/.config/ai-team/service.env` (права `600`, только пути, без секретов). Boot-скрипт берёт `termux-wake-lock` (если установлен пакет `termux-api`/`termux-tools`) и выполняет `service start`.
 
+### Альтернативный хук `50-ai-team.sh` и `AI_TEAM_PROJECT_ROOT` при загрузке
+
+Скрипт `scripts/termux/install-boot.sh [--project-root /путь/к/проекту]` копирует
+`scripts/termux/boot/50-ai-team.sh` в `~/.termux/boot/50-ai-team.sh` (`0700`) — именно этот путь проверяет
+`ai_team.supervisor` в `doctor`. При запуске с `--project-root` (или с `AI_TEAM_PROJECT_ROOT` в окружении
+инсталлятора) он также сохраняет `AI_TEAM_ROOT` и `AI_TEAM_PROJECT_ROOT` в
+`${XDG_CONFIG_HOME:-~/.config}/ai-team/service.env` с правами `0600` (без секретов). Повторный запуск без
+флага не затирает сохранённый `service.env`.
+
+`50-ai-team.sh` работает при загрузке Android неинтерактивно (без `~/.bashrc` и `~/.profile`):
+- читает `${XDG_CONFIG_HOME:-~/.config}/ai-team/service.env`, если это обычный файл **не symlink**;
+- использует `AI_TEAM_ROOT` (по умолчанию `$HOME/ai-team`);
+- если задан `AI_TEAM_PROJECT_ROOT` (из окружения или из `service.env`), переходит в него (`cd`), проверяет
+  что каталог существует и вызывает `scripts/ai-team-service --project-root "$AI_TEAM_PROJECT_ROOT" start`;
+- если `AI_TEAM_PROJECT_ROOT` не задан, выполняет `cd "$AI_TEAM_ROOT"` и запускает `scripts/ai-team-service start`;
+- берёт `termux-wake-lock` при его наличии (отсутствие пакета не мешает старту), пишет всё в `~/.ai-team-boot.log`
+  и всегда завершается `exit 0` (ошибка конфигурации не роняет Termux:Boot, а фиксируется в логе).
+
+Полная приёмка на устройстве (18 сценариев, владельцем) — в `docs/TERMUX_18_SCENARIOS.md`.
+
 ## Логи и диагностика
 
 - Логи: `$XDG_STATE_HOME/ai-team/logs/telegram.log` и `dispatcher.log` (ротация при >5 МБ, `.1`).
@@ -81,7 +102,11 @@ cd ~/ai-team
 
 Архитектура переносима: тот же CLI, TaskStore, агенты, Telegram и реестр проектов. На Linux/service manager заменяются только механизм запуска (systemd-юнит вместо Termux:Boot), хранение секретов и мониторинг. VPS-инструкция появится при подключении; сейчас она не требуется.
 
-## Проверено в этой сборке
+## Статусы проверки (строго 6)
 
-- Юнит- и интеграционные тесты (`tests/test_ai_team_service.py`, `tests/test_ai_team_telegram_controller.py`) — локально на Linux (Python 3.11) и в CI (3.11/3.12/3.13).
-- Запуск на реальном Android-устройстве выполняется владельцем: `doctor`, `start`, `status`, перезагрузка → автозапуск, `stop`.
+- **IMPLEMENTED** — Supervisor, Dispatcher, `scripts/ai-team-service`, `50-ai-team.sh`, `install-boot.sh` и `install-autostart` реализованы и интегрированы.
+- **UNIT TESTED** — контрактные тесты скриптов и сервиса (`tests/test_autonomy3_integration.py`, `tests/test_ai_team_service.py`).
+- **INTEGRATION TESTED** — локальные интеграционные тесты Linux (`sh`, права, `service.env`, `AI_TEAM_PROJECT_ROOT`, read-only `status`/`doctor` и `health_check.py`) в `tests/test_termux_scenarios_matrix.py` (18 локальных сценариев); с живым Telegram API/LLM не проводились.
+- **CI VERIFIED** — только по факту зелёного GitHub Actions run текущего commit ветки `arena/26417c08-ai-team` (фиксируется в `docs/ARENA_CONTINUATION_STATUS.md`).
+- **DEVICE VERIFIED** — `DEVICE VERIFIED=нет` (реального Android-устройства в среде разработки нет).
+- **PRODUCTION READY** — не заявляется: 18 сценариев на реальном устройстве (`docs/TERMUX_18_SCENARIOS.md`) должен выполнить владелец.

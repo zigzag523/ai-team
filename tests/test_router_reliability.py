@@ -75,7 +75,7 @@ class RouterReliabilityTests(unittest.TestCase):
 
     def test_classification_uses_status_not_error_message(self):
         self.assertIsNone(classify_router_error(RuntimeError("HTTP 401 unauthorized")))
-        denied = SimpleNamespace(status=403, category="quota_or_billing", provider="gemini")
+        SimpleNamespace(status=403, category="quota_or_billing", provider="gemini")
         classified = classify_router_error(RuntimeError("safe diagnostic"))
         self.assertIsNone(classified)
         # A typed status-bearing error wins over a body category, even when the

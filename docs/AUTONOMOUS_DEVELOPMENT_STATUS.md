@@ -3,26 +3,30 @@
 Документ фиксирует **фактическое** состояние на 2026-12-19 (ветка
 `arena/2d8a206c-ai-team`; PR #28 СЛИТ → `e769b59`, PR #29 (Vision 1.0) СЛИТ →
 `78cb606`, CI main зелёный; веха AUTONOMY 2.0 + VISION 1.1 — см. §1).
-Это исторический snapshot этапа AUTONOMY 2.0 на 2026-12-19; актуальный статус текущей ветки ведётся в `docs/ARENA_CONTINUATION_STATUS.md`. Статусы разделяются строго: IMPLEMENTED, UNIT TESTED, CI VERIFIED, INTEGRATION TESTED, DEVICE VERIFIED и PRODUCTION READY. Формулировка DEPLOYMENT READY удалена: unit/CI проверки сами по себе не доказывают работу на Android, live API или в production.
+Это исторический snapshot этапа AUTONOMY 2.0 на 2026-12-19; актуальный статус текущей ветки ведётся в `docs/ARENA_CONTINUATION_STATUS.md`. В колонке «Статус» ниже используются строго 6 разрешённых статусов: IMPLEMENTED, UNIT TESTED, CI VERIFIED, INTEGRATION TESTED, DEVICE VERIFIED и PRODUCTION READY. Исторические детали слияния PR и номера CI-run перенесены в колонку «Основание»: локальные unit- и CI-проверки сами по себе не доказывают работу на Android или в production (`DEVICE VERIFIED=нет`).
 
-## 1. Состояние этапов
+## 1. Состояние этапов (исторический снимок AUTONOMY 2.0 на 2026-12-19)
+
+Статусы в колонке «Статус» — только из шести строгих значений: IMPLEMENTED, UNIT TESTED, CI VERIFIED,
+INTEGRATION TESTED, DEVICE VERIFIED, PRODUCTION READY.
 
 | Этап | Статус | Основание |
 |---|---|---|
-| A. Инвентаризация и замечания PR | **CODE COMPLETE + TESTS PASSED** | durable inbox, backoff+retry_after, menu/registry fixes, README pin — 500 passed/91 subtests, CI на PR #28 зелёный до последних коммитов (новые коммиты — после, CI перепроверяется GitHub) |
-| B. Termux service (историческое состояние AUTONOMY 2.0) | **IMPLEMENTED + UNIT TESTED**; NOT DEVICE VERIFIED; PRODUCTION READY не заявляется | `./scripts/ai-team-service start/stop/restart/status/logs/doctor/install-autostart`, cooperative stop, логи+ротация, Termux:Boot; **реального запуска на Android не было** |
-| C. GitHub (этап 1: gh CLI) | **CODE COMPLETE + TESTS PASSED** | реестр проектов, «📁 Репозитории», безопасные git-чтения, PR-списки, переключение с изоляцией; `gh` в тестах замокан |
-| C. GitHub App (этап 2) | НЕ НАЧАТ (по плану) | инструкция саморегистрации у владельца — в docs/GITHUB_INTEGRATION.md |
-| D. Tool Calling | **CODE COMPLETE + TESTS PASSED** | единый контракт сообщений, нормализация tool_calls, Agent Tool Runtime, этапы A–G, лимиты/аудит; readiness-сценарий на mock-провайдере через реальный ModelRouter зелёный |
-| E. Автономная разработка | **CODE COMPLETE + TESTS PASSED** (контролы и восстановление) | checkpoint = TaskStore + runtime_monitor + этот документ; Telegram-контролы start/pause/resume/stop/backlog/current/history/resources/limits есть; локальная остановка — `service stop` |
-| Part-7 безопасность/финансы/git | **CODE COMPLETE + TESTS PASSED** | paid-guard включён до диспетчеризации, AGENTS.md узко разрешён (только этот репозиторий под задание), профили согласованы |
-| Слияние PR #28 | **MERGED** → `main` `e769b59` | CI main `50513107394` success; условия Part-7 §10 выполнялись на момент слияния |
-| F. Vision 1.0 (изображения) | **CODE COMPLETE + TESTS PASSED** (локально) | `ai_team/attachments.py` (приватный стор), vision-gate в Router/адаптере, Telegram-интейк photo/document + caption/текст-сценарии, `vision`/`attachments` CLI, инструмент `task_attachments`; 555 passed/105 subtests (стабильно, health_check OK); **живой e2e с реальной vision-моделью в песочнице не выполнялся** (нет ключей/сеть) — сценарий подготовлен в docs/VISION_FREE_MODEL_TEST.md; PR #29 слит в `main` `78cb606` после зелёного CI по Part-7 §10 |
-| AUTONOMY 2.0 Part A (O3 — Tool Runtime в plan/run) | **CODE COMPLETE + TESTS PASSED** (локально) | общий `run_stage_tool_loop` (аудит/история/лимиты), `--research {auto,tools,off}` для plan/run, преflight по `capability_readiness` (честный текстовый fallback A5), пред-исследование execute + инъекция в промпт, метаданные `plan_research`/`execution_research` в TaskStore; 13 тестов `test_stage_tool_research.py` |
-| AUTONOMY 2.0 Part B (O6 — детекция/восстановление зависших workers) | **CODE COMPLETE + TESTS PASSED** (локально) | реестр workers (pid+start_token, heartbeat, lock) в runtime, `worker_slot` для CLI-этапов, `reconcile_task_workers` (lock-free → interrupted + `worker.recovered`; lock-held >15 мин → `worker.hung` раз в час, без убийства задач), вызов из dispatcher каждый цикл, dashboard-блоки и события в Telegram; 14 тестов `test_worker_recovery.py` + telegram-тесты |
-| VISION 1.1 (C — управление доступностью) | **CODE COMPLETE + TESTS PASSED** (локально) | `ai-team vision status [--probe]` (по умолчанию без сети; READY / NOT_CONFIGURED / VISION_UNAVAILABLE; только каталог+allow-list, без секретов), строка `Vision:` в Telegram-dashboard, общий модуль `ai_team/route_readiness.py`; 10 новых тестов в `test_vision_cli.py` |
+| A. Инвентаризация и замечания PR | CI VERIFIED | Durable inbox, backoff+`retry_after`, menu/registry fixes, README pin; CI PR #28 на `main` зелёный (`50513107394`, 3.11/3.12/3.13), PR #28 влит в `main` (`e769b59`) |
+| B. Termux service (состояние AUTONOMY 2.0) | UNIT TESTED | `./scripts/ai-team-service` (start/stop/restart/status/logs/doctor/install-autostart), cooperative stop, ротация логов; реального запуска на Android не было — `DEVICE VERIFIED=нет` |
+| C. GitHub (этап 1: `gh` CLI) | UNIT TESTED | Реестр проектов, «📁 Репозитории», безопасные git-чтения, PR-списки; `gh` в тестах замокан (CI VERIFIED на историческом PR #29) |
+| D. Tool Calling | UNIT TESTED | Единый контракт сообщений, нормализация `tool_calls`, Agent Tool Runtime, этапы A–G, лимиты/аудит; readiness-сценарий проверен на mock-провайдере через реальный `ModelRouter` (CI VERIFIED на `main` по PR #29) |
+| E. Автономная разработка | UNIT TESTED | Checkpoint = TaskStore + `runtime_monitor`; Telegram-контролы start/pause/resume/stop/backlog/current/history/resources/limits |
+| Part-7 безопасность/финансы/git | UNIT TESTED | Paid-guard до диспетчеризации, узкая агентская политика AGENTS.md, профили согласованы |
+| F. Vision 1.0 (изображения) | UNIT TESTED | `ai_team/attachments.py` (приватный стор), vision-gate, Telegram-интейк photo/document, CLI; PR #29 влит в `main` (`78cb606`, CI run `50568084711` зелёный — исторический CI VERIFIED на `main`); живой e2e с vision-моделью не выполнялся |
+| AUTONOMY 2.0 Part A (O3 — Tool Runtime в plan/run) | UNIT TESTED | `run_stage_tool_loop`, `--research {auto,tools,off}`, честный текстовый fallback, пред-исследование execute, 13 тестов `test_stage_tool_research.py` (CI VERIFIED на `main` по слитому milestone) |
+| AUTONOMY 2.0 Part B (O6 — зависшие workers) | UNIT TESTED | Реестр workers, heartbeat, lock, `reconcile_task_workers` (`interrupted`/`worker.recovered`), вызов из dispatcher, dashboard; 14 тестов `test_worker_recovery.py` |
+| VISION 1.1 (доступность моделей) | UNIT TESTED | `ai-team vision status [--probe]` без сети по умолчанию (вывод команды `VISION_STATUS`: `READY` / `NOT_CONFIGURED` / `VISION_UNAVAILABLE` — это строки CLI, не статусы проекта), строка `Vision:` в Telegram, 10 тестов в `test_vision_cli.py` |
+| MILESTONE 2.1 «AUTONOMOUS QUALITY ENGINE» | CI VERIFIED | Tester + Reviewer с `Tool Runtime`, gate `APPROVE`↔TESTER, лимит 2 цикла, snapshot-инвалидация, `ai-team acceptance` (16 офлайн-чеков); этот этап вошёл в `origin/main` (`f11c237` через PR #32) и проверен CI `main` |
 
-| MILESTONE 2.1 «AUTONOMOUS QUALITY ENGINE» (Parts A–E) | **CODE COMPLETE + TESTS PASSED** (локально) | независимый Tester (read-only + run_check, без stage D) и Reviewer с инструментальным циклом/честным текстовым fallback, gate APPROVE↔TESTER, лимит 2 цикла сохранён, snapshot-инвалидация и resume, `ai-team acceptance` (16 офлайн-чеков + --full/--live/--zip, санитаризированная диагностика), аудит открытых PR: закрыто 8 полностью интегрированных (#2,3,20,21,22,23,24,27 — ancestor+пустой diff), 16 с уникальными изменениями оставлены; 615 passed/105 subtests, health OK |
+Пункты, для которых код не написан (этап 2 «GitHub App», VPS/remote executors), статуса из этих 6 не имеют:
+GitHub App этап 2 остаётся планом (см. ниже и `docs/GITHUB_INTEGRATION.md`).
+
 ## 2. Открытые задачи
 
 ### O1. Реальный запуск на устройстве Android (Termux)
@@ -30,7 +34,7 @@
   процесса прошивкой) проверяемо только на устройстве.
 - **Доказательность**: код и тесты сервиса зелёные локально и в CI;
   `doctor` проверяет окружение на месте.
-- **Выгода**: подтверждённый DEPLOYED AND RUNNING, автозапуск после ребута.
+- **Что даст прогон**: фактическая проверка на устройстве для возможной отметки `DEVICE VERIFIED` и автозапуска после перезагрузки (сейчас `DEVICE VERIFIED=нет`).
 - **Сложность/риск**: низкая сложность, риск — ограничения конкретного
   устройства (честно документированы).
 - **Критерий готовности**: на устройстве: `doctor` без критических
@@ -118,8 +122,8 @@ Part-7 §10.
 
 ## 5. Ограничения (честно)
 
-- **DEPLOYED AND RUNNING не заявляется**: реального запуска на Android/24/7
-  не было.
+- **DEVICE VERIFIED и PRODUCTION READY не заявляются**: реального запуска на Android/24/7
+  не было (`DEVICE VERIFIED=нет`).
 - Codex CLI в песочнице CI не установлен — реальные codex-прогоны
   выполняет владелец; все тесты codex-путей моковые/офлайн.
 - Tool-loop на живой модели не прогонялся (см. O2); платные вызовы
@@ -141,8 +145,8 @@ Part-7 §10.
    (docs/VISION_FREE_MODEL_TEST.md) — единственный путь к честному
    «Vision работает на живой модели»; перед прогоном —
    `ai-team vision status` (новая команда, без сети).
-3. O1/O2 на устройстве владельца (статусы DEPLOYMENT READY →
-   DEPLOYED AND RUNNING только по факту).
+3. O1/O2 на устройстве владельца (`DEVICE VERIFIED` — только по факту прогона на реальном Android;
+   `PRODUCTION READY` — только отдельным решением владельца после длительного наблюдения).
 4. Единый сценарий приёмки AUTONOMY 2.0 + VISION 1.1 —
    docs/ACCEPTANCE_AUTONOMY2_VISION11.md (команды + ожидаемые результаты).
 5. O5 — по плану владельца.

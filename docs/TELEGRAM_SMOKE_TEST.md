@@ -7,11 +7,30 @@ This is a **manual, owner-run integration checklist**. It is not run by CI and m
 Use the normal isolated test suite first; it uses fixtures and fake Telegram APIs and never contacts Telegram:
 
 ```bash
-python -m pytest -q tests/test_ai_team_telegram_controller.py tests/test_ai_team_service.py
+python -m pytest -q tests/test_ai_team_telegram_controller.py tests/test_ai_team_service.py tests/test_telegram_smoke_script.py
 python scripts/telegram_controller_soak.py --run --iterations 2000
 ```
 
 The second command is a bounded, temporary-state **offline persistence soak**. It refuses to run without `--run`, accepts at most 2,000 fake updates, and its API double raises if any API method is called. It exercises inbox/offset persistence, record cap, same-process/restart deduplication, and stale redelivery after the oldest inbox record is evicted; it is not a Telegram or production soak.
+
+## Ready-made opt-in runner script
+
+Script: `python scripts/telegram_smoke_test.py` (`scripts/telegram_smoke_test.py`).
+
+- **Default (no `--run`, or `--preflight`) is strictly offline:** it prints the 9-point owner checklist and evaluates the local preflight gates (acknowledgement variable, isolated non-symlink `XDG_CONFIG_HOME`/`XDG_STATE_HOME` that are not real `~/.config` or `~/.local/state`, disposable Git root distinct from the AI TEAM checkout, bot config via `load_config()` with `0600`/private mode and no symlink, free-only policy via `load_policy()`). It never opens sockets and never starts a controller, so CI and sandbox runs cannot contact Telegram.
+- **`--run` refuses (exit code 2) unless every gate above is met**, including the exact `AI_TEAM_TELEGRAM_SMOKE=I_HAVE_A_DEDICATED_TEST_BOT_AND_DISPOSABLE_PROJECT` acknowledgement. A missing free-route policy is allowed and intentionally tests the fail-closed `/new` behaviour (step 5). Policy with `router_paid_routes`, `tookenclub` or non-allow-listed models is rejected.
+- When all gates pass, `--run --project-root /path/to/disposable-project --duration 600` starts the controller **from the AI TEAM installation code** (`ai_team/telegram_controller.py` from `TEAM_ROOT` with `PYTHONPATH` pointing at the installation and `cwd`/`--root` set to the disposable project), shows the 9-point checklist to the owner and stops its own child with `SIGINT` when `--duration` elapses or you press `Ctrl+C`. `--duration` is restricted to `10..1800` seconds (no `inf`/`nan`). Bot token values are never printed and are redacted from child diagnostics; `main()` startup errors are also redacted.
+- The script **never** assigns `INTEGRATION TESTED` or `DEVICE VERIFIED` on its own: those come only from the owner's verified manual record below.
+
+Commands for the owner on their own machine (NOT run by CI, NOT run in the sandbox):
+
+```bash
+export AI_TEAM_TELEGRAM_SMOKE=I_HAVE_A_DEDICATED_TEST_BOT_AND_DISPOSABLE_PROJECT
+export XDG_CONFIG_HOME="$HOME/.cache/ai-team-telegram-smoke/config"
+export XDG_STATE_HOME="$HOME/.cache/ai-team-telegram-smoke/state"
+python /path/to/ai-team/scripts/telegram_smoke_test.py --preflight --project-root "$HOME/.cache/ai-team-telegram-smoke/project"
+python /path/to/ai-team/scripts/telegram_smoke_test.py --run --project-root "$HOME/.cache/ai-team-telegram-smoke/project" --duration 600
+```
 
 ## Live-test safety gate
 

@@ -472,7 +472,7 @@ class SafeResumeTests(EnvIsolation):
         self.assertIn("не найдена", buffer.getvalue())
         code, out = self._main()
         self.assertEqual(code, 2)  # конфигурации нет — отказ
-        self.assertIn(f"status=router_paused", out)
+        self.assertIn("status=router_paused", out)
         self.assertIn("ВОЗОБНОВЛЕНИЕ ОТКЛОНЕНО", out)
         status, history_len = self._status()
         self.assertEqual(status, "router_paused")

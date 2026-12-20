@@ -192,7 +192,7 @@ class Scenario13WorktreeTests(DispatcherFixture):
         orchestrator = load_orchestrator()
         (self.root / "file.txt").write_text("changed after crash\n", encoding="utf-8")
         current_paths = orchestrator.git_status_paths(self.root)
-        current_hashes = orchestrator.hash_dirty_paths(self.root, current_paths)
+        orchestrator.hash_dirty_paths(self.root, current_paths)
         # Record recovery state from an earlier moment, then let the file drift.
         item = self.create_task(
             "interrupted", interrupted_stage="plan",
@@ -291,7 +291,7 @@ class Scenario15NoFreeRoutesTests(DispatcherFixture):
         self.assertEqual(len(self.sender.events("no_free_routes")), 1)
 
     def test_scenario15_missing_policy_always_pauses_never_pays(self):
-        item = self.create_task("router_paused", pause_stage="plan",
+        self.create_task("router_paused", pause_stage="plan",
                                 planner_mode="auto", error="x")
         result = self.dispatcher.step()
         self.assertEqual(result["action"], "idle")
@@ -358,7 +358,7 @@ class Scenario17PaidSafetyTests(DispatcherFixture):
         # …but the free allow-list is empty: the dispatcher must wait, never
         # fall back to the paid approval.
         self.write_policy({"planner": []})
-        item = self.create_task("router_paused", pause_stage="plan",
+        self.create_task("router_paused", pause_stage="plan",
                                 planner_mode="router", error="x")
         result = self.dispatcher.step()
         self.assertEqual(result["action"], "idle")
@@ -404,14 +404,14 @@ class Scenario17PaidSafetyTests(DispatcherFixture):
         }), encoding="utf-8")
         with self.assertRaises(RouterPolicyError):
             load_policy()
-        item = self.create_task("router_paused", pause_stage="plan",
+        self.create_task("router_paused", pause_stage="plan",
                                 planner_mode="router", error="x")
         result = self.dispatcher.step()
         self.assertEqual(result["action"], "idle")
         self.assertEqual(self.runner.calls, [])
 
     def test_route_config_error_requires_owner_not_retries(self):
-        item = self.create_task("router_paused", pause_stage="review",
+        self.create_task("router_paused", pause_stage="review",
                                 reviewer_mode="router",
                                 error="HTTP 401 unauthorized")
         result = self.dispatcher.step()
@@ -660,7 +660,7 @@ class OrphanedWorkerTests(DispatcherFixture):
 
 class FailureBackoffTests(DispatcherFixture):
     def test_repeated_failures_back_off_then_request_intervention(self):
-        item = self.create_task("interrupted", interrupted_stage="plan",
+        self.create_task("interrupted", interrupted_stage="plan",
                                 recovery_paths=[], recovery_hashes={})
         self.runner.codes = [2, 2, 2, 2]
         first = self.dispatcher.step()
@@ -720,7 +720,7 @@ class QuotaPauseTests(DispatcherFixture):
             return False, "лимит исчерпан", 120.0
 
         dispatcher = self.make_dispatcher(quota_probe=probe)
-        item = self.create_task("quota_paused", pause_stage="plan",
+        self.create_task("quota_paused", pause_stage="plan",
                                 planner_mode="codex")
         result = dispatcher.step()
         self.assertEqual(result["action"], "idle")

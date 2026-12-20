@@ -86,7 +86,11 @@ python .codex/tools/ai_team_orchestrator.py acceptance --zip
 
 ## 6. Честность статусов
 
-- Локально: код + тесты + документация (CODE COMPLETE + TESTS PASSED).
-- DEPLOYED AND RUNNING не заявляется без реального запуска на Termux.
-- Live-проверки не выполнялись в песочнице разработки (нет ключей) —
-  статусы в отчёте честно отражают NOT_CONFIGURED/NOT_TESTED.
+В статусном отчёте используются строго 6 статусов: IMPLEMENTED, UNIT TESTED, CI VERIFIED,
+INTEGRATION TESTED, DEVICE VERIFIED, PRODUCTION READY. (`PASS`, `FAIL`, `WARNING`,
+`NOT_CONFIGURED`, `NOT_TESTED` выше — значения отдельных проверок `ai-team acceptance`,
+а не статусы готовности проекта.)
+
+- Локально: код и тесты соответствуют IMPLEMENTED и UNIT TESTED; CI VERIFIED ставится только по зелёному CI конкретного commit.
+- INTEGRATION TESTED с живыми сервисами, DEVICE VERIFIED на устройстве (`DEVICE VERIFIED=нет` в песочнице) и PRODUCTION READY без реального прогона на Termux не заявляются.
+- Live-проверки не выполнялись в песочнице разработки (нет ключей): мок-тесты и офлайн-проверки этот пробел не закрывают.

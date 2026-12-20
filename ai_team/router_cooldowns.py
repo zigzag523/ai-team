@@ -61,7 +61,7 @@ def _write_unlock(stream: Any, path: Path, data: dict) -> None:
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2)
+            json.dump(data, handle, ensure_ascii=False, indent=2, allow_nan=False)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -80,15 +80,40 @@ def route_key(provider: str, model: str) -> str:
     return f"{provider}/{model}"
 
 
+def _active_retry_at(entry: Any, current: float | None = None) -> float | None:
+    """Return a valid active cooldown deadline, ignoring corrupt/non-finite values.
+
+    Legitimate cooldowns never exceed ``time.time() + MAX_BACKOFF_SECONDS`` at
+    write time. Bounding by ``current + MAX_BACKOFF_SECONDS`` also guarantees
+    callers (Dispatcher ``Event.wait``, orchestrator waits, Router sleeps) never
+    receive ``inf`` or huge timestamps that overflow ``threading`` timeouts.
+    """
+    if not isinstance(entry, dict):
+        return None
+    retry_at = entry.get("retry_at")
+    now_value = time.time() if current is None else current
+    if (
+        isinstance(now_value, bool) or not isinstance(now_value, (int, float))
+        or not math.isfinite(float(now_value))
+    ):
+        return None
+    current_float = float(now_value)
+    if (
+        isinstance(retry_at, bool) or not isinstance(retry_at, (int, float))
+        or not math.isfinite(float(retry_at))
+    ):
+        return None
+    retry_float = float(retry_at)
+    if current_float < retry_float <= current_float + MAX_BACKOFF_SECONDS:
+        return retry_float
+    return None
+
+
 def route_retry_at(provider: str, model: str, now: float | None = None) -> float | None:
     stream, path, data = _read_locked()
     try:
         entry = data["routes"].get(route_key(provider, model))
-        retry_at = entry.get("retry_at") if isinstance(entry, dict) else None
-        current = time.time() if now is None else now
-        if isinstance(retry_at, (int, float)) and retry_at > current:
-            return float(retry_at)
-        return None
+        return _active_retry_at(entry, now)
     finally:
         fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
         stream.close()
@@ -125,18 +150,30 @@ def _mark_route(provider: str, model: str, *,
     try:
         key = route_key(provider, model)
         old = data["routes"].get(key, {})
-        failures = min(int(old.get("failures", 0)) + 1, 16) if isinstance(old, dict) else 1
-        delay = min(INITIAL_BACKOFF_SECONDS * (2 ** (failures - 1)), MAX_BACKOFF_SECONDS)
+        try:
+            previous_failures = int(old.get("failures", 0)) if isinstance(old, dict) else 0
+        except (TypeError, ValueError, OverflowError):
+            previous_failures = 0
+        previous_failures = max(0, min(previous_failures, 15))
+        failures = previous_failures + 1
+        delay = min(float(INITIAL_BACKOFF_SECONDS * (2 ** (failures - 1))), float(MAX_BACKOFF_SECONDS))
         if retry_after is not None:
-            delay = min(max(delay, retry_after), MAX_BACKOFF_SECONDS)
-        retry_at = time.time() + delay
-        # Keep a bounded registry; expired entries are the first to go.
+            delay = min(max(delay, float(retry_after)), float(MAX_BACKOFF_SECONDS))
+        now_value = time.time()
+        if (
+            isinstance(now_value, bool) or not isinstance(now_value, (int, float))
+            or not math.isfinite(float(now_value))
+        ):
+            raise RouterCooldownError("Clock is invalid; cooldown was not written.")
+        now = float(now_value)
+        retry_at = now + delay
+        if not math.isfinite(retry_at) or retry_at <= now:
+            raise RouterCooldownError("Cooldown timestamp is invalid.")
+        # Keep a bounded registry; expired/corrupt entries are the first to go.
         if len(data["routes"]) >= MAX_COOLDOWN_ENTRIES:
-            now = time.time()
             expired = [
                 name for name, entry in data["routes"].items()
-                if isinstance(entry, dict)
-                and (not isinstance(entry.get("retry_at"), (int, float)) or entry["retry_at"] <= now)
+                if not isinstance(entry, dict) or _active_retry_at(entry, now) is None
             ]
             for name in expired[:len(data["routes"]) - MAX_COOLDOWN_ENTRIES + 1]:
                 data["routes"].pop(name, None)
@@ -174,7 +211,13 @@ def mark_route_success(provider: str, model: str) -> None:
 
 
 def format_retry_time(timestamp: float) -> str:
-    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="seconds")
+    try:
+        value = float(timestamp)
+        if isinstance(timestamp, bool) or not math.isfinite(value) or value < 0 or value > 4_102_444_800:
+            return "некорректное время"
+        return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="seconds")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "некорректное время"
 
 
 def cooldown_status() -> str:
@@ -186,8 +229,8 @@ def cooldown_status() -> str:
         for key, value in sorted(data.get("routes", {}).items()):
             if not isinstance(value, dict):
                 continue
-            retry_at = value.get("retry_at")
-            if isinstance(retry_at, (int, float)) and retry_at > now:
+            retry_at = _active_retry_at(value, now)
+            if retry_at is not None:
                 status = value.get("status")
                 cause = f"HTTP {status}" if status is not None else "network"
                 entries.append(

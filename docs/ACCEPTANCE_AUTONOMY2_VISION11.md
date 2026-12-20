@@ -3,7 +3,8 @@
 Единый живой сценарий. Выполняется **на устройстве владельца (Termux)** или
 в окружении с настоящими бесплатными ключами. Локальные мок-тесты и CI
 зелёные, но **не заменяют** этот прогон: без него статусы
-«работает на живой модели» / DEPLOYED AND RUNNING не заявляются.
+`INTEGRATION TESTED` (с живыми сервисами), `DEVICE VERIFIED` (на устройстве) и
+`PRODUCTION READY` не заявляются.
 
 Длительность: ~20–40 минут. Стоимость: 0 — используются только
 бесплатные маршруты из allow-list владельца; платные вызовы запрещены.
@@ -124,6 +125,7 @@ lock событие `worker.hung` приходит в Telegram **один раз
 | Recover drill | kill + `ai-team recover` | interrupted + worker_recovery + 1 событие |
 | Dashboard | Telegram 📊 | воркеры/восстановление/Vision-строка |
 
-Статусы в отчёте: CODE COMPLETE / TESTS PASSED / DEPLOYMENT READY /
-DEPLOYED AND RUNNING — последний только по факту выполнения этого
-сценария на устройстве.
+Статусы в отчёте — строго из шести разрешённых: IMPLEMENTED, UNIT TESTED, CI VERIFIED,
+INTEGRATION TESTED, DEVICE VERIFIED, PRODUCTION READY. `INTEGRATION TESTED` с живыми
+сервисами, `DEVICE VERIFIED` и `PRODUCTION READY` ставятся только по факту выполнения
+этого сценария на реальном устройстве владельца (в песочнице: `DEVICE VERIFIED=нет`).

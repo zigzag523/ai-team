@@ -52,21 +52,41 @@ class Notifier:
 
     def send(self, event: str, text: str,
              min_interval: float | None = None) -> bool:
-        """Send *event* unless deduplicated; returns True when delivered/queued."""
+        """Send *event* unless deduplicated; returns True only when delivered.
+
+        Deduplication stamps written by ``should_notify`` are rolled back when
+        delivery raises so a Telegram/network outage does not silently suppress
+        a crash alert once connectivity returns.
+        """
+        stamp_now = self._now()
+        reserved = False
         try:
-            if not should_notify(self.root, event, self._now(), min_interval):
+            if not should_notify(self.root, event, stamp_now, min_interval):
                 return False
+            reserved = True
         except SupervisionError:
             # Broken dedup state must not swallow a critical alert.
             pass
         sender = self._resolve_sender()
         if sender is None:
+            if reserved:
+                try:
+                    from ai_team.supervision import _rollback_undelivered_notification
+                    _rollback_undelivered_notification(self.root, event, stamp_now)
+                except Exception:  # noqa: BLE001
+                    pass
             print(f"[уведомление:{event}] {text}", file=sys.stderr)
             return False
         try:
             sender(event, text)
             return True
         except Exception as exc:  # noqa: BLE001
+            if reserved:
+                try:
+                    from ai_team.supervision import _rollback_undelivered_notification
+                    _rollback_undelivered_notification(self.root, event, stamp_now)
+                except Exception:  # noqa: BLE001
+                    pass
             print(f"[уведомление:{event}] не доставлено: {type(exc).__name__}",
                   file=sys.stderr)
             return False

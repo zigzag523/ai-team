@@ -1597,7 +1597,7 @@ class TestRepositoryUI(unittest.TestCase):
         self.assertEqual(active_project()["id"], first["id"])
 
     def test_select_repo_switches_active(self):
-        first = self._add_repo("https://github.com/a/one")
+        self._add_repo("https://github.com/a/one")
         second = self._add_repo("https://github.com/a/two")
         from ai_team import service as service_module
         with unittest.mock.patch.object(service_module, "component_pid",
@@ -1610,7 +1610,7 @@ class TestRepositoryUI(unittest.TestCase):
         self.assertIn("При следующем запуске", text)
 
     def test_select_repo_offers_service_restart_when_running(self):
-        first = self._add_repo("https://github.com/a/one")
+        self._add_repo("https://github.com/a/one")
         second = self._add_repo("https://github.com/a/two")
         # AUTONOMY 3.0: Supervisor status is the authoritative source (not legacy PID files).
         with unittest.mock.patch.object(

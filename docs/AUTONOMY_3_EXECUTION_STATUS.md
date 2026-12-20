@@ -1,145 +1,129 @@
 # AUTONOMY 3.0 — Execution Status
 
-Branch: `arena/f4ae39c6-ai-team` (Arena session branch; PR targets `main`).
-Note: the task text named `feat/autonomy-3-supervisor`, but the session branch is fixed by the
-platform to `arena/f4ae39c6-ai-team`; all work is done on the session branch instead
-(branch-name deviation, documented here and in the PR).
+Этот документ фиксирует историю реализации AUTONOMY 3.0 (этапы A–H из PR #33, ветка
+`arena/f4ae39c6-ai-team`) и актуальный статус объединённого кода на сессионной ветке
+**`arena/26417c08-ai-team`**.
 
-Base commit (branch note): `06fd51fa045fe947f45f2276b6bcd9659abea9a4` (HEAD `06fd51f` at start).
-At Stage H the branch was **merged with the current `origin/main` = `f11c237`** (PR #32, AUTONOMY 2
-/ Quality Engine era: `ai_team/service.py`, `runtime_monitor`, `worktrees`, `provider_platform`,
-policy rewrite) — merge commit `2167a11`, all conflicts resolved, full suite green afterwards.
+## Ветки и базовые точки (факты Git)
 
-## Status legend
-- [ ] not started
-- [~] in progress
-- [x] done and tested
-- [!] blocked / NOT TESTED (requires external resource)
+- Исходная реализация AUTONOMY 3.0 делалась на Arena-ветке `arena/f4ae39c6-ai-team` (PR #33,
+  head `6a74e3e892f48b085f96d3551a607186b3ea28d2`) от точки `06fd51fa`, с последующим
+  слиянием `origin/main` = `f11c237` (merge `2167a11`, эпоха AUTONOMY 2 / Quality Engine).
+  Имя ветки платформа фиксировала сама, поэтому спецификационное имя ветки не использовалось.
+- Telegram-панель поверх Supervisor дорабатывалась в stacked PR #34 (head `7a21239`, base
+  `arena/f4ae39c6-ai-team`).
+- На текущей сессионной ветке `arena/26417c08-ai-team` оба PR (#33 и #34) **влиты** в ветку
+  (коммиты интеграции `b2be5fc` и merge `5fa6153b6de44d8e506cddb24bda1851da06e45c`), но сами
+  удалённые PR #33/#34 в `origin/main` **не влиты и не закрывались агентом** — ветки и PR
+  управляются только владельцем. `main` и `origin/main` (`f11c237`) агент не изменял.
 
-## Progress
+## Допустимые статусы (строго 6)
 
-### Этап A — Изучение существующего кода [x]
-- HEAD/main checked; baseline test suite green: **206 passed, 13 subtests passed**.
-- Studied: `.codex/tools/ai_team_orchestrator.py` (CLI, TaskStore pipeline, `MAX_REPAIR_CYCLES=2`,
-  `resume`/`recover`/`watch`, quota/router pause statuses), `ai_team/task_store.py`,
-  `ai_team/telegram_controller.py` (polling loop + job queue), `ai_team/router_policy.py`
-  (free allow-list, Tooken Club paid-only), `router_budget.py`, `router_cooldowns.py`,
-  `codex_usage.py`, scripts, tests.
-- No existing Supervisor/heartbeat/lease code on the base — these are new AUTONOMY 3.0 components.
-- (Stage H correction: the base snapshot was stale; `origin/main` had advanced with AUTONOMY 2
-  components named in the task — `service.py`, `RuntimeMonitor`, worktrees, worker recovery.
-  They were merged in and integrated, see Stage H.)
+В этом документе используются только шесть статусов:
+`IMPLEMENTED`, `UNIT TESTED`, `CI VERIFIED`, `INTEGRATION TESTED`, `DEVICE VERIFIED`, `PRODUCTION READY`.
 
-### Этап B — Supervisor [x]
-- `ai_team/supervision.py` — primitives: PID identity + PID-reuse detection (zombie-aware
-  liveness), BackoffPolicy (exp + jitter, capped), RestartBudget (rolling window),
-  SupervisorStateStore (atomic JSON, flock, corrupt-file quarantine), heartbeats,
-  single-instance locks, notification dedup, `collect_autonomy_status`.
-- `ai_team/supervisor.py` — independent Supervisor: manages `dispatcher` + `telegram`
-  components, crash/hang/PID-reuse detection, backoff+jitter restarts, restart budget with
-  `waiting_budget` state + notifications, graceful stop vs crash distinction, adoption of
-  still-alive components after supervisor restart, CLI `run/start/stop/restart/status/doctor/logs`.
-- Fixed during development: zombie PIDs counted as alive (stalled terminate loops),
-  sub-second timestamp truncation bypassing backoff, stop path erasing crash diagnostics,
-  notification dedup lives in the production `Notifier` path (Stage C).
-- Tests: `tests/test_autonomy3_supervision.py` (24) + `tests/test_autonomy3_supervisor.py` (19)
-  → scenarios 1–11 covered; **43 tests green**.
+---
 
-### Этап C — Recovery [x]
-- `ai_team/leases.py` — per-task lease files (TTL, owner-PID liveness, stale reclaim,
-  `hold_task_lock` mirroring the orchestrator's `task-<id>.lock` flock).
-- `ai_team/notify.py` — `Notifier` with `should_notify` dedup (crash 300s, budget 1800s),
-  fail-open, never raises; lazy default sender via telegram_controller (offline-safe → None).
-- `ai_team/dispatcher.py` — autonomous advancement: orphaned active stages → interrupted under
-  the task lock, resume of interrupted/quota_paused/router_paused, single-instance flock,
-  heartbeats, failure backoff (60s→3600s, ≥3 → intervention), `dispatcher-state.json` bookkeeping.
-- `recover` command in orchestrator/supervisor surfaces `recover_tasks` for orphans.
+## Итог на текущей ветке `arena/26417c08-ai-team` (6 статусов)
 
-### Этап D — Router и квоты [x]
-- Free-route-only `_router_decision`: `approved_routes` (confirmed free allow-list only),
-  config-error → intervention, day-limit → UTC-day wait, no free routes → `no_free_routes`
-  pause + 900s re-check (no busy loop, no model calls), cooldown → earliest `retry_at`.
-- Quota probe with 60s cache; unknown quota defers (never retries models to find out).
-- Paid safety: Router is free-only (AUTONOMY 2: `llm_router.PROVIDERS` = gemini/openrouter,
-  policy schema rejects any paid/legacy key, `PAID_PROVIDERS={tookenclub}`); dispatcher resumes
-  only on a confirmed free route; legacy `paid-router` task mode rejected by TaskStore —
-  dispatcher guard removed as dead code (verified by rewritten scenario 17 tests).
+- **IMPLEMENTED** — Supervisor, Dispatcher, leases/locks, восстановление задач, free-only Router policy и cooldowns, панель Telegram от Supervisor, Termux boot/service скрипты объединены в одной кодовой базе вместе с модулями `origin/main` (`f11c237`, Quality Engine / `ProviderPlatform` / `ai_team.service`). Дополнительно в дереве этой ветки внесены исправления гонок heartbeat и блокировок, поведения `auto_pipeline_complete`, передачи `AI_TEAM_PROJECT_ROOT` в `50-ai-team.sh`, безопасного redact-секретов до обрезки текста и атомарности JSON/budget-записей (подробно в `docs/ARENA_CONTINUATION_STATUS.md`).
+- **UNIT TESTED** — полный локальный набор тестов на Python 3.11 проходит зелёным при изоляции `HOME`/`XDG_*` каждого теста через `tests/conftest.py`: **975 passed, 123 subtests passed**.
+- **INTEGRATION TESTED** — подтверждён **локальными** интеграционными сценариями нескольких компонентов на Linux (реальные Git-репозитории, `flock`, SIGKILL дочерних процессов, перезапуск процессов, durable inbox/offset, offline soak на 2,000 fake updates — без сети к Telegram и LLM). Живые внешние сервисы (Telegram Bot API, реальные LLM/Codex) здесь **не проверены** — их живой `INTEGRATION TESTED` не заявляется.
+- **CI VERIFIED** — для предыдущего пуша этой ветки (`5fa6153`) GitHub Actions run `50646211179` завершился `success`. Актуальный CI-статус последнего пуша: ожидается после пуша этой ветки (ID run и итог фиксируются в `docs/ARENA_CONTINUATION_STATUS.md`).
+- **DEVICE VERIFIED** — `DEVICE VERIFIED=нет` (Android-устройства в среде разработки нет; прогон выполняется владельцем по 18 сценариям `docs/TERMUX_18_SCENARIOS.md`).
+- **PRODUCTION READY** — не заявляется: требуются реальный Android, живой opt-in Telegram smoke и живые free-маршруты по решению владельца, плюс длительное наблюдение.
 
-### Этап E — Termux [x]
-- `scripts/ai-team-service` (+x): `start|stop|restart|status|doctor|logs|run`,
-  `check-supervisor`, `check-dispatcher`, `recover`, `dispatcher …`, `install-autostart`
-  passthrough to `ai_team.service`; accepts `--project-root X` (leading and trailing) for
-  Termux:Boot scripts and the Telegram repo switcher; `help` exits 0, unknown exits 2.
-- `scripts/termux/boot/50-ai-team.sh` (+x): Termux:Boot hook, `termux-wake-lock` when available,
-  never fails hard (`exit 0`), honest battery/24-7 caveat in output.
-- `scripts/termux/install-boot.sh` (+x): installs the hook into `~/.termux/boot/`.
+## Что сознательно НЕ подтверждено (честные границы 6 статусов)
 
-### Этап F — Telegram [x]
-- Telegram imports (`collect_autonomy_status`, `format_autonomy_report`, `write_heartbeat`),
-  `🛰 Автономия` button in `main_keyboard` → `home:supervisor`, `_show_supervisor()`,
-  `/supervisor` command + BOT_COMMANDS entry, autonomy block in the dashboard (`_show_status`),
-  help line, `task_keyboard` resume for `changes_required` (+ `_resume_task` accepts it with
-  stage fallback `execute`), `_start_heartbeat()` (write immediately + 15s daemon thread)
-  called at the start of `run()`.
-- Notifications deduped in `Notifier` (single dedup point); telegram panel renders without state.
+Эти пункты открыты и требуют ресурсов владельца; раньше в конце документа стояла ошибочная
+фраза об отсутствии любой оставшейся работы — она противоречила фактам и удалена:
 
-### Этап G — Тестирование [x]
-- Full suite after merge: **709 passed, 106 subtests passed in ~22s** (Python 3.11, pytest 9.x).
-- `python3 scripts/health_check.py` → `[OK] Required project files: 21`,
-  `[OK] Python syntax: 88 files`, no network.
-- Live smoke test (Stage G, pre-merge): `ai-team-service start` → supervisor+dispatcher running
-  with heartbeat, Telegram crash-looped on missing config with visible backoff (restart_count 2),
-  `stop` → graceful shutdown of both components, status healthy.
-- Scenario coverage: 1–11 Supervisor (crash/dedup, stale heartbeat, hang, restore, duplicates,
-  PID reuse, graceful stop, backoff, budget, state restore); 12–20+ dispatcher (recovery, worktree,
-  leases, quota/router pause, paid safety, repair limit, graceful shutdown, no duplicate workers);
-  resume(changes_required) fresh manual round; integration (CLI/scripts/termux/health);
-  telegram autonomy panel/heartbeat; plus all AUTONOMY 2 tests from `main` remain green.
+1. **`DEVICE VERIFIED`** — `DEVICE VERIFIED=нет`: реальный Android/Termux, приложение Termux:Boot,
+   реальный `termux-wake-lock` и поведение прошивки при экономии батареи не проверялись.
+   Чек-лист из 18 сценариев для владельца: `docs/TERMUX_18_SCENARIOS.md`.
+2. **`INTEGRATION TESTED` (живой Telegram Bot API)** — контроллер и панель проверены только с Fake API;
+   ни одного сетевого вызова в `api.telegram.org` из песочницы не делалось. Опт-in скрипт для
+   владельца на **отдельном тестовом боте** и одноразовом проекте: `scripts/telegram_smoke_test.py`,
+   инструкция: `docs/TELEGRAM_SMOKE_TEST.md`.
+3. **`INTEGRATION TESTED` (живые LLM / Codex)** — реальные вызовы моделей/Codex из песочницы не выполнялись
+   (нет разрешённых ключей; платные маршруты запрещены). Может запускаться владельцем только на
+   явно разрешённых **бесплатных** маршрутах.
+4. **Длительный прогон 5–10 часов на устройстве (`PRODUCTION READY`)** — непрерывный многочасовой
+   прогон не проводился; есть только ограниченные backoff/budget/lock/soak-тесты.
 
-### Этап H — Документация и PR [x]
-- README: «Автономная работа (AUTONOMY 3.0)» section (service commands, architecture,
-  Termux:Boot, honest Android 24/7 caveats) + release-limits bullet.
-- `docs/ARCHITECTURE.md`: «Автономность и надёжность процессов (AUTONOMY 3.0)» section
-  (coexists with main's Quality Engine section).
-- This status file updated; full suite + health_check green; commit(s) pushed; PR opened
-  against `main`: **https://github.com/zigzag523/ai-team/pull/33** (state OPEN, mergeable,
-  CI `test (3.11/3.12/3.13)` all pass).
+---
 
-## Changed files
-New: `ai_team/supervision.py`, `ai_team/supervisor.py`, `ai_team/leases.py`,
-`ai_team/notify.py`, `ai_team/dispatcher.py`, `scripts/ai-team-service`,
-`scripts/termux/boot/50-ai-team.sh`, `scripts/termux/install-boot.sh`,
-`tests/test_autonomy3_{supervision,supervisor,dispatcher,integration,telegram}.py`,
-`docs/AUTONOMY_3_EXECUTION_STATUS.md`.
-Modified: `.codex/tools/ai_team_orchestrator.py` (resume `changes_required`, supervisor CLI),
-`ai_team/telegram_controller.py` (panel/heartbeat), `scripts/health_check.py` (REQUIRED list),
-`README.md`, `docs/ARCHITECTURE.md`.
-Merge: `origin/main` (`f11c237`) merged into the branch (commit `2167a11`); conflicts resolved in
-orchestrator / telegram_controller / ARCHITECTURE / `scripts/ai-team-service` (add/add).
+## Историческая сводка этапов A–H (реализация PR #33, сохранена как протокол работ)
 
-## Tests
-- Baseline before changes: 206 passed / 13 subtests.
-- After AUTONOMY 3.0 (pre-merge): 298 passed / 13 subtests (101 new tests).
-- After merging current `main` (final): **709 passed / 106 subtests / 0 failed**.
+### Этап A — Изучение существующего кода
+- **Статус этапа:** IMPLEMENTED (анализ выполнен; это этап анализа, не отдельный runtime-компонент).
+- Базовый набор тестов до изменений: **206 passed, 13 subtests passed**.
+- Изучены `.codex/tools/ai_team_orchestrator.py` (`MAX_REPAIR_CYCLES=2`, `resume`/`recover`/`watch`),
+  `ai_team/task_store.py`, `ai_team/telegram_controller.py`, `ai_team/router_policy.py`, квоты и cooldown.
+- Первоначальный снапшот оказался старше `origin/main`; в этапе H влит актуальный `f11c237` (AUTONOMY 2).
 
-## NOT TESTED (honest markers)
-- [!] Real Android/Termux device: Termux:Boot hook, `termux-wake-lock`, manufacturer battery
-  optimization — NOT TESTED on a real device (no device in this environment). Code paths are
-  covered by content/behavior tests only.
-- [!] Real Telegram API: panel and notifications were tested with fakes only; no real network
-  calls were made (AGENTS.md offline rule).
-- [!] Real Codex/LLM/paid API calls: NOT TESTED (no credentials, no network permission).
-- [!] Long-run 5–10h operation: bounded by backoff/budget tests and the live smoke test;
-  a continuous multi-hour run was NOT performed in this session.
+### Этап B — Supervisor
+- **Статусы этапа:** IMPLEMENTED, UNIT TESTED (локально в PR #33 и в текущей ветке).
+- `ai_team/supervision.py`: PID-идентичность и защита от PID-reuse (учёт zombie), `BackoffPolicy`,
+  `RestartBudget`, `SupervisorStateStore` (атомарная запись, карантин битого JSON), heartbeat,
+  single-instance locks, дедуп уведомлений, `collect_autonomy_status`.
+- `ai_team/supervisor.py`: независимый Supervisor над `dispatcher` и `telegram`: контроль живости,
+  restart с backoff+jitter и бюджетом (`waiting_budget`), различие graceful stop и crash,
+  усыновление живых компонентов после рестарта Supervisor, CLI `run/start/stop/restart/status/doctor/logs`.
 
-## Remaining work / next task
-None — all spec stages complete; see PR.
+### Этап C — Recovery
+- **Статусы этапа:** IMPLEMENTED, UNIT TESTED.
+- `ai_team/leases.py`: lease-файлы задач (TTL, проверка PID владельца, захват устаревшего lease,
+  `hold_task_lock` под тем же `task-<id>.lock` `flock`, что у оркестратора).
+- `ai_team/notify.py`: `Notifier` с дедупликацией `should_notify`, защищённым от исключений вызовом и
+  отложенным sender (без сети печатает в `stderr`).
+- `ai_team/dispatcher.py`: перевод осиротевших активных этапов в `interrupted` под `task_lock`,
+  возобновление `interrupted`/`quota_paused`/`router_paused`, single-instance lock, backoff неудач
+  (60s→3600s) и уведомление об интервенции после 3 повторов.
 
-## Continuation commands
-```bash
-cd /home/user/ai-team
-.venv/bin/python -m pytest -q          # full suite (на 2026-12-20: 832 passed + 118
-                                         # subtests; истинный эталон — зелёный CI PR #33)
-python3 scripts/health_check.py
-git status && git log --oneline -3
-```
+### Этап D — Router и квоты (free-only)
+- **Статусы этапа:** IMPLEMENTED, UNIT TESTED.
+- Решения о паузе основаны только на `approved_routes` (подтверждённый бесплатный allow-list):
+  ошибка политики → интервенция; дневной лимит → ожидание следующего UTC-дня; нет free-маршрутов →
+  пауза `no_free_routes` (без busy-loop и без обращений к моделям); cooldown → ожидание `retry_at`.
+- Платные маршруты запрещены: `PAID_PROVIDERS={"tookenclub"}`, политика отвергает платные и легаси-поля,
+  `TaskStore` не принимает режим `paid-router`.
+
+### Этап E — Termux
+- **Статусы этапа:** IMPLEMENTED, UNIT TESTED; `DEVICE VERIFIED=нет`.
+- `scripts/ai-team-service`: lifecycle (`start|stop|restart|status|doctor|logs|run`), диагностика
+  `check-supervisor`/`check-dispatcher`, `recover`, `dispatcher`, `install-autostart`, `--project-root`.
+- `scripts/termux/boot/50-ai-team.sh` и `scripts/termux/install-boot.sh`: `termux-wake-lock` при наличии,
+  `exit 0` без жёсткого падения Termux:Boot и честные оговорки про батарею и 24/7.
+- На текущей ветке дополнительно: `50-ai-team.sh` читает `service.env` (не из symlink) и пробрасывает
+  `AI_TEAM_PROJECT_ROOT` в `ai-team-service --project-root ... start`.
+
+### Этап F — Telegram
+- **Статусы этапа:** IMPLEMENTED, UNIT TESTED; для живого Telegram API — см. раздел ограничений выше.
+- Кнопка `🛰 Автономия` → `home:supervisor` (`_show_supervisor`), команда `/supervisor`, блок автономии в дашборде,
+  кнопка resume для `changes_required`, heartbeat контроллера (15s daemon thread с штатной остановкой).
+- Уведомления проходят через единый `Notifier`; ошибки диагностики состояния показываются честно
+  («Состояние автономии временно недоступно»), а `stuck`/`hung`/мёртвый `running` не окрашиваются зелёным.
+
+### Этап G — Тестирование (исторический снимок в PR #33)
+- **Статусы этапа:** UNIT TESTED; CI VERIFIED относился к head `6a74e3e` ветки `arena/f4ae39c6-ai-team`.
+- Исторические счётчики PR #33 (для сверки происхождения кода, не текущего diff): после слияния `main`
+  на ветке PR #33 было **709 passed, 106 subtests passed** (Python 3.11). Актуальный счётчик этой
+  ветки приведён в верхнем блоке «Итог на текущей ветке».
+- Локальный smoke на этапе G (в песочнице без Telegram-конфига): `ai-team-service start` поднимал Supervisor
+  и Dispatcher с heartbeat, Telegram-компонент с отсутствующим конфигом перезапускался с backoff, `stop` —
+  штатная остановка.
+
+### Этап H — Документация и интеграция (PR #33)
+- **Статусы этапа:** IMPLEMENTED; CI VERIFIED для `6a74e3e` (run-ы PR #33, описание в `docs/ARENA_CONTINUATION_STATUS.md`).
+- `README.md` («Автономная работа (AUTONOMY 3.0)») и `docs/ARCHITECTURE.md` («Автономность и надёжность
+  процессов (AUTONOMY 3.0)») дополнены описанием Supervisor/Dispatcher, Termux и free-only ограничений.
+
+## Ключевые файлы AUTONOMY 3.0
+
+Новые модули: `ai_team/supervision.py`, `ai_team/supervisor.py`, `ai_team/leases.py`, `ai_team/notify.py`,
+`ai_team/dispatcher.py`. Скрипты: `scripts/ai-team-service`, `scripts/termux/boot/50-ai-team.sh`,
+`scripts/termux/install-boot.sh`. Основные тесты: `tests/test_autonomy3_supervision.py`,
+`tests/test_autonomy3_supervisor.py`, `tests/test_autonomy3_dispatcher.py`,
+`tests/test_autonomy3_integration.py`, `tests/test_autonomy3_telegram.py`,
+`tests/test_autonomy3_pipeline_continuity.py`.

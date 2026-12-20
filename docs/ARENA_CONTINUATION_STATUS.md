@@ -1,92 +1,176 @@
 # Arena continuation status
 
-Снимок состояния на **2026-12-20 (UTC)**. Это журнал продолжения работы, а не заявление о готовности проекта.
+Снимок на **2026-12-20 (UTC)** для сессионной ветки **`arena/26417c08-ai-team`**.
+Это журнал фактов и уровней проверки, а не заявление о готовности к эксплуатации.
 
-## Git и границы
+## Git и границы действий
 
-- Репозиторий: `zigzag523/ai-team`; remote `origin` остаётся `https://github.com/zigzag523/ai-team.git`.
-- Текущая ветка: `arena/2c0a9c37-ai-team` (active). Ветку не переключал.
-- Активная ветка `arena/2c0a9c37-ai-team`; текущий HEAD `37a710905d4f6af4a1631fc2b92b7bac09acc4ae` (`Harden autonomy and Telegram lifecycle safety`), отправлен в origin. Родительская база и `origin/main` остаются `f11c237d6fc6e196513429b7c35b868c3bd645af`; `main` не изменял.
-- `origin` остаётся `https://github.com/zigzag523/ai-team.git`; после push `git status` был чистым. Reflog/checkout не переключался; другие ветки не создавались.
-- PR #33/#34 не изменял, не закрывал и не сливал; ветки не удалял.
+- Репозиторий: `zigzag523/ai-team` (`origin` — `https://github.com/zigzag523/ai-team.git`).
+- Активная ветка сессии: `arena/26417c08-ai-team` (переключения веток не было, новые ветки не создавались).
+- Базовый commit ветки от `main`: `f11c237d6fc6e196513429b7c35b868c3bd645af` (`f11c237`). Ветки `main` и `origin/main` равны `f11c237` и **не изменялись**.
+- Предыдущий пуш сессии: `5fa6153b6de44d8e506cddb24bda1851da06e45c` (merge `07c0523` + PR #33/#34); для него GitHub Actions run `50646211179` (`push` ветки `arena/26417c08-ai-team`) завершился `success`.
+- Правки, описанные в разделах ниже, сначала проверяются локально (полный `pytest -q` и `scripts/health_check.py`), затем отправляются обычным `git push origin arena/26417c08-ai-team` (без force-push). Актуальные ID CI-run последнего пуша записаны в блоке «Уровни подтверждения».
+- **PR:** агент не создавал, не закрывал, не сливал и не перенацеливал ни один PR и не менял удалённые ветки PR. Классификация открытых PR ниже — аналитическая рекомендация владельцу, решения принимает только владелец.
+- Платные маршруты (`allow_paid`, провайдер Tooken Club) нигде не включались; Router остаётся строго free-only.
 
-## Интеграционное состояние PR #33 / #34
+## Как связаны PR #33 и #34 с текущей веткой
 
-### PR #33
+- **PR #33** (`AUTONOMY 3.0: независимый Supervisor...`): открыт на GitHub, `head` = `6a74e3e892f48b085f96d3551a607186b3ea28d2` (`arena/f4ae39c6-ai-team`), `base` = `main`. По `git rev-list` к `origin/main` (`f11c237`): отстаёт на 0 коммитов и содержит 26 коммитов поверх `origin/main` (то есть ветка линейно над `main`). На GitHub его итоговые CI-статусы зелёные; в песочнице проверены локальные снимки.
+- **PR #34** (`Fix Telegram autonomy panel to use Supervisor state`): открыт на GitHub, `head` = `7a212395ddc04cf36b315da1cc911c2b0e24cae5` (`fix/telegram-autonomy-supervisor-ui`), `base` = ветка PR #33 (`arena/f4ae39c6-ai-team`), не `main`. Его стек над `origin/main` не отстаёт от `main` (`behind=0`), но база привязана к PR #33.
+- Оба SHA (`6a74e3e` и `7a21239`, включая коммиты `7af30f5`, `916bc4a`, `bebb1bb`) проверены командой `git merge-base --is-ancestor` как **предки нашего `HEAD`** на ветке `arena/26417c08-ai-team` (влиты через `b2be5fc` и merge `5fa6153`). В `origin/main` они пока **не** входят.
+- Исторический CI `pull_request` #34 на `7a21239` (`50596713136`, attempt 1) падал на Python 3.12/3.13 при прошедшем 3.11, а attempt 2 и отдельный `push` run `50596674221` зелёные; для промежуточного #33 `70bd478` наблюдался аналогичный разброс между push и PR runs. Логи тех старых failed jobs не загружались (`gh` возвращал EOF на log-host) — причина тех исторических сбоев остаётся не доказанной, флаком её не называем. В `37a7109` была устранена подмена общего `time.sleep` в одном тесте оркестратора (локальный источник `KeyboardInterrupt` в `subprocess.wait()`), но доказанной связи с теми внешними CI-сбоями нет.
+- Дефекты #34, найденные на снимке `7a21239` (исключение дашборда при недоступном/symlinked каталоге состояния Supervisor, зелёный индикатор живому `stuck`/stale-heartbeat процессу, проверка только legacy pid-файла при переключении репозитория), **исправлены в текущей ветке `arena/26417c08-ai-team`**, но **не внесены в удалённую ветку самого PR #34** (`fix/telegram-autonomy-supervisor-ui` по-прежнему указывает на `7a21239`).
 
-- Открыт: `AUTONOMY 3.0: независимый Supervisor, автономный Dispatcher, восстановление задач, Termux и Telegram-панель`.
-- Актуальный head `6a74e3e892f48b085f96d3551a607186b3ea28d2`; PR открыт, base `main`=`f11c237d6fc6e196513429b7c35b868c3bd645af`. Последние push (`50627517763`) и pull_request (`50627523133`) runs для этого SHA успешны на Python 3.11/3.12/3.13.
-- Также выявлен CI split для промежуточного PR #33 SHA `70bd478909f167e0733e7b0e77cd7f5edd3a67c3`: push run `50627256106` упал на Unit tests Python 3.12/3.13, PR run `50627261511` для того же SHA успешен на 3.11/3.12/3.13. Логи push-run завершились EOF, аннотации не получены; более поздний актуальный head `6a74e3e…` зелёный, но это не объясняет причину промежуточного расхождения.
-- Скачанный в отдельный временный каталог codeload snapshot этого SHA протестирован локально на Python 3.11.2: **832 passed, 118 subtests passed**. Это подтвердило историческое число на конкретном remote SHA; не проверяет Android/Telegram/LLM live.
-- Исходный PR-дифф содержит крупный автономный стек (Supervisor, Dispatcher, recovery, policy/config health, Termux, tests и документация); он не находится в текущем checkout.
+## Рекомендуемая классификация 18 открытых PR (только для решения владельца)
 
-### PR #34
+По `gh pr list --state open` на GitHub открыты ровно **18** PR:
+`#4, #5, #6, #7, #8, #9, #10, #11, #12, #13, #14, #15, #16, #18, #25, #26, #33, #34`.
+Владелец ранее закрыл (#1–3, #17, #19–24, #27–32) или слил часть старых PR — их списки открытых их не включают, агент их не трогал.
 
-- Открыт: Telegram autonomy panel; head `7a212395ddc04cf36b315da1cc911c2b0e24cae5`, base — ветка PR #33 (`arena/f4ae39c6-ai-team`). Compare с текущим PR #33 head показывает divergence: в #34 на 3 commit больше относительно точки расхождения, но текущий #33 на 22 commits впереди относительно PR #34 base. Интеграционная база #34 устарела.
-- Для SHA #34 `7a21239…` push run `50596674221` завершился SUCCESS на всех Python; pull_request run `50596713136` в attempt 1 упал на Python 3.12/3.13 (3.11 прошёл), но attempt 2 завершился SUCCESS для всех трёх версий. GitHub сейчас показывает зелёные итоговые checks обоих runs.
-- Logs/annotations для failed jobs (`156122314948`, `156122314637`) дают только общий exit code 1. `gh run view --log-failed` и `gh api .../logs` завершаются EOF на временном Actions log host. Причина не установлена; не классифицировать как доказанный флейк.
-- Codeload snapshot точного PR #34 SHA прошёл локально на Python 3.11.2: **709 passed, 106 subtests passed**. Это не проверка Python 3.12/3.13 и не live/device.
-- Дополнительные подтверждённые PR #34 findings (точный snapshot): (a) при symlinked `XDG_STATE_HOME/ai-team/supervisor` `Controller._show_dashboard()` выбрасывает `SupervisionError`: PR #34 удалил прежний try/except fallback; требуется экран «состояние автономии недоступно»; (b) `format_autonomy_report()` ставит зелёный mark любому живому PID независимо от `status`/heartbeat, поэтому `status="stuck"` + `alive=True` выглядит здоровым; (c) repo switch flow `_select_repo`/`_restart_service_for_repo` проверял только legacy `ai_team.service.component_pid()` и выводил несуществующую команду `ai-team service start`. На активной Arena-ветке добавлен условный адаптер: при наличии `ai_team.supervision` статус lifecycle берётся оттуда, иначе остаётся fallback для текущей main; подсказка и docs используют `scripts/ai-team-service`. Добавлено 3 регрессионных теста; remote PR #34 head не обновлялся. Findings (a) и (b) требуют fix+tests на PR head, который нельзя переключать из текущей Arena-ветки.
+### Класс 1 — Интегрированы в `arena/26417c08-ai-team`, ожидают решения владельца по слиянию в `main` (2 PR)
+| PR | Head / Base | Что это и рекомендация владельцу |
+|---|---|---|
+| **#33** | `6a74e3e` / base `main` (`arena/f4ae39c6-ai-team`) | Основной стек AUTONOMY 3.0, уже содержится в `arena/26417c08-ai-team`. Не закрывать как «устаревший» без переноса кода: его содержимое в `main` ещё не влито, но вся его работа уже проверена в нашей объединённой ветке. Решение (сливать ли #33 отдельно или закрыть в пользу сводного PR с ветки `arena/26417c08-ai-team`) — за владельцем. |
+| **#34** | `7a21239` / base `arena/f4ae39c6-ai-team` (ветка #33) | Telegram-панель от Supervisor, тоже уже интегрирована в нашу ветку вместе с исправлениями панели и supervisor-зависимых путей. Если владелец сливает #33 в `main` раньше нашей ветки — после #33 перенацелить base #34 на `main` (делает владелец, не агент), учитывая, что исправления найденных в #34 дефектов есть в `arena/26417c08-ai-team`. |
 
-## Выполнено в текущем checkout
+### Класс 2 — Старые stacked-ветки до эпохи AUTONOMY 2/3 (`main` = `f11c237` их историю давно обошёл; агент НЕ закрывает) (16 PR)
+PR: **#4, #5, #6, #7, #8, #9, #10, #11, #12, #13, #14, #15, #16, #18** (14 штук) и **#25, #26** (2 штуки) — всего 16.
 
-- `llm_router.py`: добавлен жёсткий предел `MAX_RETRY_ATTEMPTS = 5`. Загрузка локального router config отклоняет больший `retry_attempts`; непосредственно перед маршрутизацией значение также валидируется, чтобы embedded-вызов с вручную переданной конфигурацией не мог запустить многократно повторяемый запрос. Это конечная защита от чрезмерного/почти бесконечного retry loop.
-- `llm_router.py`: устранён обход free-only allow-list в CLI `ask`. Раньше после fail-closed обработки некорректной policy код снова добавлял все сконфигурированные dynamic free-provider routes. Теперь бесплатные dynamic-маршруты могут попасть в запрос только через policy-filtered config; отдельная ветка сохранилась только для явного per-call платного consent, когда оно разрешено настройками провайдера.
-- `tests/test_llm_router_usage.py`: две regression-проверки retry-limit.
-- `tests/test_model_route_safety.py`: regression-тест доказывает, что сконфигурированный custom free-маршрут не возвращается в `ask` после отказа policy.
-- `ai_team/telegram_controller.py`: подтверждения `exec/apply/delete/cancel` теперь используют одноразовые случайные токены, связанные с текущей task revision и status. Старые callback payload с task ID и replay токена отклоняются; после рестарта подтверждения требуют повторного запроса.
-- `ai_team/telegram_controller.py`: добавлена POSIX `flock` single-instance защита для polling, с symlink refusal, приватными правами lock-файла `0600`, fail-fast на второй экземпляр и release в `finally`. Очередь восстанавливается только после получения lock. Stop во время long poll проверяется до update processing; stop во время retry backoff замечается с интервалом не более секунды. Queue handoff закрывается в той же точке, где stop распознан, а worker завершает текущую операцию без старта следующей. Ожидающие jobs сохраняются как `interrupted` для явного retry. Исправлено несоответствие с `ai_team/service.py`, который уже заявлял наличие собственного polling lock.
-- `ai_team/telegram_controller.py`: авторизация требует строгие integer-типы для configured owner ID, `from.id` и `chat.id`, а также равенство sender ID и private chat ID владельца (boolean не принимается как `1`). Входящие updates без настоящего целочисленного `update_id` отклоняются. Offset fail-closed при повреждении и проверяет строгую схему/частные права; сохранение cursor монотонно, а stale updates ниже offset не обрабатываются даже после вытеснения их terminal inbox-record. Inbox fail-closed при symlinked parent, широких правах, превышении лимита или неконсистентных record/update IDs вместо молчаливого удаления dedup state. Ошибка записи inbox восстанавливает in-memory snapshot и не позволяет offset продвинуться на основании недолговечного receipt; atomic replacements fsync-ят содержащую директорию, если filesystem это поддерживает. При ошибке Telegram send event cursor не продвигается; при crash между успешной отправкой и фиксацией cursor возможен повтор (at-least-once, не exact-once).
-- `ai_team/service.py`: PID state читается fail-closed при повреждённом/слишком большом JSON, небезопасных правах, symlink или неверной схеме вместо молчаливого трактования как остановленного процесса. Живой PID без доступного start-token не считается безопасно идентифицированным; private state dirs выставляются в `0700`, записи атомарны (`0600`) с best-effort fsync каталога. Если child создан, но PID state сохранить не удаётся, запрашивается остановка и ожидание до 5 секунд без SIGKILL. При наличии AUTONOMY 3.0 legacy service CLI делегирует start/stop/restart/status/logs/doctor Supervisor, не запуская второй `watch-all`; без `ai_team.supervisor` сохранён текущий main behavior. Regression-тесты покрывают оба режима и PID-state failure cases.
-- `ai_team/telegram_controller.py`: repo-switch lifecycle detection предпочитает `collect_autonomy_status` если supervisor runtime доступен и только при отсутствии модуля откатывается к legacy PID manager; команда service restart теперь ссылается на реально имеющийся wrapper. Это предотвращает рассинхронизацию от legacy pid files после интеграции AUTONOMY 3.0.
-- `tests/test_ai_team_telegram_controller.py`: regression-тесты для одноразового confirmation token, strict owner/chat ID, единственного poller, graceful stop during long poll/backoff, crash recovery, malformed/oversized update IDs, write-failure rollback inbox, corrupt offset/inbox, symlinked offset/inbox parent, active inbox cap, stale redelivery после evict, retry event notification и нового Supervisor-aware repo-switch flow; дополнительно покрыта queue enqueue rollback при ошибке записи после evict старой истории.
-- `.codex/tools/ai_team_orchestrator.py`: hung-worker notification timestamp обновляется только после успешной записи события. При недоступности event journal следующая reconcile-попытка повторяет уведомление, а счетчик `hung_notified` отражает только сохранённые события; покрыто regression-тестом в `tests/test_worker_recovery.py`.
-- `tests/test_ai_team_orchestrator.py`: исправлен источник локальных периодических `KeyboardInterrupt` в полном suite. Тест подменял `time.sleep` на общем объекте `time`, что затрагивало `subprocess.wait()` во время `git`; теперь заменяется только clock-объект orchestrator. Это устраняет воспроизводимое межтестовое вмешательство; первоначальный GitHub CI fail PR #34 остаётся неподтверждённым отдельным случаем.
-- `ai_team/execution_guard.py`: удалён как осиротевший модуль текущего `main`: поиск по репозиторию не обнаружил ни одного импорта/вызова его функций. Практические эквиваленты уже реализованы непосредственно в оркестраторе: строгий разбор единственного явного verdict (`parse_review_verdict`), привязка Tester/Reviewer к worktree snapshot, инвалидирование результата при изменении snapshot и запрет auto-complete при неоднозначном verdict. Существующие проверки: `tests/test_ai_team_orchestrator.py`, `tests/test_quality_engine.py`. Модуль не подключался только ради наличия импорта.
-- Целевые проверки: `93 passed, 32 subtests passed` (router usage/reliability, orchestrator, quality engine), `36 passed, 11 subtests passed` (model-route safety, router usage/reliability, universal router); после queue rollback, notification retry и Supervisor-aware repo/service integration Telegram controller + service + worker recovery — `132 passed, 24 subtests passed`.
-- Полный локальный набор после offset/inbox/queue hardening, interruptible stop, clock isolation, PID state hardening и Supervisor lifecycle integration: **647 passed, 110 subtests passed**. Controller + service + worker-recovery targeted: `132 passed, 24 subtests passed`.
-- `python scripts/health_check.py`: успешно; Python 3.11, 14 обязательных файлов и синтаксис 78 Python-файлов. Офлайн.
-- Offline fake-API soak на 2,000 updates выполнен; он не подтверждает внешние сервисы или долгосрочную стабильность.
-- Remote branch указывает на exact commit `37a710905d4f6af4a1631fc2b92b7bac09acc4ae`. GitHub Actions run `50644663209` для него завершился SUCCESS на Python 3.11 (1m12s), 3.12 (54s), 3.13 (52s); во всех jobs прошли health, unit tests и новый bounded offline Telegram persistence soak.
-- Android-устройство, live Telegram/LLM и длительный soak не запускались.
+Проверяемые факты (командным способом проверено по объектам локального репозитория):
+- Все их GitHub `baseRefName` — старые тематические ветки (`feat/model-management-safety`, `feat/performance-intelligence`, `feat/continuous-task-dispatcher`, `fix/strict-review-verdict`, `fix/resume-execution-snapshot`, `feat/isolated-task-worktrees`, `feat/isolated-worktree-execution`, `feat/worktree-task-binding-recovery`, `integration/validate-pr23-pr24`), а **не `main`**.
+- По `git rev-list --count` их head SHA отстают от текущего `origin/main` (`f11c237`) на **99 коммитов** (для #4–#16, #18; `behind_main=99`) или на **82 коммита** (для #25 и #26; `behind_main=82`). Их точки ответвления не содержат позднейшую интеграцию AUTONOMY 2 / Quality Engine и AUTONOMY 3.0.
+- Официальный аудит открытых PR, влитый в `origin/main` коммитом `239a43b` («AUTONOMOUS QUALITY ENGINE Part D: stale-PR audit and documentation»), уже зафиксировал в `docs/ACCEPTANCE_QUALITY_ENGINE_21.md` (раздел аудита PR) итог по этой группе из 16 PR: **«оставлены открытыми; повторно не сливаются»** (старые PR больше не сливаются повторно; их судьбу — оставить как архив или закрыть комментарием владельца — решает только владелец).
+- Детализация по **#25** (`24324e5`, `fix/provider-transport-billing-safety` → `integration/validate-pr23-pr24`) и **#26** (`7b8eed8`, `fix/router-policy-budget-safety` → та же интеграционная база): их тематическая линия вошла в историю `origin/main` через интеграционный merge `0292082` («Merge Universal Provider Platform and autonomous core (PR #19, #22-#27) with existing lineage», предок `origin/main`) и последующие коммиты в `origin/main` (`1ae421d` — защита provider transport/paid dispatch, `1758925` — харднинг route policy budgets и rolling cooldown accounting, `5e11aa0` и др.). Сами SHA `24324e5` и `7b8eed8` по `git cherry` дают несовпадающие по patch-id коммиты относительно итоговой (починенной) линии в `main` — сливать их старые ветки поверх нынешнего `main` опасно из-за возврата старых версий файлов.
+- Отдельно отмеченные в старых заметках «опасные для `main` предки» `06fd51fa` и `23f4a2d5` проверены командой `git merge-base --is-ancestor`: они **уже являются предками `origin/main`** (поэтому причина не мержить #4–#16/#18 — не «непопавшие в `main` предки `06fd51f`», а их собственные 99 коммитов устаревшего diff и чужие базовые ветки, как записано в аудите Quality Engine).
 
-## Текущий diff
+## Выполнено в текущем checkout `arena/26417c08-ai-team` (рабочее дерево перед пушем)
 
-- `llm_router.py`, `tests/test_llm_router_usage.py`, `tests/test_model_route_safety.py` — retry cap и fail-closed free-only маршрутизация `ask`.
-- `ai_team/telegram_controller.py`, `tests/test_ai_team_telegram_controller.py` — confirmations, poller lock, durable inbox/offset/queue, retry guards, queue rollback и Supervisor-aware repo lifecycle detection.
-- `ai_team/service.py`, `tests/test_ai_team_service.py`, `scripts/ai-team-service` — PID-state hardening, cleanup on persistence failure, Supervisor CLI delegation если модуль установлен, script executable bit и regression-тесты.
-- `.codex/tools/ai_team_orchestrator.py`, `tests/test_worker_recovery.py` — retry hung-worker notification only after durable event write.
-- `tests/test_ai_team_orchestrator.py` — локальный clock mock вместо глобальной подмены `time.sleep`.
-- `.github/workflows/tests.yml`, `scripts/telegram_controller_soak.py` — bounded offline persistence soak становится CI шагом; harness использует fake API и temp XDG state.
-- `docs/AUTONOMOUS_DEVELOPMENT_STATUS.md`, `docs/DEPLOYMENT_TERMUX_24_7.md`, `docs/GITHUB_INTEGRATION.md`, `docs/TELEGRAM_CONTROLLER.md`, `docs/VISION_FREE_MODEL_TEST.md`, `docs/TELEGRAM_SMOKE_TEST.md` — точные wrapper-команды, статус levels, ограничения Android/live и smoke инструкция.
-- `ai_team/execution_guard.py` — удаление мёртвого модуля после проверки использования и заменяющих гарантий.
-- `docs/ARENA_CONTINUATION_STATUS.md` — журнал состояния/доказательств/блокеров.
+### Панель автономии и Supervisor — честное состояние, без ложного зелёного
+- `ai_team/supervision.py` и `ai_team/supervisor.py`:
+  - `collect_autonomy_status` и форматирование отчёта (`format_autonomy_report`) при недоступном каталоге состояния (например, symlink на `supervisor` в `XDG_STATE_HOME`) не выбрасывают необработанное исключение наружу, а Telegram-панель показывает честное сообщение **«Состояние автономии временно недоступно»** вместо падения кнопки/дашборда.
+  - Зелёный индикатор ставится только при подтверждённо живом и работоспособном состоянии с нормальным `status` и свежим heartbeat: `status="stuck"`/`hung`, просроченный heartbeat или мёртвый процесс с меткой `running` не показываются здоровыми.
+  - Усилена работа с orphan-процессами (`_adopt_orphan` в supervisor), карантин/битый `state.json`, устойчивость чтения `read_json_file` (отказ на symlink, не-обычный файл, размере >1 МБ, битом JSON/UTF-8) и атомарной `write_json_file` (`mkstemp` в приватном каталоге, `0600`, `fsync` файла, `os.replace`, проверка отсутствия symlink у файла и родителя).
+- `ai_team/telegram_controller.py`:
+  - Экран панели автономии и дашборд используют единый источник `collect_autonomy_status`, а `_show_system_log` читает хвост `supervisor.log` через `os.open(..., O_NOFOLLOW|O_NONBLOCK)` с проверкой `S_ISREG` через `fstat` (не блокируется на FIFO и не идёт по symlink), читает последние 16 КБ, отбрасывает первый (возможно обрезанный) кусок строки, маскирует секреты **до** ограничения длины и отдаёт последние целые строки в лимите Telegram (`<3200` символов).
+  - Маскирование секретов `_redact_secrets` расширено общим каноническим набором `ai_team.secret_scan.SECRET_PATTERNS` (плюс форматы Telegram-токенов, `sk-`, `AIza`, `gh*`, Bearer, `KEY=...`), поэтому GitHub/PRIVATE KEY/Bearer токены в журнале маскируются, а токен бота также маскируется в верхнеуровневом сообщении `main()` об ошибке запуска.
+  - В `tests/test_autonomy3_telegram.py` добавлен `addCleanup(self.controller._stop_heartbeat)` — устранён источник плавающего падения полного `pytest` (`Directory not empty` в `TemporaryDirectory` из-за фонового потока heartbeat).
 
-Точный список путей (21): `.codex/tools/ai_team_orchestrator.py`, `.github/workflows/tests.yml`, `ai_team/execution_guard.py` (deleted), `ai_team/service.py`, `ai_team/telegram_controller.py`, `docs/AUTONOMOUS_DEVELOPMENT_STATUS.md`, `docs/ARENA_CONTINUATION_STATUS.md`, `docs/DEPLOYMENT_TERMUX_24_7.md`, `docs/GITHUB_INTEGRATION.md`, `docs/TELEGRAM_CONTROLLER.md`, `docs/TELEGRAM_SMOKE_TEST.md`, `docs/VISION_FREE_MODEL_TEST.md`, `llm_router.py`, `scripts/ai-team-service`, `scripts/telegram_controller_soak.py`, `tests/test_ai_team_orchestrator.py`, `tests/test_ai_team_service.py`, `tests/test_ai_team_telegram_controller.py`, `tests/test_llm_router_usage.py`, `tests/test_model_route_safety.py`, `tests/test_worker_recovery.py`. Изменений вне этого репозитория нет.
+### Уведомления: недоставка в Telegram больше не «съедает» алерт на 5 минут
+- `ai_team/notify.py` + `ai_team/supervision.py`:
+  - `should_notify` сохраняет свой атомарный контракт для прямых unit-тестов (дедуп-окно по `NOTIFICATIONS_FILE` под `locked_file(NOTIFICATIONS_LOCK)`).
+  - В `Notifier.send`: если `sender` выбросил исключение (Telegram/сеть недоступны), вновь записанная отметка дедупликации откатывается (`_rollback_undelivered_notification` под той же блокировкой и только если метка всё ещё равна нашему `stamp`), и `send` честно возвращает `False`. Повторная попытка после восстановления связи не блокируется интервалом 300 с.
+  - При отсутствии настроенного sender контроллер по-прежнему печатает локальное сообщение `[уведомление:...]` в `stderr` (для офлайн-совместимости) и также откатывает резерв дедупа.
+  - Повторно проверено, что **после успешной доставки** окно антиспама `min_interval` соблюдается (`should_notify` возвращает `False` в пределах интервала).
 
-## Уровни подтверждения
+### Router free-only, cooldowns, бюджет и провайдеры
+- `ai_team/router_cooldowns.py`: fail-closed поведение при битых значениях `failures`/`retry_at` (`corrupt`, `NaN`/`inf`/`1e20`, отрицательные и гигантские целые): нормализация `failures` в `[1..16]`, отказ записи при `NaN` часов (`RouterCooldownError`), ограничение верхней границы ожидания cooldown (`MAX_BACKOFF_SECONDS`), защита файла (`flock` через `.lock`, атомарная замена).
+- `llm_router.py`:
+  - Атомарная запись `_atomic_json` (`allow_nan=False` — `NaN` невозможно сериализовать в ledger/конфиг, файл остаётся прежним).
+  - `_LedgerLock.__exit__` перезаписывает файл **только** при отсутствии исключения (`exc_type is None`); при любой ошибке в транзакции блокировка снимается (`LOCK_UN` + close), а исходный JSON остаётся нетронутым.
+  - `BudgetLedger.reserve` проверяет: числа/не-bool/конечность `cost_estimate_usd` и `daily_budget_usd` (отвергает `NaN`/`inf`/`bool`), неотрицательность `cost_estimate_usd` (`0..1_000_000`) и `daily_budget_usd`, а также целочисленность и диапазон `estimate_tokens` (`int`, не `bool`, `0..100_000_000` — раньше отрицательный `estimate_tokens` мог уменьшить `reserved_tokens` и сломать следующие проверки счётчика!). Состояние `day` на отрицательные/`bool`/`NaN` поля проверяется до любого расчёта (при повреждённых полях ledger запрос блокируется `RuntimeError`).
+  - В скользящем 60-секундном окне `requests_per_minute`/`tokens_per_minute` учёт токенов событий (`_event_token_weight`) не допускает вычитания из лимита из-за битых отрицательных `tokens` в JSON (консервативный возврат к `reserved_tokens` события).
+  - `AdapterError` (`provider_platform.py`) маппится в `ProviderError` с сохранением `transient`, `status`, `retry_after`, `category` и `uncertain_result`, а базовый `ProviderPlatformError` вокруг обращений к реестру обрабатывается отдельно (`provider_configuration` / откат на legacy `PROVIDERS`, проверка доступности модели в каталоге).
+- `ai_team/provider_platform.py`: `AdapterError.__str__` (и наследники `ProviderPlatformError` в пути ошибок адаптера) маскируют секреты (`api_key=...`, `Bearer ...`, `sk-...`) через `redact_text`, чтобы даже сообщения об ошибках платформы не выносили ключи в логи или Telegram.
+- Платные маршруты не включались; проверено, что `policy` отклоняет `router_paid_routes`, `tookenclub` и неподтверждённые модели.
 
-- **IMPLEMENTED:** перечисленные изменения вошли в commit `37a710905d4f6af4a1631fc2b92b7bac09acc4ae` активной Arena-ветки и отправлены в origin.
-- **UNIT TESTED:** локальный полный suite — 647 passed, 110 subtests passed; `python scripts/health_check.py`, soak на 2,000 fake updates, wrapper help и `git diff --check` прошли.
-- **CI VERIFIED:** Actions run `50644663209` для exact commit `37a7109…` завершился SUCCESS на Python 3.11/3.12/3.13; все три jobs выполнили health check, unit suite и новый offline Telegram persistence soak.
-- **INTEGRATION TESTED:** нет; внешний Telegram/API/LLM сценарий не запускался. Offline fake API тесты не являются live integration.
-- **DEVICE VERIFIED:** нет; Android/Termux устройство в распоряжении sandbox отсутствует.
-- **PRODUCTION READY:** не заявляется; нужны оставшиеся аудиты, CI именно для diff и живые/устройственные проверки владельцем.
+### `redact()` больше не режет секрет на границе обрезки и не теряет хвост
+- **Найдено новым тестом переполнения лога:** `ai_team/runtime_monitor.py` делал `value[:4000]` **до** применения regex-замен секретов. Это (1) разрезало токен на символе 4000 так, что оставшаяся короткая часть `sk-or-...` не матчилась шаблоном и попадала в «очищенный» текст, и (2) выбрасывало самые свежие строки хвоста лога.
+- Исправлено: добавлена `redact_text(text, limit=None)` — сначала применяются все `SECRET_PATTERNS` ко всему тексту, и только потом длина ограничивается `limit` (если `limit` задан). `redact()` для `str` вызывает `redact_text(value, limit=4000)` — теперь `redact_text` применяется ко всем ключам целиком, а после замены уже маскированного текста на `[:limit]` остаётся максимум обрезок плейсхолдера `[секрет скрыт]`, но не самого токена.
 
-## Незавершённые пункты плана и внешние блокеры
+### Диспетчер, завершение авто-конвейера и resume после прерывания
+- `ai_team/dispatcher.py`:
+  - Задачи с `auto_pipeline_complete is True` (при которых оркестратор оставляет `status="reviewed"`) пропускаются в `decide` и `step` и считаются продвижением в `_after_run` (не накапливают ложные `task_failures` и не запускают бесконечный `watch` на уже завершённой задаче).
+  - Новое исправление по `status="created"` + `auto_pipeline=True`: `run_full_task` сохраняет задачу в `TaskStore` со статусом `created` до захвата `task_lock` для этапа `plan`. Раньше при падении до начала `plan` наша ветка `Dispatcher` оставляла такую задачу вечно («статус не требует действий»), хотя legacy `_dispatch_watch_all_candidate` специально переводил её в `interrupted`/`plan`. Теперь `_handle_active_stage` под тем же `leases_mod.hold_task_lock` переводит такую pre-plan `created` задачу в `interrupted` с `interrupted_stage="plan"`, `recovery_paths`/`recovery_hashes` (только если не стоит `pause_requested`, не стоит `auto_pipeline_complete` и нет уже привязанного `worktree`), и дальше она штатно возобновляется через `resume <id>` (с проверкой free-only маршрута).
+  - В `run()` в `finally` добавлен `join(timeout=2.0)` для потока heartbeat после `_heartbeat_stop.set()`, чтобы поток не переживал завершение и не писал в чужие каталоги состояния.
+- `.codex/tools/ai_team_orchestrator.py`:
+  - `watch_task` завершается сразу при `auto_pipeline_complete is True` и больше не считает промежуточный статус `reviewed` терминальным для `auto_pipeline=True`: на `reviewed` (APPROVE) вызывает `continue_auto_pipeline`, чтобы задача корректно пометилась `auto_pipeline_complete=True` (в том числе read-only планы) или пошла в bounded Repair при `CHANGES_REQUIRED`.
+  - При переводе задачи в `interrupted` сбрасывается устаревший `pause_stage` (`""`); в `_resume_task_unlocked` для `status == "interrupted"` выбирается приоритет `interrupted_stage or pause_stage` (раньше старый `pause_stage="plan"` после прерывания на `review` заставлял повторять `plan` вместо свежего `review`).
 
-1. Диагностировать CI push-vs-pull-request split. Для #34 head `7a21239…` attempt 1 упал только на Python 3.12/3.13, attempt 2 и отдельный push-run зелёные; для промежуточного #33 SHA `70bd478…` аналогично расходятся push и PR runs. Логи Actions API недоступны (EOF), аннотации дают только exit code 1. Текущий #33 SHA `6a74e3…` зелёный; причина исторических failures остаётся неизвестной.
-2. #34 имеет доказанные UI дефекты: dashboard падает при недоступном/symlinked Supervisor state (удалён fallback), formatter показывает живой `stuck`/stale-heartbeat процесс зелёным. Нужны fix+tests в PR #34 head; этот Arena checkout привязан к base-ветке, нельзя переключиться и править чужую ветку в обход ограничений.
-3. Интеграционная база PR #34 сильно устарела: текущий #33 на 22 commits опережает её; #34 добавляет 3 собственных commits. Согласовать/обновить stacked интеграцию можно только на PR head ветке, не через текущую Arena-ветку.
-4. В PR33 `docs/AUTONOMY_3_EXECUTION_STATUS.md` всё ещё содержит `Remaining work / next task: None`, хотя ниже явно перечислены неподтверждённые Android, Telegram API, реальные LLM и многочасовой run. Это открытый doc inconsistency в чужом PR tree; требуется исправление в PR33.
-5. Локальный audit `llm_router ask` завершён по проверяемым сценариям: owner allow-list fail-closed, paid route не добавляется после policy failure, 401/403/402 останавливают fallback, 429 ограничивается route cooldown и approved-free fallback, retries ограничены, `Retry-After` capped, paid uncertain POST не повторяется, capability и secret checks до dispatch.
-6. Локальный Telegram crash/recovery и offline soak покрыты тестами; 2000 fake updates прошли без сети. Live smoke, Android/Termux, external LLM и multi-hour run не выполнялись; продолжаются доступные локальные проверки.
-7. PR #33/#34 остаются открытыми и не изменялись. Implementation commit `37a710905d4f6af4a1631fc2b92b7bac09acc4ae` прошёл GitHub Actions run `50644663209`; последующий status-doc commit `833caf1a5ad3dad2f893b478e4203d7ec94042aa` также прошёл run `50644874313` на Python 3.11/3.12/3.13. Последний commit `7b8e4a13647515af98fb4df8ebe72897165c4244` меняет только формулировку в этом статусном документе, отдельного CI run на него нет.
+### Терминальный слой Termux/Android: `50-ai-team.sh` и `AI_TEAM_PROJECT_ROOT`
+- `scripts/termux/boot/50-ai-team.sh`:
+  - При старте читает `${XDG_CONFIG_HOME:-$HOME/.config}/ai-team/service.env`, если это обычный файл и **не symlink** (symlink игнорируется и фиксируется в `~/.ai-team-boot.log`).
+  - Уважает `AI_TEAM_ROOT` (по умолчанию `$HOME/ai-team`) и `AI_TEAM_PROJECT_ROOT` (из окружения или `service.env`, что критично при неинтерактивном запуске Termux:Boot без `~/.profile`).
+  - При заданном `AI_TEAM_PROJECT_ROOT` проверяет, что каталог существует, делает `cd` в него, экспортирует переменную и вызывает `"$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$AI_TEAM_PROJECT_ROOT" start` (один аргумент пути — пути с пробелами не разбиваются).
+  - Если `AI_TEAM_PROJECT_ROOT` не задан, делает `cd "$AI_TEAM_ROOT"` и запускает `start` (не остаётся в случайном `$PWD`).
+  - При несуществующем `AI_TEAM_PROJECT_ROOT` или отсутствующем/неисполняемом `scripts/ai-team-service` сервис НЕ запускается в чужой каталог, пишется понятная строка `ERROR: ...` в `~/.ai-team-boot.log`, а код выхода хука всегда `0`.
+- `scripts/termux/install-boot.sh`: поддерживает `--project-root PATH` (или `AI_TEAM_PROJECT_ROOT`), записывает `AI_TEAM_ROOT` и `AI_TEAM_PROJECT_ROOT` в `service.env` атомарно через временный файл с `chmod 0600` и сохраняет права `0700` на каталог `~/.termux/boot` и скрипт `50-ai-team.sh`. Без флага существующий `service.env` не затирает.
+- Составлен документ приёмки на реальном устройстве `docs/TERMUX_18_SCENARIOS.md` (**18 сценариев**, у каждого явный **`DEVICE VERIFIED=нет`**) и написана 1:1 ему соответствующая локальная матрица `tests/test_termux_scenarios_matrix.py` (18 тестов на реальных `sh`-скриптах во временных `HOME`/`XDG`, без запуска настоящих демонов и без сети).
 
-## Известные ограничения и блокеры
+### Opt-in скрипт живого Telegram smoke (без сети в CI)
+- Создан `scripts/telegram_smoke_test.py` (исполняемый, `0755`) строго по `docs/TELEGRAM_SMOKE_TEST.md`:
+  - По умолчанию (без `--run` или с `--preflight`) работает офлайн: печатает чек-лист из 9 пунктов владельца и статусы предусловий без открытия сокетов и без запуска контроллера.
+  - В режиме `--run` возвращает код `2` (отказ) **до** запуска каких-либо процессов или API-вызовов, если не выполнено хотя бы одно из предусловий: точная строка `AI_TEAM_TELEGRAM_SMOKE=I_HAVE_A_DEDICATED_TEST_BOT_AND_DISPOSABLE_PROJECT`; явные `XDG_CONFIG_HOME` и `XDG_STATE_HOME` (не symlink, существующие каталоги, не равные `~/.config`/`~/.local/state`/`$HOME`); отдельный disposable Git-корень (`git rev-parse --show-toplevel` совпадает с ним, не равен checkout AI TEAM); `load_config()` принимает `telegram-controller.json` (`0600`, не symlink, валидный формат токена и `int` `owner_telegram_id`); `load_policy()` принимает free-only политику (отсутствие free-маршрутов допускается для безопасного теста fail-closed на шаге 5, платные/неизвестные поля и провайдеры — отклоняются); `--duration` ограничен конечным числом `10..1800` секунд.
+  - При полном прохождении гейтов запускает контроллер **из кода установки** (`TEAM_ROOT/ai_team/telegram_controller.py` с `PYTHONPATH=TEAM_ROOT`), ограниченное по времени окно наблюдения и остановку своего ребёнка по `SIGINT` с ограниченным ожиданием. Токен бота никогда не печатается и заменяется на `[секрет скрыт]` в любом выводе дочернего процесса.
+  - Сам скрипт не присваивает `INTEGRATION TESTED` или `DEVICE VERIFIED` — эти статусы ставит только владелец после сверки 9 пунктов.
+- Покрыт `tests/test_telegram_smoke_script.py` (30 тестов), где автоматически запрещены исходящие сетевые соединения (`socket.socket.connect`/`connect_ex`/`create_connection` выбрасывают `AssertionError`).
 
-- GitHub Actions logs для #34 failed jobs Python 3.13 `156122314637` и Python 3.12 `156122314948` не загружаются: `gh run view --log-failed`/`gh api .../logs` завершаются EOF на `results-receiver.actions.githubusercontent.com` или временном blob storage; check annotations дают только exit code 1. Аналогичный push-run failure #33 intermediate SHA `70bd478…` также без доступных логов. Локальная замена общего `time.sleep` mock в тесте orchestrator убрала воспроизводимые локальные `KeyboardInterrupt` в `subprocess.wait()`, но связь с любым из CI failures не доказана.
-- PR #34 review findings подтверждены на временном codeload snapshot, не в рабочей ветке: symlinked supervisor-state causes dashboard exception; живой процесс со stale heartbeat/`stuck` status получает зелёный индикатор. Remote PR branch не менялась.
-- В PR #33 статусный документ противоречит собственному разделу NOT TESTED: «Remaining work: None» при отсутствующих device/live/long-run evidence.
-- В sandbox локально доступен Python 3.11.2; версии Python 3.12/3.13 локально не установлены. Для них доступны только результаты GitHub Actions.
-- Нет подтверждённого доступа к реальному Android-устройству, Telegram production-среде или разрешённым live LLM smoke-вызовам. Внешние вызовы не выполнялись.
+### Durability-матрица (14 сценариев) и глобальная изоляция тестов
+- Создан `tests/test_durability_matrix.py` (`pytestmark = pytest.mark.integration`, офлайн, во временных `XDG_*`/Git-репозиториях) — **14 сценариев**:
+  1. очередь переживает рестарт объекта `TaskStore` со всеми задачами;
+  2. отсутствие подтверждённых free-маршрутов в policy → `RouterPolicyError` (пауза без paid-fallback), возвращение free-маршрута в policy → маршруты снова читаются;
+  3. бюджет (`daily_budget_usd`) блокирует превышение через `CostBudgetExceeded` в новых экземплярах `BudgetLedger` на диске и корректно освобождается `release` (не `reserve` сбросом!);
+  4. два экземпляра `Dispatcher` одновременно — только один захватывает `dispatcher.lock` (второй получает `DuplicateInstanceError`);
+  5. `SIGKILL` процессу-держателю lock → ядро освобождает `flock`, `try_lock` сразу успешен; мёртвый воркер по PID → `lease_active=False` и `reclaim_stale_leases` удаляет lease, а живой воркер защищён;
+  6. `SIGKILL` держателю `supervisor.lock` → блокировка снова берётся без ручного удаления lock-файлов;
+  7. повреждённый JSON состояния Supervisor → карантин (`.corrupt-*`) и рабочее `default_state` (`desired` сохраняется как ключ); битая JSON-запись одной задачи изолирована (`last_list_errors`) и не стирает соседние задачи или сам файл для разбора владельцем;
+  8. сбой `os.replace` при атомарной записи → старый валидный JSON цел, частичная запись не появилась;
+  9. конкурентная запись со старой `revision` → `TaskConflictError`, запись победившего изменения не перезаписана;
+  10. восстановление прерванной задачи: пока `task-<id>.lock` держится живым процессом — статус остаётся `executing`, после освобождения lock — переводится в `interrupted`/`interrupted_stage="execute"`;
+  11. переполнение лога (`>160 КБ` с фейковым `sk-...` ключом) → экран журнала ограничен по длине (`<4000` символов), содержит самый свежий хвост и **не содержит** ни ключа, ни его обрезков; `read_json_file` отклоняет файл `>1 МБ` `SupervisionError`;
+  12. недоступность Telegram и повторные ошибки отправки: `Notifier.send` не кидает исключений наружу, не подменяет их ложным «всё хорошо» (`return False`) и после восстановления сети доставляет алерт (rollback дедупа при сбое), после чего антиспам работает снова;
+  13. межпоточная взаимоисключительность `hold_task_lock` — второй поток не входит в критическую секцию, пока первый держит `flock`;
+  14. холодный перезапуск: новые экземпляры `TaskStore` и `SupervisorStateStore` читают сохранённые `status`/`revision`/`auto_pipeline`/`desired` из диска без потерь, `supervisor.lock` после чистой остановки свободен.
+- Создан `tests/conftest.py`:
+  - авто-фикстура `autouse` для каждого теста перенаправляет `HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME` в собственный временный каталог `tmp_path` через `monkeypatch` и удаляет из окружения ambient-переменные ключей LLM/Telegram и `AI_TEAM_TELEGRAM_SMOKE`. Проверено повторным полным прогоном: тесты больше не пишут в реальный `~/.local/state/ai-team` (`mtime` файлов состояния Router перестал обновляться);
+  - авто-маркер `fast` ставится всем тестам, не помеченным `integration` или `soak`; маркеры `fast`, `integration`, `soak` зарегистрированы в `pyproject.toml` (в `pytest --markers` видны описания на русском, warnings по неизвестным маркерам нет).
+- Реальный файл песочницы `~/.local/state/ai-team/router-cooldowns.json` (содержавший сделанную ранее тестовую запись `"failures":"corrupt"` для `gemini/gemini-3.5-flash-lite`) атомарно очищен до `{"schema_version": 1, "routes": {}}` с правами `0600`; `router-cooldowns.lock` и другие lock-файлы **не удалялись** (inode lock сохранён). Ранее созданные тестами до введения `conftest.py` записи в `router-usage.json`/`router-audit.json` и каталогах `orchestrator/`/`projects/` в `~/.local/state/ai-team` специально **не удалялись** из ограничения «не удалять данные» (это тестовый мусор песочницы, созданный сегодня нашими же прогонами, не пользовательские данные и не секреты).
+
+### CI workflow и линтер
+- `pyproject.toml`: включены правила Ruff `select = ["E9", "F"]` (ранее стоял только `F401`, поэтому `F821`/`F841` пропускались; сейчас все найденные `F841`/`F541` вычищены, в том числе сделаны явные `_ = ...` / удаление неиспользуемых локальных переменных). Скрытый каталог `.codex` проверяется явным путём `.codex/tools` (дефолтный поиск по `ruff check .` пропускает `.codex/`!).
+- `requirements-dev.txt`: закреплены `pytest` и `ruff==0.17.8`.
+- `.github/workflows/tests.yml`:
+  - новый job `static-checks` (Python 3.11, `pip install -r requirements-dev.txt`, `python -m ruff check ai_team scripts .codex/tools llm_router.py tests`, `python -m compileall -q -f ...`, офлайн `--help` для `llm_router.py`, `ai_team.supervisor`, `ai_team.dispatcher`);
+  - job `test` на матрице Python 3.11/3.12/3.13 (`fail-fast: false`): `health_check.py`, полный `pytest -q`, офлайн soak `scripts/telegram_controller_soak.py --run --iterations 2000` (Fake API кидает при сети, потолок — 2000 updates). Живой Telegram smoke в CI не вызывается.
+
+### Тесты новых правок
+- Новые наборы тестов (все офлайн):
+  - `tests/test_autonomy3_pipeline_continuity.py` (`integration`, 6 тестов: `dispatcher` не перезапускает completed `auto_pipeline` и не считает его failure; `watch` на `reviewed` APPROVE ставит `complete` без повторного execute; `reviewed` CHANGES_REQUIRED → 1 repair → APPROVE; resume прерванного `review` игнорирует старый `pause_stage="plan"` и старый APPROVE и делает свежий `review`; сбой resume `review` ставит `interrupted`/`interrupted_stage="review"` и чистит `pause_stage`). На старом коде `HEAD` подтверждено, что ключевые проверки этого набора дают RED.
+  - `tests/test_durability_matrix.py` (`integration`, 14 тестов).
+  - `tests/test_termux_scenarios_matrix.py` (`integration`, 18 тестов).
+  - `tests/test_telegram_smoke_script.py` (`fast`, 30 тестов).
+  - `tests/test_router_and_supervisor_hardening.py` (`fast`, 12 тестов, включая границу `redact` на символе 4000).
+  - `tests/test_telegram_autonomy_panel_regressions.py` (`fast`, 6 тестов панели: symlink state не падает, `stuck`/stale heartbeat не зелёные и т.д.).
+  - `tests/test_dispatch_created_and_budget_hardening.py` (6 тестов: восстановление pre-plan `created` с задачей `auto_pipeline=True`, пропуск при чужом `task_lock`, ручная `created` без `auto_pipeline` не трогается, границы `BudgetLedger.reserve` и TPM-окно при отрицательном `tokens`, откат `_LedgerLock` при исключении).
+  - `tests/test_status_docs_consistency.py` (`fast`) — закрепляет машинную проверку 6 статусов и `DEVICE VERIFIED=нет` в статусных документах.
+
+## Статусная дисциплина в документах
+
+Обновлены 9 статусных/приёмочных документов (`docs/AUTONOMY_3_EXECUTION_STATUS.md`, `docs/AUTONOMOUS_DEVELOPMENT_STATUS.md`, `docs/ARENA_CONTINUATION_STATUS.md` — этот файл, `docs/ACCEPTANCE_AUTONOMY2_VISION11.md`, `docs/ACCEPTANCE_QUALITY_ENGINE_21.md`, `docs/VISION_FREE_MODEL_TEST.md`, `docs/DEPLOYMENT_TERMUX_24_7.md`, `docs/GITHUB_INTEGRATION.md`, `docs/TELEGRAM_CONTROLLER.md`), а также новый `docs/TERMUX_18_SCENARIOS.md`:
+- везде используются только шесть статусов: IMPLEMENTED, UNIT TESTED, CI VERIFIED, INTEGRATION TESTED, DEVICE VERIFIED, PRODUCTION READY;
+- противоречивое заявление об отсутствии оставшейся работы из `docs/AUTONOMY_3_EXECUTION_STATUS.md` удалено и заменено честным списком неподтверждённых уровней проверки;
+- старые неформальные ярлыки готовности убраны из всех `docs/*.md` и `README.md` (проверяется тестом `tests/test_status_docs_consistency.py`);
+- строки CLI вывода (`VISION_STATUS` со значениями `READY` / `NOT_CONFIGURED` / `VISION_UNAVAILABLE`) и коды проверок `ai-team acceptance` (`PASS`/`FAIL`/`WARNING`/`NOT_CONFIGURED`/`NOT_TESTED` с подчёркиванием — значение enum команды) сохранены в inline-code как цитаты вывода программы, а не как статусы готовности проекта.
+
+---
+
+## Уровни подтверждения на момент пуша (строго 6)
+
+- **IMPLEMENTED** — перечисленный выше код, скрипты и тесты внесены в ветку `arena/26417c08-ai-team` и отправлены в `origin`. Ветка включает интеграцию PR #33 и PR #34, но не заменяет решение владельца о их судьбе на GitHub.
+- **UNIT TESTED** — локально (`/home/user/ai-team/.venv/bin/python`, Python 3.11.2, pytest 9.2.0): полный набор `pytest -q` зелёный (975 passed, 123 subtests passed), `python scripts/health_check.py` успешен (22 обязательных файла, 108 Python-файлов синтаксиса, офлайн), `ruff check ai_team scripts .codex/tools llm_router.py tests` проходит без замечаний.
+- **INTEGRATION TESTED** — подтверждён только для **локальных** интеграционных сценариев на Linux без внешних сервисов (реальные процессы, `SIGKILL`, `fcntl.flock`, межпроцессный `BudgetLedger`, Git, `sh`-скрипты Termux, полный прогон `TaskStore`/`resume`/`watch` с фейковыми провайдерами, offline soak на 2,000 fake updates: `OFFLINE SOAK PASSED: 2000 unique updates`). Живой Telegram Bot API и живые LLM/Codex здесь **не вызывались** — `INTEGRATION TESTED` для живых сервисов не заявляется.
+- **CI VERIFIED** — подтверждён для ранее отправленного `5fa6153` (run `50646211179`, `success`). Для нового пуша этой ветки (этот diff): на момент создания этого снимка результат пуша проверяется в GitHub Actions после `git push` (ID run и `success` фиксируются в истории коммитов ветки; статус для текущего кода ставится только после фактического зелёного CI run).
+- **DEVICE VERIFIED** — `DEVICE VERIFIED=нет` (Android/Termux устройства у песочницы нет).
+- **PRODUCTION READY** — не заявляется.
+
+## Что остаётся за владельцем (не выполняется агентом в песочнице)
+
+1. Принять решение по открытым PR на GitHub (по таблице выше, включая #33, #34 и 16 старых PR) и решение о вливании ветки `arena/26417c08-ai-team` в `main` (агент `main` не трогает и PR не сливает/не закрывает).
+2. Выполнить 18 сценариев `docs/TERMUX_18_SCENARIOS.md` на своём Android-устройстве (`docs/DEPLOYMENT_TERMUX_24_7.md`) и заполнить фактические результаты; без этого статус остаётся `DEVICE VERIFIED=нет`.
+3. При желании проверить живой Telegram пульт на **отдельном тестовом боте** и одноразовом проекте владельца по `docs/TELEGRAM_SMOKE_TEST.md` с помощью opt-in скрипта `scripts/telegram_smoke_test.py` (строго с явным `AI_TEAM_TELEGRAM_SMOKE` и изолированными `XDG_*`), затем — при желании — прогонить `docs/ACCEPTANCE_AUTONOMY2_VISION11.md` и `docs/VISION_FREE_MODEL_TEST.md` только на подтверждённых бесплатных моделях и только по решению владельца.
+4. Наблюдать за длительной (многочасовой) работой на устройстве — до этого `PRODUCTION READY` остаётся не заявляемым.
+
+## Известные ограничения среды проверки
+
+- В песочнице установлен Python **3.11.2**; локально версии Python 3.12 и 3.13 не запускались (их результаты подтверждаются только матрицей GitHub Actions).
+- Нет реального Android-устройства, приложения Termux:Boot, реального `termux-wake-lock` и механизмов выдачи разрешений батареи Android. Все проверки boot-скриптов — локальные (`sh` на Linux с записывающими заглушками сервиса).
+- Нет ключей LLM/доступа к платным API (и платные маршруты принципиально запрещены политикой) и нет обращений к реальному `api.telegram.org`.

@@ -22,6 +22,7 @@ import argparse
 import importlib.util
 import os
 import signal
+import math
 import subprocess
 import sys
 import threading
@@ -62,6 +63,17 @@ NO_ROUTES_WAIT_SECONDS = 900.0
 CODEX_MIN_REMAINING_PERCENT = 20.0
 FAILURE_BACKOFF_BASE_SECONDS = 60.0
 FAILURE_BACKOFF_MAX_SECONDS = 3600.0
+
+
+def _safe_wait_seconds(value: Any, default: float) -> float:
+    """Bound the inter-step sleep so corrupt/huge waits can never crash Event.wait()."""
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        numeric = float(default)
+    if not math.isfinite(numeric) or numeric < 0:
+        numeric = float(default)
+    return min(numeric, 3600.0)
 
 PAUSED_STATUSES = frozenset({"interrupted", "quota_paused", "router_paused"})
 CONTINUE_STATUSES = frozenset({"planned", "executed", "reviewed"})
@@ -243,6 +255,11 @@ class Dispatcher:
         status = item.get("status")
         task_id = str(item.get("id", ""))
 
+        if item.get("auto_pipeline_complete") is True:
+            # Completed auto-pipeline tasks keep status="reviewed"; they must never
+            # be re-dispatched or counted as failures for unchanged status.
+            return Decision(False, [], None, "автоконвейер задачи уже завершён")
+
         if status in TASK_ATTENTION_STATUSES:
             self._flag_intervention(item, reason=str(status))
             return Decision(False, [], None,
@@ -413,7 +430,7 @@ class Dispatcher:
     # -- orphaned active stages ----------------------------------------------
 
     def _handle_active_stage(self, item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-        """Return ("busy"|"changed"|"ready", item). Marks orphaned stages interrupted."""
+        """Return ("busy"|"changed"|"ready", item). Marks orphaned or pre-plan stages interrupted."""
         task_id = str(item["id"])
         try:
             if leases_mod.task_lock_busy(self.root, task_id):
@@ -425,15 +442,35 @@ class Dispatcher:
                     return "busy", item
                 fresh = self.store.load(task_id)
                 status = fresh.get("status")
-                if status not in RUNNING_STATUSES:
+                is_preplan_created = (
+                    status == "created"
+                    and fresh.get("auto_pipeline") is True
+                    and fresh.get("auto_pipeline_complete") is not True
+                    and not fresh.get("pause_requested")
+                )
+                if status not in RUNNING_STATUSES and not is_preplan_created:
                     return "changed", fresh
                 if leases_mod.lease_active(self.root, task_id):
                     return "busy", fresh
                 orchestrator = _orchestrator()
-                stage = fresh.get("active_stage") or {
-                    "planning": "plan", "executing": "execute",
-                    "reviewing": "review",
-                }.get(status, "unknown")
+                if is_preplan_created:
+                    # run_full_task saves the task as "created" before acquiring task_lock
+                    # for plan; a crash there must be resumed through plan (like legacy
+                    # _dispatch_watch_all_candidate), never orphaned forever.
+                    if fresh.get("worktree") is not None:
+                        return "changed", fresh
+                    stage = "plan"
+                    fresh["pause_stage"] = ""
+                    fresh["active_stage"] = ""
+                    fresh["error"] = (
+                        "Диспетчер обнаружил задачу автоконвейера, сохранённую до начала этапа plan; "
+                        "этап plan будет выполнен через resume."
+                    )
+                else:
+                    stage = fresh.get("active_stage") or {
+                        "planning": "plan", "executing": "execute",
+                        "reviewing": "review",
+                    }.get(status, "unknown")
                 fresh["status"] = "interrupted"
                 fresh["interrupted_stage"] = stage
                 paths = orchestrator.git_status_paths(self.root)
@@ -539,8 +576,8 @@ class Dispatcher:
             return
         status_after = str(fresh.get("status"))
         state = _load_dispatcher_state(self.root)
-        if status_after != status_before:
-            # Real progress: the pipeline moved the task forward.
+        if status_after != status_before or fresh.get("auto_pipeline_complete") is True:
+            # Real progress: the pipeline moved the task forward or completed it.
             self._clear_failure(state, task_id)
         elif code != 130:
             # No progress (even with exit code 0): back off instead of looping.
@@ -572,8 +609,12 @@ class Dispatcher:
 
         actionable: list[dict[str, Any]] = []
         for item in items:
+            if item.get("auto_pipeline_complete") is True:
+                continue
             status = item.get("status")
-            if status in RUNNING_STATUSES:
+            if status in RUNNING_STATUSES or (
+                status == "created" and item.get("auto_pipeline") is True
+            ):
                 state, item = self._handle_active_stage(item)
                 if state == "busy":
                     continue
@@ -638,10 +679,13 @@ class Dispatcher:
                 except Exception as exc:  # noqa: BLE001 — the loop must survive
                     print(f"Диспетчер: ошибка шага {type(exc).__name__}: {exc}")
                     result = {"wait": min(self.interval, 60.0)}
-                self._stop.wait(float(result.get("wait", self.interval)))
+                self._stop.wait(_safe_wait_seconds(result.get("wait"), self.interval))
             return 0
         finally:
             self._heartbeat_stop.set()
+            thread = self._heartbeat_thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
             self.release_instance_lock()
 
     def _on_signal(self, signum: int, frame: Any) -> None:  # noqa: ARG002

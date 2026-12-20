@@ -108,3 +108,15 @@ command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
 Открой Termux:Boot один раз после установки, отключи оптимизацию батареи для Termux и Termux:Boot; диагностика — `./scripts/ai-team-service status` и `./scripts/ai-team-service logs <компонент>`.
 
 Команды, которые выполняют или применяют изменения, сохраняют отдельное подтверждение. Подробная opt-in проверка на отдельном тестовом боте и disposable-проекте: [docs/TELEGRAM_SMOKE_TEST.md](TELEGRAM_SMOKE_TEST.md). По умолчанию тесты офлайн и используют заглушки; smoke checklist не запускался в этом окружении.
+
+
+## Статусы проверки (строго 6)
+
+Используются только 6 статусов: IMPLEMENTED, UNIT TESTED, CI VERIFIED, INTEGRATION TESTED, DEVICE VERIFIED, PRODUCTION READY.
+
+- **IMPLEMENTED** — контроллер, single-instance polling lock, durable inbox/offset, одноразовые подтверждения, честная панель автономии (`/supervisor`, «🛰 Автономия») и free-only уведомления реализованы.
+- **UNIT TESTED** — офлайн-тесты с Fake API (`tests/test_ai_team_telegram_controller.py`, `tests/test_autonomy3_telegram.py`, `tests/test_telegram_autonomy_panel_regressions.py`, `tests/test_telegram_smoke_script.py`).
+- **INTEGRATION TESTED** — локальные интеграционные сценарии и bounded offline soak на 2,000 фейковых update выполняются локально; **живой Telegram Bot API с реальным ботом в песочнице не вызывался** (для живого прогона владельцем подготовлен opt-in скрипт `scripts/telegram_smoke_test.py` и инструкция `docs/TELEGRAM_SMOKE_TEST.md`).
+- **CI VERIFIED** — только по факту зелёного GitHub Actions run конкретного commit (`docs/ARENA_CONTINUATION_STATUS.md`).
+- **DEVICE VERIFIED** — `DEVICE VERIFIED=нет` (на реальном Android/Termux контроллер и Telegram-панель владельцем пока не проверены).
+- **PRODUCTION READY** — не заявляется до живой проверки на тестовом боте и проверки `DEVICE VERIFIED` на устройстве владельца.

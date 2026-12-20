@@ -856,7 +856,7 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
         opener_calls = []
         self.policy_path.parent.mkdir(parents=True, exist_ok=True)
         self.router_config_path.parent.mkdir(parents=True, exist_ok=True)
-        config = self._config(
+        self._config(
             [("paid-role-guard", "model-a")],
             paid_roles=("planner",), max_fallbacks=0,
         )

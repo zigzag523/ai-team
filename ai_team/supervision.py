@@ -95,14 +95,19 @@ def ts_from_iso(value: Any) -> float | None:
     return parsed.timestamp()
 
 
-def supervision_dir(root: Path) -> Path:
-    """Return (and create) the per-project supervision state directory."""
+def supervision_dir_path(root: Path) -> Path:
+    """Pure deterministic state dir path (no mkdir/chmod/symlink side effects)."""
     project = root.expanduser().resolve()
     base = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")).expanduser()
     digest = hashlib.sha256(str(project).encode("utf-8")).hexdigest()[:20]
-    team = base / "ai-team"
-    directory = team / "supervisor" / digest
-    for path in (team, team / "supervisor", directory):
+    return base / "ai-team" / "supervisor" / digest
+
+
+def supervision_dir(root: Path) -> Path:
+    """Return (and create) the per-project supervision state directory."""
+    directory = supervision_dir_path(root)
+    team = directory.parent.parent
+    for path in (team, directory.parent, directory):
         if path.is_symlink():
             raise SupervisionError("Каталог состояния Supervisor не должен быть symlink.")
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -527,6 +532,24 @@ def should_notify(root: Path, event: str, now: float,
         return True
 
 
+def _rollback_undelivered_notification(root: Path, event: str, stamp: float) -> None:
+    """Remove a dedup stamp only if it still belongs to *this* failed attempt."""
+    directory = supervision_dir(root)
+    lock_path = directory / NOTIFICATIONS_LOCK
+    data_path = directory / NOTIFICATIONS_FILE
+    with locked_file(lock_path):
+        try:
+            data = read_json_file(data_path, {"schema_version": SCHEMA_VERSION, "events": {}})
+        except SupervisionError:
+            return
+        if not isinstance(data, dict) or not isinstance(data.get("events"), dict):
+            return
+        current = data["events"].get(event)
+        if isinstance(current, (int, float)) and not isinstance(current, bool) and current == stamp:
+            data["events"].pop(event, None)
+            write_json_file(data_path, data)
+
+
 # ---------------------------------------------------------------------------
 # Read-only autonomy status (CLI + Telegram)
 # ---------------------------------------------------------------------------
@@ -558,18 +581,34 @@ def _task_counts(root: Path) -> dict[str, int]:
 def collect_autonomy_status(root: Path, now: float | None = None) -> dict[str, Any]:
     """Snapshot of the autonomous system: supervisor, components, tasks, alerts."""
     current = time_now() if now is None else now
-    directory = supervision_dir(root)
+    state_error = ""
     try:
-        state = SupervisorStateStore(root).load()
-    except SupervisionError:
-        state = default_state()
+        directory = supervision_dir(root)
+    except (SupervisionError, OSError) as exc:
+        # Read-only status must still work for Telegram/CLI even when a state
+        # directory component is a symlink or cannot be created/checked.
+        directory = supervision_dir_path(root)
+        state_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+    state = default_state()
+    if not state_error:
+        try:
+            state = SupervisorStateStore(root).load()
+        except (SupervisionError, OSError) as exc:
+            state = default_state()
+            state_error = f"{type(exc).__name__}: {str(exc)[:160]}"
 
     supervisor_record = dict(state.get("supervisor") or {})
     supervisor_pid = supervisor_record.get("pid")
     supervisor_alive = process_matches(supervisor_pid, supervisor_record.get("identity"))
-    lock_stream = try_lock(directory / SUPERVISOR_LOCK)
-    supervisor_lock_free = lock_stream is not None
-    release_lock(lock_stream)
+    supervisor_lock_free = False
+    if not state_error:
+        try:
+            lock_stream = try_lock(directory / SUPERVISOR_LOCK)
+        except (SupervisionError, OSError):
+            lock_stream = None
+        else:
+            supervisor_lock_free = lock_stream is not None
+            release_lock(lock_stream)
 
     components: dict[str, Any] = {}
     active_processes = 0
@@ -584,9 +623,20 @@ def collect_autonomy_status(root: Path, now: float | None = None) -> dict[str, A
         age = heartbeat_age(root, name, current)
         status = str(record.get("status", "unknown"))
         next_retry_ts = ts_from_iso(record.get("next_retry_at"))
-        needs_attention = status in {"intervention_required", "waiting_budget"} or (
-            desired == "running" and status == "running" and not alive
-        )
+        needs_attention = status in {
+            "intervention_required", "waiting_budget", "stuck",
+        } or (desired == "running" and status == "running" and not alive)
+        heartbeat_stale = False
+        if alive and status == "running":
+            if age is None:
+                started_ts = ts_from_iso(record.get("started_at"))
+                # Mirror Supervisor._tick grace period for a fresh start.
+                heartbeat_stale = (
+                    started_ts is None
+                    or (current - started_ts) > DEFAULT_HANG_THRESHOLD_SECONDS
+                )
+            else:
+                heartbeat_stale = age > DEFAULT_HANG_THRESHOLD_SECONDS
         intervention = intervention or needs_attention
         if alive:
             active_processes += 1
@@ -595,6 +645,7 @@ def collect_autonomy_status(root: Path, now: float | None = None) -> dict[str, A
             "alive": alive,
             "pid": pid if alive else None,
             "heartbeat_age_seconds": None if age is None else round(age, 1),
+            "heartbeat_stale": heartbeat_stale,
             "restart_count": int(record.get("restart_count", 0) or 0),
             "last_exit_reason": str(record.get("last_exit_reason") or ""),
             "last_exit_at": record.get("last_exit_at"),
@@ -623,6 +674,7 @@ def collect_autonomy_status(root: Path, now: float | None = None) -> dict[str, A
         "active_processes": active_processes,
         "tasks": tasks,
         "intervention_required": intervention,
+        "state_error": state_error,
         "state_directory": str(directory),
         "observed_at": iso_from_ts(current),
     }
