@@ -83,6 +83,75 @@ def _parse_env_line(line: str) -> tuple[str, str] | None:
     return name, value
 
 
+def env_file_path() -> Path:
+    """Канонический путь к файлу ключей (XDG_CONFIG_HOME/ai-team/.env)."""
+    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).expanduser()
+    return base / "ai-team" / ".env"
+
+
+def save_env_value(name: str, value: str) -> str:
+    """Безопасно сохранить значение ключа в канонический .env (права 0600).
+
+    Гарантии:
+    * значение НИКОГДА не печатается и не возвращается (только статус);
+    * существующая запись ``name`` НЕ перезаписывается (статус ``exists``);
+    * файл создаётся/дописывается атомарно, права 0600, каталог 0700;
+    * некорректные имена/значения (переводы строк, кавычки) отклоняются —
+      иначе файл стал бы невалидным для загрузчика.
+
+    Возвращает ``"saved"`` (записано) или ``"exists"`` (уже сохранено,
+    не тронуто). Выбрасывает ValueError при некорректных данных.
+    """
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name or ""):
+        raise ValueError("Некорректное имя переменной окружения.")
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Пустое значение ключа.")
+    text_value = value.strip()
+    if "\n" in value or "\r" in value or '"' in text_value \
+            or text_value[:1] in {"'", '"'} or text_value[-1:] in {"'", '"'}:
+        raise ValueError(
+            "Значение содержит символы, недопустимые в .env "
+            "(перевод строки или кавычки) — сохранение отклонено."
+        )
+    if text_value != text_value.strip() or text_value.startswith("#") \
+            or any(ch.isspace() for ch in text_value):
+        text_value = '"' + text_value + '"'
+    path = env_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
+    if path.is_symlink():
+        raise ValueError("Файл .env не должен быть символьной ссылкой.")
+    existing = ""
+    if path.exists():
+        if path.stat().st_size > MAX_ENV_FILE_BYTES:
+            raise ValueError("Файл .env слишком большой; сохранение отклонено.")
+        existing = path.read_text(encoding="utf-8", errors="replace")
+        for line in existing.splitlines():
+            parsed = _parse_env_line(line)
+            if parsed and parsed[0] == name:
+                return "exists"
+    import tempfile
+    fd, tmp_name = tempfile.mkstemp(prefix=".env.", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            if existing:
+                stream.write(existing)
+                if not existing.endswith("\n"):
+                    stream.write("\n")
+            stream.write(f"{name}={text_value}\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, path)
+        os.chmod(path, 0o600)
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+    return "saved"
+
+
 def load_local_env(*, force: bool = False) -> list[str]:
     """Загрузить сохранённые ключи из .env-файлов в ``os.environ``.
 

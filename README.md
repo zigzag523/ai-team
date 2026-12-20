@@ -152,8 +152,21 @@ cd /путь/к/ai-team
 `$AI_TEAM_ENV_FILE` → `${XDG_CONFIG_HOME:-~/.config}/ai-team/.env` →
 корень установки AI Team. Реальное окружение всегда приоритетнее файла;
 значения ключей никогда не печатаются и не перезапрашиваются.
+
+Ключ можно безопасно сохранить из CLI: ввод скрыт (`getpass`), запись идёт
+атомарно в `${XDG_CONFIG_HOME:-~/.config}/ai-team/.env` с правами 0600,
+существующий секрет не перезаписывается, значение не отображается:
+
+    python llm_router.py configure-provider --provider <id> \
+        --api-key-env GEMINI_API_KEY --set-api-key
+
 Проверка конфигурации до запуска: `python llm_router.py diagnose`,
 `scripts/ai-team-service doctor`, `python -m ai_team.supervisor doctor`.
+Безопасное возобновление «зависшей» после починки конфигурации задачи
+(сначала dry-run-отчёт, затем `--apply` только при подтверждённой
+бесплатной конфигурации; история задачи не переписывается):
+
+    python scripts/safe_resume.py --root /путь/проекта --id <task-id> [--apply]
 
 Для нового OpenAI-compatible API:
 
@@ -178,9 +191,16 @@ cd /путь/к/ai-team
 подтверди пару в бесплатной policy командой
 `python llm_router.py allow-route --role <роль> --provider <p> --model <m>`
 (пара обязана пройти подтверждённый бесплатный allow-list; платные и
-неизвестные маршруты отклоняются). Легаси-файл policy с запрещёнными
-полями чинится командой `python llm_router.py policy-repair` — строгие
-проверки загрузки при этом не ослабляются.
+неизвестные маршруты отклоняются), затем выполни
+`python llm_router.py sync-routes` — он выравнивает `router.json` с policy
+по всем пяти ролям (добавляет недостающие пары, вычищает чужие; платные
+пары попасть не могут). Легаси-файл policy с запрещёнными полями чинится
+командой `python llm_router.py policy-repair` — строгие проверки загрузки
+при этом не ослабляются. Для удаления пары: `revoke-route`.
+
+Безопасная реальная проверка доступа Gemini (только бесплатный
+`GET /v1beta/models`, генерации/платные запросы не выполняются, ключ не
+печатается): `python llm_router.py check-gemini`.
 
 Для добавления собственного протокола используется Python entry point \`ai_team.providers\` и контракт \`ProviderAdapter\`. Подробности: [docs/PROVIDER_PLATFORM.md](docs/PROVIDER_PLATFORM.md).
 

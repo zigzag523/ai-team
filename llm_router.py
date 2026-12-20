@@ -1509,6 +1509,123 @@ def discover_models(opener: Callable | None = None) -> int:
     return 1 if failed else 0
 
 
+def sync_routes_with_policy(path: Path | None = None) -> dict[str, Any]:
+    """Синхронизировать router.json с бесплатной policy по всем пять ролям.
+
+    Источник истины — строгая ``load_policy()``: в router.json попадают
+    ровно подтверждённые бесплатные пары каждой роли (отсутствующие
+    добавляются, чужие удаляются). Платные/неподтверждённые пары попасть
+    не могут: policy их не содержит, а ``load_policy`` их отклоняет.
+    Возвращает отчёт ``{"path", "roles": {role: {added, removed, total}}}``.
+    """
+    from ai_team.router_policy import FREE_ROLES, load_policy
+    policy = load_policy()
+    target = path or config_path()
+    report: dict[str, Any] = {"path": str(target), "roles": {}}
+    changes: list[tuple[str, str, str, str]] = []  # (action, role, provider, model)
+
+    def mutate(cfg: dict) -> dict:
+        roles = dict(cfg.get("roles", {}))
+        for role in sorted(FREE_ROLES):
+            wanted: list[dict[str, str]] = []
+            for entry in policy.get("router_free_routes", {}).get(role, []):
+                pair = {"provider": str(entry["provider"]), "model": str(entry["model"])}
+                if pair not in wanted:
+                    wanted.append(pair)
+            current = [dict(item) for item in roles.get(role, [])]
+            added = [item for item in wanted if item not in current]
+            removed = [item for item in current if item not in wanted]
+            roles[role] = wanted
+            report["roles"][role] = {
+                "added": added, "removed": removed, "total": len(wanted),
+            }
+            for item in added:
+                changes.append(("sync-routes+add", role, item["provider"], item["model"]))
+            for item in removed:
+                changes.append(("sync-routes-remove", role, item["provider"], item["model"]))
+        candidate = dict(cfg)
+        candidate["roles"] = roles
+        return candidate
+
+    def audit() -> None:
+        for action, role, provider, model in changes:
+            _record_route_audit(action, role, provider, model)
+
+    _locked_config_update(target, mutate, audit)
+    return report
+
+
+def check_gemini_access(opener: Callable | None = None) -> int:
+    """Реальная проверка доступа к Gemini API БЕЗ платных запросов.
+
+    Выполняется только бесплатный ``GET /v1beta/models`` (метаданные
+    моделей): генерации (generateContent) и любые платные вызовы не
+    выполняются. Ключ не печатается — только имя переменной и статус.
+    """
+    from ai_team.router_policy import RouterPolicyError, load_policy
+    keys = available_keys()
+    key = keys.get("GEMINI_API_KEY")
+    if not key:
+        print("GEMINI_API_KEY не найден в окружении и .env — запрос к API не выполнялся.")
+        print("Проверь наличие ключа: python llm_router.py diagnose")
+        return 2
+    meta = PROVIDERS["gemini"]
+    request = urllib.request.Request(
+        f"{meta['base']}/models",
+        headers={"x-goog-api-key": key, "Accept": "application/json"},
+        method="GET",
+    )
+    request_opener = opener or _safe_opener()
+    try:
+        with request_opener(request, timeout=15) as response:
+            raw = response.read(2 * 1024 * 1024 + 1)
+        if len(raw) > 2 * 1024 * 1024:
+            raise ValueError("response_too_large")
+        payload = json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        hint = {401: "ключ отклонён", 403: "доступ запрещён",
+                429: "квота исчерпана"}.get(exc.code, "ошибка доступа")
+        print(f"Gemini API: HTTP {exc.code} ({hint}); генерации не выполнялись.")
+        return 1
+    except ValueError:
+        print("Gemini API: ответ слишком большой; генерации не выполнялись.")
+        return 1
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"Gemini API: недоступен ({exc.__class__.__name__}); "
+              "генерации не выполнялись.")
+        return 1
+    entries = payload.get("models", []) if isinstance(payload, dict) else []
+    model_ids = {
+        item.get("name", "").removeprefix("models/")
+        for item in entries if isinstance(item, dict)
+        and isinstance(item.get("name"), str)
+        and "generateContent" in item.get("supportedGenerationMethods", [])
+    }
+    print(f"Gemini API: ключ принят; моделей с generateContent: {len(model_ids)}. "
+          "Выполнен только бесплатный GET /models — генерации не выполнялись.")
+    try:
+        policy = load_policy()
+    except RouterPolicyError as exc:
+        print(f"Policy не читается, сверка маршрутов невозможна: {exc}")
+        return 1
+    checked = 0
+    missing = 0
+    for role in sorted(policy.get("router_free_routes", {})):
+        for entry in policy["router_free_routes"][role]:
+            if not isinstance(entry, dict) or entry.get("provider") != "gemini":
+                continue
+            checked += 1
+            model = str(entry.get("model", ""))
+            found = model in model_ids
+            print(f"  [{role}] {model}: "
+                  f"{'найдена в списке API' if found else 'НЕ найдена в списке API'}")
+            if not found:
+                missing += 1
+    if checked == 0:
+        print("В policy нет gemini-пар для сверки.")
+    return 0 if missing == 0 else 1
+
+
 def move_route(role: str, index: int, direction: str,
                path: Path | None = None) -> dict[str, str]:
     """Move a configured route one position up or down inside a role chain."""
@@ -1769,6 +1886,8 @@ def main() -> int:
     audit = sub.add_parser("audit-log", help="показать последние локальные изменения маршрутов")
     audit.add_argument("--limit", type=int, default=20)
     sub.add_parser("diagnose", help="локально проверить policy, маршруты и наличие ключей без API-запросов")
+    sub.add_parser("sync-routes", help="синхронизировать router.json с бесплатной policy по всем пять ролям")
+    sub.add_parser("check-gemini", help="реальная проверка доступа Gemini API бесплатным GET /models (без генераций)")
     allow = sub.add_parser("allow-route", help="подтвердить бесплатную пару в ai-team-policy.json (валидный писатель policy)")
     allow.add_argument("--role", required=True, choices=ROLES)
     allow.add_argument("--provider", required=True)
@@ -1841,6 +1960,9 @@ def main() -> int:
     configure_provider.add_argument("--api-key-env")
     configure_provider.add_argument("--protocol")
     configure_provider.add_argument("--billing-type", choices=("free", "paid", "unknown"))
+    configure_provider.add_argument(
+        "--set-api-key", action="store_true",
+        help="ввести ключ скрыто и сохранить в .env (права 0600); значение не отображается")
     provider_paid = configure_provider.add_mutually_exclusive_group()
     provider_paid.add_argument("--allow-paid", action="store_true")
     provider_paid.add_argument("--disallow-paid", action="store_true")
@@ -1916,6 +2038,39 @@ def main() -> int:
         print(f"Провайдер {item['id']} зарегистрирован. Секрет хранится вне каталога: {item['api_key_env']}.")
         return 0
     if args.cmd == "configure-provider":
+        if args.set_api_key:
+            import getpass as _getpass
+            if not args.api_key_env:
+                print("--set-api-key требует --api-key-env (имя переменной окружения).")
+                return 1
+            try:
+                typed = _getpass.getpass(
+                    f"Значение {args.api_key_env} (ввод скрыт, не отображается): "
+                ).strip()
+            except (_getpass.GetPassWarning, EOFError, OSError):
+                print("Ввод недоступен в этом окружении — ключ не сохранён.")
+                return 1
+            if not typed:
+                print("Пустой ключ не сохранён.")
+                return 1
+            from ai_team.config_health import env_file_path, load_local_env, save_env_value
+            try:
+                status = save_env_value(args.api_key_env, typed)
+            except ValueError as exc:
+                print(f"Ключ не сохранён: {exc}")
+                return 1
+            finally:
+                typed = ""
+            if status == "exists":
+                print(f"Переменная {args.api_key_env} уже сохранена в {env_file_path()} "
+                      "— существующий секрет не перезаписан.")
+            else:
+                print(f"Ключ сохранён в {env_file_path()} "
+                      f"(переменная {args.api_key_env}, права 0600). Значение не отображается.")
+            try:
+                load_local_env(force=True)
+            except Exception:  # noqa: BLE001 — повторная загрузка не критична
+                pass
         registry = ProviderRegistry(keys=available_keys())
         allow_paid = True if args.allow_paid else False if args.disallow_paid else None
         item = registry.update_provider(
@@ -2045,6 +2200,24 @@ def main() -> int:
         print("Аудит хранится локально; ключи и промпты не записываются.")
         return 0
     if args.cmd == "diagnose": return diagnose()
+    if args.cmd == "sync-routes":
+        from ai_team.router_policy import RouterPolicyError
+        try:
+            report = sync_routes_with_policy()
+        except (RouterPolicyError, RuntimeError) as exc:
+            print(f"Синхронизация не выполнена: {exc}")
+            return 1
+        for role in sorted(report["roles"]):
+            info = report["roles"][role]
+            print(f"[{role}] маршрутов: {info['total']}; "
+                  f"добавлено {len(info['added'])}, удалено {len(info['removed'])}")
+            for item in info["added"]:
+                print(f"  + {item['provider']}/{item['model']}")
+            for item in info["removed"]:
+                print(f"  - {item['provider']}/{item['model']}")
+        print(f"router.json синхронизирован с policy: {report['path']}")
+        return 0
+    if args.cmd == "check-gemini": return check_gemini_access()
     if args.cmd == "allow-route":
         from ai_team.router_policy import RouterPolicyError, allow_route
         try:
