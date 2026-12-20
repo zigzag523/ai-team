@@ -23,14 +23,9 @@ CANDIDATE_STATUSES = frozenset({
     "created", "planning", "executing", "reviewing", "planned", "executed",
     "reviewed", "interrupted", "quota_paused", "router_paused",
 })
-_SECRET_PATTERNS = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{25,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{15,}\b"),
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}"),
-    re.compile(r"(?i)\b(?:[A-Z0-9_-]*(?:API[_-]?KEY|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|SECRET|PASSWORD|PRIVATE[_-]?KEY|COOKIE)[A-Z0-9_-]*)\s*[:=]\s*['\"]?[^\s'\"]{12,}"),
-)
+# Канонические паттерны (ai_team.secret_scan): единый источник вместо
+# локальной копии, которая разошлась (здесь отсутствовали PEM/AKIA).
+from ai_team.secret_scan import SECRET_PATTERNS as _SECRET_PATTERNS
 
 
 def utc_now() -> str:
