@@ -504,5 +504,87 @@ class SupervisorReportingTests(SupervisorFixture):
         self.assertEqual(sup_mod.cmd_status(args), 1)
 
 
+class FailingStartLauncher(sup_mod.Launcher):
+    """start() всегда падает — компонент запустить невозможно."""
+
+    def start(self, root, name, log_path):
+        raise FileNotFoundError("нет бинаря")
+
+    def poll(self, name):
+        return None
+
+    def terminate(self, pid, identity, grace=5.0):
+        return "already-dead"
+
+    def forget(self, name):
+        pass
+
+
+class SupervisorStartFailureTests(SupervisorFixture):
+    """Сбой spawn — та же дисциплина, что и авария: счётчик, растущий
+    backoff, уведомления и rolling-бюджет (без вечных молчаливых повторов)."""
+
+    def _make(self, backoff, budget):
+        return sup_mod.Supervisor(
+            self.root, launcher=FailingStartLauncher(), interval=0.05,
+            hang_threshold=5.0, backoff=backoff, budget=budget,
+            notifier=self.notifier,
+        )
+
+    def test_start_failure_increments_restart_count_and_schedules_backoff(self):
+        supervisor = self._make(
+            sup.BackoffPolicy(base=60.0, factor=3.0, max_delay=3600.0, jitter=0.0),
+            sup.RestartBudget(max_restarts=50, window_seconds=3600.0),
+        )
+        events = supervisor.tick()
+        record = self.store.load()["components"]["dispatcher"]
+        self.assertEqual(record["status"], "crashed")
+        self.assertEqual(record["restart_count"], 1)
+        start_events = [e for e in events if e["event"] == "start_failed"]
+        self.assertTrue(start_events)
+        self.assertEqual(start_events[0]["restart_count"], 1)
+        self.assertIsNotNone(record.get("next_retry_at"))
+        self.assertIsNotNone(record.get("last_error"))
+
+    def test_start_failure_backoff_escalates_between_attempts(self):
+        supervisor = self._make(
+            sup.BackoffPolicy(base=60.0, factor=3.0, max_delay=3600.0, jitter=0.0),
+            sup.RestartBudget(max_restarts=50, window_seconds=3600.0),
+        )
+        supervisor.tick()
+        first = sup.ts_from_iso(
+            self.store.load()["components"]["dispatcher"]["next_retry_at"])
+        self.force_retry_now("dispatcher")
+        supervisor.tick()
+        second = sup.ts_from_iso(
+            self.store.load()["components"]["dispatcher"]["next_retry_at"])
+        # Попытка №2 планируется заметно дальше, чем №1 (exponential backoff).
+        self.assertGreater(second, first + 50)
+
+    def test_start_failure_notifies_owner(self):
+        supervisor = self._make(
+            sup.BackoffPolicy(base=60.0, factor=3.0, max_delay=3600.0, jitter=0.0),
+            sup.RestartBudget(max_restarts=50, window_seconds=3600.0),
+        )
+        supervisor.tick()
+        events = [e for e, _ in self.sender.records]
+        self.assertIn("component_start_failed", events)
+
+    def test_start_failure_escalates_to_restart_budget(self):
+        supervisor = self._make(
+            sup.BackoffPolicy(base=1.0, factor=1.0, max_delay=1.0, jitter=0.0),
+            sup.RestartBudget(max_restarts=3, window_seconds=3600.0),
+        )
+        supervisor.tick()
+        for _ in range(4):
+            self.force_retry_now("dispatcher")
+            supervisor.tick()
+        record = self.store.load()["components"]["dispatcher"]
+        self.assertEqual(record["status"], "waiting_budget")
+        self.assertGreaterEqual(record["restart_count"], 3)
+        events = [e for e, _ in self.sender.records]
+        self.assertIn("retry_budget_exhausted", events)
+
+
 if __name__ == "__main__":
     unittest.main()

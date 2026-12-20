@@ -425,13 +425,30 @@ class Supervisor:
         try:
             started = self.launcher.start(self.root, name, log_path)
         except Exception as exc:  # noqa: BLE001
+            # A failed spawn is still a restart attempt: without counting it
+            # the backoff stays frozen at attempt #1 and the rolling budget
+            # never trips, so a persistently unstartable component would be
+            # retried forever in silence (the module promises "no infinite
+            # restart loops").
             record["status"] = "crashed"
+            record["restart_count"] = int(record.get("restart_count", 0) or 0) + 1
             record["last_error"] = f"Не удалось запустить {name}: {type(exc).__name__}: {exc}"[:300]
             recent = self.budget.recent(list(record.get("restart_times") or []), now)
+            record["restart_times"] = recent + [now]
             delay = self.backoff.delay(len(recent) + 1, self.rng)
             record["next_retry_at"] = iso_from_ts(now + delay)
+            count = int(record["restart_count"])
+            self._notify(
+                "component_start_failed",
+                f"AI Team: не удалось запустить {name} "
+                f"({type(exc).__name__}). Попытка №{count}, следующая через "
+                f"{int(delay)} с ({record['next_retry_at']}). "
+                "Требуется проверка причины.",
+            )
             events.append({"event": "start_failed", "component": name,
-                           "error": record["last_error"]})
+                           "error": record["last_error"],
+                           "restart_count": count,
+                           "next_retry_at": record["next_retry_at"]})
             return
         pid = int(started["pid"])
         record.update({
