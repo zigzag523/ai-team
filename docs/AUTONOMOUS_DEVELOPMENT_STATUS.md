@@ -1,8 +1,8 @@
 # Статус автономной разработки AI TEAM
 
 Документ фиксирует **фактическое** состояние на 2026-12-19 (ветка
-`arena/2d8a206c-ai-team`; PR #28 СЛИТ в `main` → `e769b59`, CI main зелёный;
-текущая итерация — Vision 1.0, PR из этой ветки в `main` создаётся отдельно).
+`arena/2d8a206c-ai-team`; PR #28 СЛИТ → `e769b59`, PR #29 (Vision 1.0) СЛИТ →
+`78cb606`, CI main зелёный).
 Обновляется по мере этапов; статусы
 различают CODE COMPLETE / TESTS PASSED / DEPLOYMENT READY / DEPLOYED AND
 RUNNING. Последнего статуса без реального запуска на устройстве не заявляется.
@@ -19,7 +19,7 @@ RUNNING. Последнего статуса без реального запу�
 | E. Автономная разработка | **CODE COMPLETE + TESTS PASSED** (контролы и восстановление) | checkpoint = TaskStore + runtime_monitor + этот документ; Telegram-контролы start/pause/resume/stop/backlog/current/history/resources/limits есть; локальная остановка — `service stop` |
 | Part-7 безопасность/финансы/git | **CODE COMPLETE + TESTS PASSED** | paid-guard включён до диспетчеризации, AGENTS.md узко разрешён (только этот репозиторий под задание), профили согласованы |
 | Слияние PR #28 | **MERGED** → `main` `e769b59` | CI main `50513107394` success; условия Part-7 §10 выполнялись на момент слияния |
-| F. Vision 1.0 (изображения) | **CODE COMPLETE + TESTS PASSED** (локально) | `ai_team/attachments.py` (приватный стор), vision-gate в Router/адаптере, Telegram-интейк photo/document + caption/текст-сценарии, `vision`/`attachments` CLI, инструмент `task_attachments`; 555 passed/105 subtests (стабильно, health_check OK); **живой e2e с реальной vision-моделью в песочнице не выполнялся** (нет ключей/сеть) — сценарий подготовлен в docs/VISION_FREE_MODEL_TEST.md |
+| F. Vision 1.0 (изображения) | **CODE COMPLETE + TESTS PASSED** (локально) | `ai_team/attachments.py` (приватный стор), vision-gate в Router/адаптере, Telegram-интейк photo/document + caption/текст-сценарии, `vision`/`attachments` CLI, инструмент `task_attachments`; 555 passed/105 subtests (стабильно, health_check OK); **живой e2e с реальной vision-моделью в песочнице не выполнялся** (нет ключей/сеть) — сценарий подготовлен в docs/VISION_FREE_MODEL_TEST.md; PR #29 слит в `main` `78cb606` после зелёного CI по Part-7 §10 |
 
 ## 2. Открытые задачи
 
@@ -94,8 +94,8 @@ python -m pytest -q            → 555 passed, 105 subtests passed (повтор
 vision-router 13, vision-cli 6, service 13, tool runtime 36, registry 10,
 github host 11, orchestrator 62, agent-policy docs 4; релизные регрессии
 зелёные. CI main на PR #28: 3.11/3.12/3.13 зелёный (`50513107394`); CI
-текущего Vision-PR проверяется GitHub после push и отражается в финальном
-отчёте.
+PR #29 (Vision): 3.11/3.12/3.13 — зелёный (run `50568084711`), слит по
+Part-7 §10.
 
 ## 5. Ограничения (честно)
 
@@ -116,8 +116,8 @@ github host 11, orchestrator 62, agent-policy docs 4; релизные регр�
 
 ## 6. Следующие действия
 
-1. Vision-PR: push → CI GitHub → ревью → merge только по условиям Part-7 §10
-   (без подмены required CI локальными прогонами).
+1. ~~Vision-PR~~ — ВЫПОЛНЕНО: PR #29 слит по Part-7 §10 после зелёного CI
+   3.11/3.12/3.13 (без подмены required CI локальными прогонами).
 2. Живой vision-сценарий на бесплатной модели у владельца
    (docs/VISION_FREE_MODEL_TEST.md) — единственный путь к честному
    «Vision работает на живой модели».
