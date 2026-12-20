@@ -52,6 +52,16 @@ def logs_dir() -> Path:
     return state_base() / APP / "logs"
 
 
+def _ensure_private_state_dir(path: Path) -> None:
+    app_dir = state_base() / APP
+    if app_dir.is_symlink() or path.is_symlink():
+        raise RuntimeError("Каталог состояния сервиса AI TEAM не должен быть symlink.")
+    app_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(app_dir, 0o700)
+    os.chmod(path, 0o700)
+
+
 def pid_path(component: str) -> Path:
     return service_dir() / f"{component}.pid"
 
@@ -70,15 +80,28 @@ def boot_script_path() -> Path:
 
 
 def _read_json(path: Path) -> dict[str, Any]:
+    if path.parent.is_symlink() or path.is_symlink():
+        raise RuntimeError(f"Файл или каталог состояния {path.name} не должен быть symlink.")
+    if not path.exists():
+        return {}
+    if not path.is_file() or path.stat().st_size > 64 * 1024:
+        raise RuntimeError(f"Файл состояния {path.name} недоступен или слишком большой.")
+    if os.name == "posix":
+        if path.parent.stat().st_mode & 0o077 or path.stat().st_mode & 0o077:
+            raise RuntimeError(f"Небезопасные права файла состояния {path.name}; требуются 700/600.")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        raise RuntimeError(f"Файл состояния {path.name} повреждён; запуск остановлен без перезаписи.") from None
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Некорректная схема файла состояния {path.name}; запуск остановлен.")
+    return data
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.parent.is_symlink() or path.is_symlink():
+        raise RuntimeError(f"Файл или каталог состояния {path.name} не должен быть symlink.")
+    _ensure_private_state_dir(path.parent)
     fd, temp_name = _mkstemp(path.parent, f".{path.name}-")
     try:
         os.fchmod(fd, 0o600)
@@ -87,6 +110,15 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp_name, path)
+        try:
+            directory_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            # Some Android filesystems do not support directory fsync.
+            pass
     finally:
         if os.path.exists(temp_name):
             os.unlink(temp_name)
@@ -98,12 +130,26 @@ def _mkstemp(directory: Path, prefix: str) -> tuple[int, str]:
 
 
 def component_pid(component: str) -> int | None:
-    record = _read_json(pid_path(component))
+    if component not in COMPONENTS:
+        raise ValueError(f"Неизвестный компонент сервиса: {component}")
+    path = pid_path(component)
+    if not path.exists() and not path.is_symlink():
+        return None
+    record = _read_json(path)
     pid = record.get("pid")
     token = record.get("start_token")
-    if not isinstance(pid, int) or pid <= 0:
+    if type(pid) is not int or pid <= 0 or record.get("component") != component:
+        raise RuntimeError(f"Некорректная PID-запись {path.name}; запуск остановлен.")
+    if token is not None and (not isinstance(token, str) or not token):
+        raise RuntimeError(f"Некорректная start_token в {path.name}; запуск остановлен.")
+    if not _pid_alive(pid):
         return None
-    if _pid_alive(pid, token if isinstance(token, str) else None):
+    if token is None and _process_start_token(pid) is not None:
+        raise RuntimeError(
+            f"В живой PID-записи {path.name} отсутствует start_token; "
+            "невозможно безопасно исключить переиспользование PID."
+        )
+    if _pid_alive(pid, token):
         return pid
     return None
 
@@ -132,8 +178,8 @@ def start(project_root: Path, components: tuple[str, ...] = COMPONENTS,
           spawn: Callable[..., Any] | None = None) -> int:
     # Resolved at call time so tests can patch subprocess.Popen.
     spawn = subprocess.Popen if spawn is None else spawn
-    service_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
-    logs_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+    _ensure_private_state_dir(service_dir())
+    _ensure_private_state_dir(logs_dir())
     rc = 0
     for component in components:
         running = component_pid(component)
@@ -174,7 +220,25 @@ def start(project_root: Path, components: tuple[str, ...] = COMPONENTS,
             "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "log": str(log_path),
         }
-        _write_json(pid_path(component), record)
+        try:
+            _write_json(pid_path(component), record)
+        except (OSError, RuntimeError) as exc:
+            # Never leave an untracked daemon behind if durable identity storage failed.
+            try:
+                process.terminate()
+            except (OSError, ProcessLookupError):
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                print(f"[!!] {component}: не удалось подтвердить остановку после ошибки PID state; "
+                      "автоматическое принудительное убийство не выполняется.", file=sys.stderr)
+            except (OSError, ProcessLookupError):
+                pass
+            print(f"[!!] {component}: не удалось сохранить PID state ({type(exc).__name__}); "
+                  "запуск отменён.", file=sys.stderr)
+            rc = 1
+            continue
         print(f"[OK] {component}: запущен (pid {process.pid}); лог {log_path}.")
     return rc
 
@@ -415,10 +479,36 @@ def _resolve_project_root(explicit: str | None) -> Path:
     return Path(os.getcwd()).resolve()
 
 
+def _delegate_to_autonomy3(args: argparse.Namespace, project_root: Path) -> int | None:
+    """Route legacy service CLI lifecycle to Supervisor when AUTONOMY 3.0 exists.
+
+    Keeping ``install-autostart`` here preserves its compatibility/config writer,
+    while preventing old direct ``watch-all`` startup alongside Supervisor.
+    """
+    try:
+        from ai_team import supervisor as supervisor_module
+    except ModuleNotFoundError as exc:
+        if exc.name == "ai_team.supervisor":
+            return None
+        raise
+    command = ["--root", str(project_root), args.cmd]
+    if args.cmd in {"start", "stop", "restart"}:
+        command.extend(["--timeout", str(STOP_WAIT_SECONDS)])
+    elif args.cmd == "logs":
+        command.extend(["--lines", str(args.lines)])
+        if args.component:
+            command.extend(["--component", args.component])
+    return int(supervisor_module.main(command))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     project_root = _resolve_project_root(args.project_root)
+    if args.cmd != "install-autostart":
+        delegated = _delegate_to_autonomy3(args, project_root)
+        if delegated is not None:
+            return delegated
     if args.cmd == "start":
         return start(project_root)
     if args.cmd == "stop":

@@ -2547,7 +2547,6 @@ def reconcile_task_workers(
             if age is not None and age > 900:
                 last_notified = hung_map.get(task_id)
                 if last_notified is None or (_age_seconds(last_notified) or 0.0) >= 3600:
-                    hung_map[task_id] = utc_now()
                     try:
                         monitor.events.emit(
                             "worker.hung", task_id=task_id,
@@ -2558,8 +2557,11 @@ def reconcile_task_workers(
                             },
                         )
                     except (OSError, RuntimeError, ValueError):
+                        # Keep the previous timestamp so a later reconcile can retry.
                         pass
-                    result["hung_notified"] += 1
+                    else:
+                        hung_map[task_id] = utc_now()
+                        result["hung_notified"] += 1
             continue
         try:
             with task_lock(root, task_id):

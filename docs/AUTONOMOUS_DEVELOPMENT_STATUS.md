@@ -3,16 +3,14 @@
 Документ фиксирует **фактическое** состояние на 2026-12-19 (ветка
 `arena/2d8a206c-ai-team`; PR #28 СЛИТ → `e769b59`, PR #29 (Vision 1.0) СЛИТ →
 `78cb606`, CI main зелёный; веха AUTONOMY 2.0 + VISION 1.1 — см. §1).
-Обновляется по мере этапов; статусы
-различают CODE COMPLETE / TESTS PASSED / DEPLOYMENT READY / DEPLOYED AND
-RUNNING. Последнего статуса без реального запуска на устройстве не заявляется.
+Это исторический snapshot этапа AUTONOMY 2.0 на 2026-12-19; актуальный статус текущей ветки ведётся в `docs/ARENA_CONTINUATION_STATUS.md`. Статусы разделяются строго: IMPLEMENTED, UNIT TESTED, CI VERIFIED, INTEGRATION TESTED, DEVICE VERIFIED и PRODUCTION READY. Формулировка DEPLOYMENT READY удалена: unit/CI проверки сами по себе не доказывают работу на Android, live API или в production.
 
 ## 1. Состояние этапов
 
 | Этап | Статус | Основание |
 |---|---|---|
 | A. Инвентаризация и замечания PR | **CODE COMPLETE + TESTS PASSED** | durable inbox, backoff+retry_after, menu/registry fixes, README pin — 500 passed/91 subtests, CI на PR #28 зелёный до последних коммитов (новые коммиты — после, CI перепроверяется GitHub) |
-| B. Termux 24/7 сервис | **CODE COMPLETE + TESTS PASSED**; DEPLOYMENT READY (по коду) | `ai-team service start/stop/restart/status/logs/doctor/install-autostart`, cooperative stop, логи+ротация, Termux:Boot; **реального запуска на Android не было** |
+| B. Termux service (историческое состояние AUTONOMY 2.0) | **IMPLEMENTED + UNIT TESTED**; NOT DEVICE VERIFIED; PRODUCTION READY не заявляется | `./scripts/ai-team-service start/stop/restart/status/logs/doctor/install-autostart`, cooperative stop, логи+ротация, Termux:Boot; **реального запуска на Android не было** |
 | C. GitHub (этап 1: gh CLI) | **CODE COMPLETE + TESTS PASSED** | реестр проектов, «📁 Репозитории», безопасные git-чтения, PR-списки, переключение с изоляцией; `gh` в тестах замокан |
 | C. GitHub App (этап 2) | НЕ НАЧАТ (по плану) | инструкция саморегистрации у владельца — в docs/GITHUB_INTEGRATION.md |
 | D. Tool Calling | **CODE COMPLETE + TESTS PASSED** | единый контракт сообщений, нормализация tool_calls, Agent Tool Runtime, этапы A–G, лимиты/аудит; readiness-сценарий на mock-провайдере через реальный ModelRouter зелёный |
