@@ -1847,6 +1847,33 @@ def show_routes() -> int:
     return 0
 
 
+def _protected_prompt_path(path_str: str) -> bool:
+    """Те же классы защищённых файлов, что у create-plan --task-file.
+
+    Канонический полный список — is_protected_path в оркестраторе; здесь
+    локальное зеркало основных правил, чтобы llm_router оставался
+    самодостаточным CLI.
+    """
+    normalized = path_str.replace("\\", "/").lower().strip("/")
+    parts = normalized.split("/")
+    if any(part in {"secret_store", "cookies", "sessions", "private_logs", "logs"}
+           for part in parts):
+        return True
+    name = parts[-1] if parts else normalized
+    if name.startswith(".env") or name.endswith(".env") or ".env." in name:
+        return True
+    if "cookie" in name or "credential" in name or "token" in name or "secret" in name:
+        return True
+    if name in {"assistant.db", "credentials.json", "session.json", "auth.json"}:
+        return True
+    if name.endswith((".log", ".log.1", ".db", ".db-wal", ".db-shm",
+                      ".sqlite", ".sqlite3")) or ".sqlite" in name:
+        return True
+    if normalized == ".codex/config.toml" or name == "llm_router.py":
+        return True
+    return False
+
+
 def show_usage() -> int:
     usage = BudgetLedger().summary()
     print(f"UTC day: {today_key()}")
@@ -2304,7 +2331,19 @@ def main() -> int:
     if args.cmd == "errors": return show_errors()
     if args.cmd == "ask":
         from ai_team.router_policy import load_policy, RouterPolicyError
-        prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else args.prompt
+        if args.prompt_file:
+            prompt_path = Path(args.prompt_file).expanduser()
+            if _protected_prompt_path(str(prompt_path)):
+                raise RuntimeError(
+                    "Защищённый файл (.env, секреты, токены, базы, логи) "
+                    "нельзя использовать как источник prompt.")
+            if prompt_path.is_symlink() or not prompt_path.is_file():
+                raise RuntimeError("Файл prompt не найден или является символьной ссылкой.")
+            if prompt_path.stat().st_size > 2_000_000:
+                raise RuntimeError("Файл prompt слишком большой (максимум 2 МБ).")
+            prompt = prompt_path.read_text(encoding="utf-8")
+        else:
+            prompt = args.prompt
         config = load_config()
         registry = ProviderRegistry(keys=available_keys())
         try:

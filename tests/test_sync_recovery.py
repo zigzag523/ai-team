@@ -784,5 +784,84 @@ class AskPolicyGateTests(EnvIsolation):
         self.assertEqual(len(captured["config"]["roles"]["planner"]), 1)
 
 
+class AskPromptFileSafetyTests(EnvIsolation):
+    """ask --prompt-file: защищённые/симлинки/ограничения — как у task-file."""
+
+    def _ask_with_file(self, prompt_file, config=None, registry=None):
+        router = load_llm_router()
+        import io
+        from contextlib import redirect_stdout
+
+        class FakeResult:
+            text = "ok"
+            provider = "p"
+            model = "m"
+            attempts = 1
+            total_tokens = 1
+
+        called = {"generate": 0}
+
+        class FakeModelRouter:
+            def __init__(self, **kw):
+                pass
+
+            def generate(self, *a, **kw):
+                called["generate"] += 1
+                return FakeResult()
+
+        config = config or router.default_config()
+        registry = registry or types.SimpleNamespace(
+            provider_ids=set(),
+            provider=lambda pid: {"billing_type": "free", "enabled": True},
+        )
+        buffer = io.StringIO()
+        with patch.object(router, "load_config", return_value=config), \
+                patch.object(router, "ProviderRegistry", return_value=registry), \
+                patch.object(router, "ModelRouter", FakeModelRouter), \
+                patch.object(sys, "argv", ["llm_router.py", "ask",
+                                           "--role", "general",
+                                           "--prompt-file", str(prompt_file)]), \
+                redirect_stdout(buffer):
+            try:
+                code = router.main()
+            except RuntimeError as exc:
+                return None, str(exc), called
+        return code, buffer.getvalue(), called
+
+    def test_protected_prompt_file_is_refused(self):
+        for name in ("notes.env", "token.txt", "db.sqlite", "x.secret"):
+            with self.subTest(name=name):
+                target = Path(self.temp.name) / name
+                target.write_text("текст", encoding="utf-8")
+                code, out, called = self._ask_with_file(target)
+                self.assertIsNone(code, f"защищённый файл {name} должен быть отклонён")
+                self.assertIn("Защищённый файл", out)
+                self.assertEqual(called["generate"], 0)
+
+    def test_symlink_prompt_file_is_refused(self):
+        real = Path(self.temp.name) / "real.txt"
+        real.write_text("ок", encoding="utf-8")
+        link = Path(self.temp.name) / "link.txt"
+        link.symlink_to(real)
+        code, out, called = self._ask_with_file(link)
+        self.assertIsNone(code)
+        self.assertIn("символьной ссылкой", out)
+        self.assertEqual(called["generate"], 0)
+
+    def test_missing_prompt_file_is_refused(self):
+        code, out, called = self._ask_with_file(
+            Path(self.temp.name) / "absent.txt")
+        self.assertIsNone(code)
+        self.assertIn("не найден", out)
+        self.assertEqual(called["generate"], 0)
+
+    def test_valid_prompt_file_is_used(self):
+        good = Path(self.temp.name) / "prompt.txt"
+        good.write_text("сделай отчёт", encoding="utf-8")
+        code, out, called = self._ask_with_file(good)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(called["generate"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
