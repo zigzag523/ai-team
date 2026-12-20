@@ -256,7 +256,17 @@ def _locked_config_update(path: Path | None, mutate: Callable[[dict], dict],
 
 
 def available_keys() -> dict[str, str]:
-    """Read only explicitly exported provider keys; never persist or print values."""
+    """Read only explicitly exported provider keys; never persist or print values.
+
+    Сначала поднимается единый локальный loader ключей (ai_team.config_health):
+    сохранённые ранее ключи из .env подхватываются всеми компонентами
+    (CLI, Supervisor, Dispatcher, Telegram) одинаково.
+    """
+    try:
+        from ai_team.config_health import load_local_env
+        load_local_env()
+    except Exception:  # noqa: BLE001 — loader не должен ломать чтение окружения
+        pass
     names = set(KEY_NAMES) | configured_key_names()
     return {
         name: value.strip()
@@ -1607,26 +1617,61 @@ def render_diagnostics(config: dict | None = None, keys: dict[str, str] | None =
         configured = cfg.get("roles", {}).get(role, [])
         pairs = {(e.get("provider"), e.get("model")) for e in entries if isinstance(e, dict)}
         matches = [r for r in configured if (r.get("provider"), r.get("model")) in pairs]
-        lines.append(f"\\n{role}:")
+        lines.append(f"\n{role}:")
         if not matches:
             lines.append("  нет совпадающего разрешённого бесплатного маршрута")
+            # Честно объясняем, какой половине двойной конфигурации не хватает.
+            router_pairs = {(r.get("provider"), r.get("model"))
+                            for r in configured if isinstance(r, dict)}
+            policy_only = sorted(p for p in pairs - router_pairs if p[0])
+            router_only = sorted(p for p in router_pairs - pairs if p[0])
+            for provider, model in policy_only[:4]:
+                lines.append(f"    есть в policy, нет в router.json: {provider}/{model}"
+                             " (set-route)")
+            for provider, model in router_only[:4]:
+                lines.append(f"    есть в router.json, нет в policy: {provider}/{model}"
+                             " (allow-route)")
         for route in matches:
             provider = route["provider"]
             if provider in PROVIDERS:
                 key = PROVIDERS[provider]["key"]
             elif registry is not None:
                 try:
-                    key = registry.provider(provider)["api_key_env"]
+                    definition = registry.provider(provider)
+                    key = definition.get("api_key_env") or ""
+                    if definition.get("billing_type") not in (None, "free"):
+                        lines.append(f"  не бесплатный маршрут (billing="
+                                     f"{definition.get('billing_type')}): "
+                                     f"{provider}/{route['model']}")
+                        continue
+                    if definition.get("enabled") is not True:
+                        lines.append(f"  провайдер отключён: {provider}/{route['model']}")
+                        continue
                 except ProviderPlatformError:
                     lines.append(f"  каталог недоступен: {provider}/{route['model']}")
                     continue
             else:
                 lines.append(f"  каталог недоступен: {provider}/{route['model']}")
                 continue
-            lines.append(f"  {'готов' if key in available else 'нет ключа'}: {provider}/{route['model']}")
+            cooldown_note = ""
+            try:
+                from ai_team.router_cooldowns import route_retry_at
+                retry_at = route_retry_at(provider, route["model"])
+                import time as _time
+                if retry_at is not None and retry_at > _time.time():
+                    cooldown_note = f" (cooldown {int(retry_at - _time.time())} с)"
+            except Exception:  # noqa: BLE001
+                cooldown_note = ""
+            if cooldown_note:
+                lines.append(f"  не готов{cooldown_note}: {provider}/{route['model']}")
+            elif key in available:
+                lines.append(f"  готов: {provider}/{route['model']}")
+            else:
+                lines.append(f"  нет ключа ({key or 'api_key_env не указан'}): "
+                             f"{provider}/{route['model']}")
     lines.extend(["", "Проверка локальная; API-запросы не выполнялись.",
                   "Ключ и allow-list не подтверждают доступность free tier конкретного аккаунта."])
-    return "\\n".join(lines)
+    return "\n".join(lines)
 
 def diagnose() -> int:
     try:
@@ -1724,6 +1769,15 @@ def main() -> int:
     audit = sub.add_parser("audit-log", help="показать последние локальные изменения маршрутов")
     audit.add_argument("--limit", type=int, default=20)
     sub.add_parser("diagnose", help="локально проверить policy, маршруты и наличие ключей без API-запросов")
+    allow = sub.add_parser("allow-route", help="подтвердить бесплатную пару в ai-team-policy.json (валидный писатель policy)")
+    allow.add_argument("--role", required=True, choices=ROLES)
+    allow.add_argument("--provider", required=True)
+    allow.add_argument("--model", required=True)
+    revoke = sub.add_parser("revoke-route", help="удалить пару из бесплатной policy")
+    revoke.add_argument("--role", required=True, choices=ROLES)
+    revoke.add_argument("--provider", required=True)
+    revoke.add_argument("--model", required=True)
+    sub.add_parser("policy-repair", help="починить легаси-файл policy (убрать запрещённые поля); проверки загрузки не ослабляются")
     remove = sub.add_parser("remove-route", help="удалить маршрут по номеру из show-routes")
     remove.add_argument("--role", required=True, choices=ROLES)
     remove.add_argument("--index", required=True, type=int)
@@ -1952,6 +2006,24 @@ def main() -> int:
     if args.cmd == "set-route":
         add_route(args.role, args.provider, args.model)
         print(f"Добавлен маршрут для {args.role}: {args.provider}/{args.model}")
+        try:
+            from ai_team.router_policy import confirmed_free_route, load_policy
+            policy = load_policy()
+            in_policy = {"provider": args.provider, "model": args.model} in (
+                policy.get("router_free_routes", {}).get(args.role) or []
+            )
+            if in_policy:
+                pass  # обе половины настроены — use_router_mode не поставит паузу
+            elif confirmed_free_route(args.provider, args.model):
+                print("Внимание: пара ещё не подтверждена в policy — задачи "
+                      f"этой роли будут ставиться на паузу. Подтверди: "
+                      f"python llm_router.py allow-route --role {args.role} "
+                      f"--provider {args.provider} --model {args.model}")
+            else:
+                print("Внимание: пара не входит в подтверждённый бесплатный "
+                      "allow-list; use_router_mode будет ставить задачи на паузу.")
+        except Exception:  # noqa: BLE001 — предупреждение не должно ломать set-route
+            print("Внимание: policy не прочитана — проверь её командой diagnose.")
         return 0
     if args.cmd == "set-primary":
         set_primary_route(args.role, args.provider, args.model)
@@ -1973,6 +2045,43 @@ def main() -> int:
         print("Аудит хранится локально; ключи и промпты не записываются.")
         return 0
     if args.cmd == "diagnose": return diagnose()
+    if args.cmd == "allow-route":
+        from ai_team.router_policy import RouterPolicyError, allow_route
+        try:
+            entry = allow_route(args.role, args.provider, args.model)
+        except RouterPolicyError as exc:
+            print(f"Пару не добавлено: {exc}")
+            return 1
+        print(f"Добавлено в бесплатную policy [{args.role}]: "
+              f"{entry['provider']}/{entry['model']}")
+        print("Проверь, что пара также присутствует в router.json (set-route).")
+        return 0
+    if args.cmd == "revoke-route":
+        from ai_team.router_policy import RouterPolicyError, revoke_route
+        try:
+            removed = revoke_route(args.role, args.provider, args.model)
+        except RouterPolicyError as exc:
+            print(f"Не удалось удалить: {exc}")
+            return 1
+        print("Пара удалена из policy." if removed else "Пары не было в policy.")
+        return 0
+    if args.cmd == "policy-repair":
+        from ai_team.router_policy import RouterPolicyError, repair_policy_file
+        try:
+            report = repair_policy_file()
+        except RouterPolicyError as exc:
+            print(f"Ремонт policy не выполнен: {exc}")
+            return 1
+        if not report["changed"] and not report["removed_fields"] and not report["rejected_routes"]:
+            print("Policy уже в канонической схеме v1; изменений нет.")
+            return 0
+        if report["removed_fields"]:
+            print("Удалены запрещённые поля: " + ", ".join(report["removed_fields"]))
+        for item in report["rejected_routes"]:
+            print(f"Отброшен маршрут {item.get('role')}: "
+                  f"{item.get('provider', '')}/{item.get('model', '')} — {item.get('reason')}")
+        print("Policy приведена к схеме v1; строгие проверки загрузки сохранены.")
+        return 0
     if args.cmd == "remove-route":
         remove_route(args.role, args.index)
         return 0

@@ -2864,8 +2864,24 @@ def retry_task(args: argparse.Namespace) -> int:
 def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, timeout: int) -> tuple[float | None, str]:
     status = item.get("status")
     error_text = str(item.get("error", "")).lower()
-    if status == "router_paused" and ("router_stop:" in error_text or any(code in error_text for code in ("http 401", "http 402", "http 403"))):
-        return None, "Router требует вмешательства владельца по Auth/Billing/Policy; автоматические повторы запрещены."
+    if status == "router_paused" and ("router_stop:" in error_text or any(code in error_text for code in ("http 401", "http 402", "http 403", "http 404")) or "ключ не настроен" in error_text):
+        # Billing/платные ошибки — навсегда до вмешательства. Auth/Config:
+        # если владелец уже починил policy и ключ, автоматически продолжаем.
+        permanent = ("http 402" in error_text or "billing" in error_text
+                     or "router_stop:billing" in error_text)
+        recovered = False
+        if not permanent:
+            stage = item.get("pause_stage") or item.get("interrupted_stage")
+            role = "planner" if stage == "plan" else "reviewer" if stage == "review" else None
+            if role:
+                try:
+                    from ai_team.config_health import auth_error_recovered
+                    recovered = auth_error_recovered(role)
+                except Exception:  # noqa: BLE001
+                    recovered = False
+        if not recovered:
+            return None, "Router требует вмешательства владельца по Auth/Billing/Policy; автоматические повторы запрещены."
+        # Конфигурация здорова — проваливаемся в обычную логику паузы ниже.
     if status == "quota_paused":
         try: usage = read_codex_usage(codex_bin, timeout=15.0)
         except CodexUsageError as exc: return float(poll_seconds), f"Квота Codex пока неизвестна: {exc}"

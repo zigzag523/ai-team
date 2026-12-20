@@ -467,6 +467,13 @@ class Supervisor:
     def run(self) -> int:
         self.acquire_instance_lock()
         try:
+            # Единый discovery ключей: поднять сохранённые .env до запуска
+            # компонентов, чтобы дети унаследовали окружение.
+            try:
+                from ai_team.config_health import load_local_env
+                load_local_env()
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 signal.signal(signal.SIGTERM, self._on_signal)
                 signal.signal(signal.SIGINT, self._on_signal)
@@ -606,6 +613,17 @@ def _supervisor_record(root: Path) -> dict[str, Any]:
 
 def cmd_start(args: argparse.Namespace) -> int:
     root = Path(args.root).expanduser().resolve()
+    # Проверка конфигурации ДО запуска: предупреждения печатаются, но не
+    # блокируют старт (иначе невозможно продиагностировать сломанную среду).
+    try:
+        from ai_team.config_health import format_preflight, preflight_report
+        pre = preflight_report()
+        if pre.get("verdict") != "ok":
+            print("Предупреждения конфигурации (старт не блокируется):")
+            for line in format_preflight(pre):
+                print(f"  {line}")
+    except Exception:  # noqa: BLE001
+        pass
     with SupervisorStateStore(root).update() as state:
         state["desired"] = "running"
     record = _supervisor_record(root)
@@ -820,6 +838,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                        f"задач: {len(items)}, повреждённых: {corrupt}"))
     except Exception as exc:  # noqa: BLE001
         checks.append(("TaskStore", False, type(exc).__name__))
+
+    try:
+        from ai_team.config_health import format_preflight, preflight_report
+        pre = preflight_report()
+        ready_roles = sum(1 for h in pre.get("roles", {}).values() if h.get("ready"))
+        checks.append(("Конфигурация Router/policy", pre.get("verdict") != "errors",
+                       f"verdict={pre.get('verdict')}, "
+                       f"ключей={len(pre.get('key_names') or [])}, "
+                       f"ролей готово={ready_roles}/5"))
+        info_lines.extend(format_preflight(pre))
+    except Exception as exc:  # noqa: BLE001
+        checks.append(("Конфигурация Router/policy", False, type(exc).__name__))
 
     failed = 0
     for label, ok, detail in checks:

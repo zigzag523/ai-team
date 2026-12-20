@@ -284,6 +284,16 @@ class Dispatcher:
         error_text = str(item.get("error", "")).lower()
         if any(marker in error_text for marker in
                ("ключ не настроен", "http 401", "http 403", "http 404")):
+            # Устаревшая ошибка доступа не должна держать задачу в intervention
+            # вечно: если владелец починил policy/ключ — безопасно продолжаем.
+            try:
+                from ai_team.config_health import auth_error_recovered
+                recovered = auth_error_recovered(role)
+            except Exception:  # noqa: BLE001
+                recovered = False
+            if recovered:
+                return Decision(True, ["resume", task_id], 0.0,
+                                "конфигурация восстановлена после ошибки доступа")
             self._flag_intervention(item, reason="route-config")
             return Decision(False, [], None,
                             "маршрут требует исправления ключа/доступа владельцем", True)
@@ -687,6 +697,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
     from ai_team.notify import Notifier
     dispatcher.notifier = Notifier(root)
     try:
+        # Проверка конфигурации до запуска цикла (предупреждения не блокируют).
+        try:
+            from ai_team.config_health import format_preflight, preflight_report
+            pre = preflight_report()
+            if pre.get("verdict") != "ok":
+                print("Предупреждения конфигурации Dispatcher:")
+                for line in format_preflight(pre):
+                    print(f"  {line}")
+        except Exception:  # noqa: BLE001 — диагностика не должна мешать запуску
+            pass
         return dispatcher.run()
     except DuplicateInstanceError as exc:
         print(str(exc), file=sys.stderr)
@@ -772,12 +792,25 @@ def _cmd_check(args: argparse.Namespace) -> int:
     age = record.get("heartbeat_age_seconds")
     checks.append(("Heartbeat диспетчера", record.get("alive", False),
                    "нет данных" if age is None else f"{age} с назад"))
+    preflight_lines: list[str] = []
+    try:
+        from ai_team.config_health import format_preflight, preflight_report
+        pre = preflight_report()
+        ready_roles = sum(1 for h in pre.get("roles", {}).values() if h.get("ready"))
+        checks.append(("Конфигурация Router/policy", pre.get("verdict") != "errors",
+                       f"verdict={pre.get('verdict')}, ключей={len(pre.get('key_names') or [])}, "
+                       f"ролей готово={ready_roles}/5"))
+        preflight_lines = format_preflight(pre)
+    except Exception as exc:  # noqa: BLE001
+        checks.append(("Конфигурация Router/policy", False, type(exc).__name__))
 
     failed = 0
     for label, ok, detail in checks:
         print(f"[{'OK' if ok else 'ISSUE'}] {label}: {detail}")
         if not ok:
             failed += 1
+    for line in preflight_lines:
+        print(f"[INFO] {line}")
     print("\nСетевых проверок не выполнялось.")
     return 1 if failed else 0
 

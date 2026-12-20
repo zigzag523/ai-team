@@ -25,6 +25,7 @@ REQUIRED = [
     "ai_team/dispatcher.py",
     "ai_team/leases.py",
     "ai_team/notify.py",
+    "ai_team/config_health.py",
     "scripts/ai-team-service",
     "scripts/termux/boot/50-ai-team.sh",
     "llm_router.py",

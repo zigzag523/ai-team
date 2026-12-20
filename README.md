@@ -146,6 +146,15 @@ cd /путь/к/ai-team
     # заполнить только используемые переменные
     export ACME_API_KEY='...'
 
+Сохранённые ключи подхватываются автоматически и одинаково всеми
+компонентами (CLI, Supervisor, Dispatcher, Telegram): единый loader
+`ai_team/config_health.py` читает `.env` в порядке
+`$AI_TEAM_ENV_FILE` → `${XDG_CONFIG_HOME:-~/.config}/ai-team/.env` →
+корень установки AI Team. Реальное окружение всегда приоритетнее файла;
+значения ключей никогда не печатаются и не перезапрашиваются.
+Проверка конфигурации до запуска: `python llm_router.py diagnose`,
+`scripts/ai-team-service doctor`, `python -m ai_team.supervisor doctor`.
+
 Для нового OpenAI-compatible API:
 
     python llm_router.py add-provider --id acme --label "Acme AI" --protocol openai-compatible --base-url https://api.acme.example/v1 --api-key-env ACME_API_KEY --billing-type free
@@ -163,7 +172,15 @@ cd /путь/к/ai-team
 
 При наличии verified pricing source можно задать цену модели; неизвестные характеристики и цены не придумываются. По умолчанию платный доступ отключён. Ошибки авторизации не повторяются бесконечно, 429/временные сбои учитываются cooldown, а paid timeout с неопределённым результатом не запускается повторно.
 
-Дополнительные команды: \`providers\`, \`models\`, \`configure-provider\`, \`configure-model\`, \`discover-provider\`, \`disable-provider\`, \`disable-model\`, \`usage\`, \`errors\`, \`set-route\`, \`set-primary\`, \`move-route\`, \`remove-route\`.
+Дополнительные команды: \`providers\`, \`models\`, \`configure-provider\`, \`configure-model\`, \`discover-provider\`, \`disable-provider\`, \`disable-model\`, \`usage\`, \`errors\`, \`set-route\`, \`set-primary\`, \`move-route\`, \`remove-route\`, \`allow-route\`, \`revoke-route\`, \`policy-repair\`.
+
+`set-route` пишет только `router.json`; чтобы задачи не вставали на паузу,
+подтверди пару в бесплатной policy командой
+`python llm_router.py allow-route --role <роль> --provider <p> --model <m>`
+(пара обязана пройти подтверждённый бесплатный allow-list; платные и
+неизвестные маршруты отклоняются). Легаси-файл policy с запрещёнными
+полями чинится командой `python llm_router.py policy-repair` — строгие
+проверки загрузки при этом не ослабляются.
 
 Для добавления собственного протокола используется Python entry point \`ai_team.providers\` и контракт \`ProviderAdapter\`. Подробности: [docs/PROVIDER_PLATFORM.md](docs/PROVIDER_PLATFORM.md).
 

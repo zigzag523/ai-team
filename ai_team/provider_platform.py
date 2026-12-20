@@ -145,6 +145,13 @@ class EnvironmentSecretResolver(SecretResolver):
     """Resolve provider keys from explicitly named environment variables."""
 
     def resolve(self, secret_name: str) -> str | None:
+        # Единый discovery секретов: сначала локальный .env loader
+        # (ai_team.config_health), затем реальное окружение.
+        try:
+            from ai_team.config_health import load_local_env
+            load_local_env()
+        except Exception:  # noqa: BLE001
+            pass
         value = os.environ.get(secret_name)
         return value.strip() if isinstance(value, str) and value.strip() else None
 
