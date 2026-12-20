@@ -500,5 +500,47 @@ class TesterSnapshotTests(QualityEngineTestCase):
         self.assertIn("ТЕСТЕР: fail", review_prompt)
 
 
+class ProjectMemoryPromptTests(unittest.TestCase):
+    """Project Memory должна доходить до промптов исполнителя и ревьюера
+    (ранее переменная загружалась, но не вставлялась в промпт)."""
+
+    def test_execution_prompt_carries_project_memory(self):
+        import importlib.util as _ilu
+        from pathlib import Path as _P
+        root = _P(__file__).resolve().parents[1]
+        spec = _ilu.spec_from_file_location(
+            "_t_mem_team", root / ".codex" / "tools" / "ai_team_orchestrator.py")
+        team = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(team)
+        item = {
+            "request": "x", "plan": "p", "baseline_paths": [],
+            "execution_report": "r",
+            "project_memory_context": "MEMORY-CANARY-42",
+        }
+        self.assertIn("MEMORY-CANARY-42", team.build_execution_prompt(item))
+        self.assertIn("MEMORY-CANARY-42",
+                      team.build_review_prompt(item, ["a.py"]))
+        # Без контекста — явный дефолт, а не KeyError/пустота.
+        bare = {"request": "x", "plan": "p", "baseline_paths": [],
+                "execution_report": "r"}
+        self.assertIn("пока пуста", team.build_execution_prompt(bare))
+
+    def test_with_project_memory_does_not_mutate_stored_item(self):
+        import importlib.util as _ilu
+        from pathlib import Path as _P
+        import tempfile as _tf
+        root = _P(__file__).resolve().parents[1]
+        spec = _ilu.spec_from_file_location(
+            "_t_mem_team2", root / ".codex" / "tools" / "ai_team_orchestrator.py")
+        team = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(team)
+        item = {"request": "q", "baseline_paths": []}
+        with _tf.TemporaryDirectory() as td:
+            enriched = team._with_project_memory(item, _P(td))
+        self.assertIn("project_memory_context", enriched)
+        self.assertNotIn("project_memory_context", item,
+                         "поле не должно попадать в сохраняемый item")
+
+
 if __name__ == "__main__":
     unittest.main()

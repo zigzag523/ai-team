@@ -633,6 +633,8 @@ def _http_error_category(status: int, body: bytes | str = b"") -> tuple[str, str
     if status == 400:
         if any(word in hint for word in model_words):
             return "model_not_supported", "модель не найдена или не поддерживает этот метод"
+        if any(word in hint for word in permission_words):
+            return "permission_denied", "доступ к API или выбранной модели запрещён"
         return "invalid_request", "провайдер отклонил формат запроса или параметры модели"
     if status == 413:
         return "request_too_large", "запрос или контекст превышает допустимый размер"
@@ -648,6 +650,11 @@ def _http_error_category(status: int, body: bytes | str = b"") -> tuple[str, str
         return "provider_conflict", "провайдер сообщил о конфликте состояния запроса"
     if status >= 500:
         return "provider_unavailable", "временная ошибка на стороне провайдера"
+    if any(word in hint for word in permission_words):
+        # Например 451/400-класс и прочие статусы с телом «permission denied»:
+        # категория permission_denied ведёт к RouterAuthError (пауза владельца),
+        # а не к ложному ретраю/ cooldown.
+        return "permission_denied", "доступ к API или выбранной модели запрещён"
     return "provider_error", "провайдер отклонил запрос; проверь ID модели и настройки доступа"
 
 
@@ -2301,27 +2308,46 @@ def main() -> int:
         config = load_config()
         registry = ProviderRegistry(keys=available_keys())
         try:
+            policy = load_policy()
             safe_config = free_route_decision(
-                args.role, "ask", config=config, policy=load_policy()
+                args.role, "ask", config=config, policy=policy
             )["config"]
         except RouterPolicyError:
+            policy = {"schema_version": 1, "router_free_routes": {}}
             safe_config = dict(config)
             safe_config["roles"] = dict(config.get("roles", {}))
             safe_config["roles"][args.role] = []
-        custom_routes = []
+        # Контракт команды — «по разрешённым маршрутам»: и legacy-, и
+        # динамические бесплатные пары должны быть подтверждены в policy
+        # (тот же двойной гейт, что у оркестратора/диспетчера). Платные
+        # добавляются только явным флагом --allow-paid владельца.
+        policy_pairs = {
+            (str(entry.get("provider")), str(entry.get("model")))
+            for entry in policy.get("router_free_routes", {}).get(args.role, [])
+            if isinstance(entry, dict)
+        }
+        selected = list(safe_config["roles"].get(args.role, []))
+        seen_pairs = {(r.get("provider"), r.get("model")) for r in selected}
         for route in config.get("roles", {}).get(args.role, []):
             if route.get("provider") not in registry.provider_ids:
                 continue
+            pair = (route.get("provider"), route.get("model"))
+            if pair in seen_pairs:
+                continue  # не дублируем пару, уже прошедшую restrict
             definition = registry.provider(route["provider"])
             if definition.get("billing_type") == "free" and definition.get("enabled") is True:
-                custom_routes.append(dict(route))
+                if pair not in policy_pairs:
+                    continue  # неподтверждённая владельцем пара не используется
+                selected.append(dict(route))
+                seen_pairs.add(pair)
             elif (
                 args.allow_paid and definition.get("billing_type") == "paid"
                 and definition.get("allow_paid") is True
             ):
-                custom_routes.append(dict(route))
+                selected.append(dict(route))
+                seen_pairs.add(pair)
         safe_config["roles"] = dict(safe_config.get("roles", {}))
-        safe_config["roles"][args.role] = list(safe_config["roles"].get(args.role, [])) + custom_routes
+        safe_config["roles"][args.role] = selected
         result = ModelRouter(config=safe_config, provider_registry=registry).generate(
             args.role, prompt, args.system, args.max_output_tokens,
             required_capabilities=set(args.require_capability) | {"chat"},

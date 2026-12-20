@@ -94,5 +94,48 @@ class TestRouterHTTPDiagnostics(unittest.TestCase):
         self.assertNotIn("dummy-test-key", seen["url"])
         self.assertIn("Authorization", seen["headers"])
         self.assertEqual(seen["timeout"], 15)
+class TestPermissionDeniedClassification(unittest.TestCase):
+    """Мёртвая ветка permission_words: классификация и пауза владельца."""
+
+    def test_permission_body_on_400_is_permission_denied(self):
+        category, message = MODULE._http_error_category(
+            400, b'{"error":{"message":"Permission denied for model X"}}')
+        self.assertEqual(category, "permission_denied")
+        self.assertIn("запрещён", message)
+
+    def test_permission_body_on_unlisted_status_is_permission_denied(self):
+        category, _ = MODULE._http_error_category(
+            451, b'{"error":{"message":"access denied by org policy"}}')
+        self.assertEqual(category, "permission_denied")
+
+    def test_status_specific_categories_still_win(self):
+        # 5xx и 429 не перехватываются hint-проверкой (статус авторитетен).
+        self.assertEqual(
+            MODULE._http_error_category(
+                503, b'{"error":{"message":"permission denied"}}')[0],
+            "provider_unavailable")
+        self.assertEqual(
+            MODULE._http_error_category(
+                429, b'{"error":{"message":"permission denied"}}')[0],
+            "rate_limited_or_quota")
+        self.assertEqual(
+            MODULE._http_error_category(
+                403, b'{"error":{"message":"permission denied"}}')[0],
+            "permission_denied")
+
+    def test_permission_category_maps_to_router_auth_pause(self):
+        from ai_team.router_errors import RouterAuthError, classify_router_error
+
+        class FakeProviderError(Exception):
+            status = 400
+            category = "permission_denied"
+            provider = "gemini"
+            model = "gemini-3.5-flash-lite"
+            retry_after = None
+
+        classified = classify_router_error(FakeProviderError("denied"))
+        self.assertIsInstance(classified, RouterAuthError)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -678,6 +679,109 @@ class DistributedKeySourceFixesTests(EnvIsolation):
         os.environ["OPENROUTER_API_KEY"] = "pre-set-value"
         config_health.save_env_value("OPENROUTER_API_KEY", "from-file-value")
         self.assertEqual(os.environ["OPENROUTER_API_KEY"], "pre-set-value")
+
+
+class AskPolicyGateTests(EnvIsolation):
+    """Команда ask использует только разрешённые policy-пары (и legacy, и
+    динамические бесплатные); платные — только с явным --allow-paid."""
+
+    def _run_ask(self, config: dict, registry, captured: dict, *extra: str):
+        router = load_llm_router()
+        import types
+
+        class FakeResult:
+            text = "ok"
+            provider = "p"
+            model = "m"
+            attempts = 1
+            total_tokens = 1
+
+        class FakeModelRouter:
+            def __init__(self, *, config=None, provider_registry=None, **kw):
+                captured["config"] = config
+
+            def generate(self, *a, **kw):
+                return FakeResult()
+
+        with patch.object(router, "load_config", return_value=config), \
+                patch.object(router, "ProviderRegistry", return_value=registry), \
+                patch.object(router, "ModelRouter", FakeModelRouter), \
+                patch.object(sys, "argv", ["llm_router.py", "ask",
+                                           "--role", "planner",
+                                           "--prompt", "привет", *extra]):
+            import io
+            from contextlib import redirect_stdout
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                code = router.main()
+        return code, buffer.getvalue()
+
+    def test_dynamic_free_route_without_policy_is_excluded(self):
+        self.write_policy()  # planner: только gemini/gemini-3.5-flash-lite
+        router = load_llm_router()
+        config = router.default_config()
+        config["roles"]["planner"] = [
+            {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+            {"provider": "dyn", "model": "dyn-free-model"},  # вне policy
+        ]
+        registry = types.SimpleNamespace(
+            provider_ids={"dyn"},
+            provider=lambda pid: {"billing_type": "free", "enabled": True},
+        )
+        captured = {}
+        code, out = self._run_ask(config, registry, captured)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            captured["config"]["roles"]["planner"],
+            [{"provider": "gemini", "model": "gemini-3.5-flash-lite"}],
+            "неподтверждённая динамическая пара не должна попасть в ask")
+
+    def test_paid_route_requires_explicit_allow_paid_flag(self):
+        self.write_policy()
+        router = load_llm_router()
+        config = router.default_config()
+        config["roles"]["planner"] = [
+            {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+            {"provider": "paidyn", "model": "paid-model"},
+        ]
+        registry = types.SimpleNamespace(
+            provider_ids={"paidyn"},
+            provider=lambda pid: {"billing_type": "paid", "enabled": True,
+                                  "allow_paid": True},
+        )
+        captured = {}
+        code, out = self._run_ask(config, registry, captured)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            captured["config"]["roles"]["planner"],
+            [{"provider": "gemini", "model": "gemini-3.5-flash-lite"}],
+            "без --allow-paid платная пара исключена")
+        captured = {}
+        code, out = self._run_ask(config, registry, captured, "--allow-paid")
+        self.assertEqual(code, 0, out)
+        providers = {r["provider"] for r in captured["config"]["roles"]["planner"]}
+        self.assertIn("paidyn", providers,
+                      "явный --allow-paid владельца сохраняет платный путь")
+
+    def test_no_duplicate_routes_when_pair_already_in_policy(self):
+        # Динамический провайдер с парой, ЕСТЬ в policy: restrict уже
+        # оставил пару — ask не должен дублировать её.
+        self.write_policy()
+        router = load_llm_router()
+        config = router.default_config()
+        # Сделаем dyn-провайдер носителем policy-пары нельзя (policy=fixed
+        # gemini) — вместо этого: legacy-пара в config дважды не встретится.
+        config["roles"]["planner"] = [
+            {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+        ]
+        registry = types.SimpleNamespace(
+            provider_ids=set(),
+            provider=lambda pid: {"billing_type": "free", "enabled": True},
+        )
+        captured = {}
+        code, out = self._run_ask(config, registry, captured)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(captured["config"]["roles"]["planner"]), 1)
 
 
 if __name__ == "__main__":
