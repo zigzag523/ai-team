@@ -713,6 +713,7 @@ def _router_generate_ex(
     max_output_tokens: int, task_id: str | None = None,
     messages: list[dict[str, Any]] | None = None,
     tools: list[dict[str, Any]] | None = None,
+    timeout_seconds: int | None = None,
 ) -> tuple[str, str, tuple, int | None, int | None]:
     """Router call that can also return normalized tool calls (Phase D).
 
@@ -771,10 +772,18 @@ def _router_generate_ex(
             one["roles"] = dict(config["roles"])
             one["roles"][role] = [route]
             try:
+                generate_kwargs: dict[str, Any] = {
+                    "allow_paid": role_paid_enabled,
+                    "messages": messages,
+                    "tools": tools,
+                }
+                if timeout_seconds is not None:
+                    # Передаём только при явном запросе (например, живой пинг
+                    # acceptance): привычная форма вызова для остальных не меняется.
+                    generate_kwargs["timeout_seconds"] = timeout_seconds
                 result = ModelRouter(config=one).generate(
                     role, prompt, system=system, max_output_tokens=max_output_tokens,
-                    allow_paid=role_paid_enabled,
-                    messages=messages, tools=tools,
+                    **generate_kwargs,
                 )
             except Exception as exc:
                 classified = classify_router_error(exc)

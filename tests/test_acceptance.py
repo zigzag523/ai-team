@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from ai_team import acceptance
 
@@ -95,6 +95,18 @@ class LiveAcceptanceTests(AcceptanceTestCase):
         self.assertEqual(live["android_reboot"]["status"],
                          acceptance.NOT_TESTED)
         self.assertIn("НЕ проверялось", live["android_reboot"]["detail"])
+
+    def test_router_ping_passes_timeout_to_generator(self):
+        """timeout_seconds раньше принимался, но не доходил до Router-вызова."""
+        fake = SimpleNamespace(
+            _router_generate_ex=Mock(return_value=("готово", "model-x", (), 3, 1)),
+        )
+        with patch.object(acceptance, "_load_orchestrator", return_value=fake):
+            acceptance._router_ping(self.root, "reviewer", timeout_seconds=17)
+        fake._router_generate_ex.assert_called_once()
+        self.assertEqual(
+            fake._router_generate_ex.call_args.kwargs.get("timeout_seconds"), 17,
+        )
 
 
 class RedactionAndZipTests(AcceptanceTestCase):

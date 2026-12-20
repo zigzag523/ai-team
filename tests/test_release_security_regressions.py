@@ -1473,6 +1473,31 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
             ),
         )
 
+    def test_config_timeout_is_clamped_to_60_seconds(self):
+        """cap_timeout_seconds был не подключён: set-limit timeout_seconds=3600
+        уходил в HTTP-запрос как есть, MAX_TIMEOUT_SECONDS=60 не применялся."""
+        seen: list[float] = []
+
+        def opener(request, timeout):
+            seen.append(timeout)
+            raise urllib.error.URLError(ConnectionRefusedError("synthetic refusal"))
+
+        provider_id = "timeout-clamp-unit"
+        registry = self._registry((
+            (provider_id, "free", False, f"https://{provider_id}.example/v1"),
+        ), opener=opener)
+        config = self._config([(provider_id, "model-a")], max_fallbacks=0)
+        config["limits"]["timeout_seconds"] = 3600  # как после set-limit
+        router = self._router(config, registry, opener)
+        with patch("llm_router.time.sleep", lambda _seconds: None), patch(
+            "ai_team.router_cooldowns.time.time", return_value=1000.0
+        ):
+            with self.assertRaises(Exception):
+                router.generate("planner", "timeout clamp probe")
+        self.assertTrue(seen, "opener должен был получить таймаут запроса")
+        self.assertTrue(all(value <= 60 for value in seen), seen)
+        self.assertEqual(seen[0], 60)
+
     def test_network_cooldown_expires_without_sleeping(self):
         provider = "expiry-unit"
         model = "model-a"

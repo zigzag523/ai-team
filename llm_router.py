@@ -30,7 +30,7 @@ from ai_team.router_errors import (
     RouterAuthError, RouterBillingError, RouterConfigError,
     RouterRateLimitError, RouterTransientError, classify_router_error,
 )
-from ai_team.router_limits import cap_output_tokens
+from ai_team.router_limits import cap_output_tokens, cap_timeout_seconds
 from ai_team.router_routes import free_route_decision
 from ai_team.secret_scan import contains_secret_in_payload, contains_secret_like_text
 from ai_team.provider_platform import (
@@ -975,7 +975,8 @@ class ModelRouter:
                  *, required_capabilities: Iterable[str] = ("chat",), allow_paid: bool = False,
                  project_id: str | None = None, task_id: str | None = None,
                  messages: Sequence[Mapping[str, Any]] | None = None,
-                 tools: Sequence[Mapping[str, Any]] | None = None) -> Result:
+                 tools: Sequence[Mapping[str, Any]] | None = None,
+                 timeout_seconds: int | None = None) -> Result:
         if role not in ROLES:
             raise ValueError(f"Неизвестная роль {role}; выбери: {', '.join(ROLES)}")
         if (not prompt or not str(prompt).strip()) and not messages:
@@ -1061,7 +1062,13 @@ class ModelRouter:
         complexity = classify_task_complexity(role, scan_text or prompt, system)
         requested = max_output_tokens if max_output_tokens is not None else limits["max_output_tokens"]
         max_output = cap_output_tokens(role, requested, configured=limits.get("max_output_tokens"))
-        timeout = limits["timeout_seconds"]
+        # cap_timeout_seconds был написан, но не подключён: конфиг мог задать
+        # любой таймаут (set-limit ≥1), а MAX_TIMEOUT_SECONDS=60 не применялся.
+        # Ограничение: не выше конфига и никогда выше 60 с.
+        timeout = cap_timeout_seconds(
+            limits["timeout_seconds"] if timeout_seconds is None else timeout_seconds,
+            configured=limits["timeout_seconds"],
+        )
         retry_attempts = limits["retry_attempts"]
         max_fallbacks = limits["max_fallbacks"]
         prompt_estimate = max(1, (len(scan_text) + len(system) + 1) // 2)

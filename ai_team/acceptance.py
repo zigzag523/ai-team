@@ -368,6 +368,7 @@ def _router_ping(root: Path, role: str, *, timeout_seconds: int = 15):
         task_id=None,
         messages=[{"role": "user", "content": "Ответь одним словом: готово"}],
         tools=tools,
+        timeout_seconds=timeout_seconds,
     )
 
 
