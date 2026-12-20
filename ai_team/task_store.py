@@ -602,9 +602,16 @@ class TaskStore:
             payload["history"] = history[-MAX_HISTORY_EVENTS:]
             payload["updated_at"] = _now()
             normalized = self._validate(payload, task_id)
+            previous_item = dict(existing)
             self._atomic_save(path, normalized)
             item.clear()
             item.update(normalized)
+        # Stage completions (planning->planned, executing->executed,
+        # reviewing->reviewed/...) commit through save_checkpoint, so the
+        # lifecycle journal must be published from here too — otherwise
+        # task.stage_completed/agent.stopped/task.completed never appear
+        # in the runtime journal and Telegram/system stats stay blind.
+        self._emit_transition_events(previous_item, normalized)
 
     def set_pause_requested(
         self,
