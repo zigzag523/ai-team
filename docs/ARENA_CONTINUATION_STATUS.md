@@ -6,8 +6,8 @@
 
 - Репозиторий: `zigzag523/ai-team`; remote `origin` остаётся `https://github.com/zigzag523/ai-team.git`.
 - Текущая ветка: `arena/2c0a9c37-ai-team` (active). Ветку не переключал.
-- Текущий `HEAD`: `f11c237d6fc6e196513429b7c35b868c3bd645af`; активная ветка `arena/2c0a9c37-ai-team`; `origin/main` по `git ls-remote` остаётся на том же SHA. `main` не изменял.
-- `origin` остаётся `https://github.com/zigzag523/ai-team.git`; свежий `git status` показывает незакоммиченные изменения текущего этапа, перечисленные в конце. Reflog подтверждает неизменённый checkout; новые ветки не создавались.
+- Активная ветка `arena/2c0a9c37-ai-team`; текущий HEAD `37a710905d4f6af4a1631fc2b92b7bac09acc4ae` (`Harden autonomy and Telegram lifecycle safety`), отправлен в origin. Родительская база и `origin/main` остаются `f11c237d6fc6e196513429b7c35b868c3bd645af`; `main` не изменял.
+- `origin` остаётся `https://github.com/zigzag523/ai-team.git`; после push `git status` был чистым. Reflog/checkout не переключался; другие ветки не создавались.
 - PR #33/#34 не изменял, не закрывал и не сливал; ветки не удалял.
 
 ## Интеграционное состояние PR #33 / #34
@@ -44,10 +44,11 @@
 - `tests/test_ai_team_orchestrator.py`: исправлен источник локальных периодических `KeyboardInterrupt` в полном suite. Тест подменял `time.sleep` на общем объекте `time`, что затрагивало `subprocess.wait()` во время `git`; теперь заменяется только clock-объект orchestrator. Это устраняет воспроизводимое межтестовое вмешательство; первоначальный GitHub CI fail PR #34 остаётся неподтверждённым отдельным случаем.
 - `ai_team/execution_guard.py`: удалён как осиротевший модуль текущего `main`: поиск по репозиторию не обнаружил ни одного импорта/вызова его функций. Практические эквиваленты уже реализованы непосредственно в оркестраторе: строгий разбор единственного явного verdict (`parse_review_verdict`), привязка Tester/Reviewer к worktree snapshot, инвалидирование результата при изменении snapshot и запрет auto-complete при неоднозначном verdict. Существующие проверки: `tests/test_ai_team_orchestrator.py`, `tests/test_quality_engine.py`. Модуль не подключался только ради наличия импорта.
 - Целевые проверки: `93 passed, 32 subtests passed` (router usage/reliability, orchestrator, quality engine), `36 passed, 11 subtests passed` (model-route safety, router usage/reliability, universal router); после queue rollback, notification retry и Supervisor-aware repo/service integration Telegram controller + service + worker recovery — `132 passed, 24 subtests passed`.
-- Полный локальный набор после offset/inbox/queue hardening, interruptible stop, изоляции clock mock и hardening PID state service: **647 passed, 110 subtests passed**. Controller + service + worker-recovery targeted: `132 passed, 24 subtests passed`.
-- `python scripts/health_check.py`: успешно; Python 3.11, 14 обязательных файлов и синтаксис 78 Python-файлов (включая новый soak harness). Проверка офлайн.
-- GitHub CI для **текущего незакоммиченного diff этой Arena-ветки** не запускался; зелёный CI PR #33/#34 относится к их SHA, а не к этим локальным изменениям. В `.github/workflows/tests.yml` добавлен обязательный для будущих CI runs bounded offline Telegram persistence soak (2,000 fake updates, без сетевых вызовов); этот шаг локально проверяется отдельно.
-- Android-устройство, живой Telegram/LLM и длительный soak не запускались. Offline fake-API soak на 2000 updates выполнялся; он не подтверждает поведение внешних сервисов или долгосрочную стабильность.
+- Полный локальный набор после offset/inbox/queue hardening, interruptible stop, clock isolation, PID state hardening и Supervisor lifecycle integration: **647 passed, 110 subtests passed**. Controller + service + worker-recovery targeted: `132 passed, 24 subtests passed`.
+- `python scripts/health_check.py`: успешно; Python 3.11, 14 обязательных файлов и синтаксис 78 Python-файлов. Офлайн.
+- Offline fake-API soak на 2,000 updates выполнен; он не подтверждает внешние сервисы или долгосрочную стабильность.
+- Remote branch указывает на exact commit `37a710905d4f6af4a1631fc2b92b7bac09acc4ae`. GitHub Actions run `50644663209` для него завершился SUCCESS на Python 3.11 (1m12s), 3.12 (54s), 3.13 (52s); во всех jobs прошли health, unit tests и новый bounded offline Telegram persistence soak.
+- Android-устройство, live Telegram/LLM и длительный soak не запускались.
 
 ## Текущий diff
 
@@ -65,9 +66,9 @@
 
 ## Уровни подтверждения
 
-- **IMPLEMENTED:** перечисленные изменения находятся в рабочем дереве текущей ветки; не закоммичены.
-- **UNIT TESTED:** локальный полный suite — 647 passed, 110 subtests passed; `python scripts/health_check.py` и `git diff --check` прошли.
-- **CI VERIFIED:** только ранее существовавшие SHA PR #33/#34 прошли доступные CI job на Python 3.11/3.12/3.13. Текущий локальный diff в CI не запускался.
+- **IMPLEMENTED:** перечисленные изменения вошли в commit `37a710905d4f6af4a1631fc2b92b7bac09acc4ae` активной Arena-ветки и отправлены в origin.
+- **UNIT TESTED:** локальный полный suite — 647 passed, 110 subtests passed; `python scripts/health_check.py`, soak на 2,000 fake updates, wrapper help и `git diff --check` прошли.
+- **CI VERIFIED:** Actions run `50644663209` для exact commit `37a7109…` завершился SUCCESS на Python 3.11/3.12/3.13; все три jobs выполнили health check, unit suite и новый offline Telegram persistence soak.
 - **INTEGRATION TESTED:** нет; внешний Telegram/API/LLM сценарий не запускался. Offline fake API тесты не являются live integration.
 - **DEVICE VERIFIED:** нет; Android/Termux устройство в распоряжении sandbox отсутствует.
 - **PRODUCTION READY:** не заявляется; нужны оставшиеся аудиты, CI именно для diff и живые/устройственные проверки владельцем.
