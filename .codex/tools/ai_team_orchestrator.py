@@ -2414,6 +2414,12 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
         if isinstance(exc, CodexQuotaBlocked):
             item["status"] = "quota_paused"
             item["pause_stage"] = "execute"
+        elif isinstance(exc, RouterPausedError):
+            # Контракт одинаков для всех стадий (plan/review/resume уже так
+            # классифицируют): пауза Router — не ошибка выполнения, иначе
+            # задача выпадает из авто-очереди и получает ложный intervention.
+            item["status"] = "router_paused"
+            item["pause_stage"] = "execute"
         elif isinstance(exc, subprocess.TimeoutExpired):
             item["status"] = "interrupted"
             item["interrupted_stage"] = "execute"

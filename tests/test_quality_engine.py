@@ -540,5 +540,40 @@ class ProjectMemoryPromptTests(unittest.TestCase):
                          "поле не должно попадать в сохраняемый item")
 
 
+class ExecuteRouterPauseContractTests(QualityEngineTestCase):
+    """RouterPausedError на стадии execute даёт router_paused, не failed.
+
+    Контракт классификации одинаков для plan/review/resume; execute обязан
+    классифицировать так же, иначе задача выпадает из авто-очереди и
+    получает ложный intervention вместо восстановимой паузы.
+    """
+
+    def test_router_pause_during_execute_marks_router_paused_not_failed(self):
+        item = self._planned_task(auto_pipeline=False)
+        with patch.object(team, "run_codex",
+                          side_effect=team.RouterPausedError(
+                              "ROUTER_STOP:no_free_routes:x")), \
+             patch.object(team, "_router_generate_ex",
+                          side_effect=AssertionError("no router in execute")):
+            with self.assertRaises(team.RouterPausedError):
+                team.execute_task(self._pipeline_args(item["id"]))
+        saved = self.store.load(item["id"])
+        self.assertEqual(saved["status"], "router_paused")
+        self.assertEqual(saved.get("pause_stage"), "execute")
+
+    def test_quota_blocked_during_execute_still_marks_quota_paused(self):
+        """Существующий контракт квоты не регрессирует."""
+        item = self._planned_task(auto_pipeline=False)
+        with patch.object(team, "run_codex",
+                          side_effect=team.CodexQuotaBlocked("quota")), \
+             patch.object(team, "_router_generate_ex",
+                          side_effect=AssertionError("no router in execute")):
+            with self.assertRaises(team.CodexQuotaBlocked):
+                team.execute_task(self._pipeline_args(item["id"]))
+        saved = self.store.load(item["id"])
+        self.assertEqual(saved["status"], "quota_paused")
+        self.assertEqual(saved.get("pause_stage"), "execute")
+
+
 if __name__ == "__main__":
     unittest.main()
