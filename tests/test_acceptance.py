@@ -83,11 +83,14 @@ class OfflineAcceptanceTests(AcceptanceTestCase):
 class LiveAcceptanceTests(AcceptanceTestCase):
     # ── E: live acceptance without keys → honest statuses, no router ──
     def test_live_without_keys_never_calls_router(self):
-        # Load the orchestrator the same way acceptance does, then forbid calls.
-        orchestrator = acceptance._load_orchestrator()
-        with patch.object(orchestrator, "_router_generate_ex",
-                          side_effect=AssertionError("router must not be called")):
+        # Запрещаем сам пинг: раньше патчился _router_generate_ex на
+        # отдельно загруженном модуле, которого этот путь не достигает
+        # (без ключей _router_ping вообще не вызывается) — проверка
+        # никогда не срабатывала.
+        with patch.object(acceptance, "_router_ping",
+                          side_effect=AssertionError("router must not be called")) as ping:
             live = acceptance.run_live_checks(self.root, timeout_seconds=5)
+        ping.assert_not_called()
         self.assertEqual(live["tool_calling"]["status"],
                          acceptance.NOT_CONFIGURED)
         self.assertEqual(live["vision"]["status"], acceptance.NOT_CONFIGURED)
