@@ -138,7 +138,8 @@ None — all spec stages complete; see PR.
 ## Continuation commands
 ```bash
 cd /home/user/ai-team
-.venv/bin/python -m pytest -q          # full suite (709 expected)
+.venv/bin/python -m pytest -q          # full suite (на 2026-12-20: 832 passed + 118
+                                         # subtests; истинный эталон — зелёный CI PR #33)
 python3 scripts/health_check.py
 git status && git log --oneline -3
 ```
