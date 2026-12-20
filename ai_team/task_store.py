@@ -157,6 +157,80 @@ class TaskStore:
             if text is not None and (not isinstance(text, str) or len(text) > 20_000):
                 raise TaskCorruptError(
                     f"В записи задачи некорректный текст {field_name}.")
+        # AUTONOMOUS QUALITY ENGINE (A4): bounded quality-stage metadata.
+        tester_status = value.get("tester_status")
+        if tester_status is not None and tester_status not in (
+            "pass", "fail", "unavailable", "error", "incomplete"
+        ):
+            raise TaskCorruptError("В записи задачи неизвестный tester_status.")
+        for field_name, limit in (
+            ("tester_report", 12_000), ("tester_reason", 600),
+            ("review_reason", 600),
+        ):
+            field_value = value.get(field_name)
+            if field_value is not None and (
+                not isinstance(field_value, str) or len(field_value) > limit
+            ):
+                raise TaskCorruptError(
+                    f"В записи задачи некорректное поле {field_name}.")
+        tester_checks = value.get("tester_checks")
+        if tester_checks is not None:
+            if not isinstance(tester_checks, list) or len(tester_checks) > 50:
+                raise TaskCorruptError(
+                    "В записи задачи некорректный tester_checks.")
+            for entry in tester_checks:
+                if (
+                    not isinstance(entry, dict)
+                    or not isinstance(entry.get("name", ""), str)
+                    or len(str(entry.get("name", ""))) > 300
+                    or len(str(entry.get("result", ""))) > 30
+                ):
+                    raise TaskCorruptError(
+                        "В записи задачи некорректный элемент tester_checks.")
+        tester_findings = value.get("tester_findings")
+        if tester_findings is not None:
+            if not isinstance(tester_findings, list) or len(tester_findings) > 20:
+                raise TaskCorruptError(
+                    "В записи задачи некорректный tester_findings.")
+            try:
+                encoded = json.dumps(tester_findings, ensure_ascii=False)
+            except (TypeError, ValueError) as exc:
+                raise TaskCorruptError(
+                    "В записи задачи несериализуемые tester_findings.") from exc
+            if len(encoded) > 30_000:
+                raise TaskCorruptError(
+                    "Слишком большие tester_findings в записи задачи.")
+            for entry in tester_findings:
+                if not isinstance(entry, dict):
+                    raise TaskCorruptError(
+                        "В записи задачи элемент tester_findings не объект.")
+                for key in ("file", "location", "error", "check", "expected"):
+                    if key in entry and (
+                        not isinstance(entry[key], str) or len(entry[key]) > 1000
+                    ):
+                        raise TaskCorruptError(
+                            f"В записи задачи некорректное поле {key} в tester_findings.")
+        tester_files = value.get("tester_files")
+        if tester_files is not None and (
+            not isinstance(tester_files, list) or len(tester_files) > 200
+            or any(not isinstance(p, str) or len(p) > 400 for p in tester_files)
+        ):
+            raise TaskCorruptError("В записи задачи некорректный tester_files.")
+        for field_name in ("tester_snapshot", "review_snapshot"):
+            snapshot = value.get(field_name)
+            if snapshot is None:
+                continue
+            if not isinstance(snapshot, dict):
+                raise TaskCorruptError(
+                    f"В записи задачи некорректный {field_name}.")
+            try:
+                encoded = json.dumps(snapshot, ensure_ascii=False)
+            except (TypeError, ValueError) as exc:
+                raise TaskCorruptError(
+                    f"В записи задачи несериализуемый {field_name}.") from exc
+            if len(encoded) > 30_000:
+                raise TaskCorruptError(
+                    f"Слишком больший {field_name} в записи задачи.")
         revision = value.get("revision", 0)
         if type(revision) is not int or revision < 0:
             raise TaskCorruptError("В записи задачи некорректная ревизия.")

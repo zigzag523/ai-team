@@ -483,7 +483,9 @@ _ROLE_STAGES: dict[str, tuple[str, ...]] = {
     "planner": ("A", "B", "C", "G"),
     "project_analyst": ("A", "B", "C"),
     "bug_analyst": ("A", "B", "C"),
-    "tester": ("A", "B", "C", "D", "E", "G"),
+    # AUTONOMOUS QUALITY ENGINE: the independent Tester never gets stage D
+    # (project file writes) — read/search/git-status + allowed checks only.
+    "tester": ("A", "B", "C", "E", "G"),
     "reviewer": ("A", "B", "C", "E"),
     "coder": ("A", "B", "C", "D", "E", "F", "G"),
     "general": ("A", "B", "C", "G"),

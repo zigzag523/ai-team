@@ -84,8 +84,10 @@ class PermissionPolicyTests(unittest.TestCase):
         self.assertNotIn("git_push", names)
         tester = policy_for_role("tester", root)
         names_t = {item["function"]["name"] for item in registry.schemas_for(tester)}
-        self.assertIn("write_file", names_t)
+        # AUTONOMOUS QUALITY ENGINE: the independent Tester never writes files.
+        self.assertNotIn("write_file", names_t)
         self.assertIn("run_check", names_t)
+        self.assertIn("git_diff", names_t)
         self.assertNotIn("git_push", names_t)
 
     def test_controlled_git_requires_root_grant(self):
@@ -561,8 +563,10 @@ class ToolSetsIntegrationTests(unittest.TestCase):
         (self.root / "src").mkdir()
         (self.root / "src" / "mod.py").write_text("VALUE = 42\n", encoding="utf-8")
         self.registry = build_default_registry()
-        self.policy = policy_for_role("tester", self.root)
-        self.ctx = ToolContext(root=self.root, role="tester")
+        # Write-capable tools belong to the coder role; the Tester role is
+        # read-only + checks (asserted in test_role_stage_matrix).
+        self.policy = policy_for_role("coder", self.root)
+        self.ctx = ToolContext(root=self.root, role="coder")
 
     def _run(self, name, arguments):
         return execute_call(self.registry, self.policy,
