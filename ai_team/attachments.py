@@ -27,7 +27,7 @@ import stat
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from ai_team.task_store import TaskStore
 

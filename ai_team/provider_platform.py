@@ -7,14 +7,12 @@ be installed as Python entry points or registered by an embedding application.
 """
 from __future__ import annotations
 
-import hashlib
 import importlib.metadata
 import json
 import math
 import os
 import re
 import tempfile
-import time
 import urllib.error
 import urllib.parse
 import urllib.request

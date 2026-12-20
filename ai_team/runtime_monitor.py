@@ -10,7 +10,6 @@ import json
 import os
 import re
 import tempfile
-import time
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone

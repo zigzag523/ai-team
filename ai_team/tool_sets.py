@@ -16,7 +16,6 @@ sanitized environment, cwd inside the granted root, timeouts and output caps.
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
