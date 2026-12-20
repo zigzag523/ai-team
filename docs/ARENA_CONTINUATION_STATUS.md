@@ -81,7 +81,7 @@
 4. В PR33 `docs/AUTONOMY_3_EXECUTION_STATUS.md` всё ещё содержит `Remaining work / next task: None`, хотя ниже явно перечислены неподтверждённые Android, Telegram API, реальные LLM и многочасовой run. Это открытый doc inconsistency в чужом PR tree; требуется исправление в PR33.
 5. Локальный audit `llm_router ask` завершён по проверяемым сценариям: owner allow-list fail-closed, paid route не добавляется после policy failure, 401/403/402 останавливают fallback, 429 ограничивается route cooldown и approved-free fallback, retries ограничены, `Retry-After` capped, paid uncertain POST не повторяется, capability и secret checks до dispatch.
 6. Локальный Telegram crash/recovery и offline soak покрыты тестами; 2000 fake updates прошли без сети. Live smoke, Android/Termux, external LLM и multi-hour run не выполнялись; продолжаются доступные локальные проверки.
-7. PR #33/#34 остаются открытыми и не изменялись. Основной implementation commit `37a710905d4f6af4a1631fc2b92b7bac09acc4ae` прошёл GitHub Actions run `50644663209` на Python 3.11/3.12/3.13; последующий commit `833caf1a5ad3dad2f893b478e4203d7ec94042aa` меняет только этот статусный документ и отдельного CI run пока не имеет.
+7. PR #33/#34 остаются открытыми и не изменялись. Implementation commit `37a710905d4f6af4a1631fc2b92b7bac09acc4ae` прошёл GitHub Actions run `50644663209`; последующий status-doc commit `833caf1a5ad3dad2f893b478e4203d7ec94042aa` также прошёл run `50644874313` на Python 3.11/3.12/3.13. Последний commit `7b8e4a13647515af98fb4df8ebe72897165c4244` меняет только формулировку в этом статусном документе, отдельного CI run на него нет.
 
 ## Известные ограничения и блокеры
 
