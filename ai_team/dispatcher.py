@@ -332,10 +332,30 @@ class Dispatcher:
                             "нет подтверждённых бесплатных маршрутов (задача на паузе)")
         try:
             from ai_team.router_cooldowns import route_retry_at
-            retries = [route_retry_at(route["provider"], route["model"], now)
-                       for route in routes]
-        except Exception:  # noqa: BLE001
-            retries = []
+        except Exception:  # noqa: BLE001 — cooldown module unavailable: legacy fallback
+            route_retry_at = None
+        retries: list[Any] = []
+        cooldown_state_broken = False
+        if route_retry_at is not None:
+            try:
+                retries = [route_retry_at(route["provider"], route["model"], now)
+                           for route in routes]
+            except Exception:  # noqa: BLE001 — unreadable cooldown state: fail closed
+                # Treating an unreadable router-cooldowns file as "nothing is
+                # cooled" would resume every cooled route (a silent bypass) and
+                # create a resume/pause churn loop. Wait a bounded interval,
+                # notify the owner once per hour, and recover automatically
+                # as soon as the file is readable again.
+                cooldown_state_broken = True
+        if cooldown_state_broken:
+            self._notify(
+                "cooldown_state_corrupt",
+                "AI Team: файл router-cooldowns.json повреждён и не читается; "
+                "проверка cooldown невозможна. Задачи не продолжаются до "
+                "восстановления файла (автоповтор каждые 15 минут).",
+                min_interval=3600.0)
+            return Decision(False, [], NO_ROUTES_WAIT_SECONDS,
+                            "файл cooldown Router повреждён; ожидание восстановления")
         pending = [stamp for stamp in retries if stamp is not None]
         if len(pending) == len(routes) and pending:
             return Decision(False, [], max(2.0, min(pending) - now + 2.0),

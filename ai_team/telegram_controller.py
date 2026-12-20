@@ -12,6 +12,7 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import random
 import re
@@ -444,7 +445,12 @@ class TelegramAPI:
             error = RuntimeError(f"Telegram API отклонил {method} (код {code}).")
             parameters = result.get("parameters") if isinstance(result, dict) else None
             if isinstance(parameters, dict) and isinstance(parameters.get("retry_after"), (int, float)):
-                error.retry_after = float(parameters["retry_after"])  # type: ignore[attr-defined]
+                try:
+                    # Overflow-safe: float(10**1000) raises OverflowError and
+                    # must not escape the Telegram call path as a raw crash.
+                    error.retry_after = min(float(parameters["retry_after"]), 86_400.0)  # type: ignore[attr-defined]
+                except (OverflowError, ValueError):
+                    error.retry_after = None  # type: ignore[attr-defined]
             raise error
         return result.get("result")
 
@@ -501,7 +507,15 @@ class TelegramAPI:
             return None
         parameters = detail.get("parameters") if isinstance(detail, dict) else None
         if isinstance(parameters, dict) and isinstance(parameters.get("retry_after"), (int, float)):
-            return float(parameters["retry_after"])
+            try:
+                # Overflow-safe: a hostile/corrupt Retry-After must not crash
+                # polling; non-finite or huge values fall back to backoff.
+                value = float(parameters["retry_after"])
+            except (OverflowError, ValueError):
+                return None
+            if not math.isfinite(value):
+                return None
+            return min(max(value, 0.0), 86_400.0)
         return None
 
     def send(self, chat_id: int, text: str, keyboard: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -3860,7 +3874,12 @@ class Controller:
         backoff with jitter. Never sleeps longer than 180 seconds."""
         retry_after = getattr(exc, "retry_after", None)
         if isinstance(retry_after, (int, float)) and retry_after > 0:
-            return min(float(retry_after), 180.0)
+            try:
+                return min(float(retry_after), 180.0)
+            except (OverflowError, ValueError):
+                # float(10**1000) overflows: the hint is absurdly large anyway,
+                # so cap at the same 180s ceiling instead of crashing polling.
+                return 180.0
         base = min(60.0, 2.0 ** min(max(attempt, 1), 6))
         return round(base + random.uniform(0.0, min(base * 0.25, 5.0)), 2)
 

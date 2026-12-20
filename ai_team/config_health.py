@@ -295,9 +295,10 @@ def role_route_health(role: str) -> dict[str, Any]:
         )
 
     try:
-        from ai_team.router_cooldowns import route_retry_at
+        from ai_team.router_cooldowns import route_retry_at, RouterCooldownError
     except Exception:  # noqa: BLE001
         route_retry_at = None  # type: ignore[assignment]
+        RouterCooldownError = None  # type: ignore[assignment,misc]
     import time as _time
     now = _time.time()
     for pair in sorted(matched):
@@ -310,7 +311,14 @@ def role_route_health(role: str) -> dict[str, Any]:
         if route_retry_at is not None:
             try:
                 retry_at = route_retry_at(provider, model, now)
-            except Exception:  # noqa: BLE001
+            except Exception as cooldown_exc:  # noqa: BLE001
+                # An unreadable cooldown file must be reported, not silently
+                # rendered as "no cooldown" (that would claim readiness we
+                # cannot actually verify).
+                if RouterCooldownError is not None and isinstance(cooldown_exc, RouterCooldownError):
+                    note = "файл cooldown Router повреждён; состояние маршрутов неизвестно"
+                    if note not in result["problems"]:
+                        result["problems"].append(note)
                 retry_at = None
             if retry_at is not None and retry_at > now:
                 result["cooldown"].append(

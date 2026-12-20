@@ -17,6 +17,22 @@ def _safe_field(value: Any, limit: int = 80) -> str | None:
     return value[:limit]
 
 
+def _record_retry_after(value: Any) -> float | None:
+    """Bound a retry_after hint to [0, 24h] without ever raising.
+
+    ``float(10**1000)`` raises OverflowError, so huge integers are compared as
+    ints (exact) and only then clamped; non-finite floats stay invalid (None),
+    matching the historical behaviour for NaN/Infinity.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, int):
+        return float(min(max(value, 0), 24 * 60 * 60))
+    if not math.isfinite(value):
+        return None
+    return min(max(value, 0.0), 24 * 60 * 60.0)
+
+
 class RouterSafetyError(RuntimeError):
     """Base class for failures that must stop automatic route fallback."""
 
@@ -39,15 +55,7 @@ class RouterSafetyError(RuntimeError):
 
     def to_record(self) -> dict[str, Any]:
         """Return a versioned task-store payload; never includes provider response text."""
-        retry_after = getattr(self, "retry_after", None)
-        if (
-            isinstance(retry_after, bool)
-            or not isinstance(retry_after, (int, float))
-            or not math.isfinite(float(retry_after))
-        ):
-            retry_after = None
-        else:
-            retry_after = min(max(float(retry_after), 0.0), 24 * 60 * 60.0)
+        retry_after = _record_retry_after(getattr(self, "retry_after", None))
         status = getattr(self, "status", None)
         if not isinstance(status, int) or isinstance(status, bool):
             status = None
@@ -95,7 +103,12 @@ class RouterRateLimitError(RouterSafetyError):
     requires_user_action = False
 
     def __str__(self) -> str:
-        suffix = f"; повтор после {self.retry_after:g} с" if self.retry_after else ""
+        try:
+            suffix = f"; повтор после {self.retry_after:g} с" if self.retry_after else ""
+        except (OverflowError, TypeError, ValueError):
+            # ``{10**1000:g}`` overflows float formatting; never let message
+            # rendering crash classification, status or Telegram surfaces.
+            suffix = ""
         return f"HTTP {self.status} rate limit для {self.provider}{suffix}"
 
 
@@ -110,7 +123,10 @@ class RouterTransientError(RouterSafetyError):
     requires_user_action = False
 
     def __str__(self) -> str:
-        suffix = f"; повтор после {self.retry_after:g} с" if self.retry_after else ""
+        try:
+            suffix = f"; повтор после {self.retry_after:g} с" if self.retry_after else ""
+        except (OverflowError, TypeError, ValueError):
+            suffix = ""
         return f"HTTP {self.status} для {self.provider}{suffix}"
 
 
@@ -119,10 +135,15 @@ def retry_after_of(exc: BaseException) -> float | None:
     value = getattr(exc, "retry_after", None)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    numeric = float(value)
-    if not math.isfinite(numeric) or numeric < 0:
+    # Overflow-safe: float(10**1000) raises OverflowError; huge int hints clamp
+    # to the 24h bound exactly like 10**12 already does.
+    if isinstance(value, int):
+        if value < 0:
+            return None
+        return float(min(value, 24 * 60 * 60))
+    if not math.isfinite(value) or value < 0:
         return None
-    return min(numeric, 24 * 60 * 60.0)
+    return min(value, 24 * 60 * 60.0)
 
 
 def status_of(exc: BaseException) -> int | None:

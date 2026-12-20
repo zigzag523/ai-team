@@ -45,10 +45,22 @@ def _read_locked() -> tuple[Any, Path, dict]:
                 raise RouterCooldownError("Файл cooldown Router слишком большой.")
             try:
                 data = json.loads(data_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError, RecursionError):
+                # ValueError covers JSONDecodeError, UnicodeDecodeError and the
+                # CPython int-string-conversion limit (>4300 digits) that
+                # json.loads raises as a plain ValueError, not JSONDecodeError.
                 raise RouterCooldownError("Файл cooldown Router повреждён.") from None
             if not isinstance(data, dict) or data.get("schema_version") != 1 or not isinstance(data.get("routes"), dict):
                 raise RouterCooldownError("Неподдерживаемый формат cooldown Router.")
+            # Drop non-finite float fields before any caller can rewrite this
+            # file: json.dump(..., allow_nan=False) refuses NaN/Infinity, so a
+            # single corrupt sibling entry would otherwise block recording a
+            # legitimate cooldown for another route (a silent bypass).
+            for entry in data["routes"].values():
+                if isinstance(entry, dict):
+                    for field, value in list(entry.items()):
+                        if isinstance(value, float) and not math.isfinite(value):
+                            entry.pop(field, None)
         return stream, data_path, data
     except Exception:
         fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
@@ -80,6 +92,23 @@ def route_key(provider: str, model: str) -> str:
     return f"{provider}/{model}"
 
 
+def _safe_float(value: Any) -> float | None:
+    """Overflow-safe numeric coercion for values loaded from JSON.
+
+    ``float(10**1000)`` raises ``OverflowError`` (ints beyond ~1.8e308 have no
+    float representation), while huge numeric *strings* silently become ``inf``.
+    Both are treated as "no usable value" here instead of propagating: a raw
+    exception would make callers skip cooldown enforcement entirely (bypass).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        result = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
 def _active_retry_at(entry: Any, current: float | None = None) -> float | None:
     """Return a valid active cooldown deadline, ignoring corrupt/non-finite values.
 
@@ -92,18 +121,10 @@ def _active_retry_at(entry: Any, current: float | None = None) -> float | None:
         return None
     retry_at = entry.get("retry_at")
     now_value = time.time() if current is None else current
-    if (
-        isinstance(now_value, bool) or not isinstance(now_value, (int, float))
-        or not math.isfinite(float(now_value))
-    ):
+    current_float = _safe_float(now_value)
+    retry_float = _safe_float(retry_at)
+    if current_float is None or retry_float is None:
         return None
-    current_float = float(now_value)
-    if (
-        isinstance(retry_at, bool) or not isinstance(retry_at, (int, float))
-        or not math.isfinite(float(retry_at))
-    ):
-        return None
-    retry_float = float(retry_at)
     if current_float < retry_float <= current_float + MAX_BACKOFF_SECONDS:
         return retry_float
     return None
@@ -140,12 +161,20 @@ def _mark_route(provider: str, model: str, *,
     if status is not None and status not in {408, 409, 425, 429, 500, 502, 503, 504}:
         raise ValueError("Для cooldown допустима только временная HTTP-ошибка.")
     if retry_after is not None:
-        if (isinstance(retry_after, bool)
-                or not isinstance(retry_after, (int, float))
-                or not math.isfinite(float(retry_after))
-                or retry_after < 0):
+        # Overflow-safe validation: float(10**1000) raises OverflowError and
+        # float(-10**1000) does too (the sign check must happen on the int
+        # itself, before any float conversion). Huge positive hints clamp to
+        # MAX_BACKOFF_SECONDS exactly like 10**9 already does.
+        if isinstance(retry_after, bool) or not isinstance(retry_after, (int, float)):
             raise ValueError("retry_after должно быть конечным числом секунд >= 0.")
-        retry_after = min(float(retry_after), float(MAX_BACKOFF_SECONDS))
+        if isinstance(retry_after, int):
+            if retry_after < 0:
+                raise ValueError("retry_after должно быть конечным числом секунд >= 0.")
+            retry_after = float(min(retry_after, MAX_BACKOFF_SECONDS))
+        else:
+            if not math.isfinite(retry_after) or retry_after < 0:
+                raise ValueError("retry_after должно быть конечным числом секунд >= 0.")
+            retry_after = min(retry_after, float(MAX_BACKOFF_SECONDS))
     stream, path, data = _read_locked()
     try:
         key = route_key(provider, model)
@@ -160,12 +189,9 @@ def _mark_route(provider: str, model: str, *,
         if retry_after is not None:
             delay = min(max(delay, float(retry_after)), float(MAX_BACKOFF_SECONDS))
         now_value = time.time()
-        if (
-            isinstance(now_value, bool) or not isinstance(now_value, (int, float))
-            or not math.isfinite(float(now_value))
-        ):
+        now = _safe_float(now_value)
+        if now is None:
             raise RouterCooldownError("Clock is invalid; cooldown was not written.")
-        now = float(now_value)
         retry_at = now + delay
         if not math.isfinite(retry_at) or retry_at <= now:
             raise RouterCooldownError("Cooldown timestamp is invalid.")

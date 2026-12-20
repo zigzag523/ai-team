@@ -3064,7 +3064,14 @@ def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, time
             from ai_team.router_cooldowns import route_retry_at
             routes=approved_routes(role)
         except Exception as exc: return None, f"Требуется настройка Router policy ({exc.__class__.__name__})."
-        waits=[retry for route in routes if (retry:=route_retry_at(route["provider"],route["model"])) is not None]
+        try:
+            waits=[retry for route in routes if (retry:=route_retry_at(route["provider"],route["model"])) is not None]
+        except Exception as exc:
+            # An unreadable router-cooldowns.json must neither crash the watch
+            # loop nor be read as "no cooldowns" (that would resume cooled
+            # routes). Bounded retry until the file is readable again.
+            bounded = max(15.0, min(float(poll_seconds), 3600.0))
+            return bounded, f"Файл cooldown Router нечитаем ({exc.__class__.__name__}); ожидание восстановления."
         if len(waits)==len(routes) and waits:
             return max(float(poll_seconds),min(waits)-time.time()+2.0),"Все бесплатные маршруты в cooldown."
         return 0.0,"Есть разрешённый бесплатный маршрут."

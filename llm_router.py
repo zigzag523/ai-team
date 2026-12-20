@@ -297,14 +297,50 @@ class ProviderRateLimitExceeded(RuntimeError):
     """A local provider/model RPM or TPM limit has been reached."""
 
 
+def _is_finite_number(value: Any) -> bool:
+    """Overflow-safe ``math.isfinite(float(value))`` for ledger numbers.
+
+    ``float(10**1000)`` raises OverflowError; JSON-sourced ints can be that
+    large, and a raw OverflowError must never escape the ledger (it would
+    bypass budget validation or mask the original exception in settle
+    ``except`` handlers).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
+
+
+def _ledger_count(value: Any, field: str) -> int:
+    """Validate a non-negative, bounded integer counter read from the ledger."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 10**15:
+        raise RuntimeError(
+            f"Повреждён счётчик {field} ledger Router; операция отменена до восстановления ledger.")
+    return value
+
+
+def _ledger_money(value: Any, field: str) -> float:
+    """Validate a finite, non-negative USD amount read from the ledger.
+
+    Overflow-safe: ``float(10**1000)`` raises OverflowError, which must surface
+    as a fail-closed RuntimeError instead of escaping settle/release.
+    """
+    if not _is_finite_number(value) or value < 0:
+        raise RuntimeError(
+            f"Повреждено финансовое поле {field} ledger Router; операция отменена до восстановления ledger.")
+    return float(value)
+
+
 class BudgetLedger:
     """Atomic per-UTC-day request/token reservations; prompts are never logged."""
     def __init__(self, path: Path | None = None):
         self.path = path or usage_path()
         self.lock_path = self.path.with_suffix(".lock")
 
-    def _locked(self):
-        return _LedgerLock(self.path, self.lock_path)
+    def _locked(self, *, persist: bool = True):
+        return _LedgerLock(self.path, self.lock_path, persist=persist)
 
     def reserve(self, estimate_tokens: int, limits: dict,
                 provider: str | None = None, model: str | None = None, *,
@@ -322,19 +358,15 @@ class BudgetLedger:
         ):
             raise ValueError("estimate_tokens must be an integer in [0, 100000000].")
         if cost_estimate_usd is not None and (
-            isinstance(cost_estimate_usd, bool)
-            or not isinstance(cost_estimate_usd, (int, float))
-            or not math.isfinite(float(cost_estimate_usd))
-            or float(cost_estimate_usd) < 0.0
-            or float(cost_estimate_usd) > 1_000_000.0
+            not _is_finite_number(cost_estimate_usd)
+            or cost_estimate_usd < 0.0
+            or cost_estimate_usd > 1_000_000.0
         ):
             raise ValueError("cost_estimate_usd must be a finite number in [0, 1000000].")
         if daily_budget_usd is not None and (
-            isinstance(daily_budget_usd, bool)
-            or not isinstance(daily_budget_usd, (int, float))
-            or not math.isfinite(float(daily_budget_usd))
-            or float(daily_budget_usd) < 0.0
-            or float(daily_budget_usd) > 1_000_000_000_000.0
+            not _is_finite_number(daily_budget_usd)
+            or daily_budget_usd < 0.0
+            or daily_budget_usd > 1_000_000_000_000.0
         ):
             raise ValueError("daily_budget_usd must be a non-negative finite number.")
         with self._locked() as data:
@@ -344,15 +376,17 @@ class BudgetLedger:
             for money_field in ("used_cost_usd", "reserved_cost_usd"):
                 money_value = day[money_field]
                 if (
-                    isinstance(money_value, bool) or not isinstance(money_value, (int, float))
-                    or not math.isfinite(float(money_value)) or money_value < 0
+                    not _is_finite_number(money_value) or money_value < 0
                 ):
                     raise RuntimeError(
                         f"Повреждено финансовое поле ledger Router ({money_field}); "
                         "запрос заблокирован до восстановления ledger.")
             for count_field in ("requests", "used_tokens", "reserved_tokens"):
                 count_value = day[count_field]
-                if isinstance(count_value, bool) or not isinstance(count_value, int) or count_value < 0:
+                if (
+                    isinstance(count_value, bool) or not isinstance(count_value, int)
+                    or count_value < 0 or count_value > 10**15
+                ):
                     raise RuntimeError(
                         f"Повреждён счётчик ledger Router ({count_field}); "
                         "запрос заблокирован до восстановления ledger.")
@@ -436,12 +470,20 @@ class BudgetLedger:
     def settle(self, reservation: str, actual_tokens: int | None, status: str,
                finish_reason: str | None = None, *, actual_cost_usd: float | None = None,
                error_category: str | None = None, error_status: int | None = None) -> None:
-        if actual_cost_usd is not None and (
-            isinstance(actual_cost_usd, bool)
-            or not isinstance(actual_cost_usd, (int, float))
-            or not math.isfinite(float(actual_cost_usd))
-        ):
+        if actual_cost_usd is not None and not _is_finite_number(actual_cost_usd):
             raise ValueError("actual_cost_usd must be a finite number.")
+        tokens_used: int | None = None
+        if actual_tokens is not None:
+            # Overflow-safe: int(float("inf")) raises OverflowError and huge
+            # token counts must not poison day counters (fail closed instead).
+            if isinstance(actual_tokens, bool):
+                raise ValueError("actual_tokens must be a non-negative integer.")
+            try:
+                tokens_used = max(0, int(actual_tokens))
+            except (OverflowError, TypeError, ValueError):
+                raise ValueError("actual_tokens must be a non-negative integer.") from None
+            if tokens_used > 10**15:
+                raise ValueError("actual_tokens must be a non-negative integer.")
         with self._locked() as data:
             event = None
             day = None
@@ -455,8 +497,17 @@ class BudgetLedger:
             # estimate charged conservatively instead of silently releasing it.
             if not event or day is None or event.get("status") != "reserved":
                 return
+            # Validate every file-sourced field BEFORE mutating: a corrupt
+            # ledger fails closed (RuntimeError) and, because the lock only
+            # persists on clean exit, the original JSON stays untouched.
+            reserved = _ledger_count(event.get("reserved_tokens", 0), "reserved_tokens")
+            day_reserved = _ledger_count(day.get("reserved_tokens", 0), "reserved_tokens")
+            day_used = _ledger_count(day.get("used_tokens", 0), "used_tokens")
+            reserved_cost = _ledger_money(event.get("reserved_cost_usd", 0.0), "reserved_cost_usd")
+            day_reserved_cost = _ledger_money(day.get("reserved_cost_usd", 0.0), "reserved_cost_usd")
+            day_used_cost = _ledger_money(day.get("used_cost_usd", 0.0), "used_cost_usd")
             event["status"] = status
-            event["tokens"] = None if actual_tokens is None else max(0, int(actual_tokens))
+            event["tokens"] = tokens_used
             if isinstance(error_category, str) and re.fullmatch(r"[a-z_]{1,40}", error_category):
                 event["error_category"] = error_category
             if isinstance(error_status, int) and not isinstance(error_status, bool) and 100 <= error_status <= 599:
@@ -464,19 +515,17 @@ class BudgetLedger:
             reason = _safe_finish_reason(finish_reason)
             if reason:
                 event["finish_reason"] = reason
-            if actual_tokens is None:
+            if tokens_used is None:
                 event["reservation_retained"] = True
                 if actual_cost_usd is None:
                     event["cost_reservation_retained"] = True
                 return
-            reserved = int(event.get("reserved_tokens", 0))
-            day["reserved_tokens"] = max(0, day["reserved_tokens"] - reserved)
-            day["used_tokens"] += max(0, int(actual_tokens))
+            day["reserved_tokens"] = max(0, day_reserved - reserved)
+            day["used_tokens"] = day_used + tokens_used
             event["reservation_retained"] = False
-            reserved_cost = float(event.get("reserved_cost_usd", 0.0))
-            if actual_cost_usd is not None and isinstance(actual_cost_usd, (int, float)) and not isinstance(actual_cost_usd, bool) and 0 <= actual_cost_usd <= 1_000_000:
-                day["reserved_cost_usd"] = max(0.0, day["reserved_cost_usd"] - reserved_cost)
-                day["used_cost_usd"] += float(actual_cost_usd)
+            if actual_cost_usd is not None and 0 <= actual_cost_usd <= 1_000_000:
+                day["reserved_cost_usd"] = max(0.0, day_reserved_cost - reserved_cost)
+                day["used_cost_usd"] = day_used_cost + float(actual_cost_usd)
                 event["cost_usd"] = float(actual_cost_usd)
                 event["cost_reservation_retained"] = False
             elif reserved_cost:
@@ -495,16 +544,23 @@ class BudgetLedger:
                     break
             if not event or day is None or event.get("status") != "reserved":
                 return
-            reserved = int(event.get("reserved_tokens", 0))
+            # Fail closed on corrupt fields before any mutation (no partial write).
+            reserved = _ledger_count(event.get("reserved_tokens", 0), "reserved_tokens")
+            reserved_cost = _ledger_money(event.get("reserved_cost_usd", 0.0), "reserved_cost_usd")
+            day_reserved = _ledger_count(day.get("reserved_tokens", 0), "reserved_tokens")
+            day_reserved_cost = _ledger_money(day.get("reserved_cost_usd", 0.0), "reserved_cost_usd")
+            day_requests = _ledger_count(day.get("requests", 0), "requests")
             event["status"] = "released"
             event["release_reason"] = str(reason or "not_sent")[:80]
-            day["reserved_tokens"] = max(0, int(day.get("reserved_tokens", 0)) - reserved)
-            reserved_cost = float(event.get("reserved_cost_usd", 0.0))
-            day["reserved_cost_usd"] = max(0.0, day.get("reserved_cost_usd", 0.0) - reserved_cost)
-            day["requests"] = max(0, int(day.get("requests", 0)) - 1)
+            day["reserved_tokens"] = max(0, day_reserved - reserved)
+            day["reserved_cost_usd"] = max(0.0, day_reserved_cost - reserved_cost)
+            day["requests"] = max(0, day_requests - 1)
 
     def summary(self) -> dict:
-        with self._locked() as data:
+        # Read-only: never write the ledger back. A file containing NaN or a
+        # value that cannot round-trip through allow_nan=False must not crash
+        # status display, and a pure read must not mutate user state.
+        with self._locked(persist=False) as data:
             day = dict(data.get(today_key(), {}))
         if not day:
             return {
@@ -517,7 +573,10 @@ class BudgetLedger:
         grouped: dict[str, dict[str, dict[str, Any]]] = {
             "by_role": {}, "by_project": {}, "by_task": {},
         }
-        for event in day.get("events", []):
+        events = day.get("events", [])
+        if not isinstance(events, list):
+            events = []
+        for event in events:
             if not isinstance(event, dict):
                 continue
             provider, model = event.get("provider"), event.get("model")
@@ -537,7 +596,7 @@ class BudgetLedger:
                 item["tokens"] += tokens
             elif event.get("reservation_retained"):
                 item["unknown_usage"] += 1
-            if isinstance(event.get("cost_usd"), (int, float)) and not isinstance(event.get("cost_usd"), bool):
+            if _is_finite_number(event.get("cost_usd")):
                 item["cost_usd"] += float(event["cost_usd"])
             for field_name, destination in (
                 ("role", "by_role"), ("project_id", "by_project"), ("task_id", "by_task"),
@@ -558,7 +617,7 @@ class BudgetLedger:
                     group["failed"] += 1
                 if type(event.get("tokens")) is int and event["tokens"] >= 0:
                     group["tokens"] += event["tokens"]
-                if isinstance(event.get("cost_usd"), (int, float)) and not isinstance(event.get("cost_usd"), bool):
+                if _is_finite_number(event.get("cost_usd")):
                     group["cost_usd"] += float(event["cost_usd"])
         day["by_route"] = by_route
         day.update(grouped)
@@ -573,15 +632,16 @@ class BudgetLedger:
                 "category": event.get("error_category", "provider_error"),
                 "status": event.get("error_status"),
             }
-            for event in day.get("events", [])
+            for event in events
             if isinstance(event, dict) and event.get("status") not in {"reserved", "released", "success"}
         ][-100:]
         return day
 
 
 class _LedgerLock:
-    def __init__(self, path: Path, lock_path: Path):
+    def __init__(self, path: Path, lock_path: Path, *, persist: bool = True):
         self.path, self.lock_path, self.data, self.stream = path, lock_path, {}, None
+        self.persist = persist
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.parent.chmod(0o700)
@@ -597,16 +657,25 @@ class _LedgerLock:
                 self.data = json.loads(self.path.read_text(encoding="utf-8"))
                 if not isinstance(self.data, dict):
                     raise RuntimeError("Неверный формат файла статистики")
-        except (OSError, json.JSONDecodeError, RuntimeError) as exc:
+        except BaseException as exc:
+            # Always release the flock first: ValueError covers JSONDecodeError,
+            # UnicodeDecodeError and the CPython int-string limit (>4300 digits)
+            # that json.loads raises as a plain ValueError; without this clause
+            # the flock acquired above would leak and later ledger operations
+            # would deadlock. Exact RuntimeErrors are our own deliberate raises
+            # and pass through unchanged; OSError/ValueError become a clean
+            # fail-closed RuntimeError.
             fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
             self.stream.close()
-            if isinstance(exc, RuntimeError):
+            if type(exc) is RuntimeError:
                 raise
-            raise RuntimeError(f"Не удалось прочитать статистику ({exc.__class__.__name__})") from None
+            if isinstance(exc, (OSError, ValueError)):
+                raise RuntimeError(f"Не удалось прочитать статистику ({exc.__class__.__name__})") from None
+            raise
         return self.data
     def __exit__(self, exc_type, exc, tb):
         try:
-            if exc_type is None:
+            if exc_type is None and self.persist:
                 _atomic_json(self.path, self.data)
         finally:
             if self.stream:
@@ -852,7 +921,12 @@ class ModelRouter:
                 header = exc.headers.get("Retry-After") if exc.headers else None
                 if header:
                     try:
-                        retry_after = max(0.0, float(header.strip()))
+                        parsed_retry_after = max(0.0, float(header.strip()))
+                        # float("1e400")/huge digit strings become +inf without
+                        # raising; a non-finite hint must fall back to local
+                        # backoff, otherwise mark_route_failed rejects it and
+                        # the route would never cool down (cooldown bypass).
+                        retry_after = parsed_retry_after if math.isfinite(parsed_retry_after) else None
                     except (TypeError, ValueError):
                         try:
                             retry_date = parsedate_to_datetime(header)
@@ -1222,17 +1296,24 @@ class ModelRouter:
         try:
             from ai_team.router_cooldowns import (
                 route_retry_at, mark_route_failed, mark_route_success,
-                mark_route_network_failed,
+                mark_route_network_failed, RouterCooldownError,
             )
         except Exception:
             route_retry_at = mark_route_failed = mark_route_success = None
             mark_route_network_failed = None
+            RouterCooldownError = None
         for route_index, route in enumerate(selected_routes):
             provider, model = route["provider"], route["model"]
             if callable(route_retry_at):
                 try:
                     retry_at = route_retry_at(provider, model)
-                except Exception:
+                except Exception as cooldown_exc:
+                    # An unreadable cooldown file must fail closed: treating it
+                    # as "no cooldown" would let every cooled route through
+                    # (a silent bypass). Corrupt other state still falls back
+                    # to the per-route skip below.
+                    if RouterCooldownError is not None and isinstance(cooldown_exc, RouterCooldownError):
+                        raise
                     retry_at = None
                 if retry_at is not None:
                     retry_delay = max(0.0, retry_at - time.time())
