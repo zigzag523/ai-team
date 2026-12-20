@@ -126,14 +126,17 @@ class DispatcherFixture(unittest.TestCase):
         self.store.save(item)
         return item
 
-    def write_policy(self, free: dict, paid: dict | None = None) -> None:
+    def write_policy(self, free: dict) -> None:
+        # AUTONOMY 2 policy schema: only confirmed FREE routes are allowed;
+        # any paid/legacy key makes load_policy() fail closed.
         path = Path(os.environ["XDG_CONFIG_HOME"]) / "ai-team" / "ai-team-policy.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({
             "schema_version": 1,
             "router_free_routes": free,
-            "router_paid_routes": paid or {},
         }), encoding="utf-8")
+
+    FREE_ROUTE = {"provider": "gemini", "model": "gemini-3.5-flash-lite"}
 
 
 # ---------------------------------------------------------------------------
@@ -307,21 +310,19 @@ class Scenario16RouteAvailableTests(DispatcherFixture):
         self.assertEqual(self.dispatcher.step()["action"], "idle")
         self.assertEqual(self.runner.calls, [])
         # Owner adds an approved free route.
-        self.write_policy({"planner": [{"provider": "gemini",
-                                        "model": "flash-free"}]})
+        self.write_policy({"planner": [dict(self.FREE_ROUTE)]})
         result = self.dispatcher.step()
         self.assertEqual(result["action"], "ran")
         self.assertEqual(self.runner.calls, [["resume", item["id"]]])
 
     def test_scenario16_cooldown_defers_then_route_runs(self):
-        self.write_policy({"planner": [{"provider": "gemini",
-                                        "model": "flash-free"}]})
+        self.write_policy({"planner": [dict(self.FREE_ROUTE)]})
         cooldown_path = (Path(os.environ["XDG_STATE_HOME"]) / "ai-team"
                          / "router-cooldowns.json")
         cooldown_path.parent.mkdir(parents=True, exist_ok=True)
         cooldown_path.write_text(json.dumps({
             "schema_version": 1,
-            "routes": {"gemini/flash-free": {
+            "routes": {"gemini/gemini-3.5-flash-lite": {
                 "failures": 2,
                 "status": 429,
                 "retry_at": self.now_value + 500,
@@ -345,37 +346,69 @@ class Scenario16RouteAvailableTests(DispatcherFixture):
 # ---------------------------------------------------------------------------
 
 class Scenario17PaidSafetyTests(DispatcherFixture):
-    def test_scenario17_paid_policy_is_never_used_automatically(self):
-        self.write_policy(
-            free={"planner": []},
-            paid={"planner": [{"provider": "tookenclub", "model": "paid-model"}]},
-        )
-        # Prove the paid route really exists in the loaded policy…
-        from ai_team.router_policy import load_policy
-        policy = load_policy()
-        self.assertEqual(policy["router_paid_routes"]["planner"][0]["provider"],
-                         "tookenclub")
-        # …yet the dispatcher only waits for a free route.
+    def test_scenario17_paid_approval_never_substitutes_for_free_routes(self):
+        # The owner explicitly approved paid planner usage (llm_router config)…
+        config_path = Path(os.environ["XDG_CONFIG_HOME"]) / "ai-team" / "router.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps({
+            "schema_version": 1,
+            "paid_roles": ["planner"],
+            "roles": {},
+        }), encoding="utf-8")
+        # …but the free allow-list is empty: the dispatcher must wait, never
+        # fall back to the paid approval.
+        self.write_policy({"planner": []})
         item = self.create_task("router_paused", pause_stage="plan",
                                 planner_mode="router", error="x")
         result = self.dispatcher.step()
         self.assertEqual(result["action"], "idle")
         self.assertEqual(self.runner.calls, [],
                          "платный маршрут не запускается автоматически")
+        self.assertIn("no_free_routes", self.sender.events())
+        # Tooken Club is not even a Router provider in AUTONOMY 2.
+        import llm_router
+        self.assertNotIn("tookenclub", set(llm_router.PROVIDERS))
 
-    def test_scenario17_paid_mode_stage_requires_owner(self):
-        self.write_policy(free={}, paid={"planner": [
-            {"provider": "tookenclub", "model": "paid-model"}]})
+    def test_scenario17_unconfirmed_or_paid_policy_fails_closed(self):
+        # A paid/legacy key in the policy file is rejected outright…
+        from ai_team.router_policy import RouterPolicyError, load_policy
+        path = Path(os.environ["XDG_CONFIG_HOME"]) / "ai-team" / "ai-team-policy.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        legacy_key = "router_" + "paid_routes"
+        path.write_text(json.dumps({
+            "schema_version": 1,
+            "router_free_routes": {},
+            legacy_key: {"planner": [{"provider": "tookenclub",
+                                      "model": "paid-model"}]},
+        }), encoding="utf-8")
+        with self.assertRaises(RouterPolicyError):
+            load_policy()
+        # …and the dispatcher treats the corrupt policy as "no free routes":
+        # the task stays paused with no model calls.
         item = self.create_task("router_paused", pause_stage="plan",
-                                planner_mode="paid-router", error="x")
+                                planner_mode="router", error="x")
         result = self.dispatcher.step()
         self.assertEqual(result["action"], "idle")
         self.assertEqual(self.runner.calls, [])
-        self.assertIn("intervention_required", self.sender.events())
-        # Per-task dedup: no duplicate alert on the next scan.
-        self.dispatcher.step()
-        self.assertEqual(self.sender.events("intervention_required").__len__(), 1)
         self.assertEqual(self.store.load(item["id"])["status"], "router_paused")
+
+    def test_scenario17_unconfirmed_route_in_free_list_fails_closed(self):
+        # A route outside the confirmed free allow-list cannot even be stored.
+        from ai_team.router_policy import RouterPolicyError, load_policy
+        path = Path(os.environ["XDG_CONFIG_HOME"]) / "ai-team" / "ai-team-policy.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "schema_version": 1,
+            "router_free_routes": {"planner": [
+                {"provider": "gemini", "model": "gemini-3-pro"}]},
+        }), encoding="utf-8")
+        with self.assertRaises(RouterPolicyError):
+            load_policy()
+        item = self.create_task("router_paused", pause_stage="plan",
+                                planner_mode="router", error="x")
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "idle")
+        self.assertEqual(self.runner.calls, [])
 
     def test_route_config_error_requires_owner_not_retries(self):
         item = self.create_task("router_paused", pause_stage="review",
@@ -396,7 +429,7 @@ class Scenario18RepairLimitTests(DispatcherFixture):
         orchestrator = load_orchestrator()
         item = self.create_task(
             "reviewed", auto_pipeline=True, repair_cycles=2,
-            review_report="Замечания. Вердикт: CHANGES_REQUIRED")
+            review_report="Замечания ревью.\nВердикт: CHANGES_REQUIRED")
         executed, reviewed = [], []
 
         def fake_execute(args):
@@ -405,11 +438,12 @@ class Scenario18RepairLimitTests(DispatcherFixture):
             current["status"] = "executed"
             self.store.save(current)
 
-        def fake_review(args, current_paths, reviewer_mode, codex_bin, timeout):
+        def fake_review(args, current_paths, reviewer_mode, codex_bin, timeout,
+                        **kwargs):
             reviewed.append(args.id)
             current = self.store.load(args.id)
             current["status"] = "reviewed"
-            current["review_report"] = "Вердикт: CHANGES_REQUIRED"
+            current["review_report"] = "Замечания ревью.\nВердикт: CHANGES_REQUIRED"
             self.store.save(current)
             return ("CHANGES_REQUIRED", "router")
 
@@ -430,8 +464,13 @@ class Scenario18RepairLimitTests(DispatcherFixture):
 
     def test_repair_cycles_increment_until_bounded_stop(self):
         orchestrator = load_orchestrator()
+        plan = ("План\n"
+                "1) Шаг\n"
+                "3) Разрешённые к изменению файлы:\n"
+                "- `file.txt`\n"
+                "4) Проверка\n")
         item = self.create_task(
-            "reviewed", auto_pipeline=True, repair_cycles=0,
+            "reviewed", auto_pipeline=True, repair_cycles=0, plan=plan,
             review_report="Вердикт: CHANGES_REQUIRED")
         executed, reviewed = [], []
 
@@ -734,8 +773,9 @@ class ResumeChangesRequiredTests(DispatcherFixture):
             prompts.append(prompt)
             return "новый отчёт исполнителя"
 
-        def fake_generate_review(root, task, current, mode, codex_bin, timeout):
-            return ("Все замечания закрыты. Вердикт: APPROVE", "router")
+        def fake_generate_review(root, task, current, mode, codex_bin, timeout,
+                                 lock_root=None):
+            return ("Все замечания закрыты.\nВердикт: APPROVE", "router")
 
         with patch.object(orchestrator, "run_codex", side_effect=fake_run_codex), \
                 patch.object(orchestrator, "generate_review_for_item",

@@ -833,8 +833,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def _accept_root_after_subcommand(parser: argparse.ArgumentParser) -> None:
-    """Allow `supervisor status --root X` in addition to `--root X status`."""
+    """Allow `supervisor status --root X` (and the service-manager's
+    `--project-root X`, used by Termux:Boot scripts and the Telegram
+    repo switcher) in addition to `--root X status`."""
     parser.add_argument("--root", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    parser.add_argument("--project-root", dest="root", default=argparse.SUPPRESS,
+                        help=argparse.SUPPRESS)
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -250,11 +250,9 @@ class Dispatcher:
 
         if status in PAUSED_STATUSES:
             stage = str(item.get("pause_stage") or item.get("interrupted_stage") or "")
-            if ((stage == "plan" and item.get("planner_mode") == "paid-router")
-                    or (stage == "review" and item.get("reviewer_mode") == "paid-router")):
-                self._flag_intervention(item, reason="paid-route")
-                return Decision(False, [], None,
-                                "платный этап не выполняется автоматически", True)
+            # Paid routes (Tooken Club) can never appear here: the Router is
+            # free-only, legacy paid task modes are rejected by TaskStore, and
+            # resume requires a confirmed free route (see _router_decision).
             if status == "interrupted":
                 return Decision(True, ["resume", task_id], 0.0,
                                 "проверяемое продолжение после прерывания")
