@@ -34,6 +34,8 @@ from ai_team.agent_registry import (
 from ai_team.stats import format_task_stats
 from ai_team.task_store import TaskStore, TaskStoreError
 from ai_team.router_policy import PAID_PROVIDERS, load_policy
+from ai_team.supervision import collect_autonomy_status, write_heartbeat
+from ai_team.supervisor import format_autonomy_report
 
 TEAM_ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "AI Team Control"
@@ -175,7 +177,8 @@ def main_keyboard() -> dict[str, Any]:
         [{"text": "➕ Новая задача", "callback_data": "home:new"}],
         [{"text": "🤖 Агенты", "callback_data": "home:agents"},
          {"text": "📈 Статистика", "callback_data": "home:stats"}],
-        [{"text": "📥 Очередь операций", "callback_data": "home:queue"}],
+        [{"text": "📥 Очередь операций", "callback_data": "home:queue"},
+         {"text": "🛰 Автономия", "callback_data": "home:supervisor"}],
     ]}
 
 
@@ -191,7 +194,7 @@ def task_keyboard(item: dict[str, Any]) -> dict[str, Any]:
         rows.append([{"text": "⚠️ Подготовить применение diff", "callback_data": f"ask:apply:{task_id}"}])
     elif status == "executed":
         rows.append([{"text": "🔎 Ревью бесплатным Router", "callback_data": f"do:review:{task_id}"}])
-    if status in {"interrupted", "quota_paused", "router_paused"}:
+    if status in {"interrupted", "quota_paused", "router_paused", "changes_required"}:
         rows.append([{"text": "▶️ Продолжить задачу", "callback_data": f"resume:{task_id}"}])
     elif status == "plan_failed":
         rows.append([{"text": "🔁 Повторить планирование", "callback_data": f"retry:{task_id}"}])
@@ -1300,7 +1303,20 @@ class Controller:
             f"• {item['label']}: {'пауза' if item['paused'] else 'активен'}"
             for item in list_agent_summaries()
         )
+        try:
+            text += "\n\n" + format_autonomy_report(collect_autonomy_status(self.root))
+        except Exception as exc:  # noqa: BLE001 — панель не должна падать без состояния
+            text += f"\n\nСостояние автономии недоступно: {type(exc).__name__}."
         text += "\n\nCodex не запускался при просмотре этой сводки."
+        self._reply(chat_id, message_id, text, main_keyboard())
+
+    def _show_supervisor(self, chat_id: int, message_id: int | None = None) -> None:
+        status = collect_autonomy_status(self.root)
+        text = format_autonomy_report(status)
+        text += (
+            "\n\nКоманды: /status — полная сводка, /queue — очередь операций. "
+            "Локально: scripts/ai-team-service status | doctor | logs"
+        )
         self._reply(chat_id, message_id, text, main_keyboard())
 
     def _show_tasks(self, chat_id: int, message_id: int | None = None) -> None:
@@ -1435,6 +1451,7 @@ class Controller:
             "ℹ️ СПРАВКА AI TEAM\n\n"
             "/start — открыть панель\n"
             "/status — состояние и активность\n"
+            "/supervisor — автономия: Supervisor, Dispatcher, перезапуски, паузы\n"
             "/tasks или /list — список задач\n"
             "/new — создать задачу через бесплатный Router\n"
             "/models — выбор основной модели и безопасное управление fallback из бесплатного allow-list\n"
@@ -1464,6 +1481,8 @@ class Controller:
                 self._home(chat_id)
             elif command == "/status":
                 self._show_status(chat_id)
+            elif command == "/supervisor":
+                self._show_supervisor(chat_id)
             elif command in {"/tasks", "/list"}:
                 self._show_tasks(chat_id)
             elif command == "/models":
@@ -1543,6 +1562,8 @@ class Controller:
                 self._home(chat_id, message_id)
             elif data == "home:status":
                 self._show_status(chat_id, message_id)
+            elif data == "home:supervisor":
+                self._show_supervisor(chat_id, message_id)
             elif data == "home:tasks":
                 self._show_tasks(chat_id, message_id)
             elif data == "home:queue":
@@ -1736,9 +1757,26 @@ class Controller:
         elif "callback_query" in update:
             self.handle_callback(update["callback_query"], chat_id)
 
+    def _start_heartbeat(self) -> None:
+        """Heartbeat for Supervisor hang detection (AUTONOMY 3.0)."""
+        def beat() -> None:
+            while True:
+                try:
+                    write_heartbeat(self.root, "telegram", os.getpid())
+                except Exception:  # noqa: BLE001 — heartbeat never breaks polling
+                    pass
+                time.sleep(15)
+        try:
+            write_heartbeat(self.root, "telegram", os.getpid())
+        except Exception:  # noqa: BLE001
+            return
+        threading.Thread(target=beat, name="ai-team-telegram-heartbeat",
+                         daemon=True).start()
+
     def run(self) -> None:
         instance_lock = self._acquire_instance_lock()
         try:
+            self._start_heartbeat()
             self._run_locked()
         finally:
             try:
@@ -1751,6 +1789,7 @@ class Controller:
         self.api.call("setMyCommands", {"commands": [
             {"command": "start", "description": "Открыть панель управления"},
             {"command": "status", "description": "Сводка AI Team"},
+            {"command": "supervisor", "description": "Состояние автономной системы"},
             {"command": "tasks", "description": "Список задач"},
             {"command": "list", "description": "Список задач (алиас)"},
             {"command": "models", "description": "Просмотр и выбор моделей Router"},

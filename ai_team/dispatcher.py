@@ -1,0 +1,805 @@
+#!/usr/bin/env python3
+"""Autonomous Dispatcher for AI Team AUTONOMY 3.0.
+
+The Dispatcher is the long-running worker that keeps tasks moving without the
+owner:
+
+- resumes interrupted tasks after crashes (verifying Git state first);
+- resumes quota/router-paused tasks as soon as a *free* allowed route exists;
+- continues the auto pipeline (plan → execute → review → bounded repair);
+- detects orphaned active stages (dead workers) and marks them interrupted
+  under the same task lock the orchestrator uses;
+- holds a per-task lease while it works, so restarts can never double-run a;
+- never executes paid routes automatically and never bypasses Router Policy;
+- persists intervention/pause/failure-backoff state across restarts.
+
+Single instance (flock), heartbeats, graceful SIGTERM shutdown.  Exits with
+code 3 when another Dispatcher already holds the lock.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, NamedTuple, Sequence
+
+_TEAM_ROOT = Path(__file__).resolve().parents[1]
+if str(_TEAM_ROOT) not in sys.path:
+    sys.path.insert(0, str(_TEAM_ROOT))
+
+from ai_team import leases as leases_mod  # noqa: E402
+from ai_team.supervision import (  # noqa: E402
+    DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    TASK_ATTENTION_STATUSES,
+    DuplicateInstanceError,
+    SupervisionError,
+    collect_autonomy_status,
+    iso_from_ts,
+    release_lock,
+    supervision_dir,
+    try_lock,
+    ts_from_iso,
+    write_heartbeat,
+)
+from ai_team.task_store import TaskStore, TaskStoreError  # noqa: E402
+
+ORCHESTRATOR_PATH = _TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py"
+DISPATCHER_LOCK = "dispatcher.lock"
+DISPATCHER_STATE_FILE = "dispatcher-state.json"
+
+DEFAULT_INTERVAL_SECONDS = 30.0
+DEFAULT_POLL_SECONDS = 60
+DEFAULT_CHILD_TIMEOUT = 6 * 3600
+DEFAULT_MAX_WAIT_HOURS = 1
+QUOTA_PROBE_TTL_SECONDS = 60.0
+NO_ROUTES_WAIT_SECONDS = 900.0
+CODEX_MIN_REMAINING_PERCENT = 20.0
+FAILURE_BACKOFF_BASE_SECONDS = 60.0
+FAILURE_BACKOFF_MAX_SECONDS = 3600.0
+
+PAUSED_STATUSES = frozenset({"interrupted", "quota_paused", "router_paused"})
+CONTINUE_STATUSES = frozenset({"planned", "executed", "reviewed"})
+RUNNING_STATUSES = frozenset({"planning", "executing", "reviewing"})
+
+_orchestrator_module: Any = None
+
+
+class Decision(NamedTuple):
+    run: bool
+    args: list[str]
+    wait: float | None
+    reason: str
+    intervention: bool = False
+
+
+def _orchestrator() -> Any:
+    """Load the CLI orchestrator once (git helpers live there)."""
+    global _orchestrator_module
+    if _orchestrator_module is None:
+        spec = importlib.util.spec_from_file_location(
+            "ai_team_orchestrator_for_dispatcher", ORCHESTRATOR_PATH)
+        module = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(module)
+        _orchestrator_module = module
+    return _orchestrator_module
+
+
+def dispatcher_state_path(root: Path) -> Path:
+    return supervision_dir(root) / DISPATCHER_STATE_FILE
+
+
+def default_dispatcher_state() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "intervention_notified": {},
+        "paused_notified": {},
+        "task_failures": {},
+    }
+
+
+def _load_dispatcher_state(root: Path) -> dict[str, Any]:
+    from ai_team.supervision import read_json_file
+    path = dispatcher_state_path(root)
+    if not path.exists():
+        return default_dispatcher_state()
+    try:
+        value = read_json_file(path, None)
+    except SupervisionError:
+        return default_dispatcher_state()
+    if not isinstance(value, dict) or value.get("schema_version") != 1:
+        return default_dispatcher_state()
+    state = default_dispatcher_state()
+    for key in ("intervention_notified", "paused_notified", "task_failures"):
+        if isinstance(value.get(key), dict):
+            state[key] = value[key]
+    return state
+
+
+def _save_dispatcher_state(root: Path, state: dict[str, Any]) -> None:
+    from ai_team.supervision import write_json_file
+    write_json_file(dispatcher_state_path(root), state)
+
+
+def _utc_day_wait(now: float) -> float:
+    from datetime import datetime, timezone
+    moment = datetime.fromtimestamp(now, timezone.utc)
+    next_day = moment.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() + 86405
+    return max(30.0, next_day - now)
+
+
+class Dispatcher:
+    def __init__(
+        self,
+        root: Path,
+        runner: Callable[[list[str], float], int] | None = None,
+        notifier: Any = None,
+        quota_probe: Callable[[float], tuple[bool, str, float]] | None = None,
+        interval: float = DEFAULT_INTERVAL_SECONDS,
+        poll_seconds: int = DEFAULT_POLL_SECONDS,
+        child_timeout: int = DEFAULT_CHILD_TIMEOUT,
+        max_wait_hours: int = DEFAULT_MAX_WAIT_HOURS,
+        codex_bin: str = "codex",
+        now: Callable[[], float] = time.time,
+    ) -> None:
+        self.root = root.expanduser().resolve()
+        self.store = TaskStore(self.root)
+        self.runner = runner if runner is not None else self._default_runner
+        self.notifier = notifier
+        self.quota_probe = quota_probe
+        self.interval = max(1.0, float(interval))
+        self.poll_seconds = max(15, int(poll_seconds))
+        self.child_timeout = max(60, int(child_timeout))
+        self.max_wait_hours = max(0, int(max_wait_hours))
+        self.codex_bin = codex_bin
+        self._now = now
+        self._lock_stream: Any = None
+        self._stop = threading.Event()
+        self._child: subprocess.Popen[bytes] | None = None
+        self._lease_task: str | None = None
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread: threading.Thread | None = None
+        self._quota_cache: tuple[float, tuple[bool, str, float]] | None = None
+
+    # -- locks and lifecycle ------------------------------------------------
+
+    def acquire_instance_lock(self) -> None:
+        stream = try_lock(supervision_dir(self.root) / DISPATCHER_LOCK)
+        if stream is None:
+            raise DuplicateInstanceError(
+                "Dispatcher уже запущен; второй экземпляр не создан.")
+        self._lock_stream = stream
+
+    def release_instance_lock(self) -> None:
+        release_lock(self._lock_stream)
+        self._lock_stream = None
+
+    def request_stop(self) -> None:
+        self._stop.set()
+
+    def _notify(self, event: str, text: str, min_interval: float | None = None) -> None:
+        if self.notifier is None:
+            return
+        try:
+            self.notifier.send(event, text, min_interval)
+        except TypeError:
+            # Test doubles without the min_interval parameter.
+            try:
+                self.notifier.send(event, text)
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001 — notifications must never break dispatching
+            pass
+
+    def _write_heartbeat(self) -> None:
+        try:
+            write_heartbeat(self.root, "dispatcher", os.getpid())
+        except SupervisionError:
+            pass
+
+    def _heartbeat_loop(self) -> None:
+        interval = max(1.0, min(DEFAULT_HEARTBEAT_INTERVAL_SECONDS, self.interval))
+        while not self._heartbeat_stop.wait(interval):
+            self._write_heartbeat()
+
+    # -- quota probe --------------------------------------------------------
+
+    def _probe_quota(self, now: float) -> tuple[bool, str, float]:
+        if self.quota_probe is not None:
+            return self.quota_probe(now)
+        if self._quota_cache is not None:
+            checked_at, result = self._quota_cache
+            if now - checked_at < QUOTA_PROBE_TTL_SECONDS:
+                return result
+        try:
+            from ai_team.codex_usage import quota_decision, read_codex_usage
+            usage = read_codex_usage(self.codex_bin, timeout=15.0)
+            allowed, reason = quota_decision(usage, CODEX_MIN_REMAINING_PERCENT)
+            delay = 0.0
+            if not allowed:
+                reset_times = [
+                    window.resets_at for window in usage.windows
+                    if window.used_percent >= (100.0 - CODEX_MIN_REMAINING_PERCENT)
+                    and window.resets_at is not None and window.resets_at > now
+                ]
+                delay = (max(float(self.poll_seconds), min(reset_times) - now + 5.0)
+                         if reset_times else float(self.poll_seconds))
+            result = (allowed, reason, delay)
+        except Exception as exc:  # noqa: BLE001 — unknown quota must pause, not crash
+            result = (False, f"Квота Codex неизвестна: {type(exc).__name__}: {exc}"[:300],
+                      float(self.poll_seconds))
+        self._quota_cache = (now, result)
+        return result
+
+    # -- decision logic ------------------------------------------------------
+
+    def decide(self, item: dict[str, Any], now: float) -> Decision:
+        status = item.get("status")
+        task_id = str(item.get("id", ""))
+
+        if status in TASK_ATTENTION_STATUSES:
+            self._flag_intervention(item, reason=str(status))
+            return Decision(False, [], None,
+                            f"статус {status} требует вмешательства владельца", True)
+
+        if status in PAUSED_STATUSES:
+            stage = str(item.get("pause_stage") or item.get("interrupted_stage") or "")
+            if ((stage == "plan" and item.get("planner_mode") == "paid-router")
+                    or (stage == "review" and item.get("reviewer_mode") == "paid-router")):
+                self._flag_intervention(item, reason="paid-route")
+                return Decision(False, [], None,
+                                "платный этап не выполняется автоматически", True)
+            if status == "interrupted":
+                return Decision(True, ["resume", task_id], 0.0,
+                                "проверяемое продолжение после прерывания")
+            if status == "quota_paused":
+                allowed, reason, delay = self._probe_quota(now)
+                if allowed:
+                    return Decision(True, ["resume", task_id], 0.0,
+                                    f"квота доступна: {reason}"[:200])
+                return Decision(False, [], max(15.0, float(delay)),
+                                f"квота недоступна: {reason}"[:200])
+            if status == "router_paused":
+                return self._router_decision(item, now, task_id, stage)
+
+        if status in CONTINUE_STATUSES and item.get("auto_pipeline"):
+            return Decision(
+                True,
+                ["watch", task_id, "--poll-seconds", str(self.poll_seconds),
+                 "--max-wait-hours", str(self.max_wait_hours)],
+                0.0, "автоматический конвейер план → реализация → ревью")
+        return Decision(False, [], None, "статус не требует действий диспетчера")
+
+    def _router_decision(self, item: dict[str, Any], now: float, task_id: str,
+                         stage: str) -> Decision:
+        role = "planner" if stage == "plan" else "reviewer" if stage == "review" else None
+        if role is None:
+            self._flag_intervention(item, reason="unknown-stage")
+            return Decision(False, [], None,
+                            "не удалось определить роль Router для паузы", True)
+        error_text = str(item.get("error", "")).lower()
+        if any(marker in error_text for marker in
+               ("ключ не настроен", "http 401", "http 403", "http 404")):
+            self._flag_intervention(item, reason="route-config")
+            return Decision(False, [], None,
+                            "маршрут требует исправления ключа/доступа владельцем", True)
+        if "внутренний лимит ai team router" in error_text:
+            return Decision(False, [], _utc_day_wait(now),
+                            "дневной бюджет Router исчерпан; ожидание следующего UTC-дня")
+        try:
+            from ai_team.router_policy import approved_routes
+            routes = approved_routes(role)
+        except Exception:  # noqa: BLE001 — policy missing/corrupt: pause, never pay
+            routes = []
+        if not routes:
+            self._notify(
+                "no_free_routes",
+                f"AI Team: для роли {role} нет подтверждённых бесплатных маршрутов. "
+                f"Задача {task_id} поставлена на паузу; добавь бесплатные пары "
+                "provider/model в AI Team policy, чтобы работа продолжилась.")
+            return Decision(False, [], NO_ROUTES_WAIT_SECONDS,
+                            "нет подтверждённых бесплатных маршрутов (задача на паузе)")
+        try:
+            from ai_team.router_cooldowns import route_retry_at
+            retries = [route_retry_at(route["provider"], route["model"], now)
+                       for route in routes]
+        except Exception:  # noqa: BLE001
+            retries = []
+        pending = [stamp for stamp in retries if stamp is not None]
+        if len(pending) == len(routes) and pending:
+            return Decision(False, [], max(2.0, min(pending) - now + 2.0),
+                            "все подтверждённые бесплатные маршруты в cooldown")
+        return Decision(True, ["resume", task_id], 0.0,
+                        "есть разрешённый бесплатный маршрут")
+
+    # -- intervention / pause / failure bookkeeping --------------------------
+
+    def _flag_intervention(self, item: dict[str, Any], reason: str) -> None:
+        task_id = str(item.get("id", ""))
+        marker = f"{item.get('status')}:{reason}"
+        state = _load_dispatcher_state(self.root)
+        if state["intervention_notified"].get(task_id) == marker:
+            return
+        state["intervention_notified"][task_id] = marker
+        _save_dispatcher_state(self.root, state)
+        title = str(item.get("title") or task_id)[:80]
+        self._notify(
+            "intervention_required",
+            f"AI Team: задача «{title}» ({task_id}) требует вмешательства: "
+            f"{marker}. Автоматическое продолжение остановлено.",
+            min_interval=0.0)
+
+    def _notify_pause_once(self, item: dict[str, Any]) -> None:
+        task_id = str(item.get("id", ""))
+        status = str(item.get("status"))
+        state = _load_dispatcher_state(self.root)
+        if state["paused_notified"].get(task_id) == status:
+            return
+        state["paused_notified"][task_id] = status
+        _save_dispatcher_state(self.root, state)
+        title = str(item.get("title") or task_id)[:80]
+        self._notify(
+            "task_paused",
+            f"AI Team: задача «{title}» ({task_id}) поставлена на паузу: {status}. "
+            "Она продолжится автоматически, когда появится разрешённый бесплатный маршрут.",
+            min_interval=0.0)
+
+    def _failure_backoff(self, state: dict[str, Any], task_id: str,
+                         now: float) -> float | None:
+        entry = state.get("task_failures", {}).get(task_id)
+        if not isinstance(entry, dict):
+            return None
+        next_retry = ts_from_iso(entry.get("next_retry_at"))
+        if next_retry is None:
+            return None
+        if next_retry > now:
+            return next_retry - now
+        return None
+
+    def _record_failure(self, state: dict[str, Any], task_id: str, now: float) -> None:
+        entry = state.get("task_failures", {}).get(task_id)
+        count = int(entry.get("count", 0)) + 1 if isinstance(entry, dict) else 1
+        delay = min(FAILURE_BACKOFF_BASE_SECONDS * (2 ** (count - 1)),
+                    FAILURE_BACKOFF_MAX_SECONDS)
+        state.setdefault("task_failures", {})[task_id] = {
+            "count": count,
+            "next_retry_at": iso_from_ts(now + delay),
+            "updated_at": iso_from_ts(now),
+        }
+
+    def _clear_failure(self, state: dict[str, Any], task_id: str) -> None:
+        state.get("task_failures", {}).pop(task_id, None)
+
+    def _cleanup_flags(self, items: list[dict[str, Any]]) -> None:
+        """Drop stale per-task flags so alerts follow the task's real status."""
+        state = _load_dispatcher_state(self.root)
+        statuses = {str(item.get("id")): str(item.get("status")) for item in items}
+        changed = False
+        for key in ("intervention_notified", "paused_notified"):
+            for task_id in list(state[key]):
+                status = statuses.get(task_id)
+                if status is None:
+                    state[key].pop(task_id, None)
+                    changed = True
+                elif key == "intervention_notified" and status not in (
+                        TASK_ATTENTION_STATUSES | PAUSED_STATUSES):
+                    state[key].pop(task_id, None)
+                    changed = True
+                elif key == "paused_notified" and status not in PAUSED_STATUSES:
+                    state[key].pop(task_id, None)
+                    changed = True
+        for task_id in list(state.get("task_failures", {})):
+            status = statuses.get(task_id)
+            if status is None or status not in (PAUSED_STATUSES | RUNNING_STATUSES):
+                state["task_failures"].pop(task_id, None)
+                changed = True
+        if changed:
+            _save_dispatcher_state(self.root, state)
+
+    # -- orphaned active stages ----------------------------------------------
+
+    def _handle_active_stage(self, item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        """Return ("busy"|"changed"|"ready", item). Marks orphaned stages interrupted."""
+        task_id = str(item["id"])
+        try:
+            if leases_mod.task_lock_busy(self.root, task_id):
+                return "busy", item
+            if leases_mod.lease_active(self.root, task_id):
+                return "busy", item
+            with leases_mod.hold_task_lock(self.root, task_id) as acquired:
+                if not acquired:
+                    return "busy", item
+                fresh = self.store.load(task_id)
+                status = fresh.get("status")
+                if status not in RUNNING_STATUSES:
+                    return "changed", fresh
+                if leases_mod.lease_active(self.root, task_id):
+                    return "busy", fresh
+                orchestrator = _orchestrator()
+                stage = fresh.get("active_stage") or {
+                    "planning": "plan", "executing": "execute",
+                    "reviewing": "review",
+                }.get(status, "unknown")
+                fresh["status"] = "interrupted"
+                fresh["interrupted_stage"] = stage
+                paths = orchestrator.git_status_paths(self.root)
+                fresh["recovery_paths"] = paths
+                fresh["recovery_hashes"] = orchestrator.hash_dirty_paths(self.root, paths)
+                fresh["error"] = (
+                    "Диспетчер обнаружил осиротевший этап (worker-процесс завершился). "
+                    "Перед продолжением проверяются Git-состояние и завершённость этапа.")
+                self.store.save(fresh)
+                return "ready", fresh
+        except (TaskStoreError, SupervisionError, leases_mod.LeaseError):
+            return "busy", item
+        return "busy", item
+
+    # -- execution ------------------------------------------------------------
+
+    def _default_runner(self, args: list[str], timeout: float) -> int:
+        env = dict(os.environ)
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = str(_TEAM_ROOT) + (os.pathsep + existing if existing else "")
+        log_path = supervision_dir(self.root) / "dispatcher-child.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        started = time.monotonic()
+        with open(log_path, "ab") as stream:
+            try:
+                self._child = subprocess.Popen(
+                    [sys.executable, str(ORCHESTRATOR_PATH), "--root",
+                     str(self.root), *args],
+                    cwd=str(self.root), env=env, stdin=subprocess.DEVNULL,
+                    stdout=stream, stderr=subprocess.STDOUT, close_fds=True,
+                )
+            except OSError as exc:
+                print(f"Не удалось запустить оркестратор: {type(exc).__name__}: {exc}")
+                return 127
+            while True:
+                try:
+                    code = self._child.wait(timeout=1.0)
+                    self._child = None
+                    return code
+                except subprocess.TimeoutExpired:
+                    if self._stop.is_set():
+                        self._terminate_child()
+                        return 130
+                    if time.monotonic() - started > timeout:
+                        self._terminate_child()
+                        return 124
+                    if self._lease_task is not None:
+                        try:
+                            leases_mod.refresh_lease(self.root, self._lease_task)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+    def _terminate_child(self) -> None:
+        child = self._child
+        if child is None or child.poll() is not None:
+            self._child = None
+            return
+        try:
+            child.terminate()
+        except OSError:
+            pass
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            try:
+                child.kill()
+                child.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        self._child = None
+
+    def _execute(self, item: dict[str, Any], decision: Decision,
+                 now: float) -> int | None:
+        task_id = str(item["id"])
+        stage = str(item.get("active_stage") or item.get("pause_stage")
+                    or item.get("interrupted_stage") or "")
+        try:
+            leases_mod.acquire_lease(self.root, task_id, stage=stage)
+        except (leases_mod.LeaseError, SupervisionError):
+            return None  # a live foreign owner holds the lease
+        self._lease_task = task_id
+        status_before = str(item.get("status"))
+        try:
+            try:
+                code = self.runner(list(decision.args), float(self.child_timeout))
+            except Exception as exc:  # noqa: BLE001 — a runner crash must not kill the loop
+                print(f"Диспетчер: runner завершился ошибкой {type(exc).__name__}: {exc}")
+                code = 1
+        finally:
+            self._lease_task = None
+            try:
+                leases_mod.release_lease(self.root, task_id)
+            except (leases_mod.LeaseError, SupervisionError):
+                pass
+        self._after_run(task_id, status_before, code, now)
+        return code
+
+    def _after_run(self, task_id: str, status_before: str, code: int | None,
+                   now: float) -> None:
+        try:
+            fresh = self.store.load(task_id)
+        except TaskStoreError:
+            return
+        status_after = str(fresh.get("status"))
+        state = _load_dispatcher_state(self.root)
+        if status_after != status_before:
+            # Real progress: the pipeline moved the task forward.
+            self._clear_failure(state, task_id)
+        elif code != 130:
+            # No progress (even with exit code 0): back off instead of looping.
+            self._record_failure(state, task_id, now)
+            failure = state.get("task_failures", {}).get(task_id) or {}
+            if int(failure.get("count", 0)) >= 3:
+                _save_dispatcher_state(self.root, state)
+                self._flag_intervention(fresh, reason="repeat-failure")
+                return
+        _save_dispatcher_state(self.root, state)
+        if status_after in TASK_ATTENTION_STATUSES:
+            self._flag_intervention(fresh, reason=status_after)
+        elif status_after in PAUSED_STATUSES:
+            self._notify_pause_once(fresh)
+
+    # -- one scan ---------------------------------------------------------------
+
+    def step(self, now: float | None = None) -> dict[str, Any]:
+        current = self._now() if now is None else now
+        try:
+            items = self.store.list()
+        except TaskStoreError as exc:
+            print(f"Диспетчер: хранилище задач недоступно ({exc}); повтор позже.")
+            return {"action": "idle", "wait": self.interval, "reason": "store-unavailable"}
+        if self.store.last_list_errors:
+            print(f"Диспетчер: повреждённых записей задач: "
+                  f"{len(self.store.last_list_errors)} (не изменяются).")
+        self._cleanup_flags(items)
+
+        actionable: list[dict[str, Any]] = []
+        for item in items:
+            status = item.get("status")
+            if status in RUNNING_STATUSES:
+                state, item = self._handle_active_stage(item)
+                if state == "busy":
+                    continue
+                if state == "changed" and item.get("status") not in (
+                        RUNNING_STATUSES | PAUSED_STATUSES | CONTINUE_STATUSES
+                        | TASK_ATTENTION_STATUSES):
+                    continue
+            actionable.append(item)
+
+        min_wait: float | None = None
+        state = _load_dispatcher_state(self.root)
+        ordered = sorted(actionable,
+                         key=lambda entry: str(entry.get("created_at", "")))
+        for item in ordered:
+            task_id = str(item["id"])
+            backoff_wait = self._failure_backoff(state, task_id, current)
+            if backoff_wait is not None:
+                min_wait = backoff_wait if min_wait is None else min(min_wait, backoff_wait)
+                continue
+            decision = self.decide(item, current)
+            if decision.run:
+                code = self._execute(item, decision, current)
+                if code is None:
+                    continue  # lease busy; scan the remaining tasks
+                return {"action": "ran", "task": task_id, "args": decision.args,
+                        "code": code, "wait": 0.0, "reason": decision.reason}
+            if decision.wait is not None:
+                min_wait = decision.wait if min_wait is None else min(min_wait, decision.wait)
+
+        wait = self.interval if min_wait is None else max(
+            1.0, min(float(min_wait), self.interval))
+        return {"action": "idle", "wait": wait,
+                "reason": "нет задач" if min_wait is None else "ожидание доступа"}
+
+    # -- run loop -----------------------------------------------------------------
+
+    def run(self) -> int:
+        self.acquire_instance_lock()
+        try:
+            try:
+                signal.signal(signal.SIGTERM, self._on_signal)
+                signal.signal(signal.SIGINT, self._on_signal)
+            except ValueError:
+                pass
+            self._write_heartbeat()
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop, name="ai-team-dispatcher-heartbeat",
+                daemon=True)
+            self._heartbeat_thread.start()
+            # Release stale leases left by a previous crashed dispatcher.
+            try:
+                reclaimed = leases_mod.reclaim_stale_leases(self.root)
+                for lease in reclaimed:
+                    print(f"Диспетчер: освобождён устаревший lease задачи "
+                          f"{lease.get('task_id')} (владелец {lease.get('pid')} мёртв).")
+            except SupervisionError:
+                pass
+            print(f"Диспетчер AI Team запущен (PID {os.getpid()}).")
+            while not self._stop.is_set():
+                try:
+                    result = self.step()
+                except Exception as exc:  # noqa: BLE001 — the loop must survive
+                    print(f"Диспетчер: ошибка шага {type(exc).__name__}: {exc}")
+                    result = {"wait": min(self.interval, 60.0)}
+                self._stop.wait(float(result.get("wait", self.interval)))
+            return 0
+        finally:
+            self._heartbeat_stop.set()
+            self.release_instance_lock()
+
+    def _on_signal(self, signum: int, frame: Any) -> None:  # noqa: ARG002
+        self._stop.set()
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def _accept_root_after_subcommand(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--root", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Автономный Dispatcher AI Team: продолжение задач без участия владельца")
+    parser.add_argument("--root", help="Корень целевого проекта AI Team")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="запустить цикл диспетчера")
+    _accept_root_after_subcommand(run)
+    run.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_SECONDS)
+    run.add_argument("--poll-seconds", type=int, default=DEFAULT_POLL_SECONDS)
+    run.add_argument("--child-timeout", type=int, default=DEFAULT_CHILD_TIMEOUT)
+    run.add_argument("--max-wait-hours", type=int, default=DEFAULT_MAX_WAIT_HOURS)
+    run.set_defaults(func=_cmd_run)
+
+    once = sub.add_parser("once", help="один шаг сканирования (диагностика/тесты)")
+    _accept_root_after_subcommand(once)
+    once.add_argument("--poll-seconds", type=int, default=DEFAULT_POLL_SECONDS)
+    once.set_defaults(func=_cmd_once)
+
+    status = sub.add_parser("status", help="статус диспетчера, leases и очереди")
+    _accept_root_after_subcommand(status)
+    status.set_defaults(func=_cmd_status)
+
+    check = sub.add_parser("check", help="проверка Dispatcher без запуска задач")
+    _accept_root_after_subcommand(check)
+    check.set_defaults(func=_cmd_check)
+    return parser
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    dispatcher = Dispatcher(
+        root,
+        interval=args.interval,
+        poll_seconds=args.poll_seconds,
+        child_timeout=args.child_timeout,
+        max_wait_hours=args.max_wait_hours,
+    )
+    from ai_team.notify import Notifier
+    dispatcher.notifier = Notifier(root)
+    try:
+        return dispatcher.run()
+    except DuplicateInstanceError as exc:
+        print(str(exc), file=sys.stderr)
+        return 3
+
+
+def _cmd_once(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    dispatcher = Dispatcher(root, poll_seconds=args.poll_seconds)
+    dispatcher.acquire_instance_lock()
+    try:
+        result = dispatcher.step()
+    finally:
+        dispatcher.release_instance_lock()
+    print(result)
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    status = collect_autonomy_status(root)
+    record = status.get("components", {}).get("dispatcher", {})
+    print("⚙️ Dispatcher")
+    print(f"  статус: {record.get('status', 'never_started')}, "
+          f"жив: {'да' if record.get('alive') else 'нет'}")
+    if record.get("heartbeat_age_seconds") is not None:
+        print(f"  heartbeat: {record['heartbeat_age_seconds']} с назад")
+    print(f"  перезапусков: {record.get('restart_count', 0)}")
+    if record.get("last_exit_reason"):
+        print(f"  последнее падение: {record['last_exit_reason']}")
+    if record.get("next_retry_at"):
+        print(f"  следующая попытка: {record['next_retry_at']}")
+    leases = leases_mod.scan_leases(root)
+    print(f"  активных leases: {len(leases)}")
+    for lease in leases[:10]:
+        alive = leases_mod.lease_owner_alive(lease)
+        print(f"    задача {lease.get('task_id')}: pid {lease.get('pid')} "
+              f"({'жив' if alive else 'мёртв — устаревший'})")
+    state = _load_dispatcher_state(root)
+    failures = state.get("task_failures", {})
+    print(f"  задач с backoff после ошибок: {len(failures)}")
+    tasks = status.get("tasks", {})
+    print(f"  очередь: {tasks.get('queue', 0)}, выполняется: {tasks.get('running', 0)}, "
+          f"пауза: {tasks.get('paused', 0)}, вмешательство: {tasks.get('attention', 0)}")
+    return 0
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    checks: list[tuple[str, bool, str]] = []
+
+    checks.append(("Модуль ai_team/dispatcher.py", Path(__file__).is_file(), __file__))
+    checks.append(("Оркестратор", ORCHESTRATOR_PATH.is_file(), str(ORCHESTRATOR_PATH)))
+    try:
+        directory = supervision_dir(root)
+        checks.append(("Каталог состояния", directory.is_dir(), str(directory)))
+    except SupervisionError as exc:
+        checks.append(("Каталог состояния", False, str(exc)))
+    try:
+        store = TaskStore(root)
+        store.list()
+        checks.append(("TaskStore", True, f"ошибок чтения: {len(store.last_list_errors)}"))
+    except Exception as exc:  # noqa: BLE001
+        checks.append(("TaskStore", False, type(exc).__name__))
+    stream = try_lock(supervision_dir(root) / DISPATCHER_LOCK)
+    lock_free = stream is not None
+    release_lock(stream)
+    checks.append(("Single-instance lock", True,
+                   "свободен" if lock_free else "удерживается работающим Dispatcher"))
+    try:
+        state = _load_dispatcher_state(root)
+        checks.append(("Состояние диспетчера", True,
+                       f"intervention={len(state['intervention_notified'])}, "
+                       f"failures={len(state['task_failures'])}"))
+    except Exception as exc:  # noqa: BLE001
+        checks.append(("Состояние диспетчера", False, type(exc).__name__))
+    try:
+        reclaimed_probe = leases_mod.scan_leases(root)
+        checks.append(("Leases", True, f"всего: {len(reclaimed_probe)}"))
+    except Exception as exc:  # noqa: BLE001
+        checks.append(("Leases", False, type(exc).__name__))
+    record = collect_autonomy_status(root).get("components", {}).get("dispatcher", {})
+    age = record.get("heartbeat_age_seconds")
+    checks.append(("Heartbeat диспетчера", record.get("alive", False),
+                   "нет данных" if age is None else f"{age} с назад"))
+
+    failed = 0
+    for label, ok, detail in checks:
+        print(f"[{'OK' if ok else 'ISSUE'}] {label}: {detail}")
+        if not ok:
+            failed += 1
+    print("\nСетевых проверок не выполнялось.")
+    return 1 if failed else 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.root:
+        args.root = str(Path.cwd().resolve())
+    try:
+        return int(args.func(args))
+    except DuplicateInstanceError as exc:
+        print(str(exc), file=sys.stderr)
+        return 3
+    except (SupervisionError, TaskStoreError, OSError, ValueError) as exc:
+        print(f"Ошибка Dispatcher: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

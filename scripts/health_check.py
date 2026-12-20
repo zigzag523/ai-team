@@ -20,6 +20,13 @@ REQUIRED = [
     "ai_team/codex_usage.py",
     "ai_team/project_intelligence.py",
     "ai_team/router_patch.py",
+    "ai_team/supervision.py",
+    "ai_team/supervisor.py",
+    "ai_team/dispatcher.py",
+    "ai_team/leases.py",
+    "ai_team/notify.py",
+    "scripts/ai-team-service",
+    "scripts/termux/boot/50-ai-team.sh",
     "llm_router.py",
     "tests",
 ]

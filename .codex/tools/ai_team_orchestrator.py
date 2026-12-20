@@ -1451,9 +1451,18 @@ def resume_task(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
     item = store.load(args.id)
-    if item.get("status") not in {"interrupted", "quota_paused", "router_paused"}:
-        raise RuntimeError("Продолжить можно только задачу со статусом interrupted, quota_paused или router_paused.")
+    manual_repair = item.get("status") == "changes_required"
+    if item.get("status") not in {"interrupted", "quota_paused", "router_paused",
+                                  "changes_required"}:
+        raise RuntimeError(
+            "Продолжить можно только задачу со статусом interrupted, quota_paused, "
+            "router_paused или changes_required.")
     stage = item.get("pause_stage") or item.get("interrupted_stage")
+    if manual_repair:
+        # Владелец подтвердил продолжение после лимита repair-циклов: новый
+        # ограниченный цикл исправлений, контекст ревью и отчёты сохраняются.
+        stage = "execute"
+        item["repair_cycles"] = 0
     if stage not in {"plan", "execute", "review"}:
         raise RuntimeError("Не удалось определить этап для продолжения.")
 
@@ -1782,6 +1791,23 @@ def project_memory_command(args: argparse.Namespace) -> int:
     raise RuntimeError("Неизвестная операция Project Memory.")
 
 
+def supervisor_command(args: argparse.Namespace) -> int:
+    """Delegate `ai-team supervisor ...` to the independent Supervisor CLI."""
+    from ai_team.supervisor import main as supervisor_main
+    root = args.root or str(Path.cwd().resolve())
+    argv = ["--root", root, args.supervisor_command]
+    timeout = getattr(args, "timeout", None)
+    if timeout is not None:
+        argv += ["--timeout", str(timeout)]
+    lines = getattr(args, "lines", None)
+    if lines is not None:
+        argv += ["--lines", str(lines)]
+    component = getattr(args, "component", None)
+    if component:
+        argv += ["--component", component]
+    return supervisor_main(argv)
+
+
 def doctor(args: argparse.Namespace) -> int:
     target_root = project_root(Path(args.root) if args.root else None)
     team_root = _SCRIPT_ROOT
@@ -1909,6 +1935,31 @@ def build_parser() -> argparse.ArgumentParser:
 
     inspect = sub.add_parser("inspect", help="построить безопасную карту структуры, зависимостей и точек входа проекта")
     inspect.set_defaults(func=inspect_project)
+
+    supervisor = sub.add_parser(
+        "supervisor",
+        help="независимый Supervisor: запуск/остановка/статус/диагностика/логи автономной системы")
+    supervisor_sub = supervisor.add_subparsers(dest="supervisor_command", required=True)
+    for name, help_text in (
+        ("start", "запустить Supervisor и его компоненты"),
+        ("stop", "штатно остановить Supervisor и компоненты"),
+        ("restart", "безопасный ручной перезапуск"),
+    ):
+        command = supervisor_sub.add_parser(name, help=help_text)
+        command.add_argument("--timeout", type=float, default=None)
+        command.set_defaults(func=supervisor_command)
+    for name, help_text in (
+        ("status", "статус автономной системы (Supervisor/Dispatcher/Telegram/задачи)"),
+        ("doctor", "диагностика Supervisor, Dispatcher, Termux и восстановления"),
+        ("run", "foreground-цикл супервизора (обычно через start)"),
+    ):
+        command = supervisor_sub.add_parser(name, help=help_text)
+        command.set_defaults(func=supervisor_command)
+    supervisor_logs = supervisor_sub.add_parser("logs", help="логи Supervisor и компонентов")
+    supervisor_logs.add_argument("--lines", type=int, default=None)
+    supervisor_logs.add_argument("--component", choices=("dispatcher", "telegram"),
+                                 default=None)
+    supervisor_logs.set_defaults(func=supervisor_command)
 
     check = sub.add_parser("doctor", help="проверить наличие Codex, Router и пяти агентов без сети")
     check.add_argument("--codex-bin", default="codex")

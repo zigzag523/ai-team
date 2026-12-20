@@ -1,0 +1,49 @@
+#!/usr/bin/env sh
+# AI Team service control (AUTONOMY 3.0): Supervisor/Dispatcher lifecycle,
+# diagnostics, logs and task recovery.
+#
+# Usage:
+#   scripts/ai-team-service {start|stop|restart|status|doctor|logs}
+#   scripts/ai-team-service check-supervisor
+#   scripts/ai-team-service check-dispatcher
+#   scripts/ai-team-service recover          # mark orphaned tasks interrupted
+#   scripts/ai-team-service dispatcher {run|once|status|check} [args...]
+#
+# The target project defaults to $PWD and can be overridden with
+# AI_TEAM_PROJECT_ROOT (the same variable used by the other AI Team scripts).
+set -eu
+AI_TEAM_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+TARGET_ROOT="${AI_TEAM_PROJECT_ROOT:-$PWD}"
+PYTHON_BIN="${PYTHON:-python3}"
+export PYTHONPATH="$AI_TEAM_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+
+CMD="${1:-status}"
+if [ "$#" -gt 0 ]; then shift; fi
+
+case "$CMD" in
+  start|stop|restart|status|doctor|logs|run)
+    exec "$PYTHON_BIN" -m ai_team.supervisor --root "$TARGET_ROOT" "$CMD" "$@"
+    ;;
+  check-supervisor)
+    exec "$PYTHON_BIN" -m ai_team.supervisor --root "$TARGET_ROOT" doctor "$@"
+    ;;
+  check-dispatcher)
+    exec "$PYTHON_BIN" -m ai_team.dispatcher --root "$TARGET_ROOT" check "$@"
+    ;;
+  recover)
+    exec "$PYTHON_BIN" "$AI_TEAM_ROOT/.codex/tools/ai_team_orchestrator.py" \
+      --root "$TARGET_ROOT" recover "$@"
+    ;;
+  dispatcher)
+    exec "$PYTHON_BIN" -m ai_team.dispatcher --root "$TARGET_ROOT" "$@"
+    ;;
+  help|-h|--help)
+    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+    ;;
+  *)
+    echo "Неизвестная команда: $CMD" >&2
+    echo "Доступно: start stop restart status doctor logs check-supervisor check-dispatcher recover dispatcher" >&2
+    exit 2
+    ;;
+esac
