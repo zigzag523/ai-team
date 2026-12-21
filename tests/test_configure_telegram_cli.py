@@ -18,7 +18,7 @@ class ConfigureTelegramCliTests(unittest.TestCase):
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=10,
             cwd=str(REPO_ROOT),
             env={**os.environ, "XDG_CONFIG_HOME": "/nonexistent-ai-team-test"},
         )
@@ -30,11 +30,12 @@ class ConfigureTelegramCliTests(unittest.TestCase):
         self.assertNotIn("Bot API token", result.stdout)
 
     def test_closed_stdin_gives_clean_error_without_traceback(self):
-        """Ctrl+D/закрытый stdin раньше падал с traceback (EOFError)."""
+        """Закрытый stdin должен завершать мастер до открытия управляющего TTY."""
         result = self._run()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertIn("закрыт stdin", result.stderr)
+        self.assertNotIn("Bot API token", result.stdout + result.stderr)
         self.assertNotIn("bot_token", result.stdout + result.stderr)
 
 
