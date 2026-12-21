@@ -214,25 +214,25 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 
 - **Priority / assignee / status:** P2 / ARENA-2 / `blocked`
 - **Expected result:** Pass applicable Tester Skills to the tester prompt path and add a prompt-construction regression test without changing allow-list rules.
-- **Allowed scope:** `.codex/tools/ai_team_orchestrator.py`, `tests/test_skills.py`
-- **Forbidden scope:** `ai_team/skills.py`, `tests/test_ai_team_orchestrator.py`
+- **Allowed scope:** `tests/test_skills.py`
+- **Forbidden scope:** `ai_team/skills.py`, `tests/test_ai_team_orchestrator.py`, `.codex/tools/ai_team_orchestrator.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-21T16:30:48Z; not claimed
+- **Last updated:** 2026-12-21T16:45:00Z; not claimed
 
-> Blocked until Arena-1 releases Orchestrator ownership and GPT-1 confirms the handoff. Existing Skills prompt integration covers Planner/Coder/Reviewer; Tester integration remains separate.
+> Blocked until Arena-1 releases Orchestrator ownership and GPT-1 confirms the handoff. Arena-2 may prepare only its owned tests; Orchestrator prompt integration is not authorized yet.
 
 ### INTEGRATION-001 — Cross-PR integration and critical-scenario regression
 
 - **Priority / assignee / status:** P1 / GPT-1 / `blocked`
 - **Expected result:** Check compatible bases, conflicts and integrated user scenarios after #42/#43 and Router/Termux/Agent Result PRs are review-ready; prepare a factual GPT-2 handoff.
-- **Allowed scope:** `coordination/**`, `tests/**`
-- **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `llm_router.py`, `ai_team/dispatcher.py`
+- **Allowed scope:** `coordination/**`
+- **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `llm_router.py`, `ai_team/dispatcher.py`, `tests/**`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`, `RTR-02`, `RTR-05`, `RTR-07`, `RTR-QA-001`, `AUT-RESULT-001`
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-21T16:30:48Z; not claimed
+- **Last updated:** 2026-12-21T16:45:00Z; not claimed
 
-> GPT-1 coordinates integration but cannot merge; GPT-2 retains merge authority.
+> GPT-1 coordinates and records integration only; implementation source/test files remain with their exclusive task owners. No merge authority.
 
 ### PROVIDER-RACE-044 — Review provider billing mutation race regression test PR #44
 
