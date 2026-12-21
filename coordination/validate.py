@@ -48,6 +48,20 @@ def _resource_overlap(left: str, right: str) -> bool:
     return False
 
 
+def _declared_owner_for_path(path: str, ownership: list[dict]) -> str | None:
+    """Return the sole declared owner for an exact file or containing /** scope."""
+    owners: set[str] = set()
+    for item in ownership:
+        if not isinstance(item, dict):
+            continue
+        resource = item.get("resource")
+        if isinstance(resource, str) and _resource_overlap(resource, path):
+            owner = item.get("owner")
+            if isinstance(owner, str):
+                owners.add(owner)
+    return next(iter(owners)) if len(owners) == 1 else None
+
+
 def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[str], list[str]]:
     """Return (errors, warnings); does not access the network or mutate input."""
     errors: list[str] = []
@@ -214,6 +228,44 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
         changed = item.get("changed_files")
         if not isinstance(changed, list) or not changed:
             errors.append(f"PR #{number}: changed_files must describe the actual PR scope")
+        if item.get("state") == "open" and item.get("ownership_checked") is not True:
+            errors.append(f"PR #{number}: open PR must declare ownership_checked")
+        if item.get("ownership_checked") is True and isinstance(changed, list):
+            file_owners = item.get("file_owners")
+            if not isinstance(file_owners, dict) or set(file_owners) != set(changed):
+                errors.append(f"PR #{number}: file_owners must identify every changed file exactly once")
+            else:
+                exceptions = {
+                    entry.get("path"): entry
+                    for entry in item.get("ownership_exceptions", [])
+                    if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+                }
+                linked_task = task_by_id.get(item.get("task_id"), {})
+                assignee = linked_task.get("assignee")
+                for path in changed:
+                    declared_owner = file_owners.get(path)
+                    actual_owner = _declared_owner_for_path(path, ownership)
+                    if actual_owner is None:
+                        errors.append(f"PR #{number}: changed file {path} has no unique exclusive owner")
+                    elif declared_owner != actual_owner:
+                        errors.append(
+                            f"PR #{number}: file owner mismatch for {path}; "
+                            f"registry={actual_owner}, PR record={declared_owner}"
+                        )
+                    if actual_owner and assignee and actual_owner != assignee:
+                        exception = exceptions.get(path)
+                        if not exception or exception.get("status") not in {
+                            "frozen_pending_handoff", "legacy_pr_pending_port"
+                        } or not isinstance(exception.get("reason"), str) or not exception["reason"].strip():
+                            errors.append(
+                                f"PR #{number}: {path} is owned by {actual_owner}, not task assignee "
+                                f"{assignee}, and has no documented ownership exception"
+                            )
+                        else:
+                            warnings.append(
+                                f"PR #{number}: {path} remains owned by {actual_owner}; "
+                                f"{exception['status']} ({exception['reason']})"
+                            )
 
     for ident, item in task_by_id.items():
         for number in item.get("prs", []) if isinstance(item.get("prs"), list) else []:
