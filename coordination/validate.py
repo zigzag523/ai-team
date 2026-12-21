@@ -75,7 +75,10 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
         errors.append("coordination_hub must identify a GitHub issue in this repository")
 
     participants = data.get("participants")
-    if not isinstance(participants, list) or len(participants) != len(set(participants or [])):
+    if not isinstance(participants, list) or any(not isinstance(value, str) for value in participants):
+        errors.append("participants must be a list of participant names")
+        participants = []
+    elif len(participants) != len(set(participants)):
         errors.append("participants must be a unique list")
         participants = []
     unknown_participants = set(participants) - PARTICIPANTS
@@ -218,6 +221,10 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
                 errors.append(f"{ident}: references PR {number!r} without a PR registry entry")
             elif pr_by_number[number].get("task_id") != ident:
                 errors.append(f"{ident}: PR #{number} is linked to a different task")
+    for number, pr in pr_by_number.items():
+        task_item = task_by_id.get(pr.get("task_id"))
+        if task_item is not None and number not in (task_item.get("prs") or []):
+            errors.append(f"PR #{number} is not referenced by its linked task {pr.get('task_id')}")
 
     decision_ids: set[str] = set()
     raw_decisions = data.get("decisions")
