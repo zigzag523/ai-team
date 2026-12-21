@@ -46,25 +46,25 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 
 - **Priority / assignee / status:** P1 / GPT-1 / `blocked`
 - **Expected result:** Select only missing, still-valid Provider Platform changes from PR #25; do not count its old-base implementation as main or create duplicate work.
-- **Allowed scope:** `ai_team/provider_platform.py`, `tests/test_provider_platform_security.py`
-- **Forbidden scope:** `llm_router.py`, `ai_team/dispatcher.py`, `.codex/tools/ai_team_orchestrator.py`
+- **Allowed scope:** `coordination/TASKS.md`
+- **Forbidden scope:** `llm_router.py`, `ai_team/dispatcher.py`, `.codex/tools/ai_team_orchestrator.py`, `ai_team/provider_platform.py`, `tests/test_provider_platform_security.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** `fix/provider-transport-billing-safety` / [`24324e5e7568`](https://github.com/zigzag523/ai-team/commit/24324e5e7568f71e3dac863055dd2993e0a4f14b) / [#25](https://github.com/zigzag523/ai-team/pull/25)
-- **Last updated:** 2026-12-21T16:30:48Z; not claimed
+- **Last updated:** 2026-12-21T16:44:00Z; not claimed
 
-> Open PR based on integration/validate-pr23-pr24; compare shows diverged from main and 147 commits behind. Review/integration only; no source ownership transfer yet.
+> Open PR based on integration/validate-pr23-pr24; compare shows diverged from main and 147 commits behind. Review/integration only; no source ownership transfer yet. GPT-1's assigned work is read-only triage; editing the Provider Platform/Router source and test files remains prohibited by ownership.
 
 ### ROUTER-26-PORT — Triage Router PR #26 against current main
 
 - **Priority / assignee / status:** P1 / GPT-1 / `blocked`
 - **Expected result:** Compare existing Router changes with current main, preserve already-present behavior, and define a safe non-duplicating carry-forward plan.
-- **Allowed scope:** `llm_router.py`, `ai_team/router_cooldowns.py`, `tests/test_universal_router.py`, `tests/test_llm_router_usage.py`, `tests/test_router_reliability.py`
-- **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`
+- **Allowed scope:** `coordination/TASKS.md`
+- **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`, `ai_team/router_cooldowns.py`, `tests/test_universal_router.py`, `tests/test_llm_router_usage.py`, `tests/test_router_reliability.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** `fix/router-policy-budget-safety` / [`7b8eed8c5c48`](https://github.com/zigzag523/ai-team/commit/7b8eed8c5c48414a32ed5d2ced26addd99a7490c) / [#26](https://github.com/zigzag523/ai-team/pull/26)
-- **Last updated:** 2026-12-21T16:30:48Z; not claimed
+- **Last updated:** 2026-12-21T16:44:00Z; not claimed
 
-> Open PR based on integration/validate-pr23-pr24; diverged from main and 147 commits behind. No blind merge or wholesale cherry-pick.
+> Open PR based on integration/validate-pr23-pr24; diverged from main and 147 commits behind. No blind merge or wholesale cherry-pick. GPT-1's assigned work is read-only triage; editing the Provider Platform/Router source and test files remains prohibited by ownership.
 
 ### RTR-02 — Reject dynamic routes with connection_state=unavailable
 
