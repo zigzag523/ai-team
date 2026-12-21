@@ -216,6 +216,45 @@ class GithubHostTokenTests(unittest.TestCase):
             self.assertEqual(helper.stat().st_mode & 0o777, 0o700)
             self.assertNotIn(token, helper.read_text(encoding="utf-8"))
 
+    def test_git_credential_helper_emits_secret_only_for_github_get(self):
+        import os
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        token = "github_pat_" + "F" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config"
+            secret_dir = config / "ai-team"
+            secret_dir.mkdir(parents=True)
+            token_file = secret_dir / "github-token"
+            token_file.write_text(token + "\n", encoding="utf-8")
+            os.chmod(secret_dir, 0o700)
+            os.chmod(token_file, 0o600)
+            with patch.dict(os.environ, {
+                "XDG_CONFIG_HOME": str(config),
+                "XDG_STATE_HOME": str(Path(directory) / "state"),
+                "GH_TOKEN": "",
+                "GIT_CONFIG_COUNT": "0",
+            }):
+                env = github_host.process_environment()
+                helper = env["GIT_CONFIG_VALUE_0"]
+                result = subprocess.run(
+                    [helper, "get"],
+                    input="protocol=https\nhost=github.com\n\n",
+                    capture_output=True, text=True, check=True,
+                )
+                other = subprocess.run(
+                    [helper, "get"],
+                    input="protocol=https\nhost=example.com\n\n",
+                    capture_output=True, text=True, check=True,
+                )
+            self.assertEqual(
+                result.stdout,
+                "username=x-access-token\npassword=" + token + "\n\n",
+            )
+            self.assertEqual(other.stdout, "")
+
     def test_invalid_token_is_rejected_before_any_process(self):
         with patch.object(github_host.shutil, "which", return_value="/usr/bin/gh"), \
                 patch.object(github_host.subprocess, "run") as run:
