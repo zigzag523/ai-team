@@ -151,6 +151,12 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         self.assertTrue(controller.authorized(owner_dm)[0])
         self.assertFalse(controller.authorized(other_dm)[0])
         self.assertFalse(controller.authorized(owner_group)[0])
+        forged_chat = {"message": {"from": {"id": 12345},
+                                   "chat": {"id": 54321, "type": "private"}}}
+        boolean_ids = {"message": {"from": {"id": True},
+                                   "chat": {"id": True, "type": "private"}}}
+        self.assertFalse(controller.authorized(forged_chat)[0])
+        self.assertFalse(controller.authorized(boolean_ids)[0])
 
     def test_load_task_rejects_invalid_id(self):
         with self.assertRaises(RuntimeError):
@@ -400,8 +406,10 @@ class TestPersistentTelegramQueue(unittest.TestCase):
         self.assertTrue(self._wait_idle())
         stored = self.controller._jobs[-1]
         self.assertEqual(stored["exit_code"], 2)
+        self.assertEqual(stored["error"], "Команда завершилась с кодом 2.")
         self.assertIn("ROUTER_STOP: auth_required", stored["diagnostic"])
-        self.assertIn("Причина:", stored["error"])
+        self.controller._show_queue(12345)
+        self.assertIn("Диагностика: ROUTER_STOP: auth_required", self.api.messages[-1][1])
 
 
 
