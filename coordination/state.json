@@ -662,7 +662,12 @@
       ],
       "task_id": "PROVIDER-25-PORT",
       "url": "https://github.com/zigzag523/ai-team/pull/25",
-      "note": "Open, stale-base/diverged; not in main."
+      "note": "Open, stale-base/diverged; not in main.",
+      "ownership_checked": true,
+      "file_owners": {
+        "ai_team/provider_platform.py": "GPT-1",
+        "tests/test_provider_platform_security.py": "GPT-1"
+      }
     },
     {
       "number": 26,
@@ -684,7 +689,42 @@
       ],
       "task_id": "ROUTER-26-PORT",
       "url": "https://github.com/zigzag523/ai-team/pull/26",
-      "note": "Open, stale-base/diverged; main already contains substantial later router protections; carry forward only missing behavior."
+      "note": "Open, stale-base/diverged; main already contains substantial later router protections; carry forward only missing behavior.",
+      "ownership_checked": true,
+      "ownership_exceptions": [
+        {
+          "path": "ai_team/router_cooldowns.py",
+          "status": "legacy_pr_pending_port",
+          "reason": "PR #26 is 147 commits behind and is for GPT-1 triage only; GPT-1 must not edit this GPT-3/GPT-4-owned resource."
+        },
+        {
+          "path": "llm_router.py",
+          "status": "legacy_pr_pending_port",
+          "reason": "PR #26 is 147 commits behind and is for GPT-1 triage only; GPT-1 must not edit this GPT-3/GPT-4-owned resource."
+        },
+        {
+          "path": "tests/test_llm_router_usage.py",
+          "status": "legacy_pr_pending_port",
+          "reason": "PR #26 is 147 commits behind and is for GPT-1 triage only; GPT-1 must not edit this GPT-3/GPT-4-owned resource."
+        },
+        {
+          "path": "tests/test_router_reliability.py",
+          "status": "legacy_pr_pending_port",
+          "reason": "PR #26 is 147 commits behind and is for GPT-1 triage only; GPT-1 must not edit this GPT-3/GPT-4-owned resource."
+        },
+        {
+          "path": "tests/test_universal_router.py",
+          "status": "legacy_pr_pending_port",
+          "reason": "PR #26 is 147 commits behind and is for GPT-1 triage only; GPT-1 must not edit this GPT-3/GPT-4-owned resource."
+        }
+      ],
+      "file_owners": {
+        "ai_team/router_cooldowns.py": "GPT-3",
+        "llm_router.py": "GPT-3",
+        "tests/test_llm_router_usage.py": "GPT-4",
+        "tests/test_router_reliability.py": "GPT-4",
+        "tests/test_universal_router.py": "GPT-4"
+      }
     },
     {
       "number": 37,
@@ -701,7 +741,8 @@
       ],
       "task_id": "HISTORY-037",
       "url": "https://github.com/zigzag523/ai-team/pull/37",
-      "note": "Merged 2026-12-21; main has moved forward since."
+      "note": "Merged 2026-12-21; main has moved forward since.",
+      "ownership_checked": false
     },
     {
       "number": 38,
@@ -718,7 +759,8 @@
       ],
       "task_id": "HISTORY-038",
       "url": "https://github.com/zigzag523/ai-team/pull/38",
-      "note": "Merged 2026-12-21; physical device reboot and live integrations still require separate verification."
+      "note": "Merged 2026-12-21; physical device reboot and live integrations still require separate verification.",
+      "ownership_checked": false
     },
     {
       "number": 42,
@@ -738,7 +780,15 @@
       ],
       "task_id": "RECOVERY-042",
       "url": "https://github.com/zigzag523/ai-team/pull/42",
-      "note": "Open. Arena-1 remains the confirmed Orchestrator/Dispatcher owner; local Python 3.11 checks reported by author."
+      "note": "Open. Arena-1 remains the confirmed Orchestrator/Dispatcher owner; local Python 3.11 checks reported by author.",
+      "ownership_checked": true,
+      "file_owners": {
+        ".codex/tools/ai_team_orchestrator.py": "ARENA-1",
+        "ai_team/dispatcher.py": "ARENA-1",
+        "tests/test_ai_team_orchestrator.py": "ARENA-1",
+        "tests/test_autonomy3_dispatcher.py": "ARENA-1",
+        "tests/test_free_router_guardrails.py": "ARENA-1"
+      }
     },
     {
       "number": 43,
@@ -757,7 +807,21 @@
       ],
       "task_id": "SKILLS-043",
       "url": "https://github.com/zigzag523/ai-team/pull/43",
-      "note": "Open. Explicit role allow-list already implemented. Orchestrator diff is frozen pending ownership transfer."
+      "note": "Open. Explicit role allow-list already implemented. Orchestrator diff is frozen pending ownership transfer.",
+      "ownership_checked": true,
+      "ownership_exceptions": [
+        {
+          "path": ".codex/tools/ai_team_orchestrator.py",
+          "status": "frozen_pending_handoff",
+          "reason": "PR #43's existing Skills prompt hunk is frozen; Arena-1 is the sole active Orchestrator owner through PR #42."
+        }
+      ],
+      "file_owners": {
+        ".codex/tools/ai_team_orchestrator.py": "ARENA-1",
+        "ai_team/skills.py": "ARENA-2",
+        "tests/test_skills.py": "ARENA-2",
+        "skills/**": "ARENA-2"
+      }
     },
     {
       "number": 44,
@@ -773,7 +837,11 @@
       ],
       "task_id": "PROVIDER-RACE-044",
       "url": "https://github.com/zigzag523/ai-team/pull/44",
-      "note": "Open. Focused test added; py_compile passed; Actions created jobs but none executed; local full pytest unavailable."
+      "note": "Open. Focused test added; py_compile passed; Actions created jobs but none executed; local full pytest unavailable.",
+      "ownership_checked": true,
+      "file_owners": {
+        "tests/test_provider_platform_dispatch_races.py": "GPT-1"
+      }
     },
     {
       "number": 46,
@@ -799,7 +867,21 @@
       ],
       "task_id": "COORD-001",
       "url": "https://github.com/zigzag523/ai-team/pull/46",
-      "note": "Open coordination implementation PR; state snapshot records the last observed head immediately before this registry refresh."
+      "note": "Open coordination implementation PR; state snapshot records the last observed head immediately before this registry refresh.",
+      "ownership_checked": true,
+      "file_owners": {
+        "AGENTS.md": "GPT-1",
+        "coordination/DECISIONS.md": "GPT-1",
+        "coordination/LOG.md": "GPT-1",
+        "coordination/OWNERSHIP.md": "GPT-1",
+        "coordination/PROTOCOL.md": "GPT-1",
+        "coordination/STATUS.md": "GPT-1",
+        "coordination/TASKS.md": "GPT-1",
+        "coordination/__init__.py": "GPT-1",
+        "coordination/state.json": "GPT-1",
+        "coordination/validate.py": "GPT-1",
+        "tests/test_coordination.py": "GPT-1"
+      }
     }
   ],
   "ownership": [
@@ -999,6 +1081,14 @@
       ],
       "status": "review_only",
       "notes": "PR #25 proposed test file; review only while old-base port is decided."
+    },
+    {
+      "resource": "tests/test_coordination.py",
+      "owner": "GPT-1",
+      "exclusive": true,
+      "additional": [],
+      "status": "active",
+      "notes": "Coordination validator regression tests."
     }
   ],
   "decisions": [
