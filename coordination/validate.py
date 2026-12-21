@@ -195,6 +195,27 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
                     errors.append(f"exclusive ownership collision: {previous} ({previous_owner}) overlaps {resource} ({owner})")
             exclusive.append((resource, owner))
 
+    # The task assignee must own every path the task is allowed to edit.
+    # Read-only triage scopes can be pointed at the coordination workspace.
+    for ident, task_item in task_by_id.items():
+        if task_item.get("status") == "done":
+            continue
+        scopes = task_item.get("allowed_scope", [])
+        if not isinstance(scopes, list):
+            continue
+        for scope in scopes:
+            if not isinstance(scope, str):
+                errors.append(f"{ident}: allowed_scope contains a non-string path")
+                continue
+            owner = _declared_owner_for_path(scope, ownership)
+            if owner is None:
+                errors.append(f"{ident}: allowed scope {scope} has no unique exclusive owner")
+            elif owner != task_item.get("assignee"):
+                errors.append(
+                    f"{ident}: allowed scope {scope} belongs to {owner}, "
+                    f"not task assignee {task_item.get('assignee')}"
+                )
+
     raw_prs = data.get("pull_requests")
     if not isinstance(raw_prs, list):
         errors.append("pull_requests must be a list")
