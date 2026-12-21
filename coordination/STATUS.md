@@ -1,6 +1,6 @@
 # AI Team — Current Status
 
-**Snapshot updated:** 2026-12-21T16:40:00Z (UTC)
+**Snapshot updated:** 2026-12-21T16:42:00Z (UTC)
 **Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)
 **Current main:** [`9487f082a985894e6ca5d4a548ecb81f657e64c5`](https://github.com/zigzag523/ai-team/commit/9487f082a985894e6ca5d4a548ecb81f657e64c5)
 **Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45)
@@ -27,7 +27,7 @@ These changes are already represented in main; A-01–A-06 must be checked again
 | [#42](https://github.com/zigzag523/ai-team/pull/42) | open | `arena/e92cdc42-ai-team` / `8227fa8fb7b6` | `main` | Arena-1 execute-stage recovery. Arena-1 still owns Orchestrator/Dispatcher pending final evidence and explicit handoff. |
 | [#43](https://github.com/zigzag523/ai-team/pull/43) | open | `arena/f0f0314a-ai-team` / `8ab01c5132d9` | `main` | Arena-2 Skills. Role allow-list is already implemented; Orchestrator diff is frozen until handoff. |
 | [#44](https://github.com/zigzag523/ai-team/pull/44) | open | `gpt1/provider-billing-race-regression` / `88688e514b25` | `main` | GPT-1 isolated provider billing race test; py_compile passed, full pytest not locally run. |
-| [#46](https://github.com/zigzag523/ai-team/pull/46) | open | `feature/coordination-hub` / `184064064a10` | `main` | Coordination documents, state registry, validator, tests and mandatory AGENTS.md protocol; awaiting independent review. |
+| [#46](https://github.com/zigzag523/ai-team/pull/46) | open | `feature/coordination-hub` / `c9b31d371d3c` | `main` | Coordination documents, state registry, validator, tests and mandatory AGENTS.md protocol; awaiting independent review. |
 
 ## Implemented / known-good baseline
 
