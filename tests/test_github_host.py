@@ -191,8 +191,10 @@ class GithubHostTokenTests(unittest.TestCase):
             self.assertEqual(kwargs["env"]["GH_TOKEN"], token)
             self.assertNotIn(token, " ".join(args))
 
-    def test_process_environment_adds_temporary_git_helper_without_exporting_pat(self):
+    def test_process_environment_uses_real_git_helper_without_exporting_pat(self):
         import os
+        import shlex
+        import subprocess
         import tempfile
         from pathlib import Path
 
@@ -208,16 +210,29 @@ class GithubHostTokenTests(unittest.TestCase):
             state = Path(directory) / "state"
             with patch.dict(os.environ, {
                 "XDG_CONFIG_HOME": str(config), "XDG_STATE_HOME": str(state),
-                "GH_TOKEN": "", "GIT_CONFIG_COUNT": "0",
+                "GH_TOKEN": token, "GITHUB_TOKEN": token,
+                "GIT_CONFIG_COUNT": "0", "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
             }):
                 env = github_host.process_environment()
-            helper = Path(env["GIT_CONFIG_VALUE_0"])
-            self.assertNotEqual(env.get("GH_TOKEN"), token)
+            helper_config = env["GIT_CONFIG_VALUE_0"]
+            self.assertTrue(helper_config.startswith("!"))
+            helper = Path(shlex.split(helper_config[1:])[0])
+            self.assertNotIn("GH_TOKEN", env)
+            self.assertNotIn("GITHUB_TOKEN", env)
             self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
             self.assertEqual(env["GIT_CONFIG_KEY_0"], "credential.helper")
             self.assertTrue(helper.is_file())
             self.assertEqual(helper.stat().st_mode & 0o777, 0o700)
             self.assertNotIn(token, helper.read_text(encoding="utf-8"))
+
+            result = subprocess.run(
+                ["git", "credential", "fill"],
+                input="protocol=https\\nhost=github.com\\n\\n",
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("username=x-access-token", result.stdout)
+            self.assertIn("password=" + token, result.stdout)
 
     def test_git_credential_helper_emits_secret_only_for_github_get(self):
         import os
