@@ -32,6 +32,15 @@ def main() -> int:
     path = destination()
     print("Настройка отдельного Telegram-пульта AI TEAM")
     print(f"Файл настроек: {path}")
+
+    # getpass may open /dev/tty directly, even when stdin is redirected to
+    # /dev/null. In Termux this can unexpectedly block an automated test
+    # while still displaying an interactive token prompt. Require an
+    # interactive stdin before touching the terminal or reading any secrets.
+    if not sys.stdin.isatty():
+        print("Ввод завершён (закрыт stdin); настройка отменена.", file=sys.stderr)
+        return 1
+
     try:
         token = getpass.getpass("Bot API token (ввод скрыт): ").strip()
         if not TOKEN_RE.fullmatch(token):
