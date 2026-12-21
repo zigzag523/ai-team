@@ -630,6 +630,13 @@ def _supervisor_record(root: Path) -> dict[str, Any]:
 
 def cmd_start(args: argparse.Namespace) -> int:
     root = Path(args.root).expanduser().resolve()
+    if not root.is_dir():
+        print(
+            f"Каталог целевого проекта не существует или недоступен: {root}\n"
+            "Создай каталог или передай существующий путь через --project-root.",
+            file=sys.stderr,
+        )
+        return 2
     # Проверка конфигурации ДО запуска: предупреждения печатаются, но не
     # блокируют старт (иначе невозможно продиагностировать сломанную среду).
     try:
