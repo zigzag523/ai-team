@@ -580,8 +580,11 @@ def _run_cli(root: Path, *args: str, timeout: int = 1800) -> tuple[int, str]:
     script = TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py"
     command = [sys.executable, str(script), "--root", str(root), *args]
     try:
-        proc = subprocess.run(command, cwd=root, capture_output=True, text=True,
-                              timeout=timeout, check=False)
+        from ai_team import github_host
+        proc = subprocess.run(
+            command, cwd=root, env=github_host.process_environment(),
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
     except subprocess.TimeoutExpired:
         return 124, "Операция превысила установленный лимит времени. Состояние задачи сохранено оркестратором; проверь её в списке."
     except OSError as exc:
