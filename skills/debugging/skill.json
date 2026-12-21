@@ -1,0 +1,17 @@
+{
+  "id": "debugging",
+  "name": "Debugging",
+  "description": "Diagnose from reproducible evidence: state expected versus actual behavior, trace relevant control/data flow, isolate a minimal cause, and propose a regression check. Do not assert causes without evidence.",
+  "version": "1.0.0",
+  "agent_roles": [
+    "coder",
+    "planner"
+  ],
+  "triggers": [
+    "debug",
+    "bug",
+    "error",
+    "failure",
+    "diagnos"
+  ]
+}

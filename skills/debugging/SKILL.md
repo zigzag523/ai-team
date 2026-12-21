@@ -1,0 +1,1 @@
+Diagnose from reproducible evidence: state expected versus actual behavior, trace relevant control/data flow, isolate a minimal cause, and propose a regression check. Do not assert causes without evidence.

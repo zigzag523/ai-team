@@ -1,0 +1,16 @@
+{
+  "id": "test-design",
+  "name": "Test design",
+  "description": "Derive tests from behavior and edge cases. Identify missing coverage, negative paths, boundary conditions, and regression tests; prefer focused tests that use existing project conventions.",
+  "version": "1.0.0",
+  "agent_roles": [
+    "tester",
+    "planner"
+  ],
+  "triggers": [
+    "test",
+    "testing",
+    "coverage",
+    "test design"
+  ]
+}

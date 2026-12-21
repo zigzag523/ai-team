@@ -1,0 +1,16 @@
+{
+  "id": "documentation",
+  "name": "Documentation",
+  "description": "Update documentation to match verified implementation. Check existing conventions, examples, links, and user-facing setup; avoid claiming unsupported behavior.",
+  "version": "1.0.0",
+  "agent_roles": [
+    "coder",
+    "planner"
+  ],
+  "triggers": [
+    "documentation",
+    "document",
+    "readme",
+    "docs"
+  ]
+}
