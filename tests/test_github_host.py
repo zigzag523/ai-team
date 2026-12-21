@@ -167,6 +167,10 @@ class GithubHostTokenTests(unittest.TestCase):
         token = "github_pat_" + "A" * 40
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "config" / "ai-team" / "github-token"
+            target.parent.mkdir(parents=True)
+            target.write_text("old-invalid-token\\n", encoding="utf-8")
+            os.chmod(target.parent, 0o700)
+            os.chmod(target, 0o600)
             calls = []
 
             def fake_run(args, **kwargs):
