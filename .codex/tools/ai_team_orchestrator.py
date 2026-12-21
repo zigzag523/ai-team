@@ -3059,10 +3059,15 @@ def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, time
     status = item.get("status")
     error_text = str(item.get("error", "")).lower()
     if status == "router_paused" and ("router_stop:" in error_text or any(code in error_text for code in ("http 401", "http 402", "http 403", "http 404")) or "ключ не настроен" in error_text):
-        # Billing/платные ошибки — навсегда до вмешательства. Auth/Config:
-        # если владелец уже починил policy и ключ, автоматически продолжаем.
-        permanent = ("http 402" in error_text or "billing" in error_text
-                     or "router_stop:billing" in error_text)
+        # Явные ROUTER_STOP auth/billing означают owner action required:
+        # watcher не должен сам перезапускать задачу даже после смены ключа.
+        # Для прочих auth/config ошибок сохраняем проверку восстановления ниже.
+        permanent = (
+            "http 402" in error_text
+            or "billing" in error_text
+            or "router_stop:billing" in error_text
+            or "router_stop:auth_required" in error_text
+        )
         recovered = False
         if not permanent:
             stage = item.get("pause_stage") or item.get("interrupted_stage")
