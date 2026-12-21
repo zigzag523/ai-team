@@ -90,7 +90,7 @@ TOKEN_RE = re.compile(r"^(?:ghp_[A-Za-z0-9]{{20,}}|github_pat_[A-Za-z0-9_]{{20,}
 action = sys.argv[1] if len(sys.argv) > 1 else ""
 fields = {{}}
 for line in sys.stdin:
-    key, sep, value = line.rstrip("\\\\n").partition("=")
+    key, sep, value = line.rstrip("\\n").partition("=")
     if sep:
         fields[key] = value
 if action == "get" and fields.get("host") == "github.com":
@@ -99,7 +99,7 @@ if action == "get" and fields.get("host") == "github.com":
         if TOKEN_FILE.stat().st_mode & 0o077 == 0:
             token = TOKEN_FILE.read_text(encoding="utf-8").strip()
     if TOKEN_RE.fullmatch(token):
-        sys.stdout.write("username=x-access-token\\\\npassword=" + token + "\\\\n\\\\n")
+        sys.stdout.write("username=x-access-token\\npassword=" + token + "\\n\\n")
 """
     if not path.is_file() or path.read_text(encoding="utf-8") != script:
         fd, temp_name = tempfile.mkstemp(prefix=".git-credential-", dir=str(parent))
