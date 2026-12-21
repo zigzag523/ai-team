@@ -168,6 +168,26 @@ class SupervisorFixture(unittest.TestCase):
         sup.write_json_file(path, beat)
 
 
+class SupervisorStartArgumentTests(unittest.TestCase):
+    def test_cmd_start_rejects_missing_project_root_without_spawning(self):
+        import argparse
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "does-not-exist"
+            args = argparse.Namespace(root=str(missing), timeout=1.0)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), patch.object(
+                sup_mod, "_spawn_detached_supervisor"
+            ) as spawn:
+                code = sup_mod.cmd_start(args)
+
+        self.assertEqual(code, 2)
+        self.assertIn("Каталог целевого проекта не существует", stderr.getvalue())
+        spawn.assert_not_called()
+
+
 class SupervisorCrashTests(SupervisorFixture):
     """Сценарии 1–2: аварийное завершение Dispatcher / Telegram."""
 
