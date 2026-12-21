@@ -1,11 +1,15 @@
 # AI Team — Current Status
 
-**Snapshot updated:** 2026-12-21T16:47:00Z (UTC)
+**Snapshot updated:** 2026-12-21T16:49:00Z (UTC)
 **Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)
 **Current main:** [`9487f082a985894e6ca5d4a548ecb81f657e64c5`](https://github.com/zigzag523/ai-team/commit/9487f082a985894e6ca5d4a548ecb81f657e64c5)
 **Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45)
 
 > This snapshot distinguishes the merged main branch from open pull requests. An open PR is not part of main until it is merged.
+
+## Coordination bootstrap
+
+The coordination documents in this PR are not yet in `main`. Until PR #46 is merged by an explicit GPT-2 decision, participants must read them from [the coordination branch](https://github.com/zigzag523/ai-team/tree/feature/coordination-hub) and use [Hub Issue #45](https://github.com/zigzag523/ai-team/issues/45) for assignments, claims, reports and handoffs. Do not assume the files exist on main yet.
 
 ## Main baseline
 
