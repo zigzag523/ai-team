@@ -1752,7 +1752,7 @@ def _skill_context(item: dict, role: str) -> str:
         return registry.render(skill) if skill else ""
     except (SkillError, OSError, UnicodeError) as exc:
         # A broken optional skill cannot stop ordinary AI Team work.
-        return f"\\n\\nSkill unavailable (rejected): {str(exc)[:300]}\\n"
+        return f"\n\nSkill unavailable (rejected): {str(exc)[:300]}\n"
 
 
 def build_plan_prompt(item: dict) -> str:

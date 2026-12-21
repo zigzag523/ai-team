@@ -39,11 +39,21 @@ class SkillRegistry:
         roots = self.roots if self.roots is not None else [Path(__file__).resolve().parent.parent / "skills"]
         loaded: dict[str, Skill] = {}
         for root in roots:
+            root = Path(root)
+            # Never follow a configured root symlink; it would silently redirect discovery.
+            if root.is_symlink():
+                raise SkillError(f"Skill root must not be a symlink: {root}")
             if not root.exists():
                 continue
             if not root.is_dir():
                 raise SkillError(f"Skill directory is not a directory: {root}")
+            unresolved_root = root.absolute()
+            root = root.resolve(strict=True)
+            if unresolved_root != root:
+                raise SkillError(f"Skill root resolves outside its configured location: {unresolved_root}")
             for directory in sorted(root.iterdir()):
+                if directory.is_symlink():
+                    raise SkillError(f"Skill directory must not be a symlink: {directory.name}")
                 if not directory.is_dir() or directory.name.startswith("."):
                     continue
                 meta_path, instruction_path = directory / "skill.json", directory / "SKILL.md"
