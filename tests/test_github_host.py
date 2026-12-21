@@ -147,5 +147,72 @@ class GithubHostRepoTests(unittest.TestCase):
         self.assertLessEqual(len(str(ctx.exception)), 420)
 
 
+
+
+class GithubHostTokenTests(unittest.TestCase):
+    def test_auth_status_parses_current_account_wording(self):
+        output = "github.com\n  ✓ Logged in to github.com account zigzag523 (GH_TOKEN)\n"
+        with patch.object(github_host.shutil, "which", return_value="/usr/bin/gh"), \
+                patch.object(github_host, "_run",
+                             return_value=_completed([], 0, output)):
+            status = github_host.auth_status()
+        self.assertTrue(status["authorized"])
+        self.assertEqual(status["login"], "zigzag523")
+
+    def test_save_api_token_validates_with_gh_token_environment_and_stores_private(self):
+        import os
+        import tempfile
+        from pathlib import Path
+
+        token = "github_pat_" + "A" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "config" / "ai-team" / "github-token"
+            calls = []
+
+            def fake_run(args, **kwargs):
+                calls.append((list(args), dict(kwargs)))
+                return _completed(args, 0, "zigzag523\n")
+
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(Path(directory) / "config")}), \
+                    patch.object(github_host.shutil, "which", return_value="/usr/bin/gh"), \
+                    patch.object(github_host.subprocess, "run", side_effect=fake_run):
+                login = github_host.save_api_token(token)
+                self.assertEqual(login, "zigzag523")
+                self.assertTrue(github_host.has_api_token())
+                self.assertEqual(github_host._load_stored_token(), token)
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(target.parent.stat().st_mode & 0o777, 0o700)
+
+            args, kwargs = calls[0]
+            self.assertEqual(args, ["/usr/bin/gh", "api", "user", "--jq", ".login"])
+            self.assertEqual(kwargs["env"]["GH_TOKEN"], token)
+            self.assertNotIn(token, " ".join(args))
+
+    def test_invalid_token_is_rejected_before_any_process(self):
+        with patch.object(github_host.shutil, "which", return_value="/usr/bin/gh"), \
+                patch.object(github_host.subprocess, "run") as run:
+            with self.assertRaises(GitHubHostError):
+                github_host.save_api_token("not-a-github-token")
+        run.assert_not_called()
+
+    def test_command_environment_uses_private_token_file(self):
+        import os
+        import tempfile
+        from pathlib import Path
+
+        token = "ghp_" + "B" * 36
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config"
+            secret_dir = config / "ai-team"
+            secret_dir.mkdir(parents=True)
+            target = secret_dir / "github-token"
+            target.write_text(token + "\n", encoding="utf-8")
+            os.chmod(secret_dir, 0o700)
+            os.chmod(target, 0o600)
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}, clear=False):
+                env = github_host._command_env()
+            self.assertEqual(env["GH_TOKEN"], token)
+
+
 if __name__ == "__main__":
     unittest.main()
