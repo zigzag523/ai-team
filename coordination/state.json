@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-21T16:30:48Z",
+  "updated_at": "2026-12-21T16:36:55Z",
   "main": {
     "ref": "main",
     "sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
@@ -28,8 +28,8 @@
       "title": "Implement GitHub coordination hub, records and validator",
       "priority": "P1",
       "assignee": "GPT-1",
-      "status": "in_progress",
-      "expected_result": "Publish five required coordination documents, canonical state registry, stdlib validator/tests, Hub Issue and mandatory AGENTS.md entry; open a PR to main.",
+      "status": "review",
+      "expected_result": "Maintain the shared coordination source of truth, validated task/ownership/PR links and mandatory exchange protocol; implementation is submitted for independent review.",
       "allowed_scope": [
         "coordination/**",
         "tests/test_coordination.py",
@@ -42,16 +42,15 @@
       ],
       "dependencies": [],
       "branch": "feature/coordination-hub",
-      "commit": null,
-      "prs": [],
-      "updated_at": "2026-12-21T16:30:48Z",
-      "lock": {
-        "owner": "GPT-1",
-        "confirmed_by": "GPT-1",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-22T16:30:48Z"
-      },
-      "notes": "This task is the initial coordination-system implementation; do not edit main directly."
+      "commit": "a78e25536eb03e1909687a4dfd320936a59253c5",
+      "prs": [
+        46
+      ],
+      "updated_at": "2026-12-21T16:36:55Z",
+      "lock": null,
+      "notes": "This task is the initial coordination-system implementation; do not edit main directly.",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/a78e25536eb03e1909687a4dfd320936a59253c5",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/feature/coordination-hub"
     },
     {
       "id": "RECOVERY-042",
@@ -85,7 +84,9 @@
         "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
         "expires_at": "2026-12-22T16:30:48Z"
       },
-      "notes": "Latest author-reported local result: Python 3.11, pytest 985 passed / 161 subtests; health check and diff-check reported successful. Need final evidence requested in PR comment. CI has failed before steps due billing annotations."
+      "notes": "Latest author-reported local result: Python 3.11, pytest 985 passed / 161 subtests; health check and diff-check reported successful. Need final evidence requested in PR comment. CI has failed before steps due billing annotations.",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/arena/e92cdc42-ai-team",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/8227fa8fb7b66492d49d0bb427379555eea15b37"
     },
     {
       "id": "SKILLS-043",
@@ -119,7 +120,9 @@
         "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
         "expires_at": "2026-12-22T16:30:48Z"
       },
-      "notes": "Existing PR #43 contains an Orchestrator prompt-integration diff, but Arena-2 is not authorized to edit that shared file while Arena-1 owns it."
+      "notes": "Existing PR #43 contains an Orchestrator prompt-integration diff, but Arena-2 is not authorized to edit that shared file while Arena-1 owns it.",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/arena/f0f0314a-ai-team",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/8ab01c5132d98630a30819da6728242cc9658217"
     },
     {
       "id": "PROVIDER-25-PORT",
@@ -148,7 +151,9 @@
       ],
       "updated_at": "2026-12-21T16:30:48Z",
       "lock": null,
-      "notes": "Open PR based on integration/validate-pr23-pr24; compare shows diverged from main and 147 commits behind. Review/integration only; no source ownership transfer yet."
+      "notes": "Open PR based on integration/validate-pr23-pr24; compare shows diverged from main and 147 commits behind. Review/integration only; no source ownership transfer yet.",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/provider-transport-billing-safety",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/24324e5e7568f71e3dac863055dd2993e0a4f14b"
     },
     {
       "id": "ROUTER-26-PORT",
@@ -179,7 +184,9 @@
       ],
       "updated_at": "2026-12-21T16:30:48Z",
       "lock": null,
-      "notes": "Open PR based on integration/validate-pr23-pr24; diverged from main and 147 commits behind. No blind merge or wholesale cherry-pick."
+      "notes": "Open PR based on integration/validate-pr23-pr24; diverged from main and 147 commits behind. No blind merge or wholesale cherry-pick.",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/router-policy-budget-safety",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/7b8eed8c5c48414a32ed5d2ced26addd99a7490c"
     },
     {
       "id": "RTR-02",
@@ -582,7 +589,9 @@
       ],
       "updated_at": "2026-12-21T16:30:48Z",
       "lock": null,
-      "notes": "py_compile succeeded. GitHub Actions jobs had zero steps and failed before execution; full pytest was not run in this session."
+      "notes": "py_compile succeeded. GitHub Actions jobs had zero steps and failed before execution; full pytest was not run in this session.",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/gpt1/provider-billing-race-regression",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/88688e514b250e6d164cdb44d6141c2330eb41f0"
     },
     {
       "id": "HISTORY-037",
@@ -605,7 +614,9 @@
       ],
       "updated_at": "2026-12-21T16:30:48Z",
       "lock": null,
-      "notes": "Merged; merge commit 14084fc962f162ef47014b75949553f475543003."
+      "notes": "Merged; merge commit 14084fc962f162ef47014b75949553f475543003.",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/integration/termux-validation",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/d00fc09bae9817e07898cac99fdbce267b83f53f"
     },
     {
       "id": "HISTORY-038",
@@ -628,7 +639,9 @@
       ],
       "updated_at": "2026-12-21T16:30:48Z",
       "lock": null,
-      "notes": "Merged; merge commit 4d97b894c4c37ef7031fcc014b9fc2d07c9061cf. Physical Android reboot and live provider/Telegram checks are not implied."
+      "notes": "Merged; merge commit 4d97b894c4c37ef7031fcc014b9fc2d07c9061cf. Physical Android reboot and live provider/Telegram checks are not implied.",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/feat/complete-ai-team",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/03482628f1acbaf4ebb569de00c14522d91decaa"
     }
   ],
   "pull_requests": [
@@ -761,6 +774,32 @@
       "task_id": "PROVIDER-RACE-044",
       "url": "https://github.com/zigzag523/ai-team/pull/44",
       "note": "Open. Focused test added; py_compile passed; Actions created jobs but none executed; local full pytest unavailable."
+    },
+    {
+      "number": 46,
+      "title": "Add shared AI Team coordination hub, task registry and ownership validator",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
+      "head": "feature/coordination-hub",
+      "head_sha": "a78e25536eb03e1909687a4dfd320936a59253c5",
+      "changed_files": [
+        "AGENTS.md",
+        "coordination/DECISIONS.md",
+        "coordination/LOG.md",
+        "coordination/OWNERSHIP.md",
+        "coordination/PROTOCOL.md",
+        "coordination/STATUS.md",
+        "coordination/TASKS.md",
+        "coordination/__init__.py",
+        "coordination/state.json",
+        "coordination/validate.py",
+        "tests/test_coordination.py"
+      ],
+      "task_id": "COORD-001",
+      "url": "https://github.com/zigzag523/ai-team/pull/46",
+      "note": "Open coordination implementation PR; isolated unittest harness 10/10 passed. Full repository local pytest/diff-check not run because checkout unavailable."
     }
   ],
   "ownership": [
