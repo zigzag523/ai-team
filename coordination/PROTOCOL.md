@@ -7,7 +7,7 @@ Applies to **GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, ARENA-1 and ARENA-2** wor
 - Versioned state: `coordination/STATUS.md`, `TASKS.md`, `DECISIONS.md`, `OWNERSHIP.md`, `LOG.md` and machine-readable `state.json`.
 - Operational messages: [AI Team Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45).
 - Main baseline: read the live `main` SHA from GitHub; the SHA in STATUS/registry is a snapshot and must be refreshed before any new claim.
-- PRs are proposals only. Open PRs are not part of main.
+- PRs are proposals only. Open PRs are not part of main. This is a shared source of truth, not a live cross-session chat: each session must fetch updates and post its own Hub reports.
 
 ## Before starting any work
 
@@ -48,7 +48,7 @@ Applies to **GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, ARENA-1 and ARENA-2** wor
 - `review`: implementation is submitted and awaiting independent review or final required evidence.
 - `done`: accepted and all required checks are evidenced.
 
-Locks are exclusive by exact resource or containing `/**` scope. The validator reports duplicate exclusive owners, missing IDs/assignees, invalid statuses/links, PRs without task links, mismatched task/PR relations and expired/stale locks. Link syntax is checked locally; current GitHub existence/status must be refreshed from GitHub before acting.
+Locks are exclusive by exact resource or containing `/**` scope. The validator reports duplicate exclusive owners, PR changed-file ownership mismatches, undocumented cross-owner PR diffs, missing IDs/assignees, invalid statuses/links, PRs without task links, mismatched task/PR relations and expired/stale locks. Link syntax is checked locally; current GitHub existence/status must be refreshed from GitHub before acting.
 
 ## Hub message templates
 
