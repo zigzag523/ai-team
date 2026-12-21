@@ -2,12 +2,12 @@
 
 This is a **manual, owner-run integration checklist**. It is not run by CI and must not use a production bot, production XDG state, or production project checkout. No Telegram API calls have been made by the development sandbox.
 
-## Sandbox verification snapshot (2026-12-20, offline only)
+## Sandbox verification snapshot (2026-12-21, offline only)
 
-- `python scripts/telegram_smoke_test.py --preflight` in the sandbox: offline mode, **zero network calls**, the live gates correctly refuse to start (missing `AI_TEAM_TELEGRAM_SMOKE` acknowledgement, isolated `XDG_*`, disposable `--project-root`, bot config) and the 9-point owner checklist is printed. Exit code 0 for the offline preflight; the live `--run` mode was **not** executed.
-- Offline persistence soak: `python scripts/telegram_controller_soak.py --run --iterations 2000` → `OFFLINE SOAK PASSED: 2000 unique updates; ... no network calls.` (verified again at commit `3c2c8ff` with CI run `50696933467` = `success`, and re-run locally green at the final commit `fa60484` on `arena/26417c08-ai-team`; CI run `50708314116` for `fa60484` exists on the exact HEAD but its jobs did not start due to GitHub Actions billing block — no green CI is claimed for `fa60484`).
-- Local suite around the controller (`tests/test_ai_team_telegram_controller.py`, `tests/test_ai_team_service.py`, `tests/test_telegram_smoke_script.py`) is green inside the full run of **1014 passed, 295 subtests** at `fa60484`; `Retry-After` handling in the controller is overflow-safe as of `3c2c8ff` (huge/negative/non-numeric hints fall back to the bounded 180s poll delay).
-- The live 9-point checklist below remains **owner-run only**; until it is performed and recorded, no live `INTEGRATION TESTED` is claimed.
+- `python scripts/telegram_smoke_test.py --preflight` in the sandbox: offline mode, **zero network calls**, the live gates correctly refuse to start (missing `AI_TEAM_TELEGRAM_SMOKE` acknowledgement, isolated `XDG_*`, disposable `--project-root`, bot config) and the 9-point owner checklist is printed; the live `--run` mode was **not** executed.
+- Offline persistence soak: `python scripts/telegram_controller_soak.py --run --iterations 2000` → `OFFLINE SOAK PASSED: 2000 unique updates; ... no network calls.` (re-run locally green at code commit `374b078998d843e0025c9f21bb177a2f10bfdf24` on session branch `arena/6075cad1-ai-team`; CI runs `50708314116` for `fa60484`, `50708874632` for `663ead0` and `50713641278` for `374b078` exist on their exact SHAs but all jobs have `steps=0` due to the GitHub Actions billing block — no green CI is claimed for them; the last green CI run is `50697365650` on `419ecce`).
+- Local suite around the controller (`tests/test_ai_team_telegram_controller.py`, `tests/test_ai_team_service.py`, `tests/test_telegram_smoke_script.py`) is green inside the full run of **1035 passed, 304 subtests** at `374b078`; `Retry-After` handling in the controller is overflow-safe as of `3c2c8ff` (huge/negative/non-numeric hints fall back to the bounded 180s poll delay).
+- The live 9-point checklist below remains **owner-run only**; until it is performed and recorded, no live integration is claimed: **LIVE TELEGRAM VERIFIED=нет** and **LIVE FREE ROUTER VERIFIED=нет** (no Telegram or LLM network calls have been made from the sandbox).
 
 ## Default: offline regression tests
 

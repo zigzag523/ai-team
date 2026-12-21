@@ -102,11 +102,24 @@ cd ~/ai-team
 
 Архитектура переносима: тот же CLI, TaskStore, агенты, Telegram и реестр проектов. На Linux/service manager заменяются только механизм запуска (systemd-юнит вместо Termux:Boot), хранение секретов и мониторинг. VPS-инструкция появится при подключении; сейчас она не требуется.
 
-## Статусы проверки (строго 6)
+## Короткий чек-лист владельца на реальном устройстве
+
+Точные команды (детали каждого сценария и фиксируемые результаты — `docs/TERMUX_18_SCENARIOS.md`):
+
+1. Установка и офлайн-проверка: `pkg install python git gh -y`, клонирование в `~/ai-team`, `python -m pip install -r requirements-dev.txt`, `python scripts/health_check.py`.
+2. Автозапуск: открыть приложение Termux:Boot один раз; `./scripts/ai-team-service install-autostart --project-root ~/ai-team` (или `scripts/termux/install-boot.sh --project-root ~/ai-team`); при наличии — `termux-wake-lock`; вручную снять ограничение батареи для Termux в настройках Android.
+3. Запуск и диагностика: `./scripts/ai-team-service start`, затем `status` и `doctor`; проверить свежесть heartbeat в `status` и хвост `./scripts/ai-team-service logs dispatcher --lines 50`.
+4. Перезагрузка устройства → снова `status`: сервис должен подняться сам (boot-хук читает `service.env`, не symlink, и передаёт `AI_TEAM_PROJECT_ROOT`).
+5. Остановка: `./scripts/ai-team-service stop`, затем `status` — процессы Supervisor/Dispatcher/Telegram остановлены, lock/pid-файлы не держатся мёртвыми процессами.
+6. Живой Telegram — только по opt-in инструкции `docs/TELEGRAM_SMOKE_TEST.md` (отдельный тестовый бот, изолированные `XDG_*`, disposable-проект); до её выполнения статус ниже остаётся «нет».
+
+## Статусы проверки (строго 6 + живые контуры)
 
 - **IMPLEMENTED** — Supervisor, Dispatcher, `scripts/ai-team-service`, `50-ai-team.sh`, `install-boot.sh` и `install-autostart` реализованы и интегрированы.
-- **UNIT TESTED** — контрактные тесты скриптов и сервиса (`tests/test_autonomy3_integration.py`, `tests/test_ai_team_service.py`).
+- **UNIT TESTED** — контрактные тесты скриптов и сервиса (`tests/test_autonomy3_integration.py`, `tests/test_ai_team_service.py`); полный локальный набор на коммите кода `374b078` — 1035 passed.
 - **INTEGRATION TESTED** — локальные интеграционные тесты Linux (`sh`, права, `service.env`, `AI_TEAM_PROJECT_ROOT`, read-only `status`/`doctor` и `health_check.py`) в `tests/test_termux_scenarios_matrix.py` (18 локальных сценариев); с живым Telegram API/LLM не проводились.
-- **CI VERIFIED (частично)** — по факту зелёных GitHub Actions runs: run `50697365650` для `419ecce` и run `50696933467` для `3c2c8ff` = `success` (все 4 jobs: `static-checks`, `test (3.11)`, `test (3.12)`, `test (3.13)`); базовое содержимое `7a0eb3c` — run `50650002478` = `success`. Финальный commit `fa60484` авторизованной ветки `arena/26417c08-ai-team` — run `50708314116` на точном HEAD, но jobs заблокированы биллингом GitHub Actions и не стартовали (зелёный CI для `fa60484` не заявляется; детали в `docs/ARENA_CONTINUATION_STATUS.md`).
+- **CI VERIFIED (частично)** — по факту зелёных GitHub Actions runs: run `50697365650` для `419ecce` и run `50696933467` для `3c2c8ff` = `success` (все 4 jobs: `static-checks`, `test (3.11)`, `test (3.12)`, `test (3.13)`); базовое содержимое `7a0eb3c` — run `50650002478` = `success`. Для `fa60484` run `50708314116`, для `663ead0` run `50708874632` и для коммита кода `374b078` run `50713641278` созданы на точных SHA, но все jobs заблокированы биллингом GitHub Actions и не стартовали (`steps=0` по API; зелёный CI для них не заявляется, детали в `docs/ARENA_CONTINUATION_STATUS.md`).
 - **DEVICE VERIFIED** — `DEVICE VERIFIED=нет` (реального Android-устройства в среде разработки нет).
-- **PRODUCTION READY** — не заявляется: 18 сценариев на реальном устройстве (`docs/TERMUX_18_SCENARIOS.md`) должен выполнить владелец.
+- **LIVE TELEGRAM VERIFIED** — нет: живой Telegram не вызывался, только фейковый API и офлайн-soak.
+- **LIVE FREE ROUTER VERIFIED** — нет: реальные запросы к бесплатным провайдерам не выполнялись.
+- **PRODUCTION READY** — не заявляется: 18 сценариев на реальном устройстве (`docs/TERMUX_18_SCENARIOS.md`) и живой opt-in smoke должен выполнить владелец.
