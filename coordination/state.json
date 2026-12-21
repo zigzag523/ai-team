@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-21T16:44:00Z",
+  "updated_at": "2026-12-21T16:45:00Z",
   "main": {
     "ref": "main",
     "sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
@@ -519,12 +519,12 @@
       "status": "blocked",
       "expected_result": "Pass applicable Tester Skills to the tester prompt path and add a prompt-construction regression test without changing allow-list rules.",
       "allowed_scope": [
-        ".codex/tools/ai_team_orchestrator.py",
         "tests/test_skills.py"
       ],
       "forbidden_scope": [
         "ai_team/skills.py",
-        "tests/test_ai_team_orchestrator.py"
+        "tests/test_ai_team_orchestrator.py",
+        ".codex/tools/ai_team_orchestrator.py"
       ],
       "dependencies": [
         "RECOVERY-042",
@@ -533,9 +533,9 @@
       "branch": null,
       "commit": null,
       "prs": [],
-      "updated_at": "2026-12-21T16:30:48Z",
+      "updated_at": "2026-12-21T16:45:00Z",
       "lock": null,
-      "notes": "Blocked until Arena-1 releases Orchestrator ownership and GPT-1 confirms the handoff. Existing Skills prompt integration covers Planner/Coder/Reviewer; Tester integration remains separate."
+      "notes": "Blocked until Arena-1 releases Orchestrator ownership and GPT-1 confirms the handoff. Arena-2 may prepare only its owned tests; Orchestrator prompt integration is not authorized yet."
     },
     {
       "id": "INTEGRATION-001",
@@ -545,13 +545,13 @@
       "status": "blocked",
       "expected_result": "Check compatible bases, conflicts and integrated user scenarios after #42/#43 and Router/Termux/Agent Result PRs are review-ready; prepare a factual GPT-2 handoff.",
       "allowed_scope": [
-        "coordination/**",
-        "tests/**"
+        "coordination/**"
       ],
       "forbidden_scope": [
         ".codex/tools/ai_team_orchestrator.py",
         "llm_router.py",
-        "ai_team/dispatcher.py"
+        "ai_team/dispatcher.py",
+        "tests/**"
       ],
       "dependencies": [
         "RECOVERY-042",
@@ -565,9 +565,9 @@
       "branch": null,
       "commit": null,
       "prs": [],
-      "updated_at": "2026-12-21T16:30:48Z",
+      "updated_at": "2026-12-21T16:45:00Z",
       "lock": null,
-      "notes": "GPT-1 coordinates integration but cannot merge; GPT-2 retains merge authority."
+      "notes": "GPT-1 coordinates and records integration only; implementation source/test files remain with their exclusive task owners. No merge authority."
     },
     {
       "id": "PROVIDER-RACE-044",
