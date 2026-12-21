@@ -16,7 +16,6 @@ import random
 import re
 import secrets
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -941,16 +940,13 @@ class Controller:
                 status = "completed" if code == 0 else "failed"
                 diagnostic = _redact_secrets(str(current.get("diagnostic") or ""))[:600]
                 current["exit_code"] = code
-                error = None if code == 0 else (
-                    f"Команда завершилась с кодом {code}."
-                    + (f" Причина: {diagnostic}" if diagnostic else "")
-                )
+                error = None if code == 0 else f"Команда завершилась с кодом {code}."
             except Exception as exc:  # noqa: BLE001
                 status = "failed"
                 diagnostic = _redact_secrets(str(exc))[:600]
                 current["diagnostic"] = diagnostic
                 current["exit_code"] = 1
-                error = f"{type(exc).__name__}: {diagnostic[:300]}"
+                error = f"{type(exc).__name__}: операция завершилась исключением."
                 try:
                     self._reply(current["chat_id"], current.get("message_id"),
                                 f"⚠️ Операция «{current['label']}» завершилась ошибкой: {error}", main_keyboard())
@@ -1019,7 +1015,9 @@ class Controller:
             for item in reversed(jobs):
                 lines.append(f"{labels[item['status']]} · {item['id'][:8]}\n{item['label'][:100]}")
                 if item.get("error"):
-                    lines.append(str(item["error"])[:360])
+                    lines.append(str(item["error"])[:180])
+                if item.get("diagnostic"):
+                    lines.append("Диагностика: " + str(item["diagnostic"])[:600])
                 lines.append("")
             if inbox_records:
                 lines.extend(["📨 Inbox входящих команд:", ""])
@@ -1214,7 +1212,10 @@ class Controller:
         try:
             self.process_update(record["update"])
         except Exception as exc:  # noqa: BLE001
-            self._inbox_put(key, "failed", error=f"{type(exc).__name__}: {str(exc)[:300]}")
+            self._inbox_put(
+                key, "failed",
+                error=f"{type(exc).__name__}: {_redact_secrets(str(exc))[:300]}",
+            )
             raise
         self._inbox_put(key, "processed")
 
@@ -2893,7 +2894,7 @@ class Controller:
         active_id = project_registry.load().get("active_id")
         from ai_team import github_host
         token_state = "установлен" if github_host.has_api_token() else "не добавлен"
-        lines = ["📁 Репозитории", "", f"GitHub API: {token_state}", ""]
+        lines = ["📁 Репозитории", "", f"Сохранённый GitHub PAT: {token_state}", ""]
         if not projects:
             lines.append("Пока не подключено. Нажми «➕ Подключить» и пришли owner/repo "
                          "или ссылку на GitHub-репозиторий.")
