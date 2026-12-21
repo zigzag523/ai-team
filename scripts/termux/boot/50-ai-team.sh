@@ -10,7 +10,12 @@
 # Configuration:
 #   AI_TEAM_ROOT          checkout path (default: $HOME/ai-team)
 #   AI_TEAM_PROJECT_ROOT  target project (default: unchanged)
+CONFIG_FILE="${HOME}/.config/ai-team/service.env"
+if [ -f "$CONFIG_FILE" ] && [ ! -L "$CONFIG_FILE" ]; then
+  . "$CONFIG_FILE"
+fi
 AI_TEAM_ROOT="${AI_TEAM_ROOT:-$HOME/ai-team}"
+AI_TEAM_PROJECT_ROOT="${AI_TEAM_PROJECT_ROOT:-$HOME}"
 LOG_FILE="${HOME}/.ai-team-boot.log"
 
 {
@@ -21,7 +26,7 @@ LOG_FILE="${HOME}/.ai-team-boot.log"
     echo "termux-wake-lock: not available (continuing without it)"
   fi
   if [ -x "$AI_TEAM_ROOT/scripts/ai-team-service" ]; then
-    "$AI_TEAM_ROOT/scripts/ai-team-service" start
+    "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$AI_TEAM_PROJECT_ROOT" start
   else
     echo "ERROR: $AI_TEAM_ROOT/scripts/ai-team-service not found or not executable"
     exit 1
