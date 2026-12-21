@@ -447,12 +447,8 @@ class BudgetLedger:
     def settle(self, reservation: str, actual_tokens: int | None, status: str,
                finish_reason: str | None = None, *, actual_cost_usd: float | None = None,
                error_category: str | None = None, error_status: int | None = None) -> None:
-        if actual_cost_usd is not None and (
-            isinstance(actual_cost_usd, bool)
-            or not isinstance(actual_cost_usd, (int, float))
-            or not math.isfinite(float(actual_cost_usd))
-        ):
-            raise ValueError("actual_cost_usd must be a finite number.")
+        if actual_cost_usd is not None:
+            actual_cost_usd = _validate_usd(actual_cost_usd, "actual_cost_usd")
         with self._locked() as data:
             event = None
             day = None
@@ -681,9 +677,13 @@ class ProviderError(Exception):
     generation_id: str | None = None
     rate_limits: dict = field(default_factory=dict)
     model: str | None = None
+    # Positive proof that the provider request was not transmitted. Absence
+    # of uncertainty alone is never sufficient to release a reservation.
+    not_sent: bool = False
 
     def __post_init__(self):
         self.uncertain_result = self.uncertain_result is True
+        self.not_sent = self.not_sent is True
         self.provider_name = _safe_diag_value(self.provider_name, 80)
         self.provider_code = _safe_diag_value(self.provider_code, 40)
         self.error_type = _safe_diag_value(self.error_type, 80)
@@ -918,7 +918,8 @@ class ModelRouter:
     def _post_json(self, url: str, headers: dict, payload: dict, timeout: int, provider: str) -> dict:
         if contains_secret_in_payload(payload):
             raise ProviderError(
-                provider, "сериализуемый payload содержит текст, похожий на секрет; запрос не отправлен"
+                provider, "сериализуемый payload содержит текст, похожий на секрет; запрос не отправлен",
+                not_sent=True,
             )
         request = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
         try:
@@ -998,6 +999,7 @@ class ModelRouter:
             raise ProviderError(
                 provider, message, True,
                 category=category, uncertain_result=uncertain,
+                not_sent=(category == "network" and uncertain is False),
             ) from None
         except (TimeoutError, OSError, http.client.HTTPException) as exc:
             category, uncertain = network_error_classification(exc, sent=True)
@@ -1021,7 +1023,7 @@ class ModelRouter:
         meta = PROVIDERS[provider]
         key = self.keys.get(meta["key"])
         if not key:
-            raise ProviderError(provider, "API-ключ не настроен")
+            raise ProviderError(provider, "API-ключ не настроен", not_sent=True)
         if meta["kind"] == "gemini":
             contents = [{"role": "user", "parts": [{"text": prompt}]}]
             body = {"contents": contents, "generationConfig": {"maxOutputTokens": max_output}}
@@ -1203,20 +1205,21 @@ class ModelRouter:
             if isinstance(definition, Mapping):
                 if definition.get("enabled") is not True:
                     raise ProviderError(
-                        provider, "provider is disabled", category="provider_configuration"
+                        provider, "provider is disabled",
+                        category="provider_configuration", not_sent=True,
                     )
                 billing = definition.get("billing_type", "unknown")
                 if billing == "paid" and definition.get("allow_paid") is not True:
                     raise ProviderError(
                         provider,
                         "paid provider approval is not currently enabled",
-                        category="permission_denied",
+                        category="permission_denied", not_sent=True,
                     )
                 if billing not in {"free", "paid"}:
                     raise ProviderError(
                         provider,
                         "billing type is unknown or unsupported",
-                        category="provider_configuration",
+                        category="provider_configuration", not_sent=True,
                     )
                 _model_fn = getattr(self.provider_registry, "model", None)
                 if callable(_model_fn):
@@ -1256,8 +1259,10 @@ class ModelRouter:
         except ProviderError:
             raise
         except ProviderPlatformError as exc:
+            # Registry definition/model validation fails before adapter dispatch.
             raise ProviderError(
-                provider, str(exc), False, category="provider_configuration"
+                provider, str(exc), False,
+                category="provider_configuration", not_sent=True,
             ) from None
         try:
             result = self.provider_registry.complete(
@@ -1274,9 +1279,22 @@ class ModelRouter:
             return (result.text, result.input_tokens, result.output_tokens,
                     result.total_tokens, tuple(getattr(result, "tool_calls", ()) or ()))
         except AdapterError as exc:
+            # Only categories that prove rejection before the HTTP opener may
+            # carry the positive not_sent marker. HTTP responses (including
+            # 429) and uncertain transport failures remain reserved.
+            not_sent = (
+                exc.status is None
+                and exc.uncertain_result is not True
+                and exc.category in {
+                    "network", "dispatch_denied", "secret_guard",
+                    "incompatible_model", "provider_configuration",
+                    "permission_denied",
+                }
+            )
             raise ProviderError(
                 provider, str(exc), exc.transient, exc.status, exc.retry_after,
                 exc.category, uncertain_result=exc.uncertain_result,
+                not_sent=not_sent,
                 provider_name=getattr(exc, "provider_name", None),
                 provider_code=getattr(exc, "provider_code", None),
                 error_type=getattr(exc, "error_type", None),
@@ -1291,7 +1309,11 @@ class ModelRouter:
                 "permission_denied" if billing == "paid"
                 else "provider_configuration"
             )
-            raise ProviderError(provider, str(exc), False, category=category) from None
+            # ProviderRegistry raises its own configuration/authorization
+            # errors before the adapter sends the request.
+            raise ProviderError(
+                provider, str(exc), False, category=category, not_sent=True
+            ) from None
         except TypeError:
             # A wrapper that advertises keyword support but drops the
             # authorization arguments into an old complete() fails closed.
@@ -1451,6 +1473,11 @@ class ModelRouter:
                     rejection_reasons.append(f"{provider}: paid route requires provider approval and allow_paid=True")
                     continue
                 spec = self.provider_registry.model(provider, model)
+                if getattr(spec, "connection_state", "configured") == "unavailable":
+                    rejection_reasons.append(
+                        f"{provider}/{model}: provider connection is unavailable"
+                    )
+                    continue
                 missing = required - set(spec.capabilities)
                 if missing:
                     rejection_reasons.append(
@@ -1543,8 +1570,21 @@ class ModelRouter:
             if provider in dynamic_ids:
                 try:
                     definition = self.provider_registry.provider(provider)
-                    # Pre-dispatch key availability check (secret resolution).
+                    # Resolve credentials, then re-read provider/model state.
+                    # Health can change while a SecretResolver is running; an
+                    # unavailable route must stop before budget reservation or
+                    # transport dispatch.
                     self.provider_registry._api_key(definition)
+                    definition = self.provider_registry.provider(provider)
+                    spec = self.provider_registry.model(provider, model)
+                    if (
+                        definition.get("connection_state") == "unavailable"
+                        or getattr(spec, "connection_state", "configured") == "unavailable"
+                    ):
+                        failures.append(
+                            f"{provider}/{model}: provider connection became unavailable before dispatch"
+                        )
+                        continue
                 except ProviderPlatformError as exc:
                     failures.append(f"{provider}: {str(exc)[:160]}")
                     continue
@@ -1642,10 +1682,18 @@ class ModelRouter:
                     actual = _reported_usage_total(
                         exc.input_tokens, exc.output_tokens, exc.total_tokens
                     )
-                    self.ledger.settle(
-                        reservation, actual, "failed", finish_reason=exc.finish_reason,
-                        error_category=exc.category, error_status=exc.status,
-                    )
+                    if (
+                        exc.not_sent is True
+                        and exc.status is None
+                        and exc.uncertain_result is not True
+                        and not is_uncertain_router_error(exc)
+                    ):
+                        self.ledger.release(reservation, reason=exc.category)
+                    else:
+                        self.ledger.settle(
+                            reservation, actual, "failed", finish_reason=exc.finish_reason,
+                            error_category=exc.category, error_status=exc.status,
+                        )
                     failures.append(f"{provider}: {exc}")
                     last_provider_error = exc
                     classified = classify_router_error(exc)
