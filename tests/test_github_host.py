@@ -188,15 +188,33 @@ class GithubHostTokenTests(unittest.TestCase):
             self.assertEqual(kwargs["env"]["GH_TOKEN"], token)
             self.assertNotIn(token, " ".join(args))
 
-    def test_process_environment_adds_temporary_git_helper_for_pat(self):
+    def test_process_environment_adds_temporary_git_helper_without_exporting_pat(self):
         import os
+        import tempfile
+        from pathlib import Path
+
         token = "ghp_" + "E" * 36
-        with patch.dict(os.environ, {"GH_TOKEN": token, "GIT_CONFIG_COUNT": "0"}):
-            env = github_host.process_environment()
-        self.assertEqual(env["GH_TOKEN"], token)
-        self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
-        self.assertEqual(env["GIT_CONFIG_KEY_0"], "credential.helper")
-        self.assertEqual(env["GIT_CONFIG_VALUE_0"], "!gh auth git-credential")
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config"
+            secret_dir = config / "ai-team"
+            secret_dir.mkdir(parents=True)
+            token_file = secret_dir / "github-token"
+            token_file.write_text(token + "\n", encoding="utf-8")
+            os.chmod(secret_dir, 0o700)
+            os.chmod(token_file, 0o600)
+            state = Path(directory) / "state"
+            with patch.dict(os.environ, {
+                "XDG_CONFIG_HOME": str(config), "XDG_STATE_HOME": str(state),
+                "GH_TOKEN": "", "GIT_CONFIG_COUNT": "0",
+            }):
+                env = github_host.process_environment()
+            helper = Path(env["GIT_CONFIG_VALUE_0"])
+            self.assertNotEqual(env.get("GH_TOKEN"), token)
+            self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
+            self.assertEqual(env["GIT_CONFIG_KEY_0"], "credential.helper")
+            self.assertTrue(helper.is_file())
+            self.assertEqual(helper.stat().st_mode & 0o777, 0o700)
+            self.assertNotIn(token, helper.read_text(encoding="utf-8"))
 
     def test_invalid_token_is_rejected_before_any_process(self):
         with patch.object(github_host.shutil, "which", return_value="/usr/bin/gh"), \
