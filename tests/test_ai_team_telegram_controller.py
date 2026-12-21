@@ -105,8 +105,9 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         self.assertEqual(captured["cwd"], self.root)
         self.assertIn("--root", captured["command"])
 
-    def test_cli_receives_stored_github_token_and_temporary_git_helper(self):
+    def test_cli_receives_scoped_git_helper_without_github_token_environment(self):
         import os
+        import shlex
         config = Path(os.environ["XDG_CONFIG_HOME"])
         secret_dir = config / "ai-team"
         secret_dir.mkdir(parents=True, exist_ok=True)
@@ -130,7 +131,9 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         self.assertNotEqual(captured["env"].get("GH_TOKEN"), token)
         self.assertEqual(captured["env"]["GIT_CONFIG_COUNT"], "1")
         self.assertEqual(captured["env"]["GIT_CONFIG_KEY_0"], "credential.helper")
-        helper = Path(captured["env"]["GIT_CONFIG_VALUE_0"])
+        helper_config = captured["env"]["GIT_CONFIG_VALUE_0"]
+        self.assertTrue(helper_config.startswith("!"))
+        helper = Path(shlex.split(helper_config[1:])[0])
         self.assertTrue(helper.is_file())
         self.assertNotIn(token, helper.read_text(encoding="utf-8"))
         self.assertNotIn(token, " ".join(captured["command"]))
