@@ -13,10 +13,10 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 - **Allowed scope:** `coordination/**`, `tests/test_coordination.py`, `AGENTS.md`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `llm_router.py`, `ai_team/dispatcher.py`
 - **Dependencies:** —
-- **Branch / last verified commit / PR:** [`feature/coordination-hub`](https://github.com/zigzag523/ai-team/tree/feature/coordination-hub) / [`399f2a8c2a15`](https://github.com/zigzag523/ai-team/commit/399f2a8c2a15c0be2dbe1d36d1961672f5845f60) / [#46](https://github.com/zigzag523/ai-team/pull/46)
-- **Last verified:** 2026-12-21T17:12:48Z; no active lock (submitted for independent review).
+- **Branch / last verified commit / PR:** [`feature/coordination-hub`](https://github.com/zigzag523/ai-team/tree/feature/coordination-hub) / [`ca6ba55166cc`](https://github.com/zigzag523/ai-team/commit/ca6ba55166ccb9ce50f78ef5c8982032051869cd) / [#46](https://github.com/zigzag523/ai-team/pull/46)
+- **Last verified:** 2026-12-21T17:17:03Z; no active lock (submitted for independent review).
 
-> PR #46 SHA `399f2a8c2a15c0be2dbe1d36d1961672f5845f60` was observed on GitHub at `2026-12-21T17:12:48Z` UTC before this snapshot commit. It is a last-verified SHA/time pair, not a promise that the value remains the live head after this commit. The repository worktree is unavailable in this session; repository-local checks have not been run.
+> PR #46 SHA `ca6ba55166ccb9ce50f78ef5c8982032051869cd` was observed on GitHub at `2026-12-21T17:17:03Z` UTC before this snapshot commit. It is a last-verified SHA/time pair, not a promise that the value remains the live head after this commit. The repository worktree is unavailable in this session; repository-local checks have not been run.
 
 ### RECOVERY-042 — Finish execute-stage Router recovery PR #42
 

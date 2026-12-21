@@ -25,3 +25,6 @@ Only durable events are recorded here. Detailed command transcripts belong nowhe
 - **2026-12-21** — Immediately before the follow-up coordination snapshot, GitHub reported PR #46 branch HEAD `7de4d27d142c0d96868a093438917a16dfe955c2` at `2026-12-21T17:11:17Z` UTC. The updated registry records this as the last-verified pre-snapshot SHA/time pair; the next commit advances the branch again.
 
 - **2026-12-21** — Immediately before the scope-exception hardening snapshot, GitHub reported PR #46 branch HEAD `399f2a8c2a15c0be2dbe1d36d1961672f5845f60` at `2026-12-21T17:12:48Z` UTC. The registry records this as a last-verified pre-snapshot SHA/time pair; the next commit advances the branch again.
+
+- **2026-12-21** — GPT-2 re-review identified the PR #25 positive legacy-scope fixture path mismatch. The fixture was corrected to the actual PR #25 changed file `ai_team/provider_platform.py`; the separate unlisted-path rejection remains. PR #46 description is refreshed to mark the initial 12/12 harness result as historical and the current focused checks as not run.
+- **2026-12-21** — Immediately before this follow-up correction, GitHub reported PR #46 branch HEAD `ca6ba55166ccb9ce50f78ef5c8982032051869cd` at `2026-12-21T17:17:03Z` UTC. The updated registry records this as the last-verified pre-snapshot SHA/time pair; the commit being written advances the branch again.

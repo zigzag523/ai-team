@@ -267,14 +267,14 @@ class CoordinationValidationTests(unittest.TestCase):
         legacy_task["allowed_scope"] = ["tests/test_example.py"]
         legacy_task["forbidden_scope"] = ["legacy/**"]
         legacy["ownership"].append({
-            "resource": "legacy/provider.py",
+            "resource": "ai_team/provider_platform.py",
             "owner": "GPT-1",
             "exclusive": True,
         })
-        add_pr(legacy, 25, "legacy/provider.py", "GPT-1", [{
-            "path": "legacy/provider.py",
+        add_pr(legacy, 25, "ai_team/provider_platform.py", "GPT-1", [{
+            "path": "ai_team/provider_platform.py",
             "status": "legacy_pr_pending_port",
-            "reason": "Legacy PR scope is frozen pending read-only triage.",
+            "reason": "PR #25's actual Provider Platform source path is preserved as a frozen legacy diff pending read-only triage.",
         }])
         errors, _warnings = validate_state(legacy, now=NOW)
         self.assertEqual(errors, [])
