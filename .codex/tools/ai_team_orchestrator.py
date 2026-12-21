@@ -753,8 +753,11 @@ def _router_generate_ex(
                         f"ROUTER_STOP:{code}:uncertain_result:"
                         f"{safe_error_summary(classified or exc)}"
                     ) from None
-                # 429/transient failures may try a different already-approved free route.
-                # They must be handled before RouterSafetyError (their common base class).
+                # Only definite HTTP 429 (certain, classified above as a
+                # rate limit) may try a different already-approved free
+                # route. Every other transient HTTP status is terminal and
+                # was stopped by the uncertain barrier. They must be
+                # handled before RouterSafetyError (their common base class).
                 if isinstance(classified, (RouterRateLimitError, RouterTransientError)):
                     status = getattr(classified, "status", 429)
                     if not isinstance(status, int) or isinstance(status, bool):

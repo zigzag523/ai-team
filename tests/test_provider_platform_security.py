@@ -40,8 +40,8 @@ class ProviderPlatformSecurityTests(unittest.TestCase):
         }
         self.adapter = OpenAICompatibleAdapter()
 
-    def test_transmitted_post_http_500_502_503_504_and_408_are_uncertain(self):
-        for status in (500, 502, 503, 504, 408):
+    def test_transmitted_post_transient_http_except_429_are_uncertain(self):
+        for status in (408, 409, 425, 500, 501, 502, 503, 504):
             with self.subTest(status=status):
                 error = urllib.error.HTTPError(
                     "https://provider.example", status, "failed", {}, None,
@@ -53,6 +53,19 @@ class ProviderPlatformSecurityTests(unittest.TestCase):
                     )
                 self.assertTrue(caught.exception.uncertain_result)
                 self.assertEqual(caught.exception.status, status)
+
+    def test_transmitted_post_definite_http_429_is_certain(self):
+        error = urllib.error.HTTPError(
+            "https://provider.example", 429, "failed", {}, None,
+        )
+        with self.assertRaises(AdapterError) as caught:
+            self.adapter._request(
+                Mock(side_effect=error), "https://provider.example", "POST",
+                {}, {"x": 1}, 2, sent=True,
+            )
+        self.assertEqual(caught.exception.status, 429)
+        self.assertTrue(caught.exception.transient)
+        self.assertFalse(caught.exception.uncertain_result)
 
     def test_transmitted_post_timeout_is_uncertain(self):
         with self.assertRaises(AdapterError) as caught:

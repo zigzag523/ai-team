@@ -287,13 +287,20 @@ def is_uncertain_router_error(exc: BaseException) -> bool:
     """True when a transmitted request's outcome cannot be known safely.
 
     Definite HTTP 429 remains certain (the provider answered and did not
-    execute the request); transmitted 408/5xx, timeouts and post-send
+    execute the request) and is the sole HTTP response that may fall back.
+    Transmitted 408/409/425 and 5xx responses, timeouts and post-send
     transport/malformed-response failures are uncertain and must never be
-    repeated or fallen back automatically.
+    repeated or fallen back automatically. An uncertain 429 (flagged by
+    the transport) is therefore terminal too.
     """
     if getattr(exc, "uncertain_result", False) is True:
         return True
-    return category_of(exc) in {"timeout_uncertain", "network_uncertain"}
+    if category_of(exc) in {"timeout_uncertain", "network_uncertain"}:
+        return True
+    status = status_of(exc)
+    return status is not None and status != 429 and (
+        status in {408, 409, 425} or status >= 500
+    )
 
 
 def classify_router_error(exc: BaseException) -> RouterSafetyError | None:

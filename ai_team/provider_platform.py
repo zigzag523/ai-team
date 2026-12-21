@@ -589,11 +589,12 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             diagnostics = extract_http_diagnostics(headers_obj, raw_error)
             # A transmitted request that failed with a transient status may
             # still have been processed (and billed) remotely: mark it
-            # uncertain so callers never blindly retry/fall back. GET
-            # discovery (sent=False) and auth/billing denials stay certain.
-            uncertain = sent and (
-                status == 408 or status in {500, 502, 503, 504}
-            )
+            # uncertain so callers never blindly retry/fall back. Definite
+            # HTTP 429 is the sole transient HTTP response that may fall
+            # back; every other transient status (408/409/425 and 5xx) is
+            # terminal. GET discovery (sent=False) and auth/billing
+            # denials stay certain.
+            uncertain = sent and status != 429 and (transient or status >= 500)
             raise AdapterError(
                 message, category=category, status=status, transient=transient,
                 retry_after=_retry_after(headers_obj), uncertain_result=uncertain,

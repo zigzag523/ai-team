@@ -954,9 +954,11 @@ class ModelRouter:
             raise ProviderError(
                 provider, message, transient, exc.code, retry_after, category,
                 # This helper only sends POST completions. A transient
-                # 408/5xx may already have been processed remotely, so it
-                # is uncertain; definite 429 stays certain and may fall back.
-                uncertain_result=exc.code == 408 or exc.code in {500, 502, 503, 504},
+                # response other than definite 429 (408/409/425 and 5xx)
+                # may already have been processed remotely, so it is
+                # uncertain and terminal; definite 429 stays certain and
+                # may fall back after cooldown.
+                uncertain_result=(transient or exc.code >= 500) and exc.code != 429,
                 provider_name=diagnostics["provider_name"],
                 provider_code=diagnostics["provider_code"],
                 error_type=diagnostics["error_type"],
@@ -1642,16 +1644,26 @@ class ModelRouter:
                         is_uncertain_router_error(exc)
                         or bool(getattr(classified, "uncertain_result", False) is True)
                     )
-                    if is_uncertain:
+                    # Defense in depth: a transient HTTP response other than
+                    # definite 429 is terminal even if a custom/stub _call
+                    # forgot the uncertain flag. This runs before any
+                    # same-route retry (retry_attempts) or next-route break.
+                    terminal_transient_http = (
+                        exc.status is not None
+                        and exc.status != 429
+                        and (exc.status in TRANSIENT_HTTP or exc.status >= 500)
+                    )
+                    if is_uncertain or terminal_transient_http:
                         # The request was sent (or may have been sent) but its
                         # outcome is unknown: timeout awaiting a response,
                         # reset/TLS/disconnect during the exchange, a
-                        # transient 5xx with no certain outcome, or a
-                        # malformed/empty completion. NEVER repeat it -- not
-                        # on this route, not on another route, and not via a
-                        # cross-provider fallback (e.g. OpenRouter -> direct
-                        # Gemini). Definite HTTP 429 is the sole fallback
-                        # exception and is classified certain upstream.
+                        # transient HTTP response other than definite 429
+                        # (408/409/425/5xx), or a malformed/empty completion.
+                        # NEVER repeat it -- not on this route, not on another
+                        # route, and not via a cross-provider fallback (e.g.
+                        # OpenRouter -> direct Gemini). Definite HTTP 429 is
+                        # the sole HTTP fallback exception and is classified
+                        # certain upstream.
                         # Cool the route down and surface the uncertainty.
                         exc.uncertain_result = True
                         if exc.status is not None and callable(mark_route_failed):

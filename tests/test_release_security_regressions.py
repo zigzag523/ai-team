@@ -416,8 +416,8 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
     # Paid request uncertainty: a transmitted POST with an unknown outcome
     # must stop immediately, with exactly one request and no fallback.
 
-    def test_paid_http_500_502_503_504_never_retry_or_fallback(self):
-        for status in (408, 500, 502, 503, 504):
+    def test_paid_transient_http_except_429_never_retry_or_fallback(self):
+        for status in (408, 409, 425, 500, 502, 503, 504):
             with self.subTest(status=status):
                 calls = []
 

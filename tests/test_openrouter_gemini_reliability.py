@@ -5,11 +5,13 @@ no real keys are used (dummy values only, asserted absent from diagnostics).
 """
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import io
 import json
 import os
 import socket
+import ssl
 import sys
 import tempfile
 import time
@@ -345,7 +347,10 @@ class OpenRouterGeminiReliabilityTests(unittest.TestCase):
         self.assertGreaterEqual(retry_at - time.time(), 250)
         self.assertIsNone(cooldowns.route_retry_at("gemini", GEMINI_MODEL))
 
-    def test_transient_503_cools_down_and_falls_back_without_same_route_retry(self):
+    def test_transient_503_is_terminal_uncertain_without_fallback(self):
+        # Definite HTTP 429 is the only HTTP response that may fall back.
+        # A transmitted 503 is terminal even when a stub _call omits the
+        # uncertain flag; the route still cools down and is not retried.
         router = self._router(_config(
             [("openrouter", OR_FREE), ("gemini", GEMINI_MODEL)],
             max_fallbacks=2, retry_attempts=3,
@@ -362,9 +367,11 @@ class OpenRouterGeminiReliabilityTests(unittest.TestCase):
             return ("gemini ok", 5, 2, 7, ())
 
         with patch.object(router, "_call", side_effect=fake_call):
-            result = router.generate("general", "plan the architecture refactor")
-        self.assertEqual(result.provider, "gemini")
-        self.assertEqual(calls, [("openrouter", OR_FREE), ("gemini", GEMINI_MODEL)])
+            with self.assertRaises(ROUTER.ProviderError) as caught:
+                router.generate("general", "plan the architecture refactor")
+        self.assertTrue(caught.exception.uncertain_result)
+        self.assertEqual(caught.exception.status, 503)
+        self.assertEqual(calls, [("openrouter", OR_FREE)])
         self.assertIsNotNone(cooldowns.route_retry_at("openrouter", OR_FREE))
 
     def test_all_routes_429_terminates_within_max_fallbacks_and_keeps_gemini(self):
@@ -776,6 +783,35 @@ class RealOrderOrchestratorTests(_EnvTestCase):
             {"provider": "openrouter", "model": "google/gemma-4-31b-it:free"},
         ])
 
+    def test_orchestrator_409_and_425_never_reach_next_route(self):
+        for status in (409, 425):
+            with self.subTest(status=status):
+                calls = []
+
+                class FakeRouter:
+                    def __init__(self, config):
+                        self.config = config
+
+                    def generate(self, role, prompt, system=None, max_output_tokens=None,
+                                 *, allow_paid=False, messages=None, tools=None):
+                        route = dict(self.config["roles"][role][0])
+                        calls.append(route)
+                        if route["model"] == "gemini-3.6-flash":
+                            raise AssertionError("unconfirmed gemini-3.6-flash reached generate()")
+                        # Deliberately omit uncertain_result: HTTP 409/425
+                        # after a transmitted POST are terminal by status.
+                        raise ROUTER.ProviderError(
+                            "OpenRouter", "transient HTTP outcome unknown",
+                            True, status, None, "provider_transient",
+                        )
+
+                with self.assertRaises(ORCH.RouterPausedError) as caught:
+                    self._run(self._policy_routes(), self._cfg_routes(), FakeRouter)
+                self.assertIn("uncertain_result", str(caught.exception))
+                self.assertEqual(calls, [
+                    {"provider": "openrouter", "model": "google/gemma-4-31b-it:free"},
+                ])
+
     def test_orchestrator_policy_containing_unconfirmed_gemini_fails_closed(self):
         calls = []
 
@@ -1184,6 +1220,84 @@ class P0UncertainResultRegressionTests(_EnvTestCase):
         self._assert_only_openrouter_called(calls)
         self.assertIsNotNone(cooldowns.route_retry_at("openrouter", OR_FREE))
 
+    def _assert_transient_http_status_terminal(self, status):
+        router, calls = self._generate_with_openrouter_failure(
+            lambda _req: (_ for _ in ()).throw(
+                _http_error(status=status, body=b'{"error":"temporary"}')
+            )
+        )
+        with self.assertRaises(ROUTER.ProviderError) as caught:
+            router.generate("general", NORMAL_PROMPT)
+        self.assertEqual(caught.exception.status, status)
+        self.assertTrue(caught.exception.transient)
+        self.assertTrue(caught.exception.uncertain_result)
+        self.assertTrue(is_uncertain_router_error(caught.exception))
+        classified = classify_router_error(caught.exception)
+        self.assertIsInstance(classified, RouterTransientError)
+        self.assertTrue(classified.uncertain_result)
+        self.assertTrue(classified.to_record()["uncertain_result"])
+        # retry_attempts=3 in the helper config: exactly one transmitted
+        # POST, no same-route retry and no Gemini fallback.
+        self._assert_only_openrouter_called(calls)
+        self.assertIsNotNone(cooldowns.route_retry_at("openrouter", OR_FREE))
+
+    def test_http409_after_send_is_terminal_uncertain(self):
+        self._assert_transient_http_status_terminal(409)
+
+    def test_http425_after_send_is_terminal_uncertain(self):
+        self._assert_transient_http_status_terminal(425)
+
+    def test_uncertain_http429_never_falls_back(self):
+        router = _make_router(_config(
+            [("openrouter", OR_FREE), ("gemini", GEMINI_MODEL)],
+            max_fallbacks=2, retry_attempts=3,
+        ))
+        calls = []
+
+        def fake_call(provider, model, *args, **kwargs):
+            calls.append((provider, model))
+            raise ROUTER.ProviderError(
+                "OpenRouter", "rate limited outcome unknown", True, 429, 60,
+                "rate_limited", uncertain_result=True,
+            )
+
+        with patch.object(router, "_call", side_effect=fake_call):
+            with self.assertRaises(ROUTER.ProviderError) as caught:
+                router.generate("general", NORMAL_PROMPT)
+        self.assertEqual(caught.exception.status, 429)
+        self.assertTrue(caught.exception.uncertain_result)
+        self.assertEqual(calls, [("openrouter", OR_FREE)])
+
+    def test_ssl_tls_failure_after_send_never_falls_back_via_transport(self):
+        router, calls = self._generate_with_openrouter_failure(
+            urllib.error.URLError(ssl.SSLError("TLS handshake failed"))
+        )
+        with self.assertRaises(ROUTER.ProviderError) as caught:
+            router.generate("general", NORMAL_PROMPT)
+        self.assertEqual(caught.exception.category, "network_uncertain")
+        self.assertTrue(caught.exception.uncertain_result)
+        self._assert_only_openrouter_called(calls)
+
+    def test_broken_pipe_after_send_never_falls_back_via_transport(self):
+        router, calls = self._generate_with_openrouter_failure(
+            urllib.error.URLError(BrokenPipeError("Broken pipe"))
+        )
+        with self.assertRaises(ROUTER.ProviderError) as caught:
+            router.generate("general", NORMAL_PROMPT)
+        self.assertEqual(caught.exception.category, "network_uncertain")
+        self.assertTrue(caught.exception.uncertain_result)
+        self._assert_only_openrouter_called(calls)
+
+    def test_disconnect_after_send_never_falls_back_via_transport(self):
+        router, calls = self._generate_with_openrouter_failure(
+            http.client.RemoteDisconnected("Remote end closed connection")
+        )
+        with self.assertRaises(ROUTER.ProviderError) as caught:
+            router.generate("general", NORMAL_PROMPT)
+        self.assertEqual(caught.exception.category, "network_uncertain")
+        self.assertTrue(caught.exception.uncertain_result)
+        self._assert_only_openrouter_called(calls)
+
     def test_timeout_after_send_never_retries_or_falls_back_via_transport(self):
         router, calls = self._generate_with_openrouter_failure(TimeoutError("timed out"))
         with self.assertRaises(ROUTER.ProviderError) as caught:
@@ -1286,6 +1400,21 @@ class P0UncertainResultRegressionTests(_EnvTestCase):
         self.assertIsInstance(classified_uncertain_429, RouterTransientError)
         self.assertNotIsInstance(classified_uncertain_429, RouterRateLimitError)
         self.assertTrue(classified_uncertain_429.uncertain_result)
+
+    def test_classifier_marks_409_and_425_uncertain(self):
+        for status in (409, 425):
+            with self.subTest(status=status):
+                exc = ROUTER.ProviderError(
+                    "OpenRouter", "transient HTTP", True, status, None,
+                    "provider_transient",
+                )
+                self.assertTrue(is_uncertain_router_error(exc))
+                classified = classify_router_error(exc)
+                self.assertIsInstance(classified, RouterTransientError)
+                self.assertEqual(classified.status, status)
+                self.assertTrue(classified.uncertain_result)
+                self.assertTrue(classified.to_record()["uncertain_result"])
+
 
 if __name__ == "__main__":
     unittest.main()
