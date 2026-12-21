@@ -300,6 +300,29 @@ class TestRouterUsageAccounting(unittest.TestCase):
                     self.assertEqual(summary["reserved_cost_usd"], 0.25)
                     self.assertEqual(summary["used_cost_usd"], 0.0)
 
+
+    def test_settlement_accepts_zero_and_maximum_supported_usd_values(self):
+        accepted_values = (0.0, MODULE.MAX_USD_VALUE)
+        for value in accepted_values:
+            with self.subTest(actual_cost_usd=value), tempfile.TemporaryDirectory() as directory:
+                ledger = MODULE.BudgetLedger(Path(directory) / "usage.json")
+                ticket = ledger.reserve(
+                    4, MODULE.default_config()["limits"], provider="openrouter",
+                    model="openrouter/free", cost_estimate_usd=0.10,
+                    daily_budget_usd=MODULE.MAX_USD_VALUE,
+                )
+
+                ledger.settle(ticket, 2, "success", actual_cost_usd=value)
+
+                summary = ledger.summary()
+                self.assertEqual(summary["requests"], 1)
+                self.assertEqual(summary["used_tokens"], 2)
+                self.assertEqual(summary["reserved_tokens"], 0)
+                self.assertEqual(summary["reserved_cost_usd"], 0.0)
+                self.assertEqual(summary["used_cost_usd"], value)
+                self.assertEqual(summary["events"][0]["status"], "success")
+
+
     def test_ledger_release_is_idempotent_and_restores_tokens_money_and_request_count(self):
         with tempfile.TemporaryDirectory() as directory:
             ledger = MODULE.BudgetLedger(Path(directory) / "usage.json")
