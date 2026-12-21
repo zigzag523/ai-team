@@ -21,6 +21,8 @@ SPEC.loader.exec_module(MODULE)
 class FakeAPI:
     def __init__(self):
         self.messages = []
+        self.calls = []
+        self.delete_ok = True
         self.lock = threading.Lock()
 
     def send(self, chat_id, text, keyboard=None):
@@ -34,6 +36,12 @@ class FakeAPI:
 
     def answer_callback(self, callback_id, text=""):
         pass
+
+    def call(self, method, payload=None, timeout=45):
+        self.calls.append((method, payload or {}))
+        if method == "deleteMessage":
+            return self.delete_ok
+        raise AssertionError(f"Unexpected Telegram API method: {method}")
 
 
 class TestTelegramControllerHelpers(unittest.TestCase):
@@ -350,6 +358,20 @@ class TestPersistentTelegramQueue(unittest.TestCase):
         })
         self.controller._show_queue(12345)
         self.assertTrue(any("Прервано после перезапуска" in msg[1] for msg in self.api.messages))
+
+    def test_queue_persists_nonzero_exit_diagnostic(self):
+        def failed(job):
+            job["diagnostic"] = "ROUTER_STOP: auth_required"
+            job["exit_code"] = 2
+            return 2
+
+        self.controller._execute_job = failed
+        self.controller._enqueue_job("routes", 12345, None, "Тест диагностики", {})
+        self.assertTrue(self._wait_idle())
+        stored = self.controller._jobs[-1]
+        self.assertEqual(stored["exit_code"], 2)
+        self.assertIn("ROUTER_STOP: auth_required", stored["diagnostic"])
+        self.assertIn("Причина:", stored["error"])
 
 
 
@@ -1133,6 +1155,54 @@ class TestDurableInbox(unittest.TestCase):
         self.assertIn("inbox:retry:707", callbacks)
 
 
+
+
+    def test_github_token_message_is_deleted_and_never_saved_to_inbox(self):
+        from ai_team import github_host
+        token = "github_pat_" + "A" * 40
+        self.controller.handle_callback(
+            {"id": "cb-github", "data": "repos:auth", "message": {"message_id": 4}},
+            12345,
+        )
+        self.assertTrue(self.controller.pending_github_token)
+        update = self._update(808, token)
+        update["message"]["message_id"] = 91
+        with unittest.mock.patch.object(github_host, "save_api_token",
+                                        return_value="zigzag523") as save:
+            self.controller._ingest_update(update)
+        save.assert_called_once_with(token)
+        self.assertNotIn("808", self.controller._inbox)
+        self.assertEqual(self.controller.offset, 809)
+        self.assertIn(("deleteMessage", {"chat_id": 12345, "message_id": 91}), self.api.calls)
+        self.assertTrue(all(token not in text for _chat, text, _keyboard in self.api.messages))
+
+    def test_unrequested_github_token_is_deleted_without_authentication_or_inbox_storage(self):
+        from ai_team import github_host
+        token = "ghp_" + "B" * 36
+        update = self._update(809, token)
+        update["message"]["message_id"] = 92
+        with unittest.mock.patch.object(github_host, "save_api_token") as save:
+            self.controller._ingest_update(update)
+        save.assert_not_called()
+        self.assertNotIn("809", self.controller._inbox)
+        self.assertEqual(self.controller.offset, 810)
+        self.assertIn(("deleteMessage", {"chat_id": 12345, "message_id": 92}), self.api.calls)
+
+    def test_github_token_is_not_saved_when_telegram_cannot_delete_message(self):
+        from ai_team import github_host
+        token = "github_pat_" + "C" * 40
+        self.controller.pending_github_token = True
+        self.api.delete_ok = False
+        update = self._update(810, token)
+        update["message"]["message_id"] = 93
+        with unittest.mock.patch.object(github_host, "save_api_token") as save:
+            self.controller._ingest_update(update)
+        save.assert_not_called()
+        self.assertNotIn("810", self.controller._inbox)
+        self.assertEqual(self.controller.offset, 811)
+        self.assertTrue(any("Удалите его вручную" in text for _c, text, _k in self.api.messages))
+
+
 class TestRepositoryUI(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -1184,6 +1254,7 @@ class TestRepositoryUI(unittest.TestCase):
         keyboard = self.api.messages[-1][2]
         callbacks = [b["callback_data"] for r in keyboard["inline_keyboard"] for b in r]
         self.assertIn("repos:add", callbacks)
+        self.assertIn("repos:auth", callbacks)
         self.assertIn("home:menu", callbacks)
 
     def test_repo_add_flow_enqueues_clone_job(self):
