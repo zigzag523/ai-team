@@ -1,11 +1,13 @@
 """Typed Router failures with stable, serializable, local-only diagnostics."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
+import re
 from typing import Any
 
 from ai_team.router_policy import RouterPolicyError
+from ai_team.secret_scan import contains_secret_like_text
 
 
 def _safe_field(value: Any, limit: int = 80) -> str | None:
@@ -14,7 +16,85 @@ def _safe_field(value: Any, limit: int = 80) -> str | None:
     value = value.strip()
     if not value or any(ord(char) < 32 for char in value):
         return None
+    if contains_secret_like_text(value):
+        return None
     return value[:limit]
+
+
+_SENSITIVE_DIAG_KEYS = frozenset({
+    "authorization", "proxy-authorization", "cookie", "set-cookie",
+    "x-goog-api-key", "x-api-key", "api-key",
+})
+
+
+def _safe_code(value: Any) -> str | None:
+    """Provider codes may be ints (e.g. 429) or short strings; bound both."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    text = str(value).strip()
+    if not text or len(text) > 40 or any(ord(char) < 32 for char in text):
+        return None
+    if contains_secret_like_text(text):
+        return None
+    return text
+
+
+def _safe_rate_limits(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for key, item in list(value.items())[:8]:
+        if not isinstance(key, str):
+            continue
+        name = key.strip().lower()
+        if (
+            not name
+            or len(name) > 60
+            or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,59}", name)
+            or name in _SENSITIVE_DIAG_KEYS
+        ):
+            continue
+        text = _safe_code(item) if isinstance(item, (int, float)) and not isinstance(item, bool) else _safe_field(item, 40)
+        if text is not None:
+            cleaned[name] = text
+    return cleaned
+
+
+def _safe_retry_after(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric < 0:
+        return None
+    return min(numeric, 24 * 60 * 60.0)
+
+
+def _diagnostics_of(exc: BaseException) -> dict[str, Any]:
+    """Read bounded upstream diagnostics from a typed/duck-typed error."""
+    generation_id = _safe_field(getattr(exc, "generation_id", None), 80)
+    if generation_id is None:
+        generation_id = _safe_field(getattr(exc, "request_id", None), 80)
+    return {
+        "provider_name": _safe_field(getattr(exc, "provider_name", None), 80),
+        "provider_code": _safe_code(getattr(exc, "provider_code", None)),
+        "error_type": _safe_field(getattr(exc, "error_type", None), 80),
+        "generation_id": generation_id,
+        "rate_limits": _safe_rate_limits(getattr(exc, "rate_limits", None)),
+    }
+
+
+def _diagnostics_suffix(exc: Any) -> str:
+    parts: list[str] = []
+    provider_name = _safe_field(getattr(exc, "provider_name", None), 80)
+    if provider_name:
+        parts.append(f"provider_name={provider_name}")
+    provider_code = _safe_code(getattr(exc, "provider_code", None))
+    if provider_code:
+        parts.append(f"provider_code={provider_code}")
+    generation_id = _safe_field(getattr(exc, "generation_id", None), 80)
+    if generation_id:
+        parts.append(f"generation_id={generation_id}")
+    return ("; " + "; ".join(parts)) if parts else ""
 
 
 class RouterSafetyError(RuntimeError):
@@ -31,11 +111,26 @@ class RouterSafetyError(RuntimeError):
         status: int | None = None,
         provider: str | None = None,
         model: str | None = None,
+        provider_name: str | None = None,
+        provider_code: str | int | float | None = None,
+        error_type: str | None = None,
+        generation_id: str | None = None,
+        rate_limits: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status if isinstance(status, int) and not isinstance(status, bool) else None
         self.provider = _safe_field(provider, 40)
         self.model = _safe_field(model, 120)
+        # Bounded upstream diagnostics; never credentials or response text.
+        self.provider_name = _safe_field(provider_name, 80)
+        self.provider_code = _safe_code(provider_code)
+        self.error_type = _safe_field(error_type, 80)
+        self.generation_id = _safe_field(generation_id, 80)
+        self.rate_limits = _safe_rate_limits(rate_limits)
+
+    @property
+    def request_id(self) -> str | None:
+        return getattr(self, "generation_id", None)
 
     def to_record(self) -> dict[str, Any]:
         """Return a versioned task-store payload; never includes provider response text."""
@@ -51,6 +146,7 @@ class RouterSafetyError(RuntimeError):
         status = getattr(self, "status", None)
         if not isinstance(status, int) or isinstance(status, bool):
             status = None
+        diagnostics = _diagnostics_of(self)
         return {
             "schema_version": 1,
             "type": type(self).__name__,
@@ -58,6 +154,11 @@ class RouterSafetyError(RuntimeError):
             "status": status,
             "provider": _safe_field(getattr(self, "provider", None), 40),
             "model": _safe_field(getattr(self, "model", None), 120),
+            "provider_name": diagnostics["provider_name"],
+            "provider_code": diagnostics["provider_code"],
+            "error_type": diagnostics["error_type"],
+            "generation_id": diagnostics["generation_id"],
+            "rate_limits": diagnostics["rate_limits"],
             "retryable": bool(self.retryable),
             "requires_user_action": bool(self.requires_user_action),
             "retry_after": retry_after,
@@ -89,14 +190,34 @@ class RouterRateLimitError(RouterSafetyError):
     provider: str
     retry_after: float | None = None
     status: int = 429
+    model: str | None = None
+    provider_name: str | None = None
+    provider_code: str | int | float | None = None
+    error_type: str | None = None
+    generation_id: str | None = None
+    rate_limits: dict[str, str] = field(default_factory=dict, compare=False, hash=False)
 
     code = "rate_limited"
     retryable = True
     requires_user_action = False
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "provider", _safe_field(self.provider, 40) or "router")
+        object.__setattr__(self, "retry_after", _safe_retry_after(self.retry_after))
+        object.__setattr__(
+            self, "status",
+            self.status if isinstance(self.status, int) and not isinstance(self.status, bool) else 429,
+        )
+        object.__setattr__(self, "model", _safe_field(self.model, 120))
+        object.__setattr__(self, "provider_name", _safe_field(self.provider_name, 80))
+        object.__setattr__(self, "provider_code", _safe_code(self.provider_code))
+        object.__setattr__(self, "error_type", _safe_field(self.error_type, 80))
+        object.__setattr__(self, "generation_id", _safe_field(self.generation_id, 80))
+        object.__setattr__(self, "rate_limits", _safe_rate_limits(self.rate_limits))
+
     def __str__(self) -> str:
         suffix = f"; повтор после {self.retry_after:g} с" if self.retry_after else ""
-        return f"HTTP {self.status} rate limit для {self.provider}{suffix}"
+        return f"HTTP {self.status} rate limit для {self.provider}{suffix}{_diagnostics_suffix(self)}"
 
 
 @dataclass(frozen=True)
@@ -104,14 +225,34 @@ class RouterTransientError(RouterSafetyError):
     provider: str
     status: int
     retry_after: float | None = None
+    model: str | None = None
+    provider_name: str | None = None
+    provider_code: str | int | float | None = None
+    error_type: str | None = None
+    generation_id: str | None = None
+    rate_limits: dict[str, str] = field(default_factory=dict, compare=False, hash=False)
 
     code = "provider_transient"
     retryable = True
     requires_user_action = False
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "provider", _safe_field(self.provider, 40) or "router")
+        object.__setattr__(
+            self, "status",
+            self.status if isinstance(self.status, int) and not isinstance(self.status, bool) else 503,
+        )
+        object.__setattr__(self, "retry_after", _safe_retry_after(self.retry_after))
+        object.__setattr__(self, "model", _safe_field(self.model, 120))
+        object.__setattr__(self, "provider_name", _safe_field(self.provider_name, 80))
+        object.__setattr__(self, "provider_code", _safe_code(self.provider_code))
+        object.__setattr__(self, "error_type", _safe_field(self.error_type, 80))
+        object.__setattr__(self, "generation_id", _safe_field(self.generation_id, 80))
+        object.__setattr__(self, "rate_limits", _safe_rate_limits(self.rate_limits))
+
     def __str__(self) -> str:
         suffix = f"; повтор после {self.retry_after:g} с" if self.retry_after else ""
-        return f"HTTP {self.status} для {self.provider}{suffix}"
+        return f"HTTP {self.status} для {self.provider}{suffix}{_diagnostics_suffix(self)}"
 
 
 def retry_after_of(exc: BaseException) -> float | None:
@@ -144,6 +285,7 @@ def classify_router_error(exc: BaseException) -> RouterSafetyError | None:
     provider = _safe_field(getattr(exc, "provider", None), 40)
     model = _safe_field(getattr(exc, "model", None), 120)
     retry_after = retry_after_of(exc)
+    diagnostics = _diagnostics_of(exc)
 
     # HTTP status is authoritative. In particular, an ambiguous or
     # provider-controlled response category must never reclassify HTTP 403
@@ -151,32 +293,43 @@ def classify_router_error(exc: BaseException) -> RouterSafetyError | None:
     if status in {401, 403}:
         return RouterAuthError(
             "Ключ или права доступа Router требуют проверки владельца.",
-            status=status, provider=provider, model=model,
+            status=status, provider=provider, model=model, **diagnostics,
         )
     if status == 402:
         return RouterBillingError(
             "Провайдер сообщил об оплате; автоматический платный fallback запрещён.",
-            status=status, provider=provider, model=model,
+            status=status, provider=provider, model=model, **diagnostics,
         )
     # A 429 is always handled as a per-route rate/quota limit, even when a
     # provider labels its body "quota_exhausted". Do not retry that route;
     # only another exact owner-approved Gemini/OpenRouter route may be tried.
+    # The exact upstream cause (RPM/TPM/quota) is only reported when the
+    # provider itself supplied it via the preserved diagnostic fields; a
+    # bare 429 stays a generic rate-limit classification.
     if status == 429:
-        return RouterRateLimitError(provider or "router", retry_after, status=429)
-    if category in {"invalid_key", "permission_denied"}:
+        return RouterRateLimitError(
+            provider or "router", retry_after, status=429, model=model, **diagnostics,
+        )
+    if category in {"invalid_key", "permission_denied", "paid_permission_denied"}:
         return RouterAuthError(
             "Ключ или права доступа Router требуют проверки владельца.",
-            status=status, provider=provider, model=model,
+            status=status, provider=provider, model=model, **diagnostics,
         )
     if category in {"billing_required", "quota_or_billing", "quota_exhausted"}:
         return RouterBillingError(
             "Провайдер сообщил об оплате или квоте; автоматический платный fallback запрещён.",
-            status=status, provider=provider, model=model,
+            status=status, provider=provider, model=model, **diagnostics,
         )
     if "rate_limit" in category:
-        return RouterRateLimitError(provider or "router", retry_after)
+        return RouterRateLimitError(
+            provider or "router", retry_after,
+            status=status if status is not None else 429,
+            model=model, **diagnostics,
+        )
     if status in {408, 409, 425, 500, 502, 503, 504}:
-        return RouterTransientError(provider or "router", status, retry_after)
+        return RouterTransientError(
+            provider or "router", status, retry_after, model=model, **diagnostics,
+        )
     return None
 
 

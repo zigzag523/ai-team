@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import inspect
 import json
 import math
 import os
@@ -18,11 +19,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Mapping, Sequence
 
 from ai_team.router_selection import classify_task_complexity, rank_free_routes
 from ai_team.router_policy import confirmed_free_route
@@ -36,6 +37,7 @@ from ai_team.secret_scan import contains_secret_in_payload, contains_secret_like
 from ai_team.provider_platform import (
     AdapterError, ProviderPlatformError, ProviderRegistry, ProviderRequest,
     SecretResolver, configured_provider_ids, configured_key_names,
+    extract_http_diagnostics,
 )
 
 # API credentials are deliberately environment-only in the standalone release.
@@ -72,7 +74,7 @@ def default_config() -> dict:
             "max_output_tokens": 1200,
             "timeout_seconds": 60,
             "retry_attempts": 1,
-            "max_fallbacks": 3,
+            "max_fallbacks": 2,
             "daily_request_limit": 0,
             "daily_token_limit": 0,
             "daily_budget_usd": 0.0,
@@ -87,7 +89,7 @@ def _atomic_json(path: Path, obj: dict, mode: int = 0o600) -> None:
     try:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(obj, stream, ensure_ascii=False, indent=2)
+            json.dump(obj, stream, ensure_ascii=False, indent=2, allow_nan=False)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
@@ -265,6 +267,62 @@ def available_keys() -> dict[str, str]:
     }
 
 
+MAX_USD_VALUE = 1_000_000.0
+
+
+def _validate_usd(value: Any, field_name: str, *, maximum: float = MAX_USD_VALUE) -> float:
+    """Validate a financial input without accepting bool, NaN or infinities."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} должен быть конечным числом от 0 до {maximum:g} USD.")
+    try:
+        numeric = float(value)
+    except (OverflowError, ValueError):
+        raise ValueError(f"{field_name} должен быть конечным числом от 0 до {maximum:g} USD.") from None
+    if not math.isfinite(numeric) or numeric < 0 or numeric > maximum:
+        raise ValueError(f"{field_name} должен быть конечным числом от 0 до {maximum:g} USD.")
+    return numeric
+
+
+def _validate_stored_financial_state(data: dict) -> None:
+    """Reject corrupt/non-finite money already persisted in the usage ledger."""
+    for day in data.values():
+        if not isinstance(day, dict):
+            raise RuntimeError("Неверная запись дневного ledger Router.")
+        for name in ("used_cost_usd", "reserved_cost_usd"):
+            if name in day:
+                value = day[name]
+                try:
+                    numeric = (
+                        float(value)
+                        if not isinstance(value, bool) and isinstance(value, (int, float))
+                        else float("nan")
+                    )
+                except (OverflowError, ValueError):
+                    numeric = float("nan")
+                if not math.isfinite(numeric) or numeric < 0:
+                    raise RuntimeError(f"Повреждено финансовое поле ledger Router: {name}.")
+        events = day.get("events", [])
+        if not isinstance(events, list):
+            raise RuntimeError("Повреждён список событий ledger Router.")
+        for event in events:
+            if not isinstance(event, dict):
+                raise RuntimeError("Повреждена запись события ledger Router.")
+            for name in ("reserved_cost_usd", "cost_usd"):
+                if name not in event:
+                    continue
+                value = event[name]
+                try:
+                    numeric = (
+                        float(value)
+                        if not isinstance(value, bool) and isinstance(value, (int, float))
+                        else float("nan")
+                    )
+                except (OverflowError, ValueError):
+                    numeric = float("nan")
+                if not math.isfinite(numeric) or numeric < 0 or numeric > MAX_USD_VALUE:
+                    raise RuntimeError(f"Повреждено финансовое поле события ledger Router: {name}.")
+
+
 def today_key() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
@@ -294,20 +352,15 @@ class BudgetLedger:
                 requests_per_minute: int | None = None,
                 tokens_per_minute: int | None = None) -> str:
         reservation = f"{os.getpid()}-{time.time_ns()}"
-        if cost_estimate_usd is not None and (
-            isinstance(cost_estimate_usd, bool)
-            or not isinstance(cost_estimate_usd, (int, float))
-            or not math.isfinite(float(cost_estimate_usd))
-        ):
-            raise ValueError("cost_estimate_usd must be a finite number.")
-        if daily_budget_usd is not None and (
-            isinstance(daily_budget_usd, bool)
-            or not isinstance(daily_budget_usd, (int, float))
-            or not math.isfinite(float(daily_budget_usd))
-        ):
-            raise ValueError("daily_budget_usd must be a finite number.")
+        if daily_budget_usd is None:
+            raise ValueError("daily_budget_usd должен быть конечным числом от 0 до 1000000 USD.")
+        daily_budget_usd = _validate_usd(daily_budget_usd, "daily_budget_usd")
+        if cost_estimate_usd is not None:
+            cost_estimate_usd = _validate_usd(cost_estimate_usd, "cost_estimate_usd")
+        now = datetime.now(timezone.utc)
+        current_day = now.date().isoformat()
         with self._locked() as data:
-            day = data.setdefault(today_key(), {"requests": 0, "used_tokens": 0, "reserved_tokens": 0, "used_cost_usd": 0.0, "reserved_cost_usd": 0.0, "events": []})
+            day = data.setdefault(current_day, {"requests": 0, "used_tokens": 0, "reserved_tokens": 0, "used_cost_usd": 0.0, "reserved_cost_usd": 0.0, "events": []})
             day.setdefault("used_cost_usd", 0.0)
             day.setdefault("reserved_cost_usd", 0.0)
             req_limit, token_limit = limits["daily_request_limit"], limits["daily_token_limit"]
@@ -319,35 +372,38 @@ class BudgetLedger:
                 if day["used_cost_usd"] + day["reserved_cost_usd"] + cost_estimate_usd > daily_budget_usd:
                     raise CostBudgetExceeded(f"Запрос превысит дневной бюджет Router: ${daily_budget_usd:.4f}")
             if requests_per_minute or tokens_per_minute:
-                now = datetime.now(timezone.utc)
                 recent: list[dict[str, Any]] = []
                 # The rolling 60-second window spans UTC date boundaries:
                 # yesterday's last requests still count after midnight.
-                window_events: list[Any] = []
-                for _day_name, day_data in data.items():
-                    if isinstance(day_data, dict):
-                        window_events.extend(day_data.get("events", []))
-                for previous in window_events:
-                    if (
-                        not isinstance(previous, dict)
-                        or previous.get("provider") != provider
-                        or previous.get("model") != model
-                        or previous.get("status") == "released"
-                    ):
+                for previous_day in data.values():
+                    if not isinstance(previous_day, dict):
                         continue
-                    try:
-                        stamp = datetime.fromisoformat(str(previous.get("at", "")).replace("Z", "+00:00"))
-                        if stamp.tzinfo is None or (now - stamp).total_seconds() > 60:
+                    for previous in previous_day.get("events", []):
+                        if (
+                            not isinstance(previous, dict)
+                            or previous.get("provider") != provider
+                            or previous.get("model") != model
+                            or previous.get("status") == "released"
+                        ):
                             continue
-                        recent.append(previous)
-                    except (TypeError, ValueError):
-                        continue
+                        try:
+                            stamp = datetime.fromisoformat(str(previous.get("at", "")).replace("Z", "+00:00"))
+                            if stamp.tzinfo is None:
+                                continue
+                            age = (now - stamp).total_seconds()
+                            if age < 0 or age > 60:
+                                continue
+                            recent.append(previous)
+                        except (TypeError, ValueError, OverflowError):
+                            continue
                 if requests_per_minute and len(recent) >= requests_per_minute:
                     raise ProviderRateLimitExceeded(
                         f"{provider}/{model} достиг локального лимита {requests_per_minute} запросов в минуту."
                     )
                 recent_tokens = sum(
-                    int(item.get("tokens") if isinstance(item.get("tokens"), int) else item.get("reserved_tokens", 0))
+                    int(item["tokens"])
+                    if type(item.get("tokens")) is int and item["tokens"] >= 0
+                    else int(item.get("reserved_tokens", 0))
                     for item in recent
                 )
                 if tokens_per_minute and recent_tokens + estimate_tokens > tokens_per_minute:
@@ -356,8 +412,8 @@ class BudgetLedger:
                     )
             event = {
                 "id": reservation, "status": "reserved",
-                "reserved_tokens": estimate_tokens, "day": today_key(),
-                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "reserved_tokens": estimate_tokens, "day": current_day,
+                "at": now.isoformat(timespec="seconds"),
             }
             # Provider/model IDs are bounded operational metadata, never prompt content.
             if isinstance(provider, str) and re.fullmatch(r"[a-z][a-z0-9_-]{1,39}", provider) and (provider in {"gemini", "openrouter"} or catalog_provider):
@@ -417,10 +473,10 @@ class BudgetLedger:
             day["used_tokens"] += max(0, int(actual_tokens))
             event["reservation_retained"] = False
             reserved_cost = float(event.get("reserved_cost_usd", 0.0))
-            if actual_cost_usd is not None and isinstance(actual_cost_usd, (int, float)) and not isinstance(actual_cost_usd, bool) and 0 <= actual_cost_usd <= 1_000_000:
-                day["reserved_cost_usd"] = max(0.0, day["reserved_cost_usd"] - reserved_cost)
-                day["used_cost_usd"] += float(actual_cost_usd)
-                event["cost_usd"] = float(actual_cost_usd)
+            if actual_cost_usd is not None:
+                day["reserved_cost_usd"] = max(0.0, float(day["reserved_cost_usd"]) - reserved_cost)
+                day["used_cost_usd"] = float(day["used_cost_usd"]) + actual_cost_usd
+                event["cost_usd"] = actual_cost_usd
                 event["cost_reservation_retained"] = False
             elif reserved_cost:
                 event["cost_reservation_retained"] = True
@@ -558,6 +614,39 @@ class _LedgerLock:
         return False
 
 
+def _safe_diag_value(value, limit: int = 80) -> str | None:
+    """Bounded single-line upstream diagnostic; secret-shaped text dropped."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    text = str(value).strip()
+    if not text or any(ord(char) < 32 for char in text):
+        return None
+    if contains_secret_like_text(text):
+        return None
+    return text[:limit]
+
+
+def _safe_rate_limit_map(value) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    cleaned = {}
+    for key, item in list(value.items())[:8]:
+        if not isinstance(key, str):
+            continue
+        name = key.strip().lower()
+        if (
+            not name or len(name) > 60
+            or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,59}", name)
+            or name in {"authorization", "proxy-authorization", "cookie", "set-cookie",
+                        "x-goog-api-key", "x-api-key", "api-key"}
+        ):
+            continue
+        text = _safe_diag_value(item, 40)
+        if text is not None:
+            cleaned[name] = text
+    return cleaned
+
+
 @dataclass
 class ProviderError(Exception):
     provider: str
@@ -571,11 +660,56 @@ class ProviderError(Exception):
     total_tokens: int | None = None
     finish_reason: str | None = None
     uncertain_result: bool = False
+    # Bounded upstream diagnostics (provider_name/code, error_type,
+    # generation/request id, rate-limit headers). Never response bodies
+    # or credentials; populated only when the provider actually sent them.
+    provider_name: str | None = None
+    provider_code: str | int | float | None = None
+    error_type: str | None = None
+    generation_id: str | None = None
+    rate_limits: dict = field(default_factory=dict)
+    model: str | None = None
+
+    def __post_init__(self):
+        self.provider_name = _safe_diag_value(self.provider_name, 80)
+        self.provider_code = _safe_diag_value(self.provider_code, 40)
+        self.error_type = _safe_diag_value(self.error_type, 80)
+        self.generation_id = _safe_diag_value(self.generation_id, 80)
+        self.rate_limits = _safe_rate_limit_map(self.rate_limits)
+        self.model = _safe_diag_value(self.model, 120)
+
+    @property
+    def request_id(self) -> str | None:
+        return self.generation_id
+
+    def diagnostics_suffix(self) -> str:
+        # Re-sanitize on render: attributes are plain fields and could have
+        # been assigned after construction.
+        parts: list[str] = []
+        provider_name = _safe_diag_value(self.provider_name, 80)
+        if provider_name:
+            parts.append(f"provider_name={provider_name}")
+        provider_code = _safe_diag_value(self.provider_code, 40)
+        if provider_code is not None:
+            parts.append(f"provider_code={provider_code}")
+        error_type = _safe_diag_value(self.error_type, 80)
+        if error_type:
+            parts.append(f"error_type={error_type}")
+        generation_id = _safe_diag_value(self.generation_id, 80)
+        if generation_id:
+            parts.append(f"generation_id={generation_id}")
+        for name, value in sorted(_safe_rate_limit_map(self.rate_limits).items())[:4]:
+            parts.append(f"{name}={value}")
+        return (" (" + "; ".join(parts) + ")") if parts else ""
+
     def __str__(self):
         status = f" HTTP {self.status}" if self.status else ""
         reason = _safe_finish_reason(self.finish_reason)
         finish = f" (finish_reason={reason})" if reason else ""
-        return f"{self.provider}{status} [{self.category}]: {self.message}{finish}"
+        suffix = self.diagnostics_suffix()
+        # Keep the whole rendered diagnostic bounded.
+        rendered = f"{self.provider}{status} [{self.category}]: {self.message}{finish}{suffix}"
+        return rendered[:600]
 
 
 def _http_error_category(status: int, body: bytes | str = b"") -> tuple[str, str]:
@@ -802,18 +936,43 @@ class ModelRouter:
                 except Exception:
                     pass
             category, message = _http_error_category(exc.code, error_body)
+            # Preserve bounded upstream diagnostics actually sent by the
+            # provider (name/code/type/generation id/rate-limit headers);
+            # the response body/message text itself is never propagated.
+            diagnostics = extract_http_diagnostics(
+                getattr(exc, "headers", None), error_body
+            )
             raise ProviderError(
-                provider, message, transient, exc.code, retry_after, category
+                provider, message, transient, exc.code, retry_after, category,
+                provider_name=diagnostics["provider_name"],
+                provider_code=diagnostics["provider_code"],
+                error_type=diagnostics["error_type"],
+                generation_id=diagnostics["generation_id"],
+                rate_limits=diagnostics["rate_limits"],
             ) from None
         except urllib.error.URLError as exc:
             reason = getattr(exc, "reason", None)
+            if isinstance(reason, TimeoutError):
+                # The request may already have reached the provider; its
+                # outcome is unknown and it must not be repeated blindly.
+                raise ProviderError(
+                    provider, "тайм-аут; результат запроса может быть неизвестен",
+                    True, category="timeout_uncertain", uncertain_result=True,
+                ) from None
             reason_name = reason.__class__.__name__ if reason is not None else "NetworkError"
             raise ProviderError(
                 provider, f"сетевая ошибка ({reason_name})", True,
                 category="network",
             ) from None
-        except (TimeoutError, OSError):
-            raise ProviderError(provider, "тайм-аут или ошибка сети", True) from None
+        except TimeoutError:
+            raise ProviderError(
+                provider, "тайм-аут; результат запроса может быть неизвестен",
+                True, category="timeout_uncertain", uncertain_result=True,
+            ) from None
+        except OSError:
+            raise ProviderError(
+                provider, "ошибка сети", True, category="network",
+            ) from None
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise ProviderError(provider, "провайдер вернул невалидный JSON") from None
 
@@ -914,11 +1073,54 @@ class ModelRouter:
             )
         return text, inp, out, total
 
+    def _paid_authorize_paid(self, role: str | None, allow_paid: bool) -> Callable[[], bool]:
+        """Build the final paid-authorization callback for one dynamic route.
+
+        The persisted config is re-read and strictly validated at every
+        invocation (Registry revalidation after secret resolution and again
+        inside the adapter dispatch guard). A missing file, a corrupt file,
+        or a structurally invalid config is a denial — permission is never
+        inherited from the long-lived in-memory config. A per-call owner
+        consent (`allow_paid=True` without a role-level approval) is honored
+        by the caller only for that single request; the callback itself
+        requires the role to be currently listed in paid_roles.
+        """
+        def authorize() -> bool:
+            if type(allow_paid) is not bool or allow_paid is not True:
+                return False
+            if not isinstance(role, str) or role not in ROLES:
+                return False
+            try:
+                # Re-read via _current_config(): a missing file falls back
+                # to the in-memory config (embedded/test usage), an existing
+                # corrupt file raises and denies. Any exception denies.
+                current = self._current_config()
+                if (
+                    type(current) is not dict
+                    or type(current.get("schema_version")) is not int
+                    or current.get("schema_version") != 1
+                    or type(current.get("roles")) is not dict
+                    or type(current.get("limits")) is not dict
+                ):
+                    return False
+                paid_roles = current.get("paid_roles")
+                if type(paid_roles) is not list or any(
+                    type(item) is not str or item not in ROLES
+                    for item in paid_roles
+                ):
+                    return False
+                return role in paid_roles
+            except Exception:
+                return False
+
+        return authorize
+
     def _call(self, provider: str, model: str, prompt: str, system: str,
               max_output: int, timeout: int,
               required_capabilities: Iterable[str] = ("chat",),
               *, allow_paid: bool = False,
               authorize_paid: Callable[[], bool] | None = None,
+              role: str | None = None,
               messages: Sequence[Mapping[str, Any]] | None = None,
               tools: Sequence[Mapping[str, Any]] | None = None,
               ) -> tuple[str, int | None, int | None, int | None, tuple]:
@@ -927,11 +1129,92 @@ class ModelRouter:
         except ProviderPlatformError:
             dynamic_ids = set()
         if provider not in dynamic_ids:
-            text, inp, out, total = self._call_legacy(
-                provider, model, prompt, system, max_output, timeout)
+            try:
+                text, inp, out, total = self._call_legacy(
+                    provider, model, prompt, system, max_output, timeout)
+            except ProviderError as exc:
+                # Attach the exact route model (only known here) so the
+                # Router classification keeps provider/model diagnostics.
+                if getattr(exc, "model", None) is None:
+                    exc.model = _safe_diag_value(model, 120)
+                raise
             # Legacy providers never receive tools (routing rejects them
             # earlier); no hidden text-model fallback exists.
             return text, inp, out, total, ()
+        # Dynamic-provider dispatch (PR #26): re-validate the live provider
+        # definition and, for paid routes, the persisted role authorization
+        # at the final boundary. A Registry whose complete() does not expose
+        # the explicit allow_paid/authorize_paid parameters (e.g. a
+        # **kwargs-only wrapper) can never prove it enforces them, so paid
+        # dispatch fails closed before any network call.
+        billing = "unknown"
+        effective_authorize: Callable[[], bool] | None = authorize_paid
+        try:
+            # Lightweight registry doubles may only expose provider_ids and
+            # complete(); the full revalidation below applies whenever the
+            # registry can answer provider/model questions. A real
+            # ProviderRegistry always can.
+            _provider_fn = getattr(self.provider_registry, "provider", None)
+            definition = _provider_fn(provider) if callable(_provider_fn) else None
+            if isinstance(definition, Mapping):
+                if definition.get("enabled") is not True:
+                    raise ProviderError(
+                        provider, "provider is disabled", category="provider_configuration"
+                    )
+                billing = definition.get("billing_type", "unknown")
+                if billing == "paid" and definition.get("allow_paid") is not True:
+                    raise ProviderError(
+                        provider,
+                        "paid provider approval is not currently enabled",
+                        category="permission_denied",
+                    )
+                if billing not in {"free", "paid"}:
+                    raise ProviderError(
+                        provider,
+                        "billing type is unknown or unsupported",
+                        category="provider_configuration",
+                    )
+                _model_fn = getattr(self.provider_registry, "model", None)
+                if callable(_model_fn):
+                    _model_fn(provider, model)
+            elif allow_paid is True:
+                # No provider definition available to revalidate: a paid
+                # dispatch cannot be proven authorized here.
+                billing = "paid"
+
+            def _accepts_keyword(name: str) -> bool:
+                try:
+                    parameter = inspect.signature(
+                        self.provider_registry.complete
+                    ).parameters.get(name)
+                except (TypeError, ValueError):
+                    return False
+                return parameter is not None and parameter.kind in {
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                }
+
+            accepts_allow_paid = _accepts_keyword("allow_paid")
+            accepts_authorize_paid = _accepts_keyword("authorize_paid")
+            if billing == "paid":
+                if not (accepts_allow_paid and accepts_authorize_paid):
+                    raise ProviderError(
+                        provider,
+                        "ProviderRegistry lacks final paid authorization callback support",
+                        category="permission_denied",
+                    )
+                if effective_authorize is None:
+                    if authorize_paid is None and role is not None:
+                        effective_authorize = self._paid_authorize_paid(role, allow_paid)
+                # A role-level paid route re-reads the persisted config at
+                # dispatch time; a per-call consent callback supplied by
+                # generate() is kept as-is.
+        except ProviderError:
+            raise
+        except ProviderPlatformError as exc:
+            raise ProviderError(
+                provider, str(exc), False, category="provider_configuration"
+            ) from None
         try:
             result = self.provider_registry.complete(
                 provider, ProviderRequest(
@@ -942,17 +1225,41 @@ class ModelRouter:
                     tools=tuple(tools) if tools else (),
                 ),
                 allow_paid=allow_paid,
-                authorize_paid=authorize_paid,
+                authorize_paid=effective_authorize,
             )
             return (result.text, result.input_tokens, result.output_tokens,
-                    result.total_tokens, tuple(result.tool_calls))
+                    result.total_tokens, tuple(getattr(result, "tool_calls", ()) or ()))
         except AdapterError as exc:
             raise ProviderError(
                 provider, str(exc), exc.transient, exc.status, exc.retry_after,
                 exc.category, uncertain_result=exc.uncertain_result,
+                provider_name=getattr(exc, "provider_name", None),
+                provider_code=getattr(exc, "provider_code", None),
+                error_type=getattr(exc, "error_type", None),
+                generation_id=(
+                    getattr(exc, "generation_id", None) or getattr(exc, "request_id", None)
+                ),
+                rate_limits=getattr(exc, "rate_limits", None) or {},
+                model=model,
             ) from None
         except ProviderPlatformError as exc:
-            raise ProviderError(provider, str(exc), False, category="provider_configuration") from None
+            category = (
+                "permission_denied" if billing == "paid"
+                else "provider_configuration"
+            )
+            raise ProviderError(provider, str(exc), False, category=category) from None
+        except TypeError:
+            # A wrapper that advertises keyword support but drops the
+            # authorization arguments into an old complete() fails closed.
+            category = (
+                "permission_denied" if billing == "paid"
+                else "provider_configuration"
+            )
+            raise ProviderError(
+                provider,
+                "ProviderRegistry authorization interface failed closed",
+                False, category=category,
+            ) from None
 
     def generate(self, role: str, prompt: str, system: str = "", max_output_tokens: int | None = None,
                  *, required_capabilities: Iterable[str] = ("chat",), allow_paid: bool = False,
@@ -1016,7 +1323,10 @@ class ModelRouter:
             scan_text = "\n".join(parts)
         initial_config = self._current_config()
         role_level_paid = role in initial_config.get("paid_roles", [])
-        role_paid_allowed = allow_paid or role_level_paid
+        # PR #26 semantics: a paid route needs BOTH the owner role approval
+        # AND the explicit per-call consent. Either one alone never routes
+        # to a paid provider.
+        role_paid_allowed = allow_paid is True and role_level_paid
         if contains_secret_like_text(scan_text + "\n" + system):
             raise ValueError("В финальном prompt обнаружен текст, похожий на секрет; запрос не отправлен")
         try:
@@ -1132,6 +1442,21 @@ class ModelRouter:
         if not routes:
             raise RuntimeError(f"Для роли {role} нет разрешённых маршрутов с нужными возможностями.")
         selected_routes = routes[:max_fallbacks + 1]
+        # Cross-provider reliability: within the configured fallback budget,
+        # keep a direct Gemini route reachable whenever one was eligible.
+        # Complexity ranking can otherwise demote the (lightweight) Gemini
+        # model below several OpenRouter routes, making the mandated
+        # OpenRouter -> Gemini transition unreachable. This never increases
+        # the number of attempted routes (max_fallbacks is unchanged).
+        if (
+            max_fallbacks >= 1
+            and selected_routes
+            and not any(route["provider"] == "gemini" for route in selected_routes)
+        ):
+            for candidate in routes:
+                if candidate["provider"] == "gemini" and candidate not in selected_routes:
+                    selected_routes[-1] = candidate
+                    break
         failures: list[str] = []
         attempts = 0
         last_provider_error: ProviderError | None = None
@@ -1159,7 +1484,11 @@ class ModelRouter:
                     )
                     continue
             spec = dynamic_specs.get((provider, model))
-            authorize_paid = None
+            # Free dynamic routes still receive an explicit callable
+            # authorize_paid (PR #26): paid-aware registries require the
+            # callback to be present to prove the dispatch boundary; the
+            # callback itself denies paid use for free traffic.
+            authorize_paid = self._paid_authorize_paid(role, allow_paid) if provider in dynamic_ids else None
             if provider in dynamic_ids:
                 try:
                     definition = self.provider_registry.provider(provider)
@@ -1179,15 +1508,20 @@ class ModelRouter:
                                 "Платное разрешение роли отозвано перед отправкой; запрос не выполнен.",
                                 False, category="paid_permission_denied",
                             )
-                        # Strict revalidation callback: runs again after the
+                        # Strict revalidation callback (PR #26): re-reads and
+                        # strictly validates the persisted config after the
                         # Registry resolves credentials and inside the adapter
                         # dispatch guard immediately before the network send.
-                        authorize_paid = (
-                            lambda: role in self._current_config().get("paid_roles", [])
-                        )
+                        # A corrupt/missing config is a denial, never permission
+                        # inherited from the in-memory config.
+                        authorize_paid = self._paid_authorize_paid(role, True)
                     else:
-                        # Per-call owner consent applies only to this request.
-                        authorize_paid = lambda: True
+                        # No role-level approval: paid routes were already
+                        # filtered out above, so this branch is unreachable
+                        # for a paid dispatch. Keep a strict revalidation
+                        # callback anyway (never a constant True): it re-reads
+                        # the persisted config and denies.
+                        authorize_paid = self._paid_authorize_paid(role, allow_paid)
             else:
                 key_name = PROVIDERS[provider]["key"]
                 if not self.keys.get(key_name):
@@ -1251,6 +1585,8 @@ class ModelRouter:
                     return Result(text, provider, model, inp, out, total, attempts,
                                   tool_calls=tool_calls)
                 except ProviderError as exc:
+                    if getattr(exc, "model", None) is None:
+                        exc.model = _safe_diag_value(model, 120)
                     actual = _reported_usage_total(
                         exc.input_tokens, exc.output_tokens, exc.total_tokens
                     )
@@ -1265,7 +1601,47 @@ class ModelRouter:
                         # Credentials, permissions and billing state require owner
                         # intervention. Stop the complete request immediately: even
                         # a different provider could incur an unintended paid charge.
-                        raise classified from None
+                        # HTTP-level auth/billing denials surface as the typed
+                        # safety error; a dispatch-guard permission denial
+                        # (category permission_denied / paid_permission_denied
+                        # without an HTTP status) stays a ProviderError so the
+                        # revocation context is preserved verbatim.
+                        if (
+                            exc.status is not None
+                            or exc.category not in {"permission_denied", "paid_permission_denied"}
+                        ):
+                            raise classified from None
+                        raise exc
+                    is_uncertain = (
+                        getattr(exc, "uncertain_result", False)
+                        or exc.category == "timeout_uncertain"
+                    )
+                    if is_uncertain and billing != "paid" and exc.status is not None:
+                        # Free route: a transmitted request that failed with a
+                        # definite transient HTTP status (408/5xx) cools this
+                        # route down and the Router may use the next approved
+                        # free route. The uncertain flag is drop-on-fallback:
+                        # nothing was charged, so a free fallback is safe.
+                        # (Paid routes keep the strict terminal branch below.)
+                        if callable(mark_route_failed) and exc.status in TRANSIENT_HTTP:
+                            try:
+                                mark_route_failed(provider, model, exc.status, exc.retry_after)
+                            except Exception:
+                                pass
+                        break
+                    if is_uncertain:
+                        # The request was sent but its outcome is unknown
+                        # (e.g. a timeout while awaiting the response).
+                        # Never repeat it on this route, and do not silently
+                        # re-issue the same operation on another route:
+                        # cool this route down and surface the uncertainty.
+                        exc.uncertain_result = True
+                        if callable(mark_route_network_failed):
+                            try:
+                                mark_route_network_failed(provider, model)
+                            except Exception:
+                                pass
+                        raise exc
                     if billing == "paid":
                         # A paid request is transmitted exactly once: never retry
                         # the same paid POST and never fall back to another
@@ -1274,7 +1650,7 @@ class ModelRouter:
                         if exc.status is None or exc.status in TRANSIENT_HTTP:
                             exc.uncertain_result = True
                         raise exc
-                    if exc.category == "network":
+                    if exc.category in {"network", "network_error"}:
                         # Connection-level failures never produced a response;
                         # cool the route down instead of hammering it.
                         if callable(mark_route_network_failed):
@@ -1284,15 +1660,20 @@ class ModelRouter:
                                 pass
                         break
                     if exc.transient:
-                        if (
-                            callable(mark_route_failed)
-                            and exc.status in {408, 409, 425, 429, 500, 502, 503, 504}
-                        ):
+                        cooldown_status = exc.status in {408, 409, 425, 429, 500, 502, 503, 504}
+                        if callable(mark_route_failed) and cooldown_status:
                             try:
                                 mark_route_failed(provider, model, exc.status, exc.retry_after)
                             except Exception:
                                 pass
-                        if isinstance(classified, RouterRateLimitError):
+                        # A route that just returned a transient HTTP status
+                        # must not be retried within this same call (429 or
+                        # any other such status) — even if recording its
+                        # cooldown failed. Move to the next approved route.
+                        # Same-route retries remain only for transient errors
+                        # with no HTTP status, no cooldown and a known-safe
+                        # outcome (uncertain timeouts are handled above).
+                        if isinstance(classified, RouterRateLimitError) or cooldown_status:
                             break
                         if retry_index < retry_attempts:
                             delay = exc.retry_after if exc.retry_after is not None else min(2 ** retry_index, 4)

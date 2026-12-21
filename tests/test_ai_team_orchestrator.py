@@ -971,7 +971,12 @@ class OrchestratorTests(unittest.TestCase):
     def test_cli_defaults_to_isolation_and_watch_all_workers_two(self):
         parser = team.build_parser()
         self.assertTrue(parser.parse_args(["run", "change module"]).isolate)
+        self.assertTrue(parser.parse_args(["run", "change module", "--isolate"]).isolate)
         self.assertTrue(parser.parse_args(["plan", "--title", "read", "--task-file", "TASK.md"]).isolate)
+        self.assertTrue(parser.parse_args([
+            "plan", "--title", "change module", "--task-file", "TASK.md", "--isolate",
+        ]).isolate)
+        self.assertTrue(parser.parse_args(["execute", "0123456789", "--isolate"]).isolate)
         self.assertEqual(parser.parse_args(["watch-all"]).workers, 2)
         self.assertEqual(parser.parse_args(["watch-all", "--workers", "3"]).workers, 3)
         with self.assertRaises(SystemExit):

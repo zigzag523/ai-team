@@ -703,7 +703,21 @@ def _router_generate_ex(
         for route in config["roles"][role]:
             retry_at = route_retry_at(route["provider"], route["model"])
             (ready if retry_at is None else waiting).append(route if retry_at is None else retry_at)
-        selected = ready[:2]
+        # Honour the configured fallback budget instead of a hardcoded slice:
+        # max_fallbacks=2 means at most three routes per call. A missing/invalid
+        # value in a partial config falls back to that same safe default (2).
+        raw_fallbacks = config.get("limits", {}).get("max_fallbacks", 2) if isinstance(config.get("limits"), dict) else 2
+        if isinstance(raw_fallbacks, bool) or not isinstance(raw_fallbacks, int) or raw_fallbacks < 0:
+            raw_fallbacks = 2
+        selected = ready[:raw_fallbacks + 1]
+        # Keep a direct Gemini route reachable within the same budget whenever
+        # one is ready, so an OpenRouter rejection can fall back across
+        # providers (never increasing the number of attempted routes).
+        if raw_fallbacks >= 1 and selected and not any(r["provider"] == "gemini" for r in selected):
+            for candidate in ready:
+                if candidate["provider"] == "gemini" and candidate not in selected:
+                    selected[-1] = candidate
+                    break
         if not selected:
             message = "Нет готовых подтверждённых бесплатных маршрутов."
             if waiting: message += " Cooldown до " + format_retry_time(min(waiting))
@@ -725,10 +739,27 @@ def _router_generate_ex(
                 # 429/transient failures may try a different already-approved free route.
                 # They must be handled before RouterSafetyError (their common base class).
                 if isinstance(classified, (RouterRateLimitError, RouterTransientError)):
-                    status = int(getattr(classified, "status", 429))
-                    retry_at = mark_route_failed(route["provider"], route["model"], status,
-                                                  retry_after=getattr(classified, "retry_after", None))
-                    failures.append(f"{route['provider']}/{route['model']}: HTTP {status}; cooldown до {format_retry_time(retry_at)}")
+                    status = getattr(classified, "status", 429)
+                    if not isinstance(status, int) or isinstance(status, bool):
+                        status = 429
+                    # ModelRouter already cools the route down before raising
+                    # the classified error; marking it again here would count
+                    # one upstream failure twice and inflate the backoff.
+                    # Reuse the existing cooldown when present, otherwise mark
+                    # it (only for statuses the cooldown store accepts).
+                    retry_at = route_retry_at(route["provider"], route["model"])
+                    if retry_at is None and status in {408, 409, 425, 429, 500, 502, 503, 504}:
+                        retry_at = mark_route_failed(route["provider"], route["model"], status,
+                                                      retry_after=getattr(classified, "retry_after", None))
+                    diag = ""
+                    for attr in ("provider_name", "provider_code", "generation_id"):
+                        value = getattr(classified, attr, None)
+                        if value:
+                            diag += f"; {attr}={value}"
+                    if retry_at is not None:
+                        failures.append(f"{route['provider']}/{route['model']}: HTTP {status}; cooldown до {format_retry_time(retry_at)}{diag}")
+                    else:
+                        failures.append(f"{route['provider']}/{route['model']}: HTTP {status}{diag}")
                     continue
                 if isinstance(classified, (RouterAuthError, RouterBillingError, RouterSafetyError)):
                     record = router_error_record(classified) or {}
@@ -3639,6 +3670,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--title", help="короткое название задачи")
     run.add_argument("--planner", choices=("auto", "codex", "router"), default="auto")
     run.add_argument("--reviewer", choices=("auto", "codex", "router"), default="auto")
+    run.add_argument("--isolate", action="store_true", help="выполнять задачу в изолированном worktree (по умолчанию включено)")
     run.set_defaults(isolate=True)
     run.add_argument("--codex-bin", default="codex")
     run.add_argument("--timeout", type=int, default=3600)
@@ -3651,6 +3683,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--task-file", required=True)
     plan.add_argument("--planner", choices=("auto", "codex", "router"), default="auto", help="auto/router: только подтверждённый бесплатный allow-list; codex: явный выбор Codex")
     plan.add_argument("--reviewer", choices=("auto", "codex", "router"), default="auto", help="auto/router: только бесплатный allow-list; codex: явный выбор Codex")
+    plan.add_argument("--isolate", action="store_true", help="пометить задачу для изолированного выполнения (по умолчанию включено)")
     plan.set_defaults(isolate=True)
     plan.add_argument("--allow-router", action="store_true", help=argparse.SUPPRESS)  # backward-compatible alias
     plan.add_argument("--codex-bin", default="codex")
