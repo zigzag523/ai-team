@@ -86,7 +86,10 @@ class TestRouterHTTPDiagnostics(unittest.TestCase):
             seen["headers"] = dict(request.header_items())
             seen["timeout"] = timeout
             return FakeResponse()
-        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "dummy-test-key"}, clear=True):
+        # Не загружать пользовательский ~/.config/ai-team/.env:
+        # тест проверяет исключительно OpenRouter-заголовок.
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "dummy-test-key"}, clear=True), \
+                patch("ai_team.config_health.load_local_env", return_value=[]):
             status = MODULE.discover_models(opener=opener)
         self.assertEqual(status, 0)
         self.assertNotIn("dummy-test-key", seen["url"])
