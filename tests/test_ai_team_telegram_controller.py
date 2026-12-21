@@ -398,6 +398,12 @@ class TestPersistentTelegramQueue(unittest.TestCase):
         self.controller._show_queue(12345)
         self.assertTrue(any("Прервано после перезапуска" in msg[1] for msg in self.api.messages))
 
+    def test_queue_diagnostic_fails_closed_on_any_shared_secret_pattern(self):
+        secret = "OPENROUTER_API_KEY=" + "R" * 32
+        safe = MODULE._redact_secrets("Provider failed: " + secret)
+        self.assertNotIn(secret, safe)
+        self.assertIn("диагностика скрыта", safe)
+
     def test_queue_persists_nonzero_exit_diagnostic(self):
         def failed(job):
             job["diagnostic"] = "ROUTER_STOP: auth_required"
