@@ -2,9 +2,12 @@
 
 Этот документ фиксирует историю реализации AUTONOMY 3.0 (этапы A–H из PR #33, ветка
 `arena/f4ae39c6-ai-team`) и актуальный статус объединённого кода на сессионной ветке
-**`arena/6075cad1-ai-team`** (база `main` = `f11c237`; содержимое обычным fast-forward
-выровнено с предшествующей сессионной веткой `arena/26417c08-ai-team` на её HEAD `663ead0`
-и продолжено коммитом кода `374b078` — терминальная идемпотентность Router Budget;
+**`arena/4d0c94d6-ai-team`** (база `main` = `f11c237`; содержимое обычным fast-forward
+выровнено с предыдущей сессионной веткой `arena/6075cad1-ai-team` на её HEAD `a93366b` —
+потомке `arena/26417c08-ai-team` на `663ead0`, — и продолжено коммитом кода
+`2d3287c246280dec9e8fb6c979dd4c0704f526c0` (tombstone при исчезнувшей дневной записи
+Router Budget + fail-closed не-словарная запись) и документальным коммитом поверх него,
+который является финальным HEAD сессии после пуша;
 удалённая ветка `arena/26417c08-ai-team` при этом не изменялась и остаётся на `663ead0` —
 подробности — в `docs/ARENA_CONTINUATION_STATUS.md`).
 
@@ -28,12 +31,12 @@
 
 ---
 
-## Итог на текущей ветке `arena/6075cad1-ai-team` (6 статусов)
+## Итог на текущей ветке `arena/4d0c94d6-ai-team` (6 статусов)
 
 - **IMPLEMENTED** — Supervisor, Dispatcher, leases/locks, восстановление задач, free-only Router policy и cooldowns, панель Telegram от Supervisor, Termux boot/service скрипты объединены в одной кодовой базе вместе с модулями `origin/main` (`f11c237`, Quality Engine / `ProviderPlatform` / `ai_team.service`). Дополнительно в дереве этой ветки внесены исправления гонок heartbeat и блокировок, поведения `auto_pipeline_complete`, передачи `AI_TEAM_PROJECT_ROOT` в `50-ai-team.sh`, безопасного redact-секретов до обрезки текста и атомарности JSON/budget-записей (подробно в `docs/ARENA_CONTINUATION_STATUS.md`).
-- **UNIT TESTED** — полный локальный набор тестов на Python 3.11 проходит зелёным при изоляции `HOME`/`XDG_*` каждого теста через `tests/conftest.py`: **1035 passed, 304 subtests passed** на `374b078` (включая регрессионные тесты числового overflow `tests/test_numeric_overflow_regressions.py` — 24 теста/118 подтестов, suite строгой валидации счётчиков/безопасности лока и новый `TerminalIdempotenceTests` (21 тест) в `tests/test_router_budget.py`; на `fa60484` было 1014 passed, 295 subtests).
+- **UNIT TESTED** — полный локальный набор тестов на Python 3.11 проходит зелёным при изоляции `HOME`/`XDG_*` каждого теста через `tests/conftest.py`: **1038 passed, 309 subtests passed** на коммите кода `2d3287c246280dec9e8fb6c979dd4c0704f526c0` (включая регрессионные тесты числового overflow `tests/test_numeric_overflow_regressions.py` — 24 теста/118 подтестов, suite строгой валидации счётчиков/безопасности лока и `TerminalIdempotenceTests` в `tests/test_router_budget.py`, дополненный тремя регрессиями tombstone/non-dict/save-failure коммита `2d3287c`; на `374b078` было 1035 passed/304 subtests, на `fa60484` — 1014 passed, 295 subtests). Дополнительно зелёны: `ruff check .` и точная CI-команда ruff (0.17.8), точная CI-команда compileall, `scripts/health_check.py` (110 Python-файлов), CLI `--help` по CI-тройке, `pytest -m soak -q` (1 passed), `pytest -m integration -q` (38 passed), офлайн-soak Telegram на 2000 итераций.
 - **INTEGRATION TESTED** — подтверждён **локальными** интеграционными сценариями нескольких компонентов на Linux (реальные Git-репозитории, `flock`, SIGKILL дочерних процессов, перезапуск процессов, durable inbox/offset, offline soak на 2,000 fake updates — без сети к Telegram и LLM). Живые внешние сервисы (Telegram Bot API, реальные LLM/Codex) здесь **не проверены** — их живой `INTEGRATION TESTED` не заявляется.
-- **CI VERIFIED (частично)** — зелёные runs: `419ecce` — run `50697365650` = `success`, `3c2c8ff` — run `50696933467` = `success` (все 4 jobs: `static-checks`, `test (3.11)`, `test (3.12)`, `test (3.13)`), `7a0eb3c` (`arena/26417c08-ai-team`) — run `50650002478` = `success`, ранее также `50649693504` и `50646211179` = `success`. Для `fa60484` run `50708314116`, для `663ead0` run `50708874632` и для коммита кода `374b078` run `50713641278` созданы на точных SHA, но jobs не стартовали из-за блокировки биллинга GitHub Actions — по API у всех четырёх jobs `steps=0`, тестовые шаги не выполнялись (см. `docs/ARENA_CONTINUATION_STATUS.md`); зелёный CI для этих коммитов не заявляется, локальный эквивалентный прогон на Python 3.11.2 зелёный (3.12/3.13 локально недоступны).
+- **CI VERIFIED (частично)** — зелёные runs: `419ecce` — run `50697365650` = `success`, `3c2c8ff` — run `50696933467` = `success` (все 4 jobs: `static-checks`, `test (3.11)`, `test (3.12)`, `test (3.13)`), `7a0eb3c` (`arena/26417c08-ai-team`) — run `50650002478` = `success`, ранее также `50649693504` и `50646211179` = `success`. Для `fa60484` run `50708314116`, для `663ead0` run `50708874632`, для коммита кода `374b078` run `50713641278` и для коммита кода `2d3287c246280dec9e8fb6c979dd4c0704f526c0` run `50715793351` созданы на точных SHA, но jobs не стартовали из-за блокировки биллинга GitHub Actions — по API у всех четырёх jobs (`static-checks`, `test (3.11)`, `test (3.12)`, `test (3.13)`) `steps=0`, тестовые шаги не выполнялись (см. `docs/ARENA_CONTINUATION_STATUS.md`); зелёный CI для этих коммитов не заявляется, локальный эквивалентный прогон на Python 3.11.2 зелёный (3.12/3.13 локально недоступны).
 - **DEVICE VERIFIED** — `DEVICE VERIFIED=нет` (Android-устройства в среде разработки нет; прогон выполняется владельцем по 18 сценариям `docs/TERMUX_18_SCENARIOS.md`).
 - **PRODUCTION READY** — не заявляется: требуются реальный Android, живой opt-in Telegram smoke и живые free-маршруты по решению владельца, плюс длительное наблюдение.
 
