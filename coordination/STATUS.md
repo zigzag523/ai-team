@@ -1,8 +1,8 @@
 # AI Team — Current Status
 
-**Snapshot updated:** 2026-12-21T16:30:48Z (UTC)  
-**Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)  
-**Current main:** [`9487f082a985894e6ca5d4a548ecb81f657e64c5`](https://github.com/zigzag523/ai-team/commit/9487f082a985894e6ca5d4a548ecb81f657e64c5)  
+**Snapshot updated:** 2026-12-21T16:36:55Z (UTC)
+**Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)
+**Current main:** [`9487f082a985894e6ca5d4a548ecb81f657e64c5`](https://github.com/zigzag523/ai-team/commit/9487f082a985894e6ca5d4a548ecb81f657e64c5)
 **Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45)
 
 > This snapshot distinguishes the merged main branch from open pull requests. An open PR is not part of main until it is merged.
@@ -27,6 +27,7 @@ These changes are already represented in main; A-01–A-06 must be checked again
 | [#42](https://github.com/zigzag523/ai-team/pull/42) | open | `arena/e92cdc42-ai-team` / `8227fa8fb7b6` | `main` | Arena-1 execute-stage recovery. Arena-1 still owns Orchestrator/Dispatcher pending final evidence and explicit handoff. |
 | [#43](https://github.com/zigzag523/ai-team/pull/43) | open | `arena/f0f0314a-ai-team` / `8ab01c5132d9` | `main` | Arena-2 Skills. Role allow-list is already implemented; Orchestrator diff is frozen until handoff. |
 | [#44](https://github.com/zigzag523/ai-team/pull/44) | open | `gpt1/provider-billing-race-regression` / `88688e514b25` | `main` | GPT-1 isolated provider billing race test; py_compile passed, full pytest not locally run. |
+| [#46](https://github.com/zigzag523/ai-team/pull/46) | open | `feature/coordination-hub` / `a78e25536eb0` | `main` | Coordination documents, state registry, validator, tests and mandatory AGENTS.md protocol; awaiting independent review. |
 
 ## Implemented / known-good baseline
 
@@ -36,6 +37,8 @@ These changes are already represented in main; A-01–A-06 must be checked again
 - PR #43 already has a real Skills role allow-list `planner/coder/reviewer/tester`, with regression tests rejecting `admin` and `system`; do not duplicate it.
 
 ## Current stage and blockers
+
+- **Coordination-system implementation:** PR #46 is open for review. Hub Issue #45 is live; 22 tasks and exclusive ownership records are in the initial registry.
 
 1. Finish PR #42 and obtain explicit Orchestrator/Dispatcher ownership handoff from Arena-1.
 2. Finish PR #43 within Arena-2-owned Skills files. Do not modify Orchestrator until handoff.
