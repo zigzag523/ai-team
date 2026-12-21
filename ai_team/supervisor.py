@@ -759,6 +759,15 @@ def cmd_logs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _installed_termux_boot_hook(home: Path | None = None) -> Path | None:
+    """Return a supported, regular Termux:Boot hook if one is installed."""
+    boot_dir = (home or Path.home()) / ".termux" / "boot"
+    for filename in ("50-ai-team.sh", "ai-team-service"):
+        candidate = boot_dir / filename
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    return None
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     root = Path(args.root).expanduser().resolve()
     checks: list[tuple[str, bool, str]] = []
@@ -838,11 +847,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         checks.append(("termux-wake-lock", bool(wake_lock), wake_lock or "не найден"))
     else:
         info_lines.append("termux-wake-lock: не применим вне Termux")
-    boot_script = Path.home() / ".termux" / "boot" / "50-ai-team.sh"
+    boot_script = _installed_termux_boot_hook()
     if termux:
-        checks.append(("Termux:Boot скрипт", boot_script.is_file(),
-                       str(boot_script) if boot_script.is_file()
-                       else "не установлен (scripts/termux/install-boot.sh)"))
+        checks.append(("Termux:Boot скрипт", boot_script is not None,
+                       str(boot_script) if boot_script is not None
+                       else "не установлен (scripts/ai-team-service install-autostart)"))
     else:
         info_lines.append("Termux:Boot скрипт: не применим вне Termux")
 
