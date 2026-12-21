@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from ai_team import acceptance
 
@@ -83,11 +83,14 @@ class OfflineAcceptanceTests(AcceptanceTestCase):
 class LiveAcceptanceTests(AcceptanceTestCase):
     # ── E: live acceptance without keys → honest statuses, no router ──
     def test_live_without_keys_never_calls_router(self):
-        # Load the orchestrator the same way acceptance does, then forbid calls.
-        orchestrator = acceptance._load_orchestrator()
-        with patch.object(orchestrator, "_router_generate_ex",
-                          side_effect=AssertionError("router must not be called")):
+        # Запрещаем сам пинг: раньше патчился _router_generate_ex на
+        # отдельно загруженном модуле, которого этот путь не достигает
+        # (без ключей _router_ping вообще не вызывается) — проверка
+        # никогда не срабатывала.
+        with patch.object(acceptance, "_router_ping",
+                          side_effect=AssertionError("router must not be called")) as ping:
             live = acceptance.run_live_checks(self.root, timeout_seconds=5)
+        ping.assert_not_called()
         self.assertEqual(live["tool_calling"]["status"],
                          acceptance.NOT_CONFIGURED)
         self.assertEqual(live["vision"]["status"], acceptance.NOT_CONFIGURED)
@@ -95,6 +98,18 @@ class LiveAcceptanceTests(AcceptanceTestCase):
         self.assertEqual(live["android_reboot"]["status"],
                          acceptance.NOT_TESTED)
         self.assertIn("НЕ проверялось", live["android_reboot"]["detail"])
+
+    def test_router_ping_passes_timeout_to_generator(self):
+        """timeout_seconds раньше принимался, но не доходил до Router-вызова."""
+        fake = SimpleNamespace(
+            _router_generate_ex=Mock(return_value=("готово", "model-x", (), 3, 1)),
+        )
+        with patch.object(acceptance, "_load_orchestrator", return_value=fake):
+            acceptance._router_ping(self.root, "reviewer", timeout_seconds=17)
+        fake._router_generate_ex.assert_called_once()
+        self.assertEqual(
+            fake._router_generate_ex.call_args.kwargs.get("timeout_seconds"), 17,
+        )
 
 
 class RedactionAndZipTests(AcceptanceTestCase):

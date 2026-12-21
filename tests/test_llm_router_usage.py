@@ -103,11 +103,12 @@ class TestRouterUsageAccounting(unittest.TestCase):
                 },
             }, directory)
 
-            with self.assertRaises(RuntimeError) as caught:
+            with self.assertRaises(MODULE.ProviderError) as caught:
                 router.generate("general", "test")
 
             summary = ledger.summary()
             event = summary["events"][0]
+            self.assertTrue(caught.exception.uncertain_result)
             self.assertIn("finish_reason=length", str(caught.exception))
             self.assertEqual(summary["used_tokens"], 9)
             self.assertEqual(summary["reserved_tokens"], 0)
@@ -121,7 +122,7 @@ class TestRouterUsageAccounting(unittest.TestCase):
                 "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
             }, directory)
 
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(MODULE.ProviderError):
                 router.generate("general", "test")
 
             summary = ledger.summary()
@@ -146,11 +147,12 @@ class TestRouterUsageAccounting(unittest.TestCase):
                 },
             }, directory)
 
-            with self.assertRaises(RuntimeError) as caught:
+            with self.assertRaises(MODULE.ProviderError) as caught:
                 router.generate("general", "test")
 
             summary = ledger.summary()
             event = summary["events"][0]
+            self.assertTrue(caught.exception.uncertain_result)
             self.assertIn("finish_reason=MAX_TOKENS", str(caught.exception))
             self.assertEqual(summary["used_tokens"], 9)
             self.assertEqual(summary["reserved_tokens"], 0)

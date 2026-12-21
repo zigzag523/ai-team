@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Any, Callable
+from typing import Any
 
 VERDICT_PATTERN = re.compile(
     r"^\s*VERDICT:\s*(APPROVE|CHANGES_REQUIRED|INCOMPLETE)\s+"

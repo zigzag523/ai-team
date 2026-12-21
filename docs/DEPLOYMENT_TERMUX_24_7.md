@@ -1,16 +1,10 @@
-# AI TEAM на Android / Termux: сервис 24/7
+# AI TEAM на Android / Termux
 
-Единая точка управления долгоживущими процессами — команда `ai-team service`.
-Она запускает и останавливает **Telegram-контроллер** и **dispatcher (watch-all)** как один сервис, защищает от дублирующихся экземпляров и показывает состояние.
-
-## Что запускается
-
-| Компонент | Процесс | Назначение |
-|---|---|---|
-| telegram | `ai_team/telegram_controller.py` | личный Telegram-пульт владельца |
-| dispatcher | `.codex/tools/ai_team_orchestrator.py watch-all` | автономный цикл: очередь задач, workers, восстановление |
-
-Оба процесса используют общий `TaskStore`, события `RuntimeMonitor` и mechanism'ы single-instance (файловая блокировка polling у контроллера, `InstanceLease` у dispatcher). Повторный `service start` не создаёт второй экземпляр.
+В актуальной версии долгоживущими процессами управляет **AUTONOMY 3.0 Supervisor**.
+Точка входа — `scripts/ai-team-service`. Supervisor запускает и контролирует
+Dispatcher и Telegram-контроллер, хранит heartbeat и состояние восстановления.
+Старый `ai_team.service` оставлен для совместимости установки автозапуска;
+его команды `start/status/watch-all` не являются актуальным способом запуска.
 
 ## Установка
 
@@ -18,70 +12,106 @@
 pkg update
 pkg install python git gh -y
 cd ~
-git clone https://github.com/zigzag523/ai-team.git ai-team
+git clone https://github.com/zigzag523/ai-team.git
 cd ~/ai-team
 python -m pip install -r requirements-dev.txt
 python scripts/health_check.py
+python -m pytest -q
 ```
 
-Codex CLI (основной исполнитель кода) устанавливается и авторизуется отдельно; проверка — `ai-team service doctor`.
+Для приватного репозитория сначала авторизуй GitHub CLI (`gh auth login`)
+или используй другой способ клонирования, доступный аккаунту. Для работы
+агентов Codex CLI устанавливается и авторизуется отдельно. Telegram-пульт
+необязателен для офлайн-проверки, но для его запуска нужен конфиг бота.
 
-## Команды сервиса
+## Автоматическая офлайн-проверка
+
+После установки зависимостей запусти полный набор тестов одной командой:
 
 ```bash
-./scripts/ai-team-service start              # telegram + dispatcher, без дублей
-./scripts/ai-team-service stop               # мягкая кооперативная остановка
-./scripts/ai-team-service restart
-./scripts/ai-team-service status             # процессы, heartbeat, очередь задач
-./scripts/ai-team-service logs telegram      # хвост лога (также: dispatcher)
-./scripts/ai-team-service logs dispatcher --lines 200
-./scripts/ai-team-service doctor             # окружение, конфиги, права
-./scripts/ai-team-service install-autostart  # Termux:Boot скрипт + service.env
+python -m pip install -r requirements-dev.txt
+sh scripts/termux/validate.sh
 ```
 
-Корень проекта: `--project-root /путь/к/проекту` или переменная `AI_TEAM_PROJECT_ROOT`
-(по умолчанию — текущий каталог). Тот же флаг используется всеми командами.
+Скрипт проверяет Python 3.11+, структурную целостность и синтаксис, весь pytest suite,
+затем CLI smoke checks. Сетевые вызовы к провайдерам и платные LLM-запросы он не выполняет.
 
-Как это работает:
+## Проверка и управление
 
-- **start** — проверяет pid-файл с `start_token` (защита от переиспользования PID), при живом процессе не запускает второй; пишет pid-файлы с правами `600`, логи — в `$XDG_STATE_HOME/ai-team/logs/`.
-- **stop** — кооперативный: контроллер выходит по флагу `stop_requested` между опросами Telegram, dispatcher — по своему флагу в control-plane. Авто-kill не выполняется: если процесс не завершился за таймаут, сервис сообщает об этом и предлагает посмотреть логи.
-- **status** — pid/heartbeat dispatcher (`state`, workers, возраст heartbeat), счётчики задач, непогашенные флаги остановки.
-- **doctor** — Python ≥3.11, git/gh/codex, Telegram-конфиг, boot-скрипт, права логов.
-
-## Автозапуск (Termux:Boot)
-
-1. Установи приложение **Termux:Boot** из того же источника, что и Termux.
-2. **Открой Termux:Boot один раз после установки** — без этого Android не выполнит его boot-скрипты.
-3. Создай скрипт и зафиксируй корень проекта:
+Перед запуском укажи каталог целевого проекта. Сам AI TEAM может лежать
+отдельно от управляемого репозитория:
 
 ```bash
-cd ~/ai-team
-./scripts/ai-team-service install-autostart --project-root ~/ai-team
+TARGET="$HOME/my-project"
+./scripts/ai-team-service --project-root "$TARGET" doctor
+./scripts/ai-team-service --project-root "$TARGET" start
+./scripts/ai-team-service --project-root "$TARGET" status
+./scripts/ai-team-service --project-root "$TARGET" logs --component dispatcher --lines 120
+./scripts/ai-team-service --project-root "$TARGET" logs --component telegram --lines 120
+./scripts/ai-team-service --project-root "$TARGET" stop
 ```
 
-Создаётся `~/.termux/boot/ai-team-service` (права `700`) и `~/.config/ai-team/service.env` (права `600`, только пути, без секретов). Boot-скрипт берёт `termux-wake-lock` (если установлен пакет `termux-api`/`termux-tools`) и выполняет `service start`.
+Если AI TEAM должен управлять самим собой, используй `TARGET="$HOME/ai-team"`.
+Флаг `--project-root` можно передавать перед командой; он также поддерживается
+после неё. Без флага используется `AI_TEAM_PROJECT_ROOT`, затем текущий каталог.
 
-## Логи и диагностика
+`doctor` проверяет Python, каталоги состояния, блокировку single-instance,
+файлы Supervisor, TaskStore, Telegram-конфигурацию, Termux и Router policy.
+Отсутствие Telegram-конфига будет отмечено как проблема, пока пульт не настроен.
+`status` показывает PID, heartbeat, рестарты и состояние компонентов.
+Команда `logs` принимает параметры `--component dispatcher|telegram` и
+`--lines N`.
 
-- Логи: `$XDG_STATE_HOME/ai-team/logs/telegram.log` и `dispatcher.log` (ротация при >5 МБ, `.1`).
-- Состояние: `$XDG_STATE_HOME/ai-team/service/*.pid`, heartbeat — `status`.
-- Почему-то не работает: `doctor` → `status` → `logs <компонент>` → `python scripts/health_check.py`.
-- Повторный запуск после сбоя безопасен: очередь задач, inbox Telegram-обновлений и worktree-привязки сохраняются на диске; после рестарта выполняется reconciliation, затем продолжение.
+## Автозапуск после перезагрузки Android
 
-## Честные ограничения Android
+Рекомендуемый способ создаёт boot-hook и файл путей без секретов:
 
-`termux-wake-lock`, Termux:Boot и отключение оптимизации батареи **не гарантируют** абсолютный режим 24/7: прошивка и настройки устройства могут ограничивать фоновые процессы. Поэтому:
+```bash
+TARGET="$HOME/my-project"
+./scripts/ai-team-service --project-root "$TARGET" install-autostart
+```
 
-- `status` показывает возраст heartbeat — по нему видно, что процесс жив, но «спит»;
-- после перезагрузки автозапуск срабатывает только если Termux:Boot был открыт хотя бы один раз;
-- остановка сервиса всегда возможна локально: `./scripts/ai-team-service stop` (Telegram для этого не нужен).
+Создаются:
 
-## Будущий VPS
+- `~/.termux/boot/ai-team-service` — исполняемый boot-hook;
+- `~/.config/ai-team/service.env` — пути к установке и целевому проекту,
+  права файла ограничены владельцем (0600).
 
-Архитектура переносима: тот же CLI, TaskStore, агенты, Telegram и реестр проектов. На Linux/service manager заменяются только механизм запуска (systemd-юнит вместо Termux:Boot), хранение секретов и мониторинг. VPS-инструкция появится при подключении; сейчас она не требуется.
+После установки **открой Termux:Boot один раз вручную**. Приложение Termux:Boot
+должно быть установлено из того же источника, что и Termux.
 
-## Проверено в этой сборке
+Альтернативный статический hook можно установить командой
+`scripts/termux/install-boot.sh`. Он использует тот же `service.env`, если
+файл уже создан; без него предполагает установку в `~/ai-team` и целевой
+каталог `$HOME`.
 
-- Юнит- и интеграционные тесты (`tests/test_ai_team_service.py`, `tests/test_ai_team_telegram_controller.py`) — локально на Linux (Python 3.11) и в CI (3.11/3.12/3.13).
-- Запуск на реальном Android-устройстве выполняется владельцем: `doctor`, `start`, `status`, перезагрузка → автозапуск, `stop`.
+Для блокировки сна при установленном Termux:API:
+
+```bash
+pkg install termux-api -y
+```
+
+Затем проверь наличие `termux-wake-lock`. Wake-lock и Termux:Boot помогают
+с фоновым запуском, но не гарантируют абсолютные 24/7: прошивка Android
+может ограничивать фоновые процессы. Отключи оптимизацию батареи для Termux
+и Termux:Boot в системных настройках, если устройство это позволяет.
+
+## Диагностика
+
+1. `./scripts/ai-team-service doctor`
+2. `./scripts/ai-team-service status`
+3. `./scripts/ai-team-service logs --component dispatcher --lines 200`
+4. `./scripts/ai-team-service logs --component telegram --lines 200`
+5. `python scripts/health_check.py`
+6. `python -m pytest -q`
+
+Состояние и логи хранятся отдельно от Git-рабочего дерева в каталоге состояния
+пользователя. Команды `stop` и `status` доступны локально в Termux; Telegram
+для остановки не нужен.
+
+## Границы Android
+
+- Реальный запуск на конкретном устройстве нужно проверить командами выше.
+- Termux:Boot запускается после первого ручного открытия приложения.
+- Wake-lock не отменяет ограничения производителя Android.
+- Непрерывную работу 24/7 нельзя гарантировать; следи за heartbeat и логами.

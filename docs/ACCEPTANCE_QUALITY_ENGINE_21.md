@@ -9,7 +9,8 @@
 
 ```bash
 git pull --ff-only
-python -m pytest -q            # ожидаемо: 615 passed, 105 subtests
+python -m pytest -q            # ожидаемо: все зелёные (на момент приёмки milestone:
+                               # 615 passed, 105 subtests; счётчик растёт — см. CI)
 python scripts/health_check.py # ожидаемо: [OK]
 ```
 

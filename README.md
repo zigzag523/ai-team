@@ -146,6 +146,28 @@ cd /путь/к/ai-team
     # заполнить только используемые переменные
     export ACME_API_KEY='...'
 
+Сохранённые ключи подхватываются автоматически и одинаково всеми
+компонентами (CLI, Supervisor, Dispatcher, Telegram): единый loader
+`ai_team/config_health.py` читает `.env` в порядке
+`$AI_TEAM_ENV_FILE` → `${XDG_CONFIG_HOME:-~/.config}/ai-team/.env` →
+корень установки AI Team. Реальное окружение всегда приоритетнее файла;
+значения ключей никогда не печатаются и не перезапрашиваются.
+
+Ключ можно безопасно сохранить из CLI: ввод скрыт (`getpass`), запись идёт
+атомарно в `${XDG_CONFIG_HOME:-~/.config}/ai-team/.env` с правами 0600,
+существующий секрет не перезаписывается, значение не отображается:
+
+    python llm_router.py configure-provider --provider <id> \
+        --api-key-env GEMINI_API_KEY --set-api-key
+
+Проверка конфигурации до запуска: `python llm_router.py diagnose`,
+`scripts/ai-team-service doctor`, `python -m ai_team.supervisor doctor`.
+Безопасное возобновление «зависшей» после починки конфигурации задачи
+(сначала dry-run-отчёт, затем `--apply` только при подтверждённой
+бесплатной конфигурации; история задачи не переписывается):
+
+    python scripts/safe_resume.py --root /путь/проекта --id <task-id> [--apply]
+
 Для нового OpenAI-compatible API:
 
     python llm_router.py add-provider --id acme --label "Acme AI" --protocol openai-compatible --base-url https://api.acme.example/v1 --api-key-env ACME_API_KEY --billing-type free
@@ -163,7 +185,22 @@ cd /путь/к/ai-team
 
 При наличии verified pricing source можно задать цену модели; неизвестные характеристики и цены не придумываются. По умолчанию платный доступ отключён. Ошибки авторизации не повторяются бесконечно, 429/временные сбои учитываются cooldown, а paid timeout с неопределённым результатом не запускается повторно.
 
-Дополнительные команды: \`providers\`, \`models\`, \`configure-provider\`, \`configure-model\`, \`discover-provider\`, \`disable-provider\`, \`disable-model\`, \`usage\`, \`errors\`, \`set-route\`, \`set-primary\`, \`move-route\`, \`remove-route\`.
+Дополнительные команды: \`providers\`, \`models\`, \`configure-provider\`, \`configure-model\`, \`discover-provider\`, \`disable-provider\`, \`disable-model\`, \`usage\`, \`errors\`, \`set-route\`, \`set-primary\`, \`move-route\`, \`remove-route\`, \`allow-route\`, \`revoke-route\`, \`policy-repair\`, \`sync-routes\`, \`check-gemini\`.
+
+`set-route` пишет только `router.json`; чтобы задачи не вставали на паузу,
+подтверди пару в бесплатной policy командой
+`python llm_router.py allow-route --role <роль> --provider <p> --model <m>`
+(пара обязана пройти подтверждённый бесплатный allow-list; платные и
+неизвестные маршруты отклоняются), затем выполни
+`python llm_router.py sync-routes` — он выравнивает `router.json` с policy
+по всем пяти ролям (добавляет недостающие пары, вычищает чужие; платные
+пары попасть не могут). Легаси-файл policy с запрещёнными полями чинится
+командой `python llm_router.py policy-repair` — строгие проверки загрузки
+при этом не ослабляются. Для удаления пары: `revoke-route`.
+
+Безопасная реальная проверка доступа Gemini (только бесплатный
+`GET /v1beta/models`, генерации/платные запросы не выполняются, ключ не
+печатается): `python llm_router.py check-gemini`.
 
 Для добавления собственного протокола используется Python entry point \`ai_team.providers\` и контракт \`ProviderAdapter\`. Подробности: [docs/PROVIDER_PLATFORM.md](docs/PROVIDER_PLATFORM.md).
 
@@ -280,6 +317,37 @@ python /путь/к/ai-team/ai_team/telegram_controller.py --root "$PWD"
 
 Пульт предназначен только для личного чата владельца. Не добавляй его в группы. Для остановки нажми `Ctrl+C`.
 
+## Автономная работа (AUTONOMY 3.0)
+
+Система состоит из трёх независимых процессов и продолжает задачи без постоянного участия владельца:
+
+- **Supervisor** (`ai_team/supervisor.py`) — независим от Dispatcher: контролирует Dispatcher и Telegram-процесс, проверяет PID-идентичность (защита от PID reuse), heartbeat и зависания, перезапускает аварийно завершённые компоненты с ограниченным exponential backoff + jitter и бюджетом перезапусков, различает штатную остановку и аварию. Счётчики рестартов, причина последнего падения и время следующей попытки сохраняется на диске и переживают перезапуск Supervisor.
+- **Dispatcher** (`ai_team/dispatcher.py`) — обнаруживает осиротевшие этапы (мёртвые worker-процессы), безопасно восстанавливает их под той же блокировкой задачи, что и оркестратор, возобновляет `interrupted`/`quota_paused`/`router_paused` задачи, когда доступен разрешённый бесплатный маршрут или квота, продолжает auto-pipeline. На время работы держит lease задачи: повторный запуск не создаёт дубликатов исполнителей. Ограниченный backoff после неудачных попыток и уведомление владельца после трёх повторов.
+- **Telegram-пульт** — команда `/supervisor` и блок в `/status` показывают, работают ли Supervisor/Dispatcher/Telegram, число активных процессов и задач в каждой категории, heartbeat, число перезапусков, причину последнего падения, время следующей попытки и необходимость вмешательства. Уведомления (авария, восстановление, пауза задачи, отсутствие бесплатных маршрутов, исчерпание бюджета перезапусков, требуется вмешательство) дедуплицируются и не спамят при циклах рестарта.
+
+Управление и диагностика:
+
+```bash
+scripts/ai-team-service start|stop|restart|status|doctor|logs
+scripts/ai-team-service check-supervisor    # диагностика Supervisor
+scripts/ai-team-service check-dispatcher    # диагностика Dispatcher и leases
+scripts/ai-team-service recover             # отметить осиротевшие задачи interrupted
+scripts/ai-team-service dispatcher status   # leases, очередь, backoff задач
+scripts/ai-team supervisor status           # то же самое через CLI оркестратора
+```
+
+Безопасность автономии: платные маршруты (Tooken Club) никогда не включаются автоматически; при отсутствии подтверждённых бесплатных маршрутов задача остаётся на паузе `router_paused` и владелец получает одно уведомление; исчерпание лимита repair-циклов даёт статус `changes_required` (не «выполнено») с сохранённым контекстом и возможностью ручного продолжения через `resume`. Автоматически выполняются только задачи, запущенные владельцем через `run` (`auto_pipeline`).
+
+### Termux и Android
+
+```bash
+scripts/termux/install-boot.sh   # кладёт хук в ~/.termux/boot/50-ai-team.sh
+```
+
+Хук выполняется при загрузке Android (нужен пакет Termux:Boot), берёт `termux-wake-lock`, если он доступен, и запускает Supervisor; после старта Supervisor сам поднимает Dispatcher и Telegram. `scripts/ai-team-service doctor` показывает heartbeat, число перезапусков, причину последнего падения и запланированную следующую попытку; `scripts/ai-team-service logs` — журналы.
+
+Честно об ограничениях: Android может ограничивать фоновую работу, оптимизировать батарею и принудительно останавливать приложения — **гарантированной работы 24/7 на Android не существует**. Программно обеспечивается корректный перезапуск, восстановление состояния задач и диагностика после того, как ОС разрешила процессы работать. Для длительной работы отключи оптимизацию батареи для Termux и проверяй фактическое состояние командой `doctor`.
+
 ## Где хранятся локальные данные
 
 По умолчанию AI TEAM использует отдельное пространство имён `ai-team`:
@@ -340,4 +408,8 @@ ai-sync docs/ARCHITECTURE.md
 - Нативное хранение API-ключей через `api_manager.py` не реализовано; используются переменные окружения.
 - Реальные запросы Router не запускаются unit-тестами; наличие API-ключа не гарантирует доступ к бесплатному тарифу. Codex CLI требует установленной авторизации и доступной квоты.
 - Telegram-пульт опционален; его включение требует отдельной настройки и ручного запуска.
+- Длительная автономная работа зависит от устройства и ОС: на Android ограничения
+  производителя и оптимизация батареи могут останавливать фоновые процессы
+  (см. «Автономная работа (AUTONOMY 3.0)»); программно гарантируется только
+  восстановление состояния и диагностика после перезапуска.
 - Runtime-state, локальные конфигурации и журналы намеренно не поставляются.

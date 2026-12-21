@@ -7,7 +7,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 from unittest.mock import patch
 
 from ai_team.provider_platform import (
@@ -15,7 +15,6 @@ from ai_team.provider_platform import (
     CallableSecretResolver,
     EnvironmentSecretResolver,
     MappingSecretResolver,
-    ModelSpec,
     ProviderAdapter,
     ProviderPlatformError,
     ProviderRegistry,

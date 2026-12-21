@@ -1,7 +1,83 @@
 #!/usr/bin/env sh
+# AI Team service control (AUTONOMY 3.0 + service-manager compatibility).
+#
+# Supervisor commands (AUTONOMY 3.0):
+#   scripts/ai-team-service {start|stop|restart|status|doctor|logs|run}
+#   scripts/ai-team-service check-supervisor   # диагностика Supervisor
+#   scripts/ai-team-service check-dispatcher   # диагностика Dispatcher/leases
+#   scripts/ai-team-service recover            # осиротевшие задачи -> interrupted
+#   scripts/ai-team-service dispatcher {run|once|status|check} [args...]
+#   scripts/ai-team-service help
+#
+# Service-manager (ai_team.service) passthrough:
+#   scripts/ai-team-service install-autostart [--boot-dir DIR]
+#
+# Project root resolution (later wins): leading `--project-root X`,
+# trailing `--project-root X` (accepted by the Supervisor CLI), then
+# AI_TEAM_PROJECT_ROOT, then $PWD. Target defaults to $PWD.
 set -eu
 AI_TEAM_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 TARGET_ROOT="${AI_TEAM_PROJECT_ROOT:-$PWD}"
 PYTHON_BIN="${PYTHON:-python3}"
 export PYTHONPATH="$AI_TEAM_ROOT${PYTHONPATH:+:$PYTHONPATH}"
-exec "$PYTHON_BIN" -m ai_team.service --project-root "$TARGET_ROOT" "$@"
+
+# Leading service-manager style flags: --project-root X / --project-root=X
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --project-root)
+      if [ "$#" -gt 1 ]; then TARGET_ROOT="$2"; shift 2 || shift
+      else shift; fi
+      ;;
+    --project-root=*)
+      TARGET_ROOT="${1#--project-root=}"; shift ;;
+    *) break ;;
+  esac
+done
+
+CMD="${1:-status}"
+if [ "$#" -gt 0 ]; then shift; fi
+
+usage() {
+  cat <<EOF
+Usage: scripts/ai-team-service {command}
+
+Supervisor (AUTONOMY 3.0):
+  start              запустить Supervisor, Dispatcher и Telegram
+  stop               штатно остановить все компоненты
+  restart            остановить и запустить заново
+  status             состояние процессов, heartbeat, перезапуски, задачи
+  doctor             диагностика Supervisor/Dispatcher/Termux/восстановления
+  logs               журналы Supervisor и компонентов
+  run                foreground-цикл Supervisor (обычно через start)
+  check-supervisor   диагностика Supervisor
+  check-dispatcher   диагностика Dispatcher и leases
+  recover            отметить осиротевшие задачи interrupted
+  dispatcher <cmd>   run|once|status|check — Dispatcher напрямую
+
+Service-manager:
+  install-autostart  Termux:Boot скрипт и service.env (ai_team.service)
+
+Project root: --project-root X | AI_TEAM_PROJECT_ROOT | \$PWD
+EOF
+}
+
+case "$CMD" in
+  install-autostart)
+    exec "$PYTHON_BIN" -m ai_team.service --project-root "$TARGET_ROOT" "$CMD" "$@"
+    ;;
+  start|stop|restart|status|doctor|logs|run|check-supervisor|check-dispatcher|recover)
+    exec "$PYTHON_BIN" -m ai_team.supervisor --root "$TARGET_ROOT" "$CMD" "$@"
+    ;;
+  dispatcher)
+    exec "$PYTHON_BIN" -m ai_team.dispatcher --root "$TARGET_ROOT" "$@"
+    ;;
+  help|usage|-h|--help)
+    usage
+    exit 0
+    ;;
+  *)
+    echo "Unknown command: $CMD" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

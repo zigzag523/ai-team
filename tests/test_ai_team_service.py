@@ -162,6 +162,23 @@ class ServiceStatusAndLogsTests(ServiceTestBase):
 
 
 class ServiceAutostartTests(ServiceTestBase):
+    def test_install_autostart_quotes_project_paths_and_passes_root(self):
+        project = Path(self.temp.name) / "project with spaces"
+        project.mkdir(parents=True)
+        boot_dir = Path(self.temp.name) / "boot hooks"
+        self.assertEqual(service.install_autostart(project, boot_dir=boot_dir), 0)
+
+        env_path = service.service_env_path()
+        env_content = env_path.read_text(encoding="utf-8")
+        self.assertIn("AI_TEAM_PROJECT_ROOT='", env_content)
+        self.assertIn(str(project), env_content)
+        if os.name == "posix":
+            self.assertEqual(env_path.stat().st_mode & 0o777, 0o600)
+
+        script = (boot_dir / "ai-team-service").read_text(encoding="utf-8")
+        self.assertIn('CONFIG_FILE="$HOME/.config/ai-team/service.env"', script)
+        self.assertIn('--project-root "$AI_TEAM_PROJECT_ROOT" start', script)
+
     def test_install_autostart_writes_boot_script_and_env_without_secrets(self):
         boot_dir = Path(self.temp.name) / "boot"
         code = service.install_autostart(self.project, boot_dir=boot_dir)

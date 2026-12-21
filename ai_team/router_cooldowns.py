@@ -16,6 +16,15 @@ INITIAL_BACKOFF_SECONDS = 60
 MAX_BACKOFF_SECONDS = 24 * 60 * 60
 MAX_COOLDOWN_ENTRIES = 256
 
+# Process-local fallback cooldowns, keyed by the resolved cooldown-file path
+# ("" when even the state directory is unavailable). Persistent storage is
+# authoritative whenever it can be read; this fallback only takes over when
+# the persistent store cannot be read or written (corrupt/partial file,
+# permission error, symlink, ...). It guarantees that a route limited during
+# this process is not retried just because the file became unreadable, while
+# never blocking unrelated routes: unknown routes simply have no entry.
+_FALLBACK_COOLDOWNS: dict[str, dict[str, tuple[float, int]]] = {}
+
 
 class RouterCooldownError(RuntimeError):
     pass
@@ -77,15 +86,56 @@ def _write_unlock(stream: Any, path: Path, data: dict) -> None:
 
 
 def route_key(provider: str, model: str) -> str:
-    return f"{provider}/{model}"
+    """Canonical per-route (provider, model) cooldown identity.
+
+    The same Gemini model may be configured as ``gemini-3.5-flash-lite`` or
+    ``models/gemini-3.5-flash-lite``; both denote one route and must share a
+    cooldown, otherwise a cooled-down model could be retried under its alias.
+    """
+    provider_name = str(provider).strip()
+    model_name = str(model).strip()
+    if provider_name == "gemini" and model_name.startswith("models/"):
+        model_name = model_name[len("models/"):]
+    return f"{provider_name}/{model_name}"
 
 
-def route_retry_at(provider: str, model: str, now: float | None = None) -> float | None:
+def _fallback_bucket() -> dict[str, tuple[float, int]]:
+    try:
+        key = str(_paths()[0])
+    except Exception:
+        key = ""
+    bucket = _FALLBACK_COOLDOWNS.setdefault(key, {})
+    if len(bucket) > MAX_COOLDOWN_ENTRIES:
+        now = time.time()
+        for name in [n for n, (retry_at, _f) in bucket.items() if retry_at <= now]:
+            bucket.pop(name, None)
+        while len(bucket) > MAX_COOLDOWN_ENTRIES:
+            bucket.pop(next(iter(bucket)))
+    return bucket
+
+
+def _fallback_retry_at(provider: str, model: str, current: float) -> float | None:
+    try:
+        entry = _fallback_bucket().get(route_key(provider, model))
+    except Exception:
+        return None
+    if entry is not None and entry[0] > current:
+        return float(entry[0])
+    return None
+
+
+def _cooldown_delay(failures: int, retry_after: float | None) -> float:
+    delay = min(INITIAL_BACKOFF_SECONDS * (2 ** (failures - 1)), MAX_BACKOFF_SECONDS)
+    if retry_after is not None:
+        delay = min(max(delay, retry_after), MAX_BACKOFF_SECONDS)
+    return float(delay)
+
+
+def _route_retry_at_persistent(provider: str, model: str, current: float) -> float | None:
     stream, path, data = _read_locked()
     try:
         entry = data["routes"].get(route_key(provider, model))
         retry_at = entry.get("retry_at") if isinstance(entry, dict) else None
-        current = time.time() if now is None else now
         if isinstance(retry_at, (int, float)) and retry_at > current:
             return float(retry_at)
         return None
@@ -94,25 +144,49 @@ def route_retry_at(provider: str, model: str, now: float | None = None) -> float
         stream.close()
 
 
+def route_retry_at(provider: str, model: str, now: float | None = None) -> float | None:
+    """Return the active per-route retry time, or None when the route is ready.
+
+    A missing cooldown file legitimately means "no cooldown" (None). If the
+    persistent store exists but cannot be read (corrupt/partial JSON,
+    permission error, symlink), the process-local fallback learned during
+    this process is consulted instead of raising: a route already limited
+    here stays limited, every other route remains usable.
+    """
+    current = time.time() if now is None else now
+    try:
+        return _route_retry_at_persistent(provider, model, current)
+    except Exception:
+        return _fallback_retry_at(provider, model, current)
+
+
 def mark_route_network_failed(provider: str, model: str) -> float:
     """Bounded cooldown after a connection-level failure (DNS, refused, reset).
 
     The request never produced a response, so the route is cooled down without
     treating it as an HTTP status and without any sleeping.
     """
-    return _mark_route(provider, model, status=None, retry_after=None)
+    return _mark_route(provider, model, status="network", retry_after=None)
+
+
+def _is_cooldown_http_status(status: Any) -> bool:
+    """Accept the established transient statuses and every integer 5xx."""
+    return (
+        isinstance(status, int)
+        and not isinstance(status, bool)
+        and (status in {408, 409, 425, 429} or 500 <= status <= 599)
+    )
 
 
 def mark_route_failed(provider: str, model: str, status: int,
                       retry_after: float | None = None) -> float:
-    if status not in {408, 409, 425, 429, 500, 502, 503, 504}:
+    if not _is_cooldown_http_status(status):
         raise ValueError("Для cooldown допустима только временная HTTP-ошибка.")
     return _mark_route(provider, model, status=status, retry_after=retry_after)
 
 
-def _mark_route(provider: str, model: str, *,
-                status: int | None, retry_after: float | None) -> float:
-    if status is not None and status not in {408, 409, 425, 429, 500, 502, 503, 504}:
+def _validate_mark(status: int | str | None, retry_after: float | None) -> float | None:
+    if status is not None and status != "network" and not _is_cooldown_http_status(status):
         raise ValueError("Для cooldown допустима только временная HTTP-ошибка.")
     if retry_after is not None:
         if (isinstance(retry_after, bool)
@@ -121,15 +195,53 @@ def _mark_route(provider: str, model: str, *,
                 or retry_after < 0):
             raise ValueError("retry_after должно быть конечным числом секунд >= 0.")
         retry_after = min(float(retry_after), float(MAX_BACKOFF_SECONDS))
+    return retry_after
+
+
+def _mark_route(provider: str, model: str, *,
+                status: int | None, retry_after: float | None) -> float:
+    """Mark a route failed, persisting when possible.
+
+    Validation errors raise ValueError as before. Persistence failures
+    (corrupt/unreadable state file) never lose the cooldown: it is kept in
+    the process-local fallback bucket and its retry time is returned.
+    Successful persistent marks are mirrored into the fallback bucket so a
+    later corruption in the same process still honours them.
+    """
+    retry_after = _validate_mark(status, retry_after)
+    key = route_key(provider, model)
+    try:
+        retry_at, failures = _mark_route_persistent(
+            provider, model, status=status, retry_after=retry_after,
+        )
+    except Exception:
+        bucket = _fallback_bucket()
+        previous = bucket.get(key, (0.0, 0))[1]
+        failures = min(previous + 1, 16)
+        retry_at = time.time() + _cooldown_delay(failures, retry_after)
+        bucket[key] = (retry_at, failures)
+        return retry_at
+    try:
+        _fallback_bucket()[key] = (retry_at, failures)
+    except Exception:
+        pass
+    return retry_at
+
+
+def _mark_route_persistent(provider: str, model: str, *,
+                           status: int | None, retry_after: float | None) -> tuple[float, int]:
+    retry_after = _validate_mark(status, retry_after)
     stream, path, data = _read_locked()
     try:
         key = route_key(provider, model)
         old = data["routes"].get(key, {})
-        failures = min(int(old.get("failures", 0)) + 1, 16) if isinstance(old, dict) else 1
-        delay = min(INITIAL_BACKOFF_SECONDS * (2 ** (failures - 1)), MAX_BACKOFF_SECONDS)
-        if retry_after is not None:
-            delay = min(max(delay, retry_after), MAX_BACKOFF_SECONDS)
-        retry_at = time.time() + delay
+        previous_failures = 0
+        if isinstance(old, dict):
+            raw_failures = old.get("failures", 0)
+            if isinstance(raw_failures, int) and not isinstance(raw_failures, bool) and raw_failures > 0:
+                previous_failures = raw_failures
+        failures = min(previous_failures + 1, 16)
+        retry_at = time.time() + _cooldown_delay(failures, retry_after)
         # Keep a bounded registry; expired entries are the first to go.
         if len(data["routes"]) >= MAX_COOLDOWN_ENTRIES:
             now = time.time()
@@ -149,7 +261,7 @@ def _mark_route(provider: str, model: str, *,
             "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         _write_unlock(stream, path, data)
-        return retry_at
+        return retry_at, failures
     except Exception:
         try:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
@@ -160,6 +272,23 @@ def _mark_route(provider: str, model: str, *,
 
 
 def mark_route_success(provider: str, model: str) -> None:
+    """Clear a route cooldown after a success; never fail the success path.
+
+    The process-local fallback entry is always cleared. Persistent clearing
+    is best-effort: an unreadable state file must not turn an already
+    successful provider response into a failure.
+    """
+    try:
+        _fallback_bucket().pop(route_key(provider, model), None)
+    except Exception:
+        pass
+    try:
+        _mark_route_success_persistent(provider, model)
+    except Exception:
+        return
+
+
+def _mark_route_success_persistent(provider: str, model: str) -> None:
     stream, path, data = _read_locked()
     try:
         data["routes"].pop(route_key(provider, model), None)
@@ -179,7 +308,21 @@ def format_retry_time(timestamp: float) -> str:
 
 def cooldown_status() -> str:
     """Return a small local-only summary of provider cooldowns (never credentials)."""
-    stream, path, data = _read_locked()
+    try:
+        stream, path, data = _read_locked()
+    except Exception:
+        now = time.time()
+        try:
+            entries = [
+                f"- {key}: cooldown (локальный fallback); повтор после {format_retry_time(retry_at)} UTC"
+                for key, (retry_at, _failures) in sorted(_fallback_bucket().items())
+                if retry_at > now
+            ]
+        except Exception:
+            entries = []
+        if entries:
+            return "\n".join(entries)
+        return "Нет активных cooldown Router (локальное состояние недоступно)."
     try:
         now = time.time()
         entries = []
@@ -187,9 +330,12 @@ def cooldown_status() -> str:
             if not isinstance(value, dict):
                 continue
             retry_at = value.get("retry_at")
-            if isinstance(retry_at, (int, float)) and retry_at > now:
+            if (
+                isinstance(retry_at, (int, float)) and not isinstance(retry_at, bool)
+                and math.isfinite(float(retry_at)) and retry_at > now
+            ):
                 status = value.get("status")
-                cause = f"HTTP {status}" if status is not None else "network"
+                cause = "network error" if status in ("network", None) else f"HTTP {status}"
                 entries.append(
                     f"- {key}: {cause}; повтор после {format_retry_time(float(retry_at))} UTC"
                 )

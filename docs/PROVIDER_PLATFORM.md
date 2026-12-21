@@ -20,6 +20,10 @@ On systems without \`XDG_CONFIG_HOME\`, the default is \`~/.config/ai-team/provi
 ## Built-in setup: OpenAI-compatible endpoint
 
 Set the secret in the process environment first. Do not put its value in a CLI argument or provider JSON.
+The sanctioned interactive store is the local `.env` loader: `configure-provider --provider <id> --api-key-env NAME --set-api-key`
+prompts with hidden input (`getpass`), writes `${XDG_CONFIG_HOME:-~/.config}/ai-team/.env` atomically with mode `0600`,
+never prints the value, and never overwrites an existing entry. All components (CLI, Supervisor, Dispatcher, Telegram)
+pick the key up through `ai_team.config_health.load_local_env()`.
 
     export ACME_API_KEY='...'
 

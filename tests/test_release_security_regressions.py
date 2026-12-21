@@ -21,9 +21,7 @@ from unittest.mock import patch
 import llm_router
 from ai_team import router_cooldowns
 from ai_team.provider_platform import (
-    AdapterError,
     CallableSecretResolver,
-    MappingSecretResolver,
     ProviderAdapter,
     ProviderPlatformError,
     ProviderRegistry,
@@ -416,8 +414,8 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
     # Paid request uncertainty: a transmitted POST with an unknown outcome
     # must stop immediately, with exactly one request and no fallback.
 
-    def test_paid_http_500_502_503_504_never_retry_or_fallback(self):
-        for status in (408, 500, 502, 503, 504):
+    def test_paid_transient_http_except_429_never_retry_or_fallback(self):
+        for status in (408, 409, 425, 500, 502, 503, 504):
             with self.subTest(status=status):
                 calls = []
 
@@ -1474,6 +1472,31 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
                 ConnectionRefusedError("synthetic connection refusal")
             ),
         )
+
+    def test_config_timeout_is_clamped_to_60_seconds(self):
+        """cap_timeout_seconds был не подключён: set-limit timeout_seconds=3600
+        уходил в HTTP-запрос как есть, MAX_TIMEOUT_SECONDS=60 не применялся."""
+        seen: list[float] = []
+
+        def opener(request, timeout):
+            seen.append(timeout)
+            raise urllib.error.URLError(ConnectionRefusedError("synthetic refusal"))
+
+        provider_id = "timeout-clamp-unit"
+        registry = self._registry((
+            (provider_id, "free", False, f"https://{provider_id}.example/v1"),
+        ), opener=opener)
+        config = self._config([(provider_id, "model-a")], max_fallbacks=0)
+        config["limits"]["timeout_seconds"] = 3600  # как после set-limit
+        router = self._router(config, registry, opener)
+        with patch("llm_router.time.sleep", lambda _seconds: None), patch(
+            "ai_team.router_cooldowns.time.time", return_value=1000.0
+        ):
+            with self.assertRaises(Exception):
+                router.generate("planner", "timeout clamp probe")
+        self.assertTrue(seen, "opener должен был получить таймаут запроса")
+        self.assertTrue(all(value <= 60 for value in seen), seen)
+        self.assertEqual(seen[0], 60)
 
     def test_network_cooldown_expires_without_sleeping(self):
         provider = "expiry-unit"

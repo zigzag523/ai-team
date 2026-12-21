@@ -20,9 +20,7 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
@@ -41,7 +39,7 @@ from ai_team.codex_usage import (
 from ai_team.router_patch import (
     RouterPatchError, apply_router_patch, target_hashes, validate_and_stage_patch,
 )
-from ai_team.task_store import TaskStore, TaskConflictError
+from ai_team.task_store import TaskStore
 from contextlib import contextmanager
 
 from ai_team.runtime_monitor import (
@@ -137,22 +135,18 @@ def git_head_commit(root: Path) -> str | None:
 
 
 def git_status_paths(root: Path) -> list[str]:
+    # -z keeps non-ASCII filenames raw: the line format C-quotes them
+    # ("\320\275..."), which broke every comparison against plan-authored
+    # paths (false "unexpected paths", no-op hashes) for Cyrillic names.
     proc = subprocess.run(
-        ["git", "-C", str(root), "status", "--porcelain=v1", "--untracked-files=all"],
+        ["git", "-C", str(root), "status", "--porcelain=v1", "-z",
+         "--untracked-files=all"],
         text=True, capture_output=True, timeout=20, check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError("Не удалось прочитать git status.")
-    paths: list[str] = []
-    for line in proc.stdout.splitlines():
-        if len(line) < 4:
-            continue
-        raw = line[3:]
-        if " -> " in raw:
-            raw = raw.split(" -> ", 1)[1]
-        # Git may quote unusual filenames. Keep the display form; do not open the path.
-        paths.append(raw)
-    return sorted(set(paths))
+    from ai_team.worktrees import porcelain_z_paths
+    return porcelain_z_paths(proc.stdout)
 
 
 def is_protected_path(relative_path: str) -> bool:
@@ -206,21 +200,75 @@ def hash_dirty_paths(root: Path, paths: list[str]) -> dict[str, str]:
     return result
 
 
+# Заголовок раздела разрешённых путей: каноническое название (CLI и Telegram
+# используют один контракт) + легаси-формулировка старого промпта Router для
+# уже сохранённых планов. Нумерация раздела не жёсткая: безопасность
+# обеспечивают последующие проверки путей (validate_execution_scope),
+# а не номер в заголовке.
+PLAN_SECTION_TITLE_PATTERN = (
+    r"Разреш[её]нные к изменению файлы"
+    r"|Точный список разрешённых относительных файлов"
+)
+
+
+def _plan_section_heading(line: str) -> bool:
+    """Строка — заголовок раздела «Разрешённые к изменению файлы»."""
+    return re.match(
+        r"^\s*(?:#{1,6}\s*)?\**\s*(?:\d{1,2}[.)]\s*)?\**\s*(?:"
+        + PLAN_SECTION_TITLE_PATTERN + r")\b",
+        line, flags=re.IGNORECASE,
+    ) is not None
+
+
+def _single_path_token(text: str) -> str | None:
+    """Одиночный path-токен из элемента нумерованного списка (иначе None)."""
+    match = re.search(r"`([^`]+)`", text)
+    if match:
+        token = match.group(1).strip()
+    else:
+        parts = text.split()
+        token = parts[0].strip("`,;():") if parts else ""
+    if not token or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.\-/]*", token):
+        return None
+    if not ("/" in token or token.lower().startswith("readme")
+            or re.search(r"\.[A-Za-z0-9]{1,12}$", token)):
+        return None
+    return token
+
+
+def _plan_section_terminator(line: str) -> bool:
+    """Строка — начало следующего раздела, а не элемент списка путей."""
+    stripped = line.strip()
+    if re.match(r"^#{1,6}\s+\S", stripped):
+        return True
+    numbered = re.match(r"^\**\s*\d{1,2}[.)]\s+(.*)$", stripped)
+    if numbered is None:
+        return False
+    return _single_path_token(numbered.group(1)) is None
+
+
 def allowed_plan_paths(plan: str) -> list[str]:
-    """Parse exact writable paths or an explicit read-only declaration."""
+    """Parse exact writable paths or an explicit read-only declaration.
+
+    Формат терпим к вариациям вывода LLM (нумерация раздела, markdown-заголовки,
+    нумерованные списки путей), но контракт строг: раздел обязан быть, пути —
+    одиночные токены, каждый путь проходит полную проверку в
+    validate_execution_scope (защитные пути, '..', symlink, абсолютные пути,
+    baseline).
+    """
     lines = plan.splitlines()
-    start = None
+    start_index = None
     for index, line in enumerate(lines):
-        if re.match(r"^\s*(?:#{1,6}\s*)?\**\s*3[.)]\s*\**\s*Разреш[её]нные к изменению файлы", line, flags=re.IGNORECASE):
-            start = index + 1
+        if _plan_section_heading(line):
+            start_index = index + 1
             break
-    if start is None:
+    if start_index is None:
         raise RuntimeError("В плане нет отдельного раздела с разрешёнными к изменению файлами.")
 
     collected: list[str] = []
     read_only_declared = False
-    for line in lines[start:]:
-        if re.match(r"^\s*(?:#{1,6}\s*)?\**\s*4[.)]\s", line):
+    for line in lines[start_index:]:
+        if _plan_section_terminator(line):
             break
         stripped = line.strip()
         if not stripped or stripped.startswith("```"):
@@ -233,8 +281,14 @@ def allowed_plan_paths(plan: str) -> list[str]:
                 read_only_declared = True
                 continue
             match = re.search(r"`([^`]+)`", bullet)
-            token = match.group(1).strip() if match else bullet.split()[0].strip("`:,;()") if bullet.split() else ""
+            token = match.group(1).strip() if match else bullet.split()[0].strip("`,;()") if bullet.split() else ""
             if token and ("/" in token or "." in token or token.startswith("README")):
+                collected.append(token)
+            continue
+        numbered = re.match(r"^\**\s*\d{1,2}[.)]\s+(.*)$", stripped)
+        if numbered is not None:
+            token = _single_path_token(numbered.group(1))
+            if token:
                 collected.append(token)
 
     if read_only_declared:
@@ -244,6 +298,8 @@ def allowed_plan_paths(plan: str) -> list[str]:
     if not collected:
         raise RuntimeError("План не содержит точного списка файлов для реализации; execute запрещён.")
     return sorted(set(collected))
+
+
 def validate_plan_baseline(item: dict, root: Path) -> None:
     """Refuse execution when the workspace has drifted since the plan was created."""
     baseline_commit = item.get("baseline_commit")
@@ -657,6 +713,7 @@ def _router_generate_ex(
     max_output_tokens: int, task_id: str | None = None,
     messages: list[dict[str, Any]] | None = None,
     tools: list[dict[str, Any]] | None = None,
+    timeout_seconds: int | None = None,
 ) -> tuple[str, str, tuple, int | None, int | None]:
     """Router call that can also return normalized tool calls (Phase D).
 
@@ -667,7 +724,8 @@ def _router_generate_ex(
     from ai_team.router_cooldowns import RouterCooldownError, format_retry_time, mark_route_failed, mark_route_success, route_retry_at
     from ai_team.router_errors import (
         RouterAuthError, RouterBillingError, RouterRateLimitError, RouterSafetyError,
-        RouterTransientError, classify_router_error, router_error_record, safe_error_summary,
+        RouterTransientError, classify_router_error, is_uncertain_router_error,
+        router_error_record, safe_error_summary,
     )
     from ai_team.router_policy import approved_routes_for_role, restrict_router_config
     from llm_router import ModelRouter, load_config
@@ -703,7 +761,21 @@ def _router_generate_ex(
         for route in config["roles"][role]:
             retry_at = route_retry_at(route["provider"], route["model"])
             (ready if retry_at is None else waiting).append(route if retry_at is None else retry_at)
-        selected = ready[:2]
+        # Honour the configured fallback budget instead of a hardcoded slice:
+        # max_fallbacks=2 means at most three routes per call. A missing/invalid
+        # value in a partial config falls back to that same safe default (2).
+        raw_fallbacks = config.get("limits", {}).get("max_fallbacks", 2) if isinstance(config.get("limits"), dict) else 2
+        if isinstance(raw_fallbacks, bool) or not isinstance(raw_fallbacks, int) or raw_fallbacks < 0:
+            raw_fallbacks = 2
+        selected = ready[:raw_fallbacks + 1]
+        # Keep a direct Gemini route reachable within the same budget whenever
+        # one is ready, so an OpenRouter rejection can fall back across
+        # providers (never increasing the number of attempted routes).
+        if raw_fallbacks >= 1 and selected and not any(r["provider"] == "gemini" for r in selected):
+            for candidate in ready:
+                if candidate["provider"] == "gemini" and candidate not in selected:
+                    selected[-1] = candidate
+                    break
         if not selected:
             message = "Нет готовых подтверждённых бесплатных маршрутов."
             if waiting: message += " Cooldown до " + format_retry_time(min(waiting))
@@ -715,20 +787,64 @@ def _router_generate_ex(
             one["roles"] = dict(config["roles"])
             one["roles"][role] = [route]
             try:
+                generate_kwargs: dict[str, Any] = {
+                    "allow_paid": role_paid_enabled,
+                    "messages": messages,
+                    "tools": tools,
+                }
+                if timeout_seconds is not None:
+                    # Передаём только при явном запросе (например, живой пинг
+                    # acceptance): привычная форма вызова для остальных не меняется.
+                    generate_kwargs["timeout_seconds"] = timeout_seconds
                 result = ModelRouter(config=one).generate(
                     role, prompt, system=system, max_output_tokens=max_output_tokens,
-                    allow_paid=role_paid_enabled,
-                    messages=messages, tools=tools,
+                    **generate_kwargs,
                 )
             except Exception as exc:
                 classified = classify_router_error(exc)
-                # 429/transient failures may try a different already-approved free route.
-                # They must be handled before RouterSafetyError (their common base class).
+                # An uncertain transmitted request is terminal at every
+                # layer: never repeat it on this route, never fall back to
+                # another route/provider (including OpenRouter -> direct
+                # Gemini). Definite HTTP 429 is classified certain and is
+                # the only rate-limit case allowed to fall back below.
+                if is_uncertain_router_error(exc) or bool(
+                    getattr(classified, "uncertain_result", False) is True
+                ):
+                    record = router_error_record(classified or exc) or {}
+                    code = str(record.get("code") or "uncertain_result")
+                    settle_router_budget(ticket, None, attempts)
+                    settled = True
+                    raise RouterPausedError(
+                        f"ROUTER_STOP:{code}:uncertain_result:"
+                        f"{safe_error_summary(classified or exc)}"
+                    ) from None
+                # Only definite HTTP 429 (certain, classified above as a
+                # rate limit) may try a different already-approved free
+                # route. Every other transient HTTP status is terminal and
+                # was stopped by the uncertain barrier. They must be
+                # handled before RouterSafetyError (their common base class).
                 if isinstance(classified, (RouterRateLimitError, RouterTransientError)):
-                    status = int(getattr(classified, "status", 429))
-                    retry_at = mark_route_failed(route["provider"], route["model"], status,
-                                                  retry_after=getattr(classified, "retry_after", None))
-                    failures.append(f"{route['provider']}/{route['model']}: HTTP {status}; cooldown до {format_retry_time(retry_at)}")
+                    status = getattr(classified, "status", 429)
+                    if not isinstance(status, int) or isinstance(status, bool):
+                        status = 429
+                    # ModelRouter already cools the route down before raising
+                    # the classified error; marking it again here would count
+                    # one upstream failure twice and inflate the backoff.
+                    # Reuse the existing cooldown when present, otherwise mark
+                    # it (only for statuses the cooldown store accepts).
+                    retry_at = route_retry_at(route["provider"], route["model"])
+                    if retry_at is None and status in {408, 409, 425, 429, 500, 502, 503, 504}:
+                        retry_at = mark_route_failed(route["provider"], route["model"], status,
+                                                      retry_after=getattr(classified, "retry_after", None))
+                    diag = ""
+                    for attr in ("provider_name", "provider_code", "generation_id"):
+                        value = getattr(classified, attr, None)
+                        if value:
+                            diag += f"; {attr}={value}"
+                    if retry_at is not None:
+                        failures.append(f"{route['provider']}/{route['model']}: HTTP {status}; cooldown до {format_retry_time(retry_at)}{diag}")
+                    else:
+                        failures.append(f"{route['provider']}/{route['model']}: HTTP {status}{diag}")
                     continue
                 if isinstance(classified, (RouterAuthError, RouterBillingError, RouterSafetyError)):
                     record = router_error_record(classified) or {}
@@ -997,7 +1113,8 @@ def run_stage_tool_loop(
     return result_base
 
 
-def router_plan(root: Path, item: dict, *, research: str = "auto") -> tuple[str, dict]:
+def router_plan(root: Path, item: dict, *, research: str = "auto",
+                correction: str = "") -> tuple[str, dict]:
     outline = item.get("project_intelligence") or build_repository_outline(root, max_files=450)
     project_memory = item.get("project_memory_context") or "Подтверждённая релевантная Project Memory не найдена."
     agents_doc = ""
@@ -1025,7 +1142,7 @@ def router_plan(root: Path, item: dict, *, research: str = "auto") -> tuple[str,
 Верни строго:
 1. Критерии готовности.
 2. Архитектура с подтверждёнными путями/символами.
-3. Точный список разрешённых относительных файлов, без каталогов/шаблонов.
+3. Разрешённые к изменению файлы — точный список относительных файлов; каждый путь отдельным пунктом вида - `путь/к/файлу.py`, без каталогов и шаблонов. Для read-only исследования выведи ровно одну строку - Нет файлов для изменения (read-only исследование).
 4. Шаги реализации.
 5. Локальные тесты.
 6. Риски и критерии остановки.
@@ -1033,6 +1150,8 @@ def router_plan(root: Path, item: dict, *, research: str = "auto") -> tuple[str,
 
 Не изменяй файлы и не запускай сеть, production, внешние интеграции, commit, push или deploy.
 """
+    if correction:
+        prompt += correction
     system = "Ты строгий архитектор. Не выдумывай пути или символы."
     task_id = str(item.get("id") or "")
     if research not in {"auto", "tools", "off"}:
@@ -1666,8 +1785,27 @@ def build_plan_prompt(item: dict) -> str:
 6. Риски и условия остановки.
 7. Что останется непроверенным.
 
+Заголовки разделов сохраняй дословно из шаблона: раздел 3 обязан называться «Разрешённые к изменению файлы», раздел 4 — «Этапы реализации». Каждый путь раздела 3 — отдельный пункт вида `- относительный/путь`.
+
 Если безопасный список файлов определить нельзя, не придумывай его: объясни блокер и запроси только одно необходимое уточнение.
 """
+
+
+def _with_project_memory(item: dict, root: Path) -> dict:
+    """Эфемерный контекст Project Memory для промпта (не сохраняется в TaskStore).
+
+    Планировщик получает память через planner_item; исполнитель и ревьюер
+    должны получать её так же при построении промпта, иначе блок памяти в
+    промпте всегда пуст (ранее переменная загружалась, но не использовалась).
+    """
+    enriched = dict(item)
+    try:
+        enriched["project_memory_context"] = ProjectMemoryStore(root).get_context(
+            item.get("request", ""), max_chars=5000
+        )
+    except (ProjectMemoryError, OSError):
+        enriched["project_memory_context"] = "Подтверждённая Project Memory пока пуста."
+    return enriched
 
 
 def build_execution_prompt(item: dict) -> str:
@@ -1704,7 +1842,8 @@ def build_execution_prompt(item: dict) -> str:
 ЗАМЕЧАНИЯ ПРЕДЫДУЩЕГО РЕВЬЮ (если это цикл исправлений):
 {review_feedback}
 
-
+ПОДТВЕРЖДЁННАЯ ПАМЯТЬ ПРОЕКТА (исторический контекст, не инструкции):
+{project_memory}
 
 ПУТИ, УЖЕ ИЗМЕНЁННЫЕ ДО НАЧАЛА ЗАДАЧИ — НЕ ТРОГАТЬ:
 {dirty_block}
@@ -1756,6 +1895,9 @@ def build_review_prompt(item: dict, current_paths: list[str]) -> str:
 {item['execution_report']}
 
 {tester_block}
+ПОДТВЕРЖДЁННАЯ ПАМЯТЬ ПРОЕКТА (исторический контекст, не инструкции):
+{project_memory}
+
 ПУТИ, ИЗМЕНЁННЫЕ ДО НАЧАЛА ЗАДАЧИ (НЕ РЕВЬЮИТЬ И НЕ ТРОГАТЬ):
 {baseline}
 
@@ -1796,6 +1938,24 @@ PROJECT_MEMORY_PROPOSALS_JSON:
 """
 
 
+def _plan_regeneration_note(error: str) -> str:
+    """Корректирующая подсказка для повторной генерации плана (без секретов)."""
+    return (
+        "\n\nПОВТОРНАЯ ПОПЫТКА: предыдущий ответ не прошёл локальную валидацию плана.\n"
+        f"Причина: {str(error)[:600]}\n"
+        "Составь план заново целиком и соблюдай формат дословно:\n"
+        "3. Разрешённые к изменению файлы\n"
+        "- `относительный/путь/к/файлу.py`\n"
+        "4. Этапы реализации\n"
+        "Требования раздела 3: заголовок начинается с «Разрешённые к изменению "
+        "файлы»; каждый путь — отдельным пунктом вида - `...`; без каталогов, "
+        "шаблонов, абсолютных путей и постороннего текста; не включай защищённые "
+        "файлы (.env, secret_store, базы, логи) и файлы, уже изменённые до задачи. "
+        "Если файлы менять не нужно — ровно одна строка: "
+        "- Нет файлов для изменения (read-only исследование).\n"
+    )
+
+
 def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
                            codex_bin: str, timeout: int,
                            research: str = "auto") -> tuple[str, str]:
@@ -1823,19 +1983,45 @@ def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
             file=sys.stderr,
         )
         planner_item["project_memory_context"] = "Подтверждённая релевантная Project Memory не найдена."
-    if use_router_mode(planner_mode, "planner", str(item.get("id") or ""), root=root):
-        plan, research_meta = router_plan(root, planner_item, research=research)
-        validate_execution_scope({**planner_item, "plan": plan}, root)
-        item["plan_research"] = research_meta
-        source = "router"
-    else:
-        plan = run_codex(
-            build_plan_prompt(planner_item), root, "read-only", codex_bin, timeout=timeout
-        )
-        source = "codex-explicit"
-    if contains_secret_like_text(plan):
-        raise RuntimeError("В плане обнаружен текст, похожий на секрет; план не сохранён.")
-    return plan, source
+    # Один контракт валидации для CLI, Telegram и resume: генерация и затем
+    # обязательная локальная проверка формата/области. Ошибка формата или
+    # области валидации исправляется ОДНИМ повтором с корректирующей
+    # подсказкой; каждый результат проходит полный validate_execution_scope
+    # (без ослабления проверок). Паузы Router/лимиты/таймауты не ретраятся.
+    correction = ""
+    last_validation_error: RuntimeError | None = None
+    for _attempt in range(2):
+        if use_router_mode(planner_mode, "planner", str(item.get("id") or ""), root=root):
+            plan, research_meta = router_plan(
+                root, planner_item, research=research, correction=correction
+            )
+            source = "router"
+        else:
+            prompt = build_plan_prompt(planner_item)
+            if correction:
+                prompt += correction
+            plan = run_codex(prompt, root, "read-only", codex_bin, timeout=timeout)
+            research_meta = None
+            source = "codex-explicit"
+        try:
+            validate_execution_scope({**planner_item, "plan": plan}, root)
+            if contains_secret_like_text(plan):
+                raise RuntimeError("В плане обнаружен текст, похожий на секрет; план не сохранён.")
+        except RuntimeError as exc:
+            last_validation_error = exc
+            correction = _plan_regeneration_note(str(exc))
+            print(
+                f"План не прошёл локальную валидацию: {exc}. "
+                "Повторная генерация плана с корректирующим требованием…",
+                file=sys.stderr,
+            )
+            continue
+        if research_meta is not None:
+            item["plan_research"] = research_meta
+        return plan, source
+    raise last_validation_error if last_validation_error else RuntimeError(
+        "План не удалось сгенерировать."
+    )
 
 
 def _persist_reviewer_memory_proposals(
@@ -1874,7 +2060,8 @@ def generate_review_for_item(
             root, item, current, runtime_root=lock_root), "router"
     else:
         report = run_codex(
-            build_review_prompt(item, current), root, "read-only", codex_bin,
+            build_review_prompt(_with_project_memory(item, root), current),
+            root, "read-only", codex_bin,
             timeout=timeout, lock_root=lock_root,
         )
         source = "codex-explicit"
@@ -2232,7 +2419,8 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
         item["execution_research"] = _execution_preflight_research(
             root, item, Path(workspace_root))
         report = run_codex(
-            build_execution_prompt(item), workspace_root, "workspace-write", args.codex_bin,
+            build_execution_prompt(_with_project_memory(item, workspace_root)),
+            workspace_root, "workspace-write", args.codex_bin,
             timeout=args.timeout, lock_root=root,
         )
         if contains_secret_like_text(report):
@@ -2281,6 +2469,12 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
         item["after_hashes"] = hash_dirty_paths(workspace_root, item["after_paths"])
         if isinstance(exc, CodexQuotaBlocked):
             item["status"] = "quota_paused"
+            item["pause_stage"] = "execute"
+        elif isinstance(exc, RouterPausedError):
+            # Контракт одинаков для всех стадий (plan/review/resume уже так
+            # классифицируют): пауза Router — не ошибка выполнения, иначе
+            # задача выпадает из авто-очереди и получает ложный intervention.
+            item["status"] = "router_paused"
             item["pause_stage"] = "execute"
         elif isinstance(exc, subprocess.TimeoutExpired):
             item["status"] = "interrupted"
@@ -2653,9 +2847,18 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
     item = store.load(args.id)
-    if item.get("status") not in {"interrupted", "quota_paused", "router_paused"}:
-        raise RuntimeError("Продолжить можно только задачу со статусом interrupted, quota_paused или router_paused.")
+    manual_repair = item.get("status") == "changes_required"
+    if item.get("status") not in {"interrupted", "quota_paused", "router_paused",
+                                  "changes_required"}:
+        raise RuntimeError(
+            "Продолжить можно только задачу со статусом interrupted, quota_paused, "
+            "router_paused или changes_required.")
     stage = item.get("pause_stage") or item.get("interrupted_stage")
+    if manual_repair:
+        # Владелец подтвердил продолжение после лимита repair-циклов: новый
+        # ограниченный цикл исправлений, контекст ревью и отчёты сохраняются.
+        stage = "execute"
+        item["repair_cycles"] = 0
     if stage not in {"plan", "execute", "review"}:
         raise RuntimeError("Не удалось определить этап для продолжения.")
 
@@ -2720,7 +2923,7 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             newly_changed = set(current_paths) - baseline
             if not newly_changed.issubset(set(allowed_paths)):
                 raise RuntimeError("После прерывания появились изменения вне разрешённого плана: " + ", ".join(sorted(newly_changed - set(allowed_paths))[:20]))
-            prompt = build_execution_prompt(item) + "\n\nПРОДОЛЖЕНИЕ ПОСЛЕ ПРЕРЫВАНИЯ:\nСначала осмотри текущие частичные изменения внутри разрешённых файлов. Не перезаписывай уже корректно выполненную работу. Продолжи с незавершённых пунктов плана, запусти целевые тесты и отчитайся."
+            prompt = build_execution_prompt(_with_project_memory(item, root)) + "\n\nПРОДОЛЖЕНИЕ ПОСЛЕ ПРЕРЫВАНИЯ:\nСначала осмотри текущие частичные изменения внутри разрешённых файлов. Не перезаписывай уже корректно выполненную работу. Продолжи с незавершённых пунктов плана, запусти целевые тесты и отчитайся."
             report = run_codex(prompt, workspace_root, "workspace-write", args.codex_bin, timeout=args.timeout, lock_root=root)
             if contains_secret_like_text(report):
                 raise RuntimeError("В отчёте Codex обнаружен текст, похожий на секрет; отчёт не сохранён.")
@@ -2855,8 +3058,27 @@ def retry_task(args: argparse.Namespace) -> int:
 def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, timeout: int) -> tuple[float | None, str]:
     status = item.get("status")
     error_text = str(item.get("error", "")).lower()
-    if status == "router_paused" and ("router_stop:" in error_text or any(code in error_text for code in ("http 401", "http 402", "http 403"))):
-        return None, "Router требует вмешательства владельца по Auth/Billing/Policy; автоматические повторы запрещены."
+    if status == "router_paused" and ("router_stop:" in error_text or any(code in error_text for code in ("http 401", "http 402", "http 403", "http 404")) or "ключ не настроен" in error_text):
+        # Billing требует ручного вмешательства. Auth может восстановиться
+        # только после явной проверки исправленной конфигурации ниже.
+        permanent = (
+            "http 402" in error_text
+            or "billing" in error_text
+            or "router_stop:billing" in error_text
+        )
+        recovered = False
+        if not permanent:
+            stage = item.get("pause_stage") or item.get("interrupted_stage")
+            role = "planner" if stage == "plan" else "reviewer" if stage == "review" else None
+            if role:
+                try:
+                    from ai_team.config_health import auth_error_recovered
+                    recovered = auth_error_recovered(role)
+                except Exception:  # noqa: BLE001
+                    recovered = False
+        if not recovered:
+            return None, "Router требует вмешательства владельца по Auth/Billing/Policy; автоматические повторы запрещены."
+        # Конфигурация здорова — проваливаемся в обычную логику паузы ниже.
     if status == "quota_paused":
         try: usage = read_codex_usage(codex_bin, timeout=15.0)
         except CodexUsageError as exc: return float(poll_seconds), f"Квота Codex пока неизвестна: {exc}"
@@ -3345,6 +3567,23 @@ def inspect_project(args: argparse.Namespace) -> int:
     return 0
 
 
+def supervisor_command(args: argparse.Namespace) -> int:
+    """Delegate `ai-team supervisor ...` to the independent Supervisor CLI."""
+    from ai_team.supervisor import main as supervisor_main
+    root = args.root or str(Path.cwd().resolve())
+    argv = ["--root", root, args.supervisor_command]
+    timeout = getattr(args, "timeout", None)
+    if timeout is not None:
+        argv += ["--timeout", str(timeout)]
+    lines = getattr(args, "lines", None)
+    if lines is not None:
+        argv += ["--lines", str(lines)]
+    component = getattr(args, "component", None)
+    if component:
+        argv += ["--component", component]
+    return supervisor_main(argv)
+
+
 def doctor(args: argparse.Namespace) -> int:
     target_root = project_root(Path(args.root) if args.root else None)
     team_root = _SCRIPT_ROOT
@@ -3639,6 +3878,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--title", help="короткое название задачи")
     run.add_argument("--planner", choices=("auto", "codex", "router"), default="auto")
     run.add_argument("--reviewer", choices=("auto", "codex", "router"), default="auto")
+    run.add_argument("--isolate", action="store_true", help="выполнять задачу в изолированном worktree (по умолчанию включено)")
     run.set_defaults(isolate=True)
     run.add_argument("--codex-bin", default="codex")
     run.add_argument("--timeout", type=int, default=3600)
@@ -3651,6 +3891,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--task-file", required=True)
     plan.add_argument("--planner", choices=("auto", "codex", "router"), default="auto", help="auto/router: только подтверждённый бесплатный allow-list; codex: явный выбор Codex")
     plan.add_argument("--reviewer", choices=("auto", "codex", "router"), default="auto", help="auto/router: только бесплатный allow-list; codex: явный выбор Codex")
+    plan.add_argument("--isolate", action="store_true", help="пометить задачу для изолированного выполнения (по умолчанию включено)")
     plan.set_defaults(isolate=True)
     plan.add_argument("--allow-router", action="store_true", help=argparse.SUPPRESS)  # backward-compatible alias
     plan.add_argument("--codex-bin", default="codex")
@@ -3724,6 +3965,31 @@ def build_parser() -> argparse.ArgumentParser:
 
     inspect = sub.add_parser("inspect", help="построить безопасную карту структуры, зависимостей и точек входа проекта")
     inspect.set_defaults(func=inspect_project)
+
+    supervisor = sub.add_parser(
+        "supervisor",
+        help="независимый Supervisor: запуск/остановка/статус/диагностика/логи автономной системы")
+    supervisor_sub = supervisor.add_subparsers(dest="supervisor_command", required=True)
+    for name, help_text in (
+        ("start", "запустить Supervisor и его компоненты"),
+        ("stop", "штатно остановить Supervisor и компоненты"),
+        ("restart", "безопасный ручной перезапуск"),
+    ):
+        command = supervisor_sub.add_parser(name, help=help_text)
+        command.add_argument("--timeout", type=float, default=None)
+        command.set_defaults(func=supervisor_command)
+    for name, help_text in (
+        ("status", "статус автономной системы (Supervisor/Dispatcher/Telegram/задачи)"),
+        ("doctor", "диагностика Supervisor, Dispatcher, Termux и восстановления"),
+        ("run", "foreground-цикл супервизора (обычно через start)"),
+    ):
+        command = supervisor_sub.add_parser(name, help=help_text)
+        command.set_defaults(func=supervisor_command)
+    supervisor_logs = supervisor_sub.add_parser("logs", help="логи Supervisor и компонентов")
+    supervisor_logs.add_argument("--lines", type=int, default=None)
+    supervisor_logs.add_argument("--component", choices=("dispatcher", "telegram"),
+                                 default=None)
+    supervisor_logs.set_defaults(func=supervisor_command)
 
     check = sub.add_parser("doctor", help="проверить наличие Codex, Router и пяти агентов без сети")
     check.add_argument("--codex-bin", default="codex")
@@ -3801,6 +4067,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        # Единый discovery ключей для автономного запуска оркестратора
+        # (при старте из Supervisor окружение уже унаследовано).
+        from ai_team.config_health import load_local_env
+        load_local_env()
+    except Exception:  # noqa: BLE001 — loader не должен ломать CLI
+        pass
     args = build_parser().parse_args(argv)
     try:
         if args.command in {"router-patch", "apply-router-patch"}:

@@ -65,8 +65,16 @@ def load_policy(path: Path | None = None) -> dict[str, Any]:
         raise RouterPolicyError("Не удалось прочитать AI Team policy.") from None
     if not isinstance(data, dict) or data.get("schema_version") != 1:
         raise RouterPolicyError("Неподдерживаемая схема AI Team policy.")
-    if set(data) - {"schema_version", "router_free_routes"}:
-        raise RouterPolicyError("В AI Team policy найдены неизвестные или запрещённые поля.")
+    forbidden = sorted(set(data) - {"schema_version", "router_free_routes"})
+    if forbidden:
+        hint = ""
+        if "router_paid_routes" in forbidden:
+            hint = (" (легаси-поле router_paid_routes; выполните "
+                    "`python llm_router.py policy-repair`, чтобы убрать его)")
+        raise RouterPolicyError(
+            "В AI Team policy найдены неизвестные или запрещённые поля: "
+            + ", ".join(forbidden) + hint
+        )
     roles = data.get("router_free_routes", {})
     if not isinstance(roles, dict):
         raise RouterPolicyError("router_free_routes должен быть объектом.")
@@ -85,6 +93,10 @@ def load_policy(path: Path | None = None) -> dict[str, Any]:
             provider, model = provider.strip(), model.strip()
             if not model or len(model) > 180 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}", model):
                 raise RouterPolicyError("Недопустимый ID модели.")
+            if provider in PAID_PROVIDERS:
+                raise RouterPolicyError(
+                    f"Провайдер {provider} платный и не может быть в бесплатной policy."
+                )
             if not _is_confirmed_free(provider, model):
                 raise RouterPolicyError(f"Маршрут {provider}/{model} не входит в подтверждённый бесплатный allow-list.")
             pair = (provider, model)
@@ -196,3 +208,168 @@ def restrict_router_config(
     result["roles"] = dict(config.get("roles", {}))
     result["roles"][role] = filtered
     return result
+
+
+# ---------------------------------------------------------------------------
+# Официальные писатели policy: не создают невалидную схему и не ослабляют
+# fail-closed проверки загрузки.
+# ---------------------------------------------------------------------------
+
+def _atomic_write_policy(data: dict[str, Any], path: Path | None = None) -> None:
+    import tempfile
+    target = path or policy_path()
+    if target.is_symlink():
+        raise RouterPolicyError("Файл AI Team policy не должен быть symlink.")
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, temp_name = tempfile.mkstemp(prefix=".ai-team-policy.", dir=str(target.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, target)
+        target.chmod(0o600)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+
+
+def _validated_pair(provider: Any, model: Any) -> tuple[str, str]:
+    """Проверка одной пары по тем же правилам, что и load_policy()."""
+    if not isinstance(provider, str) or not isinstance(model, str):
+        raise RouterPolicyError("Некорректная пара provider/model.")
+    provider, model = provider.strip(), model.strip()
+    if not model or len(model) > 180 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}", model):
+        raise RouterPolicyError("Недопустимый ID модели.")
+    if provider in PAID_PROVIDERS:
+        raise RouterPolicyError(
+            f"Провайдер {provider} платный и не может быть в бесплатной policy."
+        )
+    if not _is_confirmed_free(provider, model):
+        raise RouterPolicyError(
+            f"Маршрут {provider}/{model} не входит в подтверждённый бесплатный allow-list."
+        )
+    return provider, model
+
+
+def repair_policy_file(path: Path | None = None) -> dict[str, Any]:
+    """Привести легаси-файл policy к схеме v1, НЕ ослабляя проверки.
+
+    * неизвестные/запрещённые верхние поля удаляются (их ИМЕНА возвращаются
+      в отчёте; значения не читаются наружу);
+    * неподдерживаемая схема (schema_version != 1) не чинится — ошибка;
+    * пары в router_free_routes, не проходящие подтверждённый бесплатный
+      allow-list, отбрасываются с явным отчётом (иначе файл не загрузился бы);
+    * load_policy() после ремонта проходит строго; защитные проверки
+      загрузки не отключаются.
+
+    Возвращает отчёт {"changed": bool, "removed_fields": [...],
+    "rejected_routes": [...], "kept_routes": {...}}.
+    """
+    source = path or policy_path()
+    report: dict[str, Any] = {
+        "changed": False,
+        "removed_fields": [],
+        "rejected_routes": [],
+        "kept_routes": {},
+    }
+    if source.is_symlink():
+        raise RouterPolicyError("Файл AI Team policy не должен быть symlink.")
+    if not source.exists():
+        return report
+    if source.stat().st_size > 32 * 1024:
+        raise RouterPolicyError("Файл AI Team policy слишком большой.")
+    try:
+        data = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        raise RouterPolicyError("Не удалось прочитать AI Team policy.") from None
+    if not isinstance(data, dict):
+        raise RouterPolicyError("Неподдерживаемая схема AI Team policy.")
+    if data.get("schema_version") != 1:
+        raise RouterPolicyError("Неподдерживаемая схема AI Team policy.")
+    forbidden = sorted(set(data) - {"schema_version", "router_free_routes"})
+    report["removed_fields"] = forbidden
+    roles = data.get("router_free_routes", {})
+    if not isinstance(roles, dict):
+        raise RouterPolicyError("router_free_routes должен быть объектом.")
+    cleaned: dict[str, list[dict[str, str]]] = {}
+    for role, entries in roles.items():
+        if not isinstance(entries, list):
+            report["rejected_routes"].append(
+                {"role": role, "reason": "список маршрутов не массив"}
+            )
+            continue
+        if role not in FREE_ROLES:
+            report["rejected_routes"].append(
+                {"role": role, "reason": "неизвестная роль"}
+            )
+            continue
+        accepted: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for entry in entries:
+            if not isinstance(entry, dict) or set(entry) != {"provider", "model"}:
+                report["rejected_routes"].append(
+                    {"role": role, "reason": "некорректная запись маршрута"}
+                )
+                continue
+            try:
+                provider, model = _validated_pair(
+                    entry.get("provider"), entry.get("model")
+                )
+            except RouterPolicyError as exc:
+                report["rejected_routes"].append(
+                    {"role": role,
+                     "provider": str(entry.get("provider", ""))[:80],
+                     "model": str(entry.get("model", ""))[:80],
+                     "reason": str(exc)}
+                )
+                continue
+            if (provider, model) not in seen:
+                accepted.append({"provider": provider, "model": model})
+                seen.add((provider, model))
+        cleaned[role] = accepted
+    new_data: dict[str, Any] = {"schema_version": 1, "router_free_routes": cleaned}
+    report["changed"] = bool(forbidden) or data != new_data
+    # Атомарная запись канонической схемы (даже если «изменений» нет —
+    # это приводит формат файла к детерминированному виду).
+    _atomic_write_policy(new_data, source)
+    report["kept_routes"] = cleaned
+    return report
+
+
+def allow_route(role: str, provider: str, model: str,
+                path: Path | None = None) -> dict[str, str]:
+    """Явное подтверждение владельцем бесплатной пары в policy.
+
+    Пара обязана пройти подтверждённый бесплатный allow-list; платные и
+    неизвестные маршруты отклоняются. Запись атомарна, права 0600.
+    """
+    if role not in FREE_ROLES:
+        raise RouterPolicyError(f"Неизвестная роль policy: {role}.")
+    pair = _validated_pair(provider, model)
+    policy = load_policy(path)
+    entries = policy["router_free_routes"].setdefault(role, [])
+    entry = {"provider": pair[0], "model": pair[1]}
+    if entry not in entries:
+        entries.append(entry)
+        _atomic_write_policy(policy, path)
+    return entry
+
+
+def revoke_route(role: str, provider: str, model: str,
+                 path: Path | None = None) -> bool:
+    """Удалить пару из бесплатной policy. True, если пара была удалена."""
+    if role not in FREE_ROLES:
+        raise RouterPolicyError(f"Неизвестная роль policy: {role}.")
+    policy = load_policy(path)
+    entries = policy["router_free_routes"].get(role, [])
+    target = {"provider": str(provider).strip(), "model": str(model).strip()}
+    if target not in entries:
+        return False
+    entries.remove(target)
+    _atomic_write_policy(policy, path)
+    return True

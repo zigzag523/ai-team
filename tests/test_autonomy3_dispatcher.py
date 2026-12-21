@@ -1,0 +1,829 @@
+"""AUTONOMY 3.0 — Dispatcher lifecycle, recovery and router-safety tests.
+
+Covers mandatory scenarios 12–17, 19, 20 plus orphaned workers, failure
+backoff, auto-pipeline continuation and quota pauses.  No network and no model
+calls: every execution path is intercepted by a fake runner or a fake quota
+probe; the paid-route tests use a real Router Policy file.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from ai_team import dispatcher as disp
+from ai_team import leases as leases_mod
+from ai_team import notify as notify_mod
+from ai_team import supervision as sup
+from ai_team.task_store import TaskStore
+
+TEAM_ROOT = Path(__file__).resolve().parents[1]
+ORCHESTRATOR = TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py"
+
+
+def load_orchestrator():
+    spec = importlib.util.spec_from_file_location(
+        "ai_team_orchestrator_autonomy3", ORCHESTRATOR)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    return module
+
+
+class CapturingSender:
+    def __init__(self):
+        self.records: list[tuple[str, str]] = []
+
+    def __call__(self, event, text):
+        self.records.append((event, text))
+
+    def events(self, event=None):
+        return [name for name, _ in self.records if event is None or name == event]
+
+
+class FakeRunner:
+    """Records orchestrator invocations and returns scripted exit codes."""
+
+    def __init__(self):
+        self.calls: list[list[str]] = []
+        self.codes: list[int] = []
+        self.handler = None  # optional callable(args) -> int | None
+
+    def __call__(self, args, timeout):
+        self.calls.append(list(args))
+        if self.handler is not None:
+            result = self.handler(list(args))
+            if result is not None:
+                return result
+        if self.codes:
+            return self.codes.pop(0)
+        return 0
+
+
+class DispatcherFixture(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self._old_env = {name: os.environ.get(name)
+                         for name in ("XDG_STATE_HOME", "XDG_CONFIG_HOME")}
+        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.temp.name) / "config")
+
+        def restore_env():
+            for name, value in self._old_env.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        self.addCleanup(restore_env)
+
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir()
+        self._git("init")
+        self._git("-c", "user.email=ai-team@test", "-c", "user.name=ai-team",
+                  "commit", "--allow-empty", "-m", "baseline")
+        (self.root / "file.txt").write_text("baseline\n", encoding="utf-8")
+        self._git("add", "file.txt")
+        self._git("-c", "user.email=ai-team@test", "-c", "user.name=ai-team",
+                  "commit", "-m", "add file")
+
+        self.store = TaskStore(self.root)
+        self.runner = FakeRunner()
+        self.sender = CapturingSender()
+        self.now_value = 1_000_000.0
+        self.notifier = notify_mod.Notifier(
+            self.root, sender=self.sender, now=lambda: self.now_value)
+        self.dispatcher = self.make_dispatcher()
+
+    def _git(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.root), *args],
+            capture_output=True, text=True, timeout=20, check=True)
+
+    def make_dispatcher(self, **kwargs) -> disp.Dispatcher:
+        kwargs.setdefault("runner", self.runner)
+        kwargs.setdefault("notifier", self.notifier)
+        kwargs.setdefault("interval", 30.0)
+        kwargs.setdefault("poll_seconds", 60)
+        kwargs.setdefault("now", lambda: self.now_value)
+        return disp.Dispatcher(self.root, **kwargs)
+
+    def create_task(self, status: str, **fields) -> dict:
+        item = self.store.create(fields.pop("title", "Test task"),
+                                 fields.pop("request", "Do the thing"), [])
+        item = self.store.load(item["id"])
+        item["status"] = status
+        item.update(fields)
+        self.store.save(item)
+        return item
+
+    def write_policy(self, free: dict) -> None:
+        # AUTONOMY 2 policy schema: only confirmed FREE routes are allowed;
+        # any paid/legacy key makes load_policy() fail closed.
+        path = Path(os.environ["XDG_CONFIG_HOME"]) / "ai-team" / "ai-team-policy.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "schema_version": 1,
+            "router_free_routes": free,
+        }), encoding="utf-8")
+
+    FREE_ROUTE = {"provider": "gemini", "model": "gemini-3.5-flash-lite"}
+
+
+# ---------------------------------------------------------------------------
+# Сценарий 12: незавершённая задача возобновляется
+# ---------------------------------------------------------------------------
+
+class Scenario12ResumeTests(DispatcherFixture):
+    def test_scenario12_unfinished_task_is_resumed(self):
+        item = self.create_task("interrupted", interrupted_stage="plan",
+                                recovery_paths=[], recovery_hashes={})
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "ran")
+        self.assertEqual(self.runner.calls, [["resume", item["id"]]])
+        # Lease released after the run — no stale lease left behind.
+        self.assertEqual(leases_mod.scan_leases(self.root), [])
+
+    def test_scenario12_auto_pipeline_continues_with_watch(self):
+        item = self.create_task("reviewed", auto_pipeline=True)
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "ran")
+        self.assertEqual(self.runner.calls[0][0], "watch")
+        self.assertEqual(self.runner.calls[0][1], item["id"])
+
+    def test_manual_planned_task_is_never_executed_without_owner(self):
+        # Owner confirmation is mandatory: no auto_pipeline → no execution.
+        self.create_task("planned", auto_pipeline=False)
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "idle")
+        self.assertEqual(self.runner.calls, [])
+
+
+# ---------------------------------------------------------------------------
+# Сценарий 13: worktree не теряет изменения
+# ---------------------------------------------------------------------------
+
+class Scenario13WorktreeTests(DispatcherFixture):
+    def test_scenario13_dispatcher_never_touches_user_changes(self):
+        (self.root / "file.txt").write_text("user work in progress\n", encoding="utf-8")
+        paths = ["file.txt"]
+        hashes = {"file.txt": "recorded-hash"}
+        item = self.create_task("interrupted", interrupted_stage="execute",
+                                recovery_paths=paths, recovery_hashes=hashes)
+        self.dispatcher.step()
+        self.assertEqual(self.runner.calls, [["resume", item["id"]]])
+        # The dispatcher itself performed no writes into the worktree.
+        self.assertEqual((self.root / "file.txt").read_text(encoding="utf-8"),
+                         "user work in progress\n")
+        status = subprocess.run(["git", "-C", str(self.root), "status", "--porcelain"],
+                                capture_output=True, text=True, check=True).stdout
+        self.assertIn("file.txt", status)
+
+    def test_scenario13_real_resume_refuses_when_worktree_diverged(self):
+        orchestrator = load_orchestrator()
+        (self.root / "file.txt").write_text("changed after crash\n", encoding="utf-8")
+        current_paths = orchestrator.git_status_paths(self.root)
+        current_hashes = orchestrator.hash_dirty_paths(self.root, current_paths)
+        # Record recovery state from an earlier moment, then let the file drift.
+        item = self.create_task(
+            "interrupted", interrupted_stage="plan",
+            recovery_paths=current_paths,
+            recovery_hashes={path: "stale-hash" for path in current_paths},
+        )
+        args = SimpleNamespace(root=str(self.root), id=item["id"],
+                               codex_bin="codex", timeout=10)
+        with self.assertRaises(RuntimeError):
+            orchestrator.resume_task(args)
+        # Nothing was rewritten: worktree and task status stay intact.
+        self.assertEqual((self.root / "file.txt").read_text(encoding="utf-8"),
+                         "changed after crash\n")
+        self.assertEqual(self.store.load(item["id"])["status"], "interrupted")
+
+    def test_scenario13_resume_succeeds_when_worktree_matches_recovery(self):
+        orchestrator = load_orchestrator()
+        (self.root / "file.txt").write_text("partial work\n", encoding="utf-8")
+        paths = orchestrator.git_status_paths(self.root)
+        hashes = orchestrator.hash_dirty_paths(self.root, paths)
+        item = self.create_task("interrupted", interrupted_stage="plan",
+                                recovery_paths=paths, recovery_hashes=hashes,
+                                baseline_paths=[], baseline_hashes={})
+        args = SimpleNamespace(root=str(self.root), id=item["id"],
+                               codex_bin="codex", timeout=10)
+        # The plan stage needs a model: patch it out and verify state handling.
+        with patch.object(orchestrator, "generate_plan_for_item",
+                          return_value=("PLAN\nРазрешённые файлы: file.txt", "router")):
+            orchestrator.resume_task(args)
+        self.assertEqual(self.store.load(item["id"])["status"], "planned")
+        self.assertEqual((self.root / "file.txt").read_text(encoding="utf-8"),
+                         "partial work\n")
+
+
+# ---------------------------------------------------------------------------
+# Сценарий 14: устаревший lease обрабатывается безопасно
+# ---------------------------------------------------------------------------
+
+class Scenario14LeaseTests(DispatcherFixture):
+    def test_scenario14_stale_lease_is_reclaimed_safely(self):
+        item = self.create_task("interrupted", interrupted_stage="plan",
+                                recovery_paths=[], recovery_hashes={})
+        dead = subprocess.Popen(["true"])
+        dead.wait(timeout=5)
+        leases_mod.acquire_lease(self.root, item["id"], stage="execute",
+                                 pid=dead.pid)
+        self.assertTrue(Path(leases_mod.lease_path(self.root, item["id"])).exists())
+        reclaimed = leases_mod.reclaim_stale_leases(self.root)
+        self.assertEqual([lease["task_id"] for lease in reclaimed], [item["id"]])
+        self.assertEqual(leases_mod.scan_leases(self.root), [])
+        # With the stale lease gone the task proceeds.
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "ran")
+
+    def test_scenario14_live_foreign_lease_blocks_double_execution(self):
+        item = self.create_task("interrupted", interrupted_stage="plan",
+                                recovery_paths=[], recovery_hashes={})
+        holder = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: (holder.kill(), holder.wait(timeout=5)))
+        leases_mod.acquire_lease(self.root, item["id"], stage="execute",
+                                 pid=holder.pid)
+        # Alive owner → never reclaimed, never overtaken.
+        self.assertEqual(leases_mod.reclaim_stale_leases(self.root), [])
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "idle")
+        self.assertEqual(self.runner.calls, [], "второй исполнитель не запущен")
+        # Owner dies → the lease becomes stale and the task may continue.
+        holder.kill()
+        holder.wait(timeout=5)
+        self.assertEqual(len(leases_mod.reclaim_stale_leases(self.root)), 1)
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "ran")
+
+
+# ---------------------------------------------------------------------------
+# Сценарий 15: нет бесплатных моделей — задача на паузе, без busy loop
+# ---------------------------------------------------------------------------
+
+class Scenario15NoFreeRoutesTests(DispatcherFixture):
+    def test_scenario15_task_stays_paused_without_free_routes(self):
+        self.write_policy({"planner": []})
+        item = self.create_task("router_paused", pause_stage="plan",
+                                planner_mode="router", error="provider error")
+        first = self.dispatcher.step()
+        self.assertEqual(first["action"], "idle")
+        # Sleep is clamped to the scan interval: cheap local re-checks, not a
+        # busy loop and not a model-request loop.
+        self.assertLessEqual(first["wait"], self.dispatcher.interval)
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(self.store.load(item["id"])["status"], "router_paused")
+        self.assertIn("no_free_routes", self.sender.events())
+        # No busy loop: repeated steps keep waiting and do not re-notify.
+        second = self.dispatcher.step()
+        self.assertEqual(second["action"], "idle")
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(len(self.sender.events("no_free_routes")), 1)
+
+    def test_scenario15_missing_policy_always_pauses_never_pays(self):
+        item = self.create_task("router_paused", pause_stage="plan",
+                                planner_mode="auto", error="x")
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "idle")
+        self.assertEqual(self.runner.calls, [])
+
+
+# ---------------------------------------------------------------------------
+# Сценарий 16: появился доступный маршрут — задача продолжается
+# ---------------------------------------------------------------------------
+
+class Scenario16RouteAvailableTests(DispatcherFixture):
+    def test_scenario16_resume_starts_when_route_appears(self):
+        self.write_policy({"planner": []})
+        item = self.create_task("router_paused", pause_stage="plan",
+                                planner_mode="router", error="cooldown")
+        self.assertEqual(self.dispatcher.step()["action"], "idle")
+        self.assertEqual(self.runner.calls, [])
+        # Owner adds an approved free route.
+        self.write_policy({"planner": [dict(self.FREE_ROUTE)]})
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "ran")
+        self.assertEqual(self.runner.calls, [["resume", item["id"]]])
+
+    def test_scenario16_cooldown_defers_then_route_runs(self):
+        self.write_policy({"planner": [dict(self.FREE_ROUTE)]})
+        cooldown_path = (Path(os.environ["XDG_STATE_HOME"]) / "ai-team"
+                         / "router-cooldowns.json")
+        cooldown_path.parent.mkdir(parents=True, exist_ok=True)
+        cooldown_path.write_text(json.dumps({
+            "schema_version": 1,
+            "routes": {"gemini/gemini-3.5-flash-lite": {
+                "failures": 2,
+                "status": 429,
+                "retry_at": self.now_value + 500,
+            }},
+        }), encoding="utf-8")
+        item = self.create_task("router_paused", pause_stage="plan",
+                                planner_mode="router", error="rate limited")
+        first = self.dispatcher.step()
+        self.assertEqual(first["action"], "idle",
+                         "маршрут в cooldown — возобновления ещё нет")
+        self.assertEqual(self.runner.calls, [])
+        # Cooldown expires.
+        self.now_value += 600
+        second = self.dispatcher.step()
+        self.assertEqual(second["action"], "ran")
+        self.assertEqual(self.runner.calls, [["resume", item["id"]]])
+
+
+# ---------------------------------------------------------------------------
+# Сценарий 17: платный маршрут не используется автоматически
+# ---------------------------------------------------------------------------
+
+class Scenario17PaidSafetyTests(DispatcherFixture):
+    def test_scenario17_paid_approval_never_substitutes_for_free_routes(self):
+        # The owner explicitly approved paid planner usage (llm_router config)…
+        config_path = Path(os.environ["XDG_CONFIG_HOME"]) / "ai-team" / "router.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps({
+            "schema_version": 1,
+            "paid_roles": ["planner"],
+            "roles": {},
+        }), encoding="utf-8")
+        # …but the free allow-list is empty: the dispatcher must wait, never
+        # fall back to the paid approval.
+        self.write_policy({"planner": []})
+        item = self.create_task("router_paused", pause_stage="plan",
+                                planner_mode="router", error="x")
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "idle")
+        self.assertEqual(self.runner.calls, [],
+                         "платный маршрут не запускается автоматически")
+        self.assertIn("no_free_routes", self.sender.events())
+        # Tooken Club is not even a Router provider in AUTONOMY 2.
+        import llm_router
+        self.assertNotIn("tookenclub", set(llm_router.PROVIDERS))
+
+    def test_scenario17_unconfirmed_or_paid_policy_fails_closed(self):
+        # A paid/legacy key in the policy file is rejected outright…
+        from ai_team.router_policy import RouterPolicyError, load_policy
+        path = Path(os.environ["XDG_CONFIG_HOME"]) / "ai-team" / "ai-team-policy.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        legacy_key = "router_" + "paid_routes"
+        path.write_text(json.dumps({
+            "schema_version": 1,
+            "router_free_routes": {},
+            legacy_key: {"planner": [{"provider": "tookenclub",
+                                      "model": "paid-model"}]},
+        }), encoding="utf-8")
+        with self.assertRaises(RouterPolicyError):
+            load_policy()
+        # …and the dispatcher treats the corrupt policy as "no free routes":
+        # the task stays paused with no model calls.
+        item = self.create_task("router_paused", pause_stage="plan",
+                                planner_mode="router", error="x")
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "idle")
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(self.store.load(item["id"])["status"], "router_paused")
+
+    def test_scenario17_unconfirmed_route_in_free_list_fails_closed(self):
+        # A route outside the confirmed free allow-list cannot even be stored.
+        from ai_team.router_policy import RouterPolicyError, load_policy
+        path = Path(os.environ["XDG_CONFIG_HOME"]) / "ai-team" / "ai-team-policy.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "schema_version": 1,
+            "router_free_routes": {"planner": [
+                {"provider": "gemini", "model": "gemini-3-pro"}]},
+        }), encoding="utf-8")
+        with self.assertRaises(RouterPolicyError):
+            load_policy()
+        item = self.create_task("router_paused", pause_stage="plan",
+                                planner_mode="router", error="x")
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "idle")
+        self.assertEqual(self.runner.calls, [])
+
+    def test_route_config_error_requires_owner_not_retries(self):
+        item = self.create_task("router_paused", pause_stage="review",
+                                reviewer_mode="router",
+                                error="HTTP 401 unauthorized")
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "idle")
+        self.assertEqual(self.runner.calls, [])
+        self.assertIn("intervention_required", self.sender.events())
+
+
+# ---------------------------------------------------------------------------
+# Сценарий 18: лимит repair-циклов не даёт ложного COMPLETE
+# ---------------------------------------------------------------------------
+
+class Scenario18RepairLimitTests(DispatcherFixture):
+    def test_scenario18_repair_limit_ends_in_changes_required(self):
+        orchestrator = load_orchestrator()
+        item = self.create_task(
+            "reviewed", auto_pipeline=True, repair_cycles=2,
+            review_report="Замечания ревью.\nВердикт: CHANGES_REQUIRED")
+        executed, reviewed = [], []
+
+        def fake_execute(args):
+            executed.append(args.id)
+            current = self.store.load(args.id)
+            current["status"] = "executed"
+            self.store.save(current)
+
+        def fake_review(args, current_paths, reviewer_mode, codex_bin, timeout,
+                        **kwargs):
+            reviewed.append(args.id)
+            current = self.store.load(args.id)
+            current["status"] = "reviewed"
+            current["review_report"] = "Замечания ревью.\nВердикт: CHANGES_REQUIRED"
+            self.store.save(current)
+            return ("CHANGES_REQUIRED", "router")
+
+        with patch.object(orchestrator, "execute_task", side_effect=fake_execute), \
+                patch.object(orchestrator, "review_task",
+                             side_effect=lambda args: fake_review(
+                                 args, [], "auto", "codex", 10)):
+            code = orchestrator.continue_auto_pipeline(self.root, item["id"],
+                                                       "codex", 10)
+        self.assertEqual(code, 1)
+        final = self.store.load(item["id"])
+        self.assertEqual(final["status"], "changes_required",
+                         "исчерпание лимита не должно быть COMPLETE/reviewed")
+        self.assertIn("циклов исправления", final.get("error", ""))
+        # The loop was bounded: it stopped instead of repairing forever.
+        self.assertEqual(executed, [])
+        self.assertEqual(reviewed, [])
+
+    def test_repair_cycles_increment_until_bounded_stop(self):
+        orchestrator = load_orchestrator()
+        plan = ("План\n"
+                "1) Шаг\n"
+                "3) Разрешённые к изменению файлы:\n"
+                "- `file.txt`\n"
+                "4) Проверка\n")
+        item = self.create_task(
+            "reviewed", auto_pipeline=True, repair_cycles=0, plan=plan,
+            review_report="Вердикт: CHANGES_REQUIRED")
+        executed, reviewed = [], []
+
+        def fake_execute(args):
+            executed.append(args.id)
+            current = self.store.load(args.id)
+            current["status"] = "executed"
+            self.store.save(current)
+
+        def fake_review(args):
+            reviewed.append(args.id)
+            current = self.store.load(args.id)
+            current["status"] = "reviewed"
+            current["review_report"] = "Вердикт: CHANGES_REQUIRED"
+            self.store.save(current)
+
+        with patch.object(orchestrator, "execute_task", side_effect=fake_execute), \
+                patch.object(orchestrator, "review_task", side_effect=fake_review):
+            code = orchestrator.continue_auto_pipeline(self.root, item["id"],
+                                                       "codex", 10)
+        self.assertEqual(code, 1)
+        final = self.store.load(item["id"])
+        self.assertEqual(final["status"], "changes_required")
+        self.assertEqual(final.get("repair_cycles"), 2)
+        self.assertEqual(len(executed), 2, "ровно MAX_REPAIR_CYCLES исправлений")
+        self.assertEqual(len(reviewed), 2)
+
+
+# ---------------------------------------------------------------------------
+# Сценарий 19: graceful shutdown не повреждает TaskStore
+# ---------------------------------------------------------------------------
+
+class Scenario19ShutdownTests(DispatcherFixture):
+    def _spawn_dispatcher(self, *extra_args) -> subprocess.Popen:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(TEAM_ROOT)
+        return subprocess.Popen(
+            [sys.executable, "-m", "ai_team.dispatcher", "--root",
+             str(self.root), "run", *extra_args],
+            env=env, cwd=str(self.root), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def _wait_heartbeat(self, timeout=15.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            beat = sup.read_heartbeat(self.root, "dispatcher")
+            if beat is not None and sup.process_matches(beat.get("pid"),
+                                                        beat.get("identity")):
+                return beat
+            time.sleep(0.1)
+        raise AssertionError("dispatcher heartbeat did not appear")
+
+    def test_scenario19_sigterm_keeps_taskstore_intact(self):
+        item = self.create_task("planned", auto_pipeline=False)
+        process = self._spawn_dispatcher("--interval", "1")
+        self.addCleanup(lambda: (process.poll() is None and process.kill(),
+                                 process.wait(timeout=5)))
+        self._wait_heartbeat()
+        process.send_signal(signal.SIGTERM)
+        stdout, _ = process.communicate(timeout=20)
+        self.assertEqual(process.returncode, 0,
+                         f"ожидался graceful exit: {stdout}")
+        # TaskStore still loads, the task record is valid and uncorrupted.
+        items = TaskStore(self.root).list()
+        self.assertEqual([entry["id"] for entry in items], [item["id"]])
+        loaded = TaskStore(self.root).load(item["id"])
+        self.assertEqual(loaded["status"], "planned")
+        self.assertIsInstance(loaded["revision"], int)
+        state_dir = sup.supervision_dir(self.root)
+        self.assertEqual(list(state_dir.glob("*.corrupt-*")), [])
+        for path in state_dir.glob("*.json"):
+            json.loads(path.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Сценарий 20: повторный запуск не создаёт дубликатов
+# ---------------------------------------------------------------------------
+
+class Scenario20DuplicateStartTests(DispatcherFixture):
+    def test_scenario20_second_dispatcher_instance_exits_with_code_3(self):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(TEAM_ROOT)
+        first = subprocess.Popen(
+            [sys.executable, "-m", "ai_team.dispatcher", "--root",
+             str(self.root), "run", "--interval", "1"],
+            env=env, cwd=str(self.root), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: (first.poll() is None and first.kill(),
+                                 first.wait(timeout=5)))
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            beat = sup.read_heartbeat(self.root, "dispatcher")
+            if beat and sup.process_matches(beat.get("pid"), beat.get("identity")):
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("first dispatcher did not start")
+
+        second = subprocess.run(
+            [sys.executable, "-m", "ai_team.dispatcher", "--root",
+             str(self.root), "run"],
+            env=env, cwd=str(self.root), capture_output=True, text=True, timeout=30)
+        self.assertEqual(second.returncode, 3,
+                         f"второй экземпляр должен быть отклонён: {second.stdout}{second.stderr}")
+
+        # Only one heartbeat/lease footprint exists while two attempted to run.
+        self.assertEqual(len(list(sup.supervision_dir(self.root).glob(
+            "heartbeat-dispatcher.json"))), 1)
+        self.assertEqual(leases_mod.scan_leases(self.root), [])
+
+        first.send_signal(signal.SIGTERM)
+        first.communicate(timeout=20)
+        self.assertEqual(first.returncode, 0)
+
+        # A restart after a graceful stop works and stays single-instance.
+        third = subprocess.run(
+            [sys.executable, "-m", "ai_team.dispatcher", "--root",
+             str(self.root), "once"],
+            env=env, cwd=str(self.root), capture_output=True, text=True, timeout=30)
+        self.assertEqual(third.returncode, 0, third.stdout + third.stderr)
+
+    def test_unit_single_instance_lock(self):
+        other = self.make_dispatcher()
+        self.dispatcher.acquire_instance_lock()
+        try:
+            with self.assertRaises(sup.DuplicateInstanceError):
+                other.acquire_instance_lock()
+        finally:
+            self.dispatcher.release_instance_lock()
+        other.acquire_instance_lock()  # free again after release
+        other.release_instance_lock()
+
+
+# ---------------------------------------------------------------------------
+# Осиротевшие worker-процессы и активные этапы
+# ---------------------------------------------------------------------------
+
+class OrphanedWorkerTests(DispatcherFixture):
+    def test_orphaned_executing_stage_is_marked_interrupted_then_resumed(self):
+        (self.root / "file.txt").write_text("partial\n", encoding="utf-8")
+        item = self.create_task("executing", active_stage="execute")
+
+        def handler(args):
+            # Simulate a successful resume advancing the task.
+            current = self.store.load(item["id"])
+            current["status"] = "planned"
+            current["active_stage"] = ""
+            self.store.save(current)
+            return 0
+
+        self.runner.handler = handler
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "ran")
+        self.assertEqual(self.runner.calls, [["resume", item["id"]]])
+        intermediate = self.store.load(item["id"])
+        # Recovery snapshot was recorded before resuming.
+        self.assertIn(intermediate["status"], {"interrupted", "planned"})
+        final = self.store.load(item["id"])
+        self.assertEqual(final["status"], "planned")
+        self.assertEqual((self.root / "file.txt").read_text(encoding="utf-8"),
+                         "partial\n")
+
+    def test_live_lock_holder_skips_task(self):
+        item = self.create_task("executing", active_stage="execute")
+        with leases_mod.hold_task_lock(self.root, item["id"]) as acquired:
+            self.assertTrue(acquired)
+            result = self.dispatcher.step()
+        self.assertEqual(result["action"], "idle")
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(self.store.load(item["id"])["status"], "executing")
+
+    def test_restarted_dispatcher_reclaims_orphan_lease_before_work(self):
+        item = self.create_task("interrupted", interrupted_stage="plan",
+                                recovery_paths=[], recovery_hashes={})
+        dead = subprocess.Popen(["true"])
+        dead.wait(timeout=5)
+        leases_mod.acquire_lease(self.root, item["id"], pid=dead.pid)
+        # Simulates run() startup: reclaim then dispatch.
+        reclaimed = leases_mod.reclaim_stale_leases(self.root)
+        self.assertEqual(len(reclaimed), 1)
+        self.assertEqual(self.dispatcher.step()["action"], "ran")
+
+
+# ---------------------------------------------------------------------------
+# Backoff после неудачных попыток и интервенция
+# ---------------------------------------------------------------------------
+
+class FailureBackoffTests(DispatcherFixture):
+    def test_repeated_failures_back_off_then_request_intervention(self):
+        item = self.create_task("interrupted", interrupted_stage="plan",
+                                recovery_paths=[], recovery_hashes={})
+        self.runner.codes = [2, 2, 2, 2]
+        first = self.dispatcher.step()
+        self.assertEqual(first["action"], "ran")
+        # Immediate retry is suppressed by the failure backoff.
+        second = self.dispatcher.step()
+        self.assertEqual(second["action"], "idle")
+        self.assertEqual(len(self.runner.calls), 1)
+        # After the backoff expires the attempt repeats.
+        self.now_value += 61
+        self.assertEqual(self.dispatcher.step()["action"], "ran")
+        self.now_value += 123
+        self.assertEqual(self.dispatcher.step()["action"], "ran")
+        # Third failure → owner alert, still no infinite loop.
+        self.assertIn("intervention_required", self.sender.events())
+        alerts = self.sender.events("intervention_required")
+        self.assertEqual(len(alerts), 1)
+        # Still inside the third failure's backoff window: no fourth attempt.
+        self.now_value += 100
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "idle")
+        self.assertEqual(len(self.runner.calls), 3)
+        self.assertEqual(len(self.sender.events("intervention_required")), 1)
+
+    def test_progress_resets_failure_backoff(self):
+        item = self.create_task("interrupted", interrupted_stage="plan",
+                                recovery_paths=[], recovery_hashes={})
+        self.runner.codes = [2]
+
+        def handler(args):
+            if len(self.runner.calls) == 1:
+                return 2  # first attempt fails
+            current = self.store.load(item["id"])
+            current["status"] = "planned"
+            self.store.save(current)
+            return 0
+
+        self.runner.handler = handler
+        self.dispatcher.step()
+        self.now_value += 61
+        self.dispatcher.step()
+        state = disp._load_dispatcher_state(self.root)
+        self.assertNotIn(item["id"], state["task_failures"],
+                         "успешный прогресс сбрасывает backoff")
+
+
+# ---------------------------------------------------------------------------
+# Квота Codex: пауза и возобновление (Stage D)
+# ---------------------------------------------------------------------------
+
+class QuotaPauseTests(DispatcherFixture):
+    def test_quota_blocked_pauses_without_busy_loop(self):
+        probe_calls = []
+
+        def probe(now):
+            probe_calls.append(now)
+            return False, "лимит исчерпан", 120.0
+
+        dispatcher = self.make_dispatcher(quota_probe=probe)
+        item = self.create_task("quota_paused", pause_stage="plan",
+                                planner_mode="codex")
+        result = dispatcher.step()
+        self.assertEqual(result["action"], "idle")
+        self.assertEqual(self.runner.calls, [])
+        self.assertGreaterEqual(result["wait"], 15)
+        dispatcher.step()
+        self.assertEqual(len(probe_calls), 2, "probe вызывается, но без спама")
+        self.assertEqual(self.runner.calls, [])
+
+    def test_quota_available_resumes_task(self):
+        dispatcher = self.make_dispatcher(
+            quota_probe=lambda now: (True, "ок", 0.0))
+        item = self.create_task("quota_paused", pause_stage="execute",
+                                planner_mode="codex")
+        result = dispatcher.step()
+        self.assertEqual(result["action"], "ran")
+        self.assertEqual(self.runner.calls, [["resume", item["id"]]])
+
+    def test_unknown_quota_defers_instead_of_retrying_models(self):
+        dispatcher = self.make_dispatcher(
+            quota_probe=lambda now: (False, "неизвестно", 60.0))
+        self.create_task("quota_paused", pause_stage="plan")
+        result = dispatcher.step()
+        self.assertEqual(result["action"], "idle")
+        self.assertEqual(self.runner.calls, [])
+
+
+# ---------------------------------------------------------------------------
+# Ручное продолжение после лимита repair-циклов (Stage E: resume changes_required)
+# ---------------------------------------------------------------------------
+
+class ResumeChangesRequiredTests(DispatcherFixture):
+    def test_resume_changes_required_starts_fresh_manual_repair_round(self):
+        orchestrator = load_orchestrator()
+        plan = ("План\n"
+                "1) Шаг\n"
+                "3) Разрешённые к изменению файлы:\n"
+                "- `file.txt`\n"
+                "4) Проверка\n")
+        item = self.create_task(
+            "changes_required", auto_pipeline=True, repair_cycles=2, plan=plan,
+            review_report="Вердикт: CHANGES_REQUIRED",
+            review_feedback="Исправь обработку файла",
+            execution_report="прежний отчёт", allowed_paths=["file.txt"],
+            after_paths=[], after_hashes={},
+            baseline_paths=[], baseline_hashes={})
+        prompts: list[str] = []
+
+        def fake_run_codex(prompt, root, sandbox, codex_bin, timeout=None, **kwargs):
+            prompts.append(prompt)
+            return "новый отчёт исполнителя"
+
+        def fake_generate_review(root, task, current, mode, codex_bin, timeout,
+                                 lock_root=None):
+            return ("Все замечания закрыты.\nВердикт: APPROVE", "router")
+
+        with patch.object(orchestrator, "run_codex", side_effect=fake_run_codex), \
+                patch.object(orchestrator, "generate_review_for_item",
+                             side_effect=fake_generate_review):
+            args = SimpleNamespace(root=str(self.root), id=item["id"],
+                                   codex_bin="codex", timeout=10)
+            code = orchestrator.resume_task(args)
+        self.assertEqual(code, 0)
+        final = self.store.load(item["id"])
+        self.assertEqual(final["status"], "reviewed",
+                         "ручное продолжение доводит задачу до завершения")
+        self.assertEqual(final.get("repair_cycles"), 0,
+                         "новый ручной цикл получает свежий лимит repair")
+        self.assertTrue(prompts, "execute должен был выполниться")
+        self.assertIn("Исправь обработку файла", prompts[0],
+                      "контекст ревью сохраняется для исполнителя")
+
+    def test_resume_rejects_unsupported_status(self):
+        orchestrator = load_orchestrator()
+        item = self.create_task("planned", auto_pipeline=False)
+        args = SimpleNamespace(root=str(self.root), id=item["id"],
+                               codex_bin="codex", timeout=10)
+        with self.assertRaises(RuntimeError):
+            orchestrator.resume_task(args)
+
+
+class TaskPauseNotificationTests(DispatcherFixture):
+    def test_pause_notification_sent_once_per_status(self):
+        item = self.create_task("interrupted", interrupted_stage="plan",
+                                recovery_paths=[], recovery_hashes={})
+        # Resume attempt ends with a quota pause (route/quota disappeared).
+        def handler(args):
+            current = self.store.load(item["id"])
+            current["status"] = "quota_paused"
+            current["pause_stage"] = "plan"
+            self.store.save(current)
+            return 0
+
+        self.runner.handler = handler
+        self.dispatcher.quota_probe = lambda now: (True, "ок", 0.0)
+        self.dispatcher.step()
+        self.assertEqual(self.sender.events("task_paused"), ["task_paused"])
+        # A later attempt that ends in the same pause must not re-alert.
+        self.dispatcher.step()
+        self.assertEqual(len(self.sender.events("task_paused")), 1,
+                         "уведомление о паузе дедуплицируется по статусу")
+        self.assertEqual(self.store.load(item["id"])["status"], "quota_paused")
+
+
+if __name__ == "__main__":
+    unittest.main()

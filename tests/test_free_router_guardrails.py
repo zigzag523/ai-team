@@ -4,6 +4,7 @@ import importlib.util
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from ai_team.task_store import TASK_MODES, TaskStore, TaskStoreError
@@ -62,7 +63,10 @@ class FreeRouterGuardrailTests(unittest.TestCase):
                     "pause_stage": "plan",
                     "error": f"RouterPausedError: ROUTER_STOP:{code}:owner action required",
                 }
-                delay, message = TEAM._watch_delay(Path(td), item, 30, "unused", 5)
+                # Не зависим от личного ~/.config/ai-team/.env разработчика:
+                # без подтверждённого восстановления Auth автоповтор запрещён.
+                with patch("ai_team.config_health.auth_error_recovered", return_value=False):
+                    delay, message = TEAM._watch_delay(Path(td), item, 30, "unused", 5)
                 self.assertIsNone(delay)
                 self.assertIn("вмешательства", message.lower())
 

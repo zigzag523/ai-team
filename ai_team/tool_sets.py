@@ -16,7 +16,6 @@ sanitized environment, cwd inside the granted root, timeouts and output caps.
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
@@ -267,10 +266,37 @@ def _git_commit(args: Mapping[str, Any], ctx: ToolContext) -> Any:
     return {"committed": True, "head": head.strip(), "paths": resolved_paths}
 
 
+_PROTECTED_PUSH_BRANCHES = frozenset({"main", "master"})
+
+
+def _push_target_is_protected(branch: str) -> bool:
+    """True when the push ref could update a protected default branch.
+
+    Handles the forms a model might try: plain names (``main``), refspecs
+    (``refs/heads/main``) and remote-prefixed refs (``origin/main``).
+    Task branches like ``ai-team/task-<id>`` or ``feature/main`` are fine —
+    they push to themselves, not to the default branch.
+    """
+    normalized = branch.lower()
+    for prefix in ("refs/heads/", "heads/"):
+        if normalized.startswith(prefix):
+            normalized = normalized[len(prefix):]
+            break
+    for remote in ("origin/", "upstream/"):
+        if normalized.startswith(remote):
+            normalized = normalized[len(remote):]
+            break
+    return normalized in _PROTECTED_PUSH_BRANCHES
+
+
 def _git_push(args: Mapping[str, Any], ctx: ToolContext) -> Any:
     branch = args["branch"]
     if not BRANCH_RE.fullmatch(branch) or ".." in branch:
         raise ToolRuntimeError("Недопустимое имя ветки.")
+    if _push_target_is_protected(branch):
+        raise ToolRuntimeError(
+            f"Пуш ветки '{branch}' запрещён: защищённые ветки (main/master) "
+            "не обновляются напрямую — пушай ветку задачи и создавай PR.")
     code, output = _git(ctx.root, ["push", "origin", branch], timeout=300)
     if code != 0:
         raise ToolRuntimeError(f"git push: {output[:400]}")

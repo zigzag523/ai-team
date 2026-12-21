@@ -8,9 +8,7 @@ capability (honest text fallback); no regressions of the old text mode.
 """
 from __future__ import annotations
 
-import contextlib
 import importlib.util
-import io
 import json
 import os
 import subprocess
@@ -498,6 +496,83 @@ class TesterSnapshotTests(QualityEngineTestCase):
         review_prompt = team.build_review_prompt(item, ["a.py"])
         self.assertIn("РЕЗУЛЬТАТЫ НЕЗАВИСИМОГО ТЕСТЕРА", review_prompt)
         self.assertIn("ТЕСТЕР: fail", review_prompt)
+
+
+class ProjectMemoryPromptTests(unittest.TestCase):
+    """Project Memory должна доходить до промптов исполнителя и ревьюера
+    (ранее переменная загружалась, но не вставлялась в промпт)."""
+
+    def test_execution_prompt_carries_project_memory(self):
+        import importlib.util as _ilu
+        from pathlib import Path as _P
+        root = _P(__file__).resolve().parents[1]
+        spec = _ilu.spec_from_file_location(
+            "_t_mem_team", root / ".codex" / "tools" / "ai_team_orchestrator.py")
+        team = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(team)
+        item = {
+            "request": "x", "plan": "p", "baseline_paths": [],
+            "execution_report": "r",
+            "project_memory_context": "MEMORY-CANARY-42",
+        }
+        self.assertIn("MEMORY-CANARY-42", team.build_execution_prompt(item))
+        self.assertIn("MEMORY-CANARY-42",
+                      team.build_review_prompt(item, ["a.py"]))
+        # Без контекста — явный дефолт, а не KeyError/пустота.
+        bare = {"request": "x", "plan": "p", "baseline_paths": [],
+                "execution_report": "r"}
+        self.assertIn("пока пуста", team.build_execution_prompt(bare))
+
+    def test_with_project_memory_does_not_mutate_stored_item(self):
+        import importlib.util as _ilu
+        from pathlib import Path as _P
+        import tempfile as _tf
+        root = _P(__file__).resolve().parents[1]
+        spec = _ilu.spec_from_file_location(
+            "_t_mem_team2", root / ".codex" / "tools" / "ai_team_orchestrator.py")
+        team = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(team)
+        item = {"request": "q", "baseline_paths": []}
+        with _tf.TemporaryDirectory() as td:
+            enriched = team._with_project_memory(item, _P(td))
+        self.assertIn("project_memory_context", enriched)
+        self.assertNotIn("project_memory_context", item,
+                         "поле не должно попадать в сохраняемый item")
+
+
+class ExecuteRouterPauseContractTests(QualityEngineTestCase):
+    """RouterPausedError на стадии execute даёт router_paused, не failed.
+
+    Контракт классификации одинаков для plan/review/resume; execute обязан
+    классифицировать так же, иначе задача выпадает из авто-очереди и
+    получает ложный intervention вместо восстановимой паузы.
+    """
+
+    def test_router_pause_during_execute_marks_router_paused_not_failed(self):
+        item = self._planned_task(auto_pipeline=False)
+        with patch.object(team, "run_codex",
+                          side_effect=team.RouterPausedError(
+                              "ROUTER_STOP:no_free_routes:x")), \
+             patch.object(team, "_router_generate_ex",
+                          side_effect=AssertionError("no router in execute")):
+            with self.assertRaises(team.RouterPausedError):
+                team.execute_task(self._pipeline_args(item["id"]))
+        saved = self.store.load(item["id"])
+        self.assertEqual(saved["status"], "router_paused")
+        self.assertEqual(saved.get("pause_stage"), "execute")
+
+    def test_quota_blocked_during_execute_still_marks_quota_paused(self):
+        """Существующий контракт квоты не регрессирует."""
+        item = self._planned_task(auto_pipeline=False)
+        with patch.object(team, "run_codex",
+                          side_effect=team.CodexQuotaBlocked("quota")), \
+             patch.object(team, "_router_generate_ex",
+                          side_effect=AssertionError("no router in execute")):
+            with self.assertRaises(team.CodexQuotaBlocked):
+                team.execute_task(self._pipeline_args(item["id"]))
+        saved = self.store.load(item["id"])
+        self.assertEqual(saved["status"], "quota_paused")
+        self.assertEqual(saved.get("pause_stage"), "execute")
 
 
 if __name__ == "__main__":

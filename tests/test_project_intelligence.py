@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 import unittest
@@ -114,6 +113,16 @@ class ProjectIntelligenceTests(unittest.TestCase):
             analyze_project(root)
             after = sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
             self.assertEqual(before, after)
+
+    def test_extensionless_dockerfile_and_justfile_are_indexed(self):
+        """Опечатка « justfile» (ведущий пробел) исключала justfile из инвентаря."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            (root / "justfile").write_text("test:\n    pytest -q\n", encoding="utf-8")
+            profile = analyze_project(root)
+            self.assertIn("Dockerfile", profile["file_paths"])
+            self.assertIn("justfile", profile["file_paths"])
 
     def test_file_limit_is_reported(self):
         with tempfile.TemporaryDirectory() as td:

@@ -9,7 +9,6 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -21,15 +20,9 @@ MAX_PATCH_FILES = 8
 MAX_PATCH_FILE_BYTES = 1_000_000
 MAX_CHANGED_LINES = 1_200
 PATCHABLE_SUFFIXES = {".py", ".md", ".toml", ".txt", ".json", ".yaml", ".yml", ".js", ".html", ".css", ".sql"}
-_SECRET_PATTERNS = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{25,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}"),
-    re.compile(r"(?i)\b(?:[A-Z0-9_-]*(?:API[_-]?KEY|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|PLAYEROK[_-]?TOKEN|SECRET|PASSWORD|PRIVATE[_-]?KEY|COOKIE)[A-Z0-9_-]*)\s*[:=]\s*['\"]?[^\s'\"]{12,}"),
-)
+# Канонические паттерны (ai_team.secret_scan): единый источник вместо
+# локальной копии, которая разошлась (здесь отсутствовал xox-паттерн).
+from ai_team.secret_scan import SECRET_PATTERNS as _SECRET_PATTERNS
 
 
 class RouterPatchError(RuntimeError):

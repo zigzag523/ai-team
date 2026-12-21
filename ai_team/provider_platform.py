@@ -7,14 +7,16 @@ be installed as Python entry points or registered by an embedding application.
 """
 from __future__ import annotations
 
-import hashlib
+import errno
+import http.client
 import importlib.metadata
 import json
 import math
 import os
 import re
+import socket
+import ssl
 import tempfile
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,6 +51,154 @@ class ProviderPlatformError(RuntimeError):
     """Safe provider platform configuration or operation failure."""
 
 
+def _safe_diag_text(value: Any, limit: int = 80) -> str | None:
+    """Bounded single-line diagnostic field; secret-shaped text is dropped."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    text = str(value).strip()
+    if not text or any(ord(char) < 32 for char in text):
+        return None
+    if contains_secret_like_text(text):
+        return None
+    return text[:limit]
+
+
+def _safe_rate_limits(value: Any) -> dict[str, str]:
+    """Keep only bounded, non-sensitive rate-limit header pairs."""
+    if not isinstance(value, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for key, item in list(value.items())[:8]:
+        if not isinstance(key, str):
+            continue
+        name = key.strip().lower()
+        if (
+            not name
+            or len(name) > 60
+            or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,59}", name)
+            or name in {"authorization", "proxy-authorization", "cookie", "set-cookie",
+                        "x-goog-api-key", "x-api-key", "api-key"}
+        ):
+            continue
+        text = _safe_diag_text(item, 40)
+        if text is not None:
+            cleaned[name] = text
+    return cleaned
+
+
+_RATE_LIMIT_HEADERS = (
+    "ratelimit-limit",
+    "ratelimit-remaining",
+    "ratelimit-reset",
+    "x-ratelimit-limit",
+    "x-ratelimit-remaining",
+    "x-ratelimit-reset",
+    "x-ratelimit-limit-requests",
+    "x-ratelimit-remaining-requests",
+    "x-ratelimit-limit-tokens",
+    "x-ratelimit-remaining-tokens",
+)
+
+
+def _header_value(headers: Any, names: Iterable[str]) -> str | None:
+    if headers is None:
+        return None
+    getter = getattr(headers, "get", None)
+    if not callable(getter):
+        return None
+    for name in names:
+        for candidate in (name, name.lower(), name.upper()):
+            try:
+                value = getter(candidate)
+            except Exception:
+                value = None
+            if isinstance(value, str) and value.strip():
+                return value
+    # email.message.Message / dict-like headers with unknown casing.
+    try:
+        items = headers.items()  # type: ignore[union-attr]
+    except Exception:
+        return None
+    wanted = {name.lower() for name in names}
+    for key, value in items:
+        if isinstance(key, str) and key.lower() in wanted and isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def extract_http_diagnostics(headers: Any, body: bytes | str = b"") -> dict[str, Any]:
+    """Extract bounded upstream diagnostics from an HTTP error, never secrets.
+
+    Only an explicit allow-list of fields is read: provider name/code, error
+    type and generation/request identifiers from the (bounded, already-read)
+    error body, plus generation/request and rate-limit headers. Provider
+    message text and response bodies are never copied into the result.
+    """
+    rate_limits: dict[str, str] = {}
+    for header in _RATE_LIMIT_HEADERS:
+        text = _safe_diag_text(_header_value(headers, (header,)), 40)
+        if text is not None:
+            rate_limits[header] = text
+    diagnostics: dict[str, Any] = {
+        "provider_name": _safe_diag_text(
+            _header_value(headers, ("X-Provider-Name", "Provider-Name")), 80
+        ),
+        "provider_code": None,
+        "error_type": None,
+        "generation_id": _safe_diag_text(
+            _header_value(
+                headers,
+                ("X-Generation-Id", "Generation-Id", "X-Request-Id", "Request-Id"),
+            ),
+            80,
+        ),
+        "rate_limits": rate_limits,
+    }
+    if isinstance(body, bytes):
+        text = body[:16_384].decode("utf-8", errors="replace")
+    else:
+        text = str(body)[:16_384]
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        parsed = None
+    field_keys = {
+        "provider_name": ({"provider_name", "providername"}, diagnostics["provider_name"], 80),
+        "provider_code": ({"provider_code", "providercode"}, None, 40),
+        "error_type": ({"error_type", "errortype"}, None, 80),
+        "generation_id": (
+            {"generation_id", "generationid", "x-generation-id", "request_id", "requestid"},
+            diagnostics["generation_id"], 80,
+        ),
+    }
+    found: dict[str, Any] = {}
+
+    def collect(value: Any, depth: int = 0) -> None:
+        if depth > 4 or len(found) >= len(field_keys):
+            return
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    continue
+                lowered = key.strip().lower()
+                for field_name, (aliases, _current, limit) in field_keys.items():
+                    if lowered in aliases and field_name not in found:
+                        cleaned = _safe_diag_text(item, limit)
+                        if cleaned is not None:
+                            found[field_name] = cleaned
+                if isinstance(item, (dict, list)):
+                    collect(item, depth + 1)
+        elif isinstance(value, list):
+            for item in value[:10]:
+                collect(item, depth + 1)
+
+    if parsed is not None:
+        collect(parsed)
+    for field_name, value in found.items():
+        diagnostics[field_name] = value
+    return diagnostics
+
+
 class AdapterError(ProviderPlatformError):
     """Normalized provider failure; raw response bodies and credentials are never exposed."""
 
@@ -61,13 +211,33 @@ class AdapterError(ProviderPlatformError):
         transient: bool = False,
         retry_after: float | None = None,
         uncertain_result: bool = False,
+        provider_name: str | None = None,
+        provider_code: str | int | None = None,
+        error_type: str | None = None,
+        generation_id: str | None = None,
+        rate_limits: dict[str, Any] | None = None,
     ) -> None:
+        # A custom adapter must never leak a credential-shaped message: replace
+        # it wholesale instead of trying to redact parts of it.
+        if contains_secret_like_text(message):
+            message = "Provider operation failed with a redacted diagnostic."
         super().__init__(message)
         self.category = category
         self.status = status
         self.transient = transient
         self.retry_after = retry_after
-        self.uncertain_result = uncertain_result
+        self.uncertain_result = uncertain_result is True
+        # Bounded upstream diagnostics (no message text, no credentials).
+        self.provider_name = _safe_diag_text(provider_name, 80)
+        self.provider_code = _safe_diag_text(provider_code, 40)
+        self.error_type = _safe_diag_text(error_type, 80)
+        self.generation_id = _safe_diag_text(generation_id, 80)
+        self.rate_limits = _safe_rate_limits(rate_limits)
+
+    @property
+    def request_id(self) -> str | None:
+        """Alias: some providers call the generation identifier a request id."""
+        return self.generation_id
 
 
 @dataclass(frozen=True)
@@ -145,6 +315,13 @@ class EnvironmentSecretResolver(SecretResolver):
     """Resolve provider keys from explicitly named environment variables."""
 
     def resolve(self, secret_name: str) -> str | None:
+        # Единый discovery секретов: сначала локальный .env loader
+        # (ai_team.config_health), затем реальное окружение.
+        try:
+            from ai_team.config_health import load_local_env
+            load_local_env()
+        except Exception:  # noqa: BLE001
+            pass
         value = os.environ.get(secret_name)
         return value.strip() if isinstance(value, str) and value.strip() else None
 
@@ -231,7 +408,11 @@ def _retry_after(headers: Any) -> float | None:
             return None
 
 
-def _classify_http(status: int, body: bytes) -> tuple[str, str, bool]:
+def _classify_http(status: int, body: bytes | str) -> tuple[str, str, bool]:
+    # Test doubles and some custom openers hand us a str body; normalize
+    # instead of crashing before the real HTTP status can be classified.
+    if isinstance(body, str):
+        body = body.encode("utf-8", errors="replace")
     try:
         payload = json.loads(body[:16_384].decode("utf-8", errors="replace"))
     except (ValueError, UnicodeDecodeError):
@@ -270,6 +451,66 @@ def _classify_http(status: int, body: bytes) -> tuple[str, str, bool]:
     if status == 413:
         return "request_too_large", "Provider rejected the request size", False
     return "provider_error", "Provider rejected the request", False
+
+
+def network_error_classification(exc: BaseException, *, sent: bool = True) -> tuple[str, bool]:
+    """Classify a transport failure as certain (pre-send) or uncertain.
+
+    Only failures that provably happened before any request bytes could
+    reach the provider are certain and may fall back to another approved
+    route: DNS resolution failures (``socket.gaierror``) and connection
+    refusals (no connection was ever established). Everything else raised
+    after a POST was handed to the opener -- timeouts, connection resets,
+    broken pipes, TLS failures, disconnected/truncated responses and any
+    other ``URLError``/``OSError`` -- may already have reached the
+    provider, so the outcome is uncertain and the operation must not be
+    repeated or fallen back. With ``sent=False`` (discovery GETs) no
+    completion operation exists, so failures stay certain.
+    """
+    reason: Any = getattr(exc, "reason", exc)
+    if isinstance(reason, BaseException):
+        # Typed causes win over message text: a reset/TLS failure is
+        # uncertain even if its message also mentions DNS.
+        # Provably pre-connection failures: the request never reached a peer.
+        if isinstance(reason, (socket.gaierror, ConnectionRefusedError)):
+            return "network", False
+        if getattr(reason, "errno", None) == errno.ECONNREFUSED:
+            return "network", False
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return ("timeout_uncertain", True) if sent else ("network", False)
+        if isinstance(reason, (
+            ConnectionResetError, BrokenPipeError, ConnectionAbortedError,
+            ssl.SSLError, http.client.HTTPException,
+        )):
+            return ("network_uncertain", True) if sent else ("network", False)
+        if isinstance(reason, OSError) and getattr(reason, "errno", None) in {
+            errno.ECONNRESET, errno.EPIPE, errno.ECONNABORTED, errno.ETIMEDOUT,
+        }:
+            return ("network_uncertain", True) if sent else ("network", False)
+        return ("network_uncertain", True) if sent else ("network", False)
+    if isinstance(reason, str):
+        text = reason.lower()
+        # Uncertain markers win if a message mentions both DNS and a break.
+        if "timed out" in text or "timeout" in text:
+            return ("timeout_uncertain", True) if sent else ("network", False)
+        if any(marker in text for marker in (
+            "connection reset", "reset by peer", "broken pipe", "eof",
+            "ssl", "tls", "handshake", "disconnect", "remote end closed",
+            "connection aborted",
+        )):
+            return ("network_uncertain", True) if sent else ("network", False)
+        if any(marker in text for marker in (
+            "name or service not known",
+            "temporary failure in name resolution",
+            "nodename nor servname",
+            "name resolution",
+            "dns",
+        )):
+            return "network", False
+        if "connection refused" in text:
+            return "network", False
+        return ("network_uncertain", True) if sent else ("network", False)
+    return ("network_uncertain", True) if sent else ("network", False)
 
 
 def _safe_base_url(value: str) -> str:
@@ -324,32 +565,68 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             with opener(request, timeout=timeout) as response:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
-                raise AdapterError("Provider response exceeded 8 MiB.", category="response_too_large")
+                # The request was transmitted; its outcome is unknown.
+                raise AdapterError(
+                    "Provider response exceeded 8 MiB.", category="response_too_large",
+                    uncertain_result=sent,
+                )
             parsed = json.loads(raw.decode("utf-8"))
             if not isinstance(parsed, dict):
-                raise AdapterError("Provider returned an invalid JSON object.", category="invalid_response")
+                raise AdapterError(
+                    "Provider returned an invalid JSON object.", category="invalid_response",
+                    uncertain_result=sent,
+                )
             return parsed
         except urllib.error.HTTPError as exc:
+            raw_error = b""
+            status = exc.code
+            headers_obj = getattr(exc, "headers", None)
             try:
                 raw_error = exc.read(16_384)
             except Exception:
                 raw_error = b""
-            category, message, transient = _classify_http(exc.code, raw_error)
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            category, message, transient = _classify_http(status, raw_error)
+            diagnostics = extract_http_diagnostics(headers_obj, raw_error)
+            # A transmitted request that failed with a transient status may
+            # still have been processed (and billed) remotely: mark it
+            # uncertain so callers never blindly retry/fall back. Definite
+            # HTTP 429 is the sole transient HTTP response that may fall
+            # back; every other transient status (408/409/425 and 5xx) is
+            # terminal. GET discovery (sent=False) and auth/billing
+            # denials stay certain.
+            uncertain = sent and status != 429 and (transient or status >= 500)
             raise AdapterError(
-                message, category=category, status=exc.code, transient=transient,
-                retry_after=_retry_after(exc.headers), uncertain_result=False,
+                message, category=category, status=status, transient=transient,
+                retry_after=_retry_after(headers_obj), uncertain_result=uncertain,
+                provider_name=diagnostics["provider_name"],
+                provider_code=diagnostics["provider_code"],
+                error_type=diagnostics["error_type"],
+                generation_id=diagnostics["generation_id"],
+                rate_limits=diagnostics["rate_limits"],
             ) from None
-        except (TimeoutError, urllib.error.URLError, OSError) as exc:
-            reason = getattr(exc, "reason", None)
-            is_timeout = isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError)
-            category = "timeout_uncertain" if is_timeout and sent else "network"
+        except (
+            TimeoutError, urllib.error.URLError, OSError, http.client.HTTPException,
+        ) as exc:
+            # Only DNS/refused (provably before connect) stay certain for a
+            # transmitted POST; resets, TLS failures, disconnects, timeouts
+            # and every other transport error are uncertain because the
+            # request may already have reached the provider.
+            category, uncertain = network_error_classification(exc, sent=sent)
             raise AdapterError(
                 "Provider request timed out; remote completion may be unknown."
                 if category == "timeout_uncertain" else "Provider network request failed.",
-                category=category, transient=True, uncertain_result=sent,
+                category=category, transient=True, uncertain_result=uncertain,
             ) from None
         except (UnicodeDecodeError, json.JSONDecodeError):
-            raise AdapterError("Provider returned malformed JSON.", category="invalid_response") from None
+            raise AdapterError(
+                "Provider returned malformed JSON.", category="invalid_response",
+                uncertain_result=sent,
+            ) from None
 
     def _headers(self, api_key: str) -> dict[str, str]:
         return {
@@ -436,19 +713,44 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         )
         choices = response.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise AdapterError("Provider response did not contain a completion choice.", category="invalid_response")
-        message = choices[0].get("message")
-        content = message.get("content") if isinstance(message, dict) else ""
-        if isinstance(content, list):
-            content = "".join(
-                part.get("text", "") for part in content
-                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            raise AdapterError(
+                "Provider response did not contain a completion choice.",
+                category="invalid_response", uncertain_result=True,
             )
-        if not isinstance(content, str):
+        message = choices[0].get("message")
+        if not isinstance(message, dict) or "content" not in message:
+            raise AdapterError(
+                "Provider completion message had an invalid structure.",
+                category="invalid_response", uncertain_result=True,
+            )
+        content = message.get("content")
+        if isinstance(content, list):
+            if any(
+                not isinstance(part, dict)
+                or ("text" in part and not isinstance(part.get("text"), str))
+                for part in content
+            ):
+                raise AdapterError(
+                    "Provider completion content had an invalid structure.",
+                    category="invalid_response", uncertain_result=True,
+                )
+            content = "".join(part.get("text", "") for part in content)
+        if content is None:
+            # Tool-call turns legitimately carry content=None; the explicit
+            # empty-completion check below still applies when no tool calls
+            # are present.
             content = ""
+        if not isinstance(content, str):
+            raise AdapterError(
+                "Provider completion content had an invalid structure.",
+                category="invalid_response", uncertain_result=True,
+            )
         tool_calls = self._normalize_tool_calls(message)
         if not tool_calls and not content.strip():
-            raise AdapterError("Provider returned an empty completion.", category="empty_response")
+            raise AdapterError(
+                "Provider returned an empty completion.", category="empty_response",
+                uncertain_result=True,
+            )
         usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
         inp, out, total = usage.get("prompt_tokens"), usage.get("completion_tokens"), usage.get("total_tokens")
 
@@ -1131,6 +1433,25 @@ class ProviderRegistry:
         if not 1 <= request.timeout_seconds <= 3600 or not 1 <= request.max_output_tokens <= 1_000_000:
             raise ProviderPlatformError("Invalid request timeout or max_output_tokens.")
         key = self._api_key(provider)
+        # Re-read after credential resolution: an owner revocation while the
+        # secret was being resolved (provider disabled, billing changed, paid
+        # approval revoked, model disabled) must block dispatch before any
+        # network call. This applies to free traffic too: a model disabled
+        # mid-resolution must never be dispatched.
+        current = self.provider(provider_id)
+        if current.get("enabled") is not True:
+            raise ProviderPlatformError(f"Provider '{provider_id}' is disabled.")
+        if current.get("billing_type") != billing:
+            raise ProviderPlatformError("Provider billing configuration changed before dispatch.")
+        if billing == "paid" and current.get("allow_paid") is not True:
+            raise ProviderPlatformError(
+                f"Provider '{provider_id}' approval was revoked before dispatch; request blocked."
+            )
+        current_model = self.model(provider_id, request.model)
+        if set(request.required_capabilities) - set(current_model.capabilities):
+            raise ProviderPlatformError(
+                f"Model '{provider_id}/{request.model}' capabilities changed before dispatch."
+            )
         opener = self.opener or _safe_provider_opener()
         dispatch_guard: Callable[[], bool] | None = None
         if billing == "paid":
@@ -1188,8 +1509,22 @@ class ProviderRegistry:
             return adapter.complete(provider, key, request, opener, model)
         except AdapterError:
             raise
-        except Exception:
-            raise AdapterError("Provider adapter failed without a safe diagnostic.", category="adapter_error") from None
+        except Exception as exc:
+            # The adapter was already invoked for a completion POST. Unless
+            # the failure provably happened before connect (DNS/refused),
+            # its outcome is ambiguous and must not be blindly retried or
+            # fallen back by the Router.
+            if isinstance(exc, (
+                TimeoutError, urllib.error.URLError, OSError, http.client.HTTPException,
+            )):
+                category, uncertain = network_error_classification(exc, sent=True)
+            else:
+                category, uncertain = "adapter_error", True
+            raise AdapterError(
+                "Provider adapter failed without a safe diagnostic.",
+                category=category, transient=uncertain or category == "network",
+                uncertain_result=uncertain,
+            ) from None
 
     def cancel(self, provider_id: str, request_id: str) -> bool:
         provider = self.provider(provider_id)
@@ -1222,8 +1557,13 @@ class ProviderRegistry:
             self._record_health(provider_id, "unavailable")
             raise
         ok = bool(ok)
-        self._record_health(provider_id, "available" if ok else "unavailable")
-        return ok
+        if not ok:
+            # A false health probe must record "unavailable", never
+            # "available" (PR #25): routing reads connection_state.
+            self._record_health(provider_id, "unavailable")
+            return False
+        self._record_health(provider_id, "available")
+        return True
 
     def _record_health(self, provider_id: str, state: str) -> None:
         with _catalog_lock(self.path):

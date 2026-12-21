@@ -341,5 +341,16 @@ class WorktreeLifecycleTests(unittest.TestCase):
             self.store.save(item)
 
 
+    def test_uncommitted_paths_keeps_unicode_names_raw(self):
+        """_uncommitted_paths обязан совпадать с git_status_paths (-z)."""
+        from ai_team.worktree_lifecycle import _uncommitted_paths
+        (self.root / "новый файл.txt").write_text("data", encoding="utf-8")
+        paths = _uncommitted_paths(self.root)
+        self.assertIn("новый файл.txt", paths)
+        for path in paths:
+            self.assertNotIn('"', path, paths)
+            self.assertNotIn("\\", path, paths)
+
+
 if __name__ == "__main__":
     unittest.main()

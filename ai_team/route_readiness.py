@@ -48,6 +48,14 @@ def _key_presence(provider: dict[str, Any]) -> tuple[bool, str]:
     if not isinstance(env_name, str) or not env_name:
         return False, ""
     try:
+        # Единый discovery ключей: сохранённый .env поднимается перед
+        # проверкой присутствия (иначе readiness ложно сообщает об отсутствии
+        # ключа, который владелец уже сохранил).
+        from ai_team.config_health import load_local_env
+        load_local_env()
+    except Exception:  # noqa: BLE001 — loader не должен ломать диагностику
+        pass
+    try:
         value = os.environ.get(env_name)
     except (TypeError, ValueError, OSError):  # hostile env entries
         return False, env_name

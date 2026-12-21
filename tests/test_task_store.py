@@ -356,5 +356,75 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(saved["title"], "Changed by another writer")
         self.assertEqual(saved["status"], "executing")
 
+    def _journal_kinds(self) -> list[str]:
+        journal = self.store.directory / "runtime" / "events.jsonl"
+        if not journal.exists():
+            return []
+        return [
+            json.loads(line)["type"]
+            for line in journal.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def test_save_checkpoint_publishes_stage_lifecycle_events(self):
+        """События стадий публикуются и через save_checkpoint, не только save."""
+        created = self._create()
+        active = self.store.load(created["id"])
+        active["status"] = "executing"
+        active["active_stage"] = "execute"
+        self.store.save(active)
+        kinds = self._journal_kinds()
+        self.assertIn("task.stage_started", kinds)
+        self.assertIn("agent.started", kinds)
+
+        checkpoint = self.store.load(created["id"])
+        result = dict(checkpoint)
+        result["status"] = "executed"
+        result["active_stage"] = ""
+        result["execution_report"] = "done"
+        self.store.save_checkpoint(result, checkpoint=checkpoint)
+        kinds = self._journal_kinds()
+        self.assertIn("task.stage_completed", kinds)
+        self.assertIn("agent.stopped", kinds)
+        self.assertNotIn("task.failed", kinds)
+
+    def test_save_checkpoint_reviewed_publishes_task_completed(self):
+        """Завершение ревью через checkpoint даёт task.completed в журнале."""
+        created = self._create()
+        active = self.store.load(created["id"])
+        active["status"] = "reviewing"
+        active["active_stage"] = "review"
+        self.store.save(active)
+        checkpoint = self.store.load(created["id"])
+        result = dict(checkpoint)
+        result["status"] = "reviewed"
+        result["active_stage"] = ""
+        self.store.save_checkpoint(result, checkpoint=checkpoint)
+        kinds = self._journal_kinds()
+        self.assertIn("task.stage_completed", kinds)
+        self.assertIn("task.completed", kinds)
+
+    def test_save_checkpoint_pause_merge_does_not_duplicate_paused_event(self):
+        """Merge-путь pause_only не переиздаёт task.paused (он уже в save)."""
+        created = self._create()
+        active = self.store.load(created["id"])
+        active["status"] = "executing"
+        active["active_stage"] = "execute"
+        self.store.save(active)
+        checkpoint = self.store.load(created["id"])
+        result = dict(checkpoint)
+        result["status"] = "executed"
+        result["active_stage"] = ""
+        result["execution_report"] = "completed"
+        self.store.set_pause_requested(
+            created["id"], True, expected_revision=checkpoint["revision"],
+        )
+        before = self._journal_kinds().count("task.paused")
+        self.assertGreaterEqual(before, 1)
+        self.store.save_checkpoint(result, checkpoint=checkpoint)
+        kinds = self._journal_kinds()
+        self.assertEqual(kinds.count("task.paused"), before)
+        self.assertIn("task.stage_completed", kinds)
+
 if __name__ == "__main__":
     unittest.main()
