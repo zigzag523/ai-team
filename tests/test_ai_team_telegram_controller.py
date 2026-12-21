@@ -1360,6 +1360,32 @@ class TestRepositoryUI(unittest.TestCase):
         self.assertEqual(active_project()["id"], projects[0]["id"])
         self.assertIn("Подключено", self._texts()[-1])
 
+    def test_repo_success_is_not_marked_failed_when_telegram_confirmation_fails(self):
+        from ai_team import github_host
+        from ai_team.project_registry import list_projects
+        job = {}
+        with unittest.mock.patch.object(
+                github_host, "auth_status",
+                return_value={"available": True, "authorized": True, "login": "u"}), \
+                unittest.mock.patch.object(github_host, "clone_repository") as clone, \
+                unittest.mock.patch.object(
+                    github_host, "repository_state",
+                    return_value={"branch": "main", "dirty_count": 0,
+                                  "dirty_files": [], "ahead": 0, "behind": 0,
+                                  "last_commit": "abc fix"}), \
+                unittest.mock.patch.object(
+                    self.api, "send", side_effect=RuntimeError("Telegram timeout")):
+            code = self.controller._connect_repo_sync(
+                77, {"action": "clone",
+                     "remote": "https://github.com/zigzag523/ai-team"},
+                job=job,
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(clone.called)
+        self.assertEqual(len(list_projects()), 1)
+        self.assertIn("Репозиторий подключён", job["notification_warning"])
+        self.assertNotIn("diagnostic", job)
+
     def test_select_repo_refused_while_tasks_active(self):
         first = self._add_repo("https://github.com/a/one")
         second = self._add_repo("https://github.com/a/two")
