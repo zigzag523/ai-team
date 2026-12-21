@@ -2993,18 +2993,30 @@ class Controller:
                         else "GitHub API не авторизован: добавь PAT в «Репозитории → GitHub API» "
                              "или выполни gh auth login."
                     )
-                self.api.send(
-                    chat_id,
-                    "❌ GitHub API не авторизован. Добавь токен в «📁 Репозитории → 🔐 GitHub API» "
-                    "или авторизуй GitHub CLI командой <code>gh auth login</code>.",
-                )
+                try:
+                    self.api.send(
+                        chat_id,
+                        "❌ GitHub API не авторизован. Добавь токен в «📁 Репозитории → 🔐 GitHub API» "
+                        "или авторизуй GitHub CLI командой <code>gh auth login</code>.",
+                    )
+                except Exception as notify_exc:  # noqa: BLE001 — preserve auth diagnosis
+                    if job is not None:
+                        job["notification_warning"] = (
+                            f"Не удалось отправить уведомление об авторизации: {type(notify_exc).__name__}."
+                        )
                 return 1
             match = project_registry.REMOTE_RE.fullmatch(remote)
             if match is None:
                 if job is not None:
                     job["exit_code"] = 1
                     job["diagnostic"] = "Некорректный адрес репозитория."
-                self.api.send(chat_id, "❌ Некорректный адрес репозитория.")
+                try:
+                    self.api.send(chat_id, "❌ Некорректный адрес репозитория.")
+                except Exception as notify_exc:  # noqa: BLE001
+                    if job is not None:
+                        job["notification_warning"] = (
+                            f"Не удалось отправить уведомление: {type(notify_exc).__name__}."
+                        )
                 return 1
             owner_repo = f"{match.group(1)}/{match.group(2)}"
             slug = project_registry.slug_for(remote)
