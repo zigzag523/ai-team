@@ -1262,7 +1262,14 @@ class Controller:
         chat = message.get("chat") or (message.get("message") or {}).get("chat") or {}
         user_id = user.get("id")
         chat_id = chat.get("id")
-        return user_id == self.owner_id and chat.get("type") == "private" and isinstance(chat_id, int), chat_id
+        ok = (
+            isinstance(user_id, int) and not isinstance(user_id, bool)
+            and user_id == self.owner_id
+            and isinstance(chat_id, int) and not isinstance(chat_id, bool)
+            and chat_id == self.owner_id
+            and chat.get("type") == "private"
+        )
+        return ok, self.owner_id if ok else None
 
     def _require_agent(self, role: str) -> None:
         if role not in AGENT_ROLES:
