@@ -127,10 +127,12 @@ class TestTelegramControllerHelpers(unittest.TestCase):
             code, _output = MODULE._run_cli(self.root, "doctor", timeout=10)
 
         self.assertEqual(code, 0)
-        self.assertEqual(captured["env"]["GH_TOKEN"], token)
+        self.assertNotEqual(captured["env"].get("GH_TOKEN"), token)
         self.assertEqual(captured["env"]["GIT_CONFIG_COUNT"], "1")
         self.assertEqual(captured["env"]["GIT_CONFIG_KEY_0"], "credential.helper")
-        self.assertEqual(captured["env"]["GIT_CONFIG_VALUE_0"], "!gh auth git-credential")
+        helper = Path(captured["env"]["GIT_CONFIG_VALUE_0"])
+        self.assertTrue(helper.is_file())
+        self.assertNotIn(token, helper.read_text(encoding="utf-8"))
         self.assertNotIn(token, " ".join(captured["command"]))
 
     def test_task_storage_uses_same_project_digest_as_orchestrator(self):
