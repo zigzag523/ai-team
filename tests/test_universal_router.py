@@ -1175,5 +1175,85 @@ class UniversalRouterTests(unittest.TestCase):
             router.generate("planner", "A paid request exceeding the budget", allow_paid=True)
 
 
+    def test_unavailable_dynamic_provider_is_rejected_before_transport(self):
+        calls = []
+        registry = ProviderRegistry(
+            catalog_path=self.catalog,
+            secret_resolver=MappingSecretResolver({"CUSTOM_API_KEY": "private"}),
+            opener=lambda request, timeout: calls.append(request.full_url) or MockResponse(b"{}"),
+            load_entry_points=False,
+        )
+        self._provider(registry, "custom-api", "https://mock.example/v1", key_name="CUSTOM_API_KEY")
+        registry._record_health("custom-api", "unavailable")
+        ledger = llm_router.BudgetLedger(self.usage_path)
+        router = llm_router.ModelRouter(
+            config=self._config(("custom-api", "model-a")),
+            provider_registry=registry,
+            ledger=ledger,
+        )
+
+        with self.assertRaises(RuntimeError):
+            router.generate("planner", "Do not dispatch an unavailable provider")
+
+        self.assertEqual(calls, [], "an unavailable provider must be rejected before transport open")
+        self.assertEqual(ledger.summary()["requests"], 0, "ineligible routes must not reserve budget")
+
+    def test_provider_becoming_unavailable_after_eligibility_is_rejected_before_transport(self):
+        calls = []
+        registry = ProviderRegistry(
+            catalog_path=self.catalog,
+            secret_resolver=MappingSecretResolver({"CUSTOM_API_KEY": "private"}),
+            opener=lambda request, timeout: calls.append(request.full_url) or MockResponse(b"{}"),
+            load_entry_points=False,
+        )
+        self._provider(registry, "custom-api", "https://mock.example/v1", key_name="CUSTOM_API_KEY")
+        original_api_key = registry._api_key
+        key_resolutions = []
+
+        def resolve_then_mark_unavailable(provider):
+            key = original_api_key(provider)
+            key_resolutions.append(provider["id"])
+            registry._record_health(provider["id"], "unavailable")
+            return key
+
+        # Eligibility sees the configured model. The state changes while the
+        # dispatch path resolves credentials; Router must revalidate after that
+        # point and still stop before ProviderRegistry opens the transport.
+        registry._api_key = resolve_then_mark_unavailable
+        ledger = llm_router.BudgetLedger(self.usage_path)
+        router = llm_router.ModelRouter(
+            config=self._config(("custom-api", "model-a")),
+            provider_registry=registry,
+            ledger=ledger,
+        )
+
+        with self.assertRaises((RuntimeError, llm_router.ProviderError)):
+            router.generate("planner", "Revalidate connection state at dispatch")
+
+        self.assertEqual(key_resolutions, ["custom-api"])
+        self.assertEqual(calls, [], "dispatch-time revalidation must precede transport open")
+        self.assertEqual(ledger.summary()["requests"], 0, "dispatch denial must not retain a reservation")
+
+    def test_unknown_role_is_rejected_before_provider_transport(self):
+        calls = []
+        registry = ProviderRegistry(
+            catalog_path=self.catalog,
+            secret_resolver=MappingSecretResolver({"CUSTOM_API_KEY": "private"}),
+            opener=lambda request, timeout: calls.append(request.full_url) or MockResponse(b"{}"),
+            load_entry_points=False,
+        )
+        self._provider(registry, "custom-api", "https://mock.example/v1", key_name="CUSTOM_API_KEY")
+        router = llm_router.ModelRouter(
+            config=self._config(("custom-api", "model-a")),
+            provider_registry=registry,
+            ledger=llm_router.BudgetLedger(self.usage_path),
+        )
+
+        with self.assertRaises(ValueError):
+            router.generate("admin", "Invalid role must be denied")
+
+        self.assertEqual(calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
