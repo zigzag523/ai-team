@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-21T16:47:00Z",
+  "updated_at": "2026-12-21T16:49:00Z",
   "main": {
     "ref": "main",
     "sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
@@ -42,14 +42,14 @@
       ],
       "dependencies": [],
       "branch": "feature/coordination-hub",
-      "commit": "7682bfdc60869f6fa3918a83fd04218f594af534",
+      "commit": "8a20d53f962fedea91cb5b111f28bcc918075b94",
       "prs": [
         46
       ],
-      "updated_at": "2026-12-21T16:47:00Z",
+      "updated_at": "2026-12-21T16:49:00Z",
       "lock": null,
-      "notes": "Implementation submitted in PR #46. State records the latest observed source head before this registry/status refresh commit; re-read live PR metadata before follow-up work.",
-      "commit_url": "https://github.com/zigzag523/ai-team/commit/7682bfdc60869f6fa3918a83fd04218f594af534",
+      "notes": "Submitted for review in PR #46. Registry SHA is the latest observed source head before this state snapshot refresh; always check the live PR head.",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/8a20d53f962fedea91cb5b111f28bcc918075b94",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/feature/coordination-hub"
     },
     {
@@ -869,7 +869,7 @@
       "base": "main",
       "base_sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
       "head": "feature/coordination-hub",
-      "head_sha": "7682bfdc60869f6fa3918a83fd04218f594af534",
+      "head_sha": "8a20d53f962fedea91cb5b111f28bcc918075b94",
       "changed_files": [
         "AGENTS.md",
         "coordination/DECISIONS.md",
@@ -885,7 +885,7 @@
       ],
       "task_id": "COORD-001",
       "url": "https://github.com/zigzag523/ai-team/pull/46",
-      "note": "Open coordination implementation PR; ownership-aware validator checks task scopes and PR changed-file ownership. SHA is last observed PR head before this snapshot refresh.",
+      "note": "Open PR #46; docs/validator are available on this branch until the GPT-2-approved merge.",
       "ownership_checked": true,
       "file_owners": {
         "AGENTS.md": "GPT-1",
