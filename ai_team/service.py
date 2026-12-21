@@ -19,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+import shlex
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -340,23 +341,27 @@ def install_autostart(project_root: Path, boot_dir: Path | None = None) -> int:
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(f'AI_TEAM_ROOT="{root}"\n')
-            stream.write(f'AI_TEAM_PROJECT_ROOT="{project_root}"\n')
+            stream.write(f"AI_TEAM_ROOT={shlex.quote(str(root))}\n")
+            stream.write(f"AI_TEAM_PROJECT_ROOT={shlex.quote(str(project_root))}\n")
         os.replace(temp_name, env_path)
     finally:
         if os.path.exists(temp_name):
             os.unlink(temp_name)
-    script = f"""#!/data/data/com.termux/files/usr/bin/sh
-# AI TEAM autostart (Termux:Boot). ВАЖНО: открой приложение Termux:Boot
-# один раз после установки, иначе этот скрипт не будет запускаться.
-command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
-if [ -f "$HOME/.config/{APP}/service.env" ]; then
-  . "$HOME/.config/{APP}/service.env"
+    script = """#!/data/data/com.termux/files/usr/bin/sh
+# AI TEAM autostart (Termux:Boot). Открой приложение Termux:Boot один раз
+# после установки, иначе Android не запустит этот скрипт.
+CONFIG_FILE="$HOME/.config/ai-team/service.env"
+if [ -f "$CONFIG_FILE" ] && [ ! -L "$CONFIG_FILE" ]; then
+  . "$CONFIG_FILE"
 fi
-AI_TEAM_ROOT="${{AI_TEAM_ROOT:-{root}}}"
-AI_TEAM_PROJECT_ROOT="${{AI_TEAM_PROJECT_ROOT:-{project_root}}}"
-cd "$AI_TEAM_PROJECT_ROOT" || exit 1
-sh "$AI_TEAM_ROOT/scripts/ai-team-service" start --project-root "$AI_TEAM_PROJECT_ROOT" >/dev/null 2>&1 || true
+AI_TEAM_ROOT="${AI_TEAM_ROOT:-$HOME/ai-team}"
+AI_TEAM_PROJECT_ROOT="${AI_TEAM_PROJECT_ROOT:-$HOME}"
+if [ ! -x "$AI_TEAM_ROOT/scripts/ai-team-service" ]; then
+  echo "AI Team service script not found: $AI_TEAM_ROOT/scripts/ai-team-service" >&2
+  exit 1
+fi
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
+exec "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$AI_TEAM_PROJECT_ROOT" start
 """
     fd, temp_name = _mkstemp(target_dir, ".boot-")
     try:
