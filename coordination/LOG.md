@@ -23,3 +23,5 @@ Only durable events are recorded here. Detailed command transcripts belong nowhe
 - **2026-12-21** — Validator now checks every tracked PR changed file against its linked task's exact/`/**` allowed scope and forbidden scope. Only narrowly enumerated exceptions remain for legacy PR #25/#26, frozen PR #43 Orchestrator content, and PR #42's historical Orchestrator diff after D-0004.
 
 - **2026-12-21** — Immediately before the follow-up coordination snapshot, GitHub reported PR #46 branch HEAD `7de4d27d142c0d96868a093438917a16dfe955c2` at `2026-12-21T17:11:17Z` UTC. The updated registry records this as the last-verified pre-snapshot SHA/time pair; the next commit advances the branch again.
+
+- **2026-12-21** — Immediately before the scope-exception hardening snapshot, GitHub reported PR #46 branch HEAD `399f2a8c2a15c0be2dbe1d36d1961672f5845f60` at `2026-12-21T17:12:48Z` UTC. The registry records this as a last-verified pre-snapshot SHA/time pair; the next commit advances the branch again.

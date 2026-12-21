@@ -279,6 +279,46 @@ class CoordinationValidationTests(unittest.TestCase):
         errors, _warnings = validate_state(legacy, now=NOW)
         self.assertEqual(errors, [])
 
+        legacy26 = valid_state()
+        legacy26["participants"].append("GPT-3")
+        legacy26_task = legacy26["tasks"][0]
+        legacy26_task["id"] = "ROUTER-26-PORT"
+        legacy26_task["status"] = "blocked"
+        legacy26_task["allowed_scope"] = ["tests/test_example.py"]
+        legacy26["ownership"].append({
+            "resource": "ai_team/router_cooldowns.py",
+            "owner": "GPT-3",
+            "exclusive": True,
+        })
+        add_pr(legacy26, 26, "ai_team/router_cooldowns.py", "GPT-3", [{
+            "path": "ai_team/router_cooldowns.py",
+            "status": "legacy_pr_pending_port",
+            "reason": "PR #26 remains a blocked, read-only legacy proposal.",
+        }])
+        errors, _warnings = validate_state(legacy26, now=NOW)
+        self.assertEqual(errors, [])
+
+        bad_legacy = valid_state()
+        bad_task = bad_legacy["tasks"][0]
+        bad_task["id"] = "PROVIDER-25-PORT"
+        bad_task["status"] = "blocked"
+        bad_task["allowed_scope"] = ["tests/test_example.py"]
+        bad_legacy["ownership"].append({
+            "resource": "legacy/unauthorized.py",
+            "owner": "GPT-1",
+            "exclusive": True,
+        })
+        add_pr(bad_legacy, 25, "legacy/unauthorized.py", "GPT-1", [{
+            "path": "legacy/unauthorized.py",
+            "status": "legacy_pr_pending_port",
+            "reason": "This path is deliberately not on the legacy exception allow-list.",
+        }])
+        bad_errors, _warnings = validate_state(bad_legacy, now=NOW)
+        self.assertTrue(
+            any("invalid or out-of-date ownership exception" in error for error in bad_errors),
+            bad_errors,
+        )
+
         frozen = valid_state()
         frozen_task = frozen["tasks"][0]
         frozen_task["id"] = "SKILLS-043"

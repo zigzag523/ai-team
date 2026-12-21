@@ -66,10 +66,23 @@ def _valid_pr_scope_exception(number: int, path: str, exception: object, task: d
     reason = exception.get("reason")
     if not isinstance(reason, str) or not reason.strip():
         return False
+    legacy_paths = {
+        25: {"ai_team/provider_platform.py", "tests/test_provider_platform_security.py"},
+        26: {
+            "ai_team/router_cooldowns.py",
+            "llm_router.py",
+            "tests/test_llm_router_usage.py",
+            "tests/test_router_reliability.py",
+            "tests/test_universal_router.py",
+        },
+    }
+    legacy_task_ids = {25: "PROVIDER-25-PORT", 26: "ROUTER-26-PORT"}
     if status == "legacy_pr_pending_port":
         return (
-            (number == 25 and task.get("id") == "PROVIDER-25-PORT" and task.get("status") == "blocked")
-            or (number == 26 and task.get("id") == "ROUTER-26-PORT" and task.get("status") == "blocked")
+            number in legacy_paths
+            and task.get("id") == legacy_task_ids[number]
+            and task.get("status") == "blocked"
+            and path in legacy_paths[number]
         )
     if status == "frozen_pending_handoff":
         return number == 43 and task.get("id") == "SKILLS-043" and path == ".codex/tools/ai_team_orchestrator.py"
