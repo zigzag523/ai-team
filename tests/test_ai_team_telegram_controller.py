@@ -21,6 +21,8 @@ SPEC.loader.exec_module(MODULE)
 class FakeAPI:
     def __init__(self):
         self.messages = []
+        self.calls = []
+        self.delete_ok = True
         self.lock = threading.Lock()
 
     def send(self, chat_id, text, keyboard=None):
@@ -34,6 +36,12 @@ class FakeAPI:
 
     def answer_callback(self, callback_id, text=""):
         pass
+
+    def call(self, method, payload=None, timeout=45):
+        self.calls.append((method, payload or {}))
+        if method == "deleteMessage":
+            return self.delete_ok
+        raise AssertionError(f"Unexpected Telegram API method: {method}")
 
 
 class TestTelegramControllerHelpers(unittest.TestCase):
@@ -97,6 +105,39 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         self.assertEqual(captured["cwd"], self.root)
         self.assertIn("--root", captured["command"])
 
+    def test_cli_receives_scoped_git_helper_without_github_token_environment(self):
+        import os
+        import shlex
+        config = Path(os.environ["XDG_CONFIG_HOME"])
+        secret_dir = config / "ai-team"
+        secret_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(secret_dir, 0o700)
+        token = "ghp_" + "D" * 36
+        secret = secret_dir / "github-token"
+        secret.write_text(token + "\n", encoding="utf-8")
+        os.chmod(secret, 0o600)
+        captured = {}
+
+        def fake_run(command, **kwargs):
+            captured.update(kwargs)
+            from types import SimpleNamespace
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        with unittest.mock.patch.dict(os.environ, {"GH_TOKEN": "", "GIT_CONFIG_COUNT": "0"}), \
+                unittest.mock.patch.object(MODULE.subprocess, "run", side_effect=fake_run):
+            code, _output = MODULE._run_cli(self.root, "doctor", timeout=10)
+
+        self.assertEqual(code, 0)
+        self.assertNotEqual(captured["env"].get("GH_TOKEN"), token)
+        self.assertEqual(captured["env"]["GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(captured["env"]["GIT_CONFIG_KEY_0"], "credential.helper")
+        helper_config = captured["env"]["GIT_CONFIG_VALUE_0"]
+        self.assertTrue(helper_config.startswith("!"))
+        helper = Path(shlex.split(helper_config[1:])[0])
+        self.assertTrue(helper.is_file())
+        self.assertNotIn(token, helper.read_text(encoding="utf-8"))
+        self.assertNotIn(token, " ".join(captured["command"]))
+
     def test_task_storage_uses_same_project_digest_as_orchestrator(self):
         expected = hashlib.sha256(str(self.root.resolve()).encode("utf-8")).hexdigest()[:20]
         self.assertTrue(str(MODULE.task_state_dir(self.root)).endswith(expected))
@@ -113,6 +154,12 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         self.assertTrue(controller.authorized(owner_dm)[0])
         self.assertFalse(controller.authorized(other_dm)[0])
         self.assertFalse(controller.authorized(owner_group)[0])
+        forged_chat = {"message": {"from": {"id": 12345},
+                                   "chat": {"id": 54321, "type": "private"}}}
+        boolean_ids = {"message": {"from": {"id": True},
+                                   "chat": {"id": True, "type": "private"}}}
+        self.assertFalse(controller.authorized(forged_chat)[0])
+        self.assertFalse(controller.authorized(boolean_ids)[0])
 
     def test_load_task_rejects_invalid_id(self):
         with self.assertRaises(RuntimeError):
@@ -350,6 +397,28 @@ class TestPersistentTelegramQueue(unittest.TestCase):
         })
         self.controller._show_queue(12345)
         self.assertTrue(any("Прервано после перезапуска" in msg[1] for msg in self.api.messages))
+
+    def test_queue_diagnostic_fails_closed_on_any_shared_secret_pattern(self):
+        secret = "OPENROUTER_API_KEY=" + "R" * 32
+        safe = MODULE._redact_secrets("Provider failed: " + secret)
+        self.assertNotIn(secret, safe)
+        self.assertIn("диагностика скрыта", safe)
+
+    def test_queue_persists_nonzero_exit_diagnostic(self):
+        def failed(job):
+            job["diagnostic"] = "ROUTER_STOP: auth_required"
+            job["exit_code"] = 2
+            return 2
+
+        self.controller._execute_job = failed
+        self.controller._enqueue_job("routes", 12345, None, "Тест диагностики", {})
+        self.assertTrue(self._wait_idle())
+        stored = self.controller._jobs[-1]
+        self.assertEqual(stored["exit_code"], 2)
+        self.assertEqual(stored["error"], "Команда завершилась с кодом 2.")
+        self.assertIn("ROUTER_STOP: auth_required", stored["diagnostic"])
+        self.controller._show_queue(12345)
+        self.assertIn("Диагностика: ROUTER_STOP: auth_required", self.api.messages[-1][1])
 
 
 
@@ -941,6 +1010,17 @@ class TestBotCommandsAndRegistryDisplay(unittest.TestCase):
                     ]
                     self.assertEqual(fallbacks, [], f"/{command} не имеет обработчика")
 
+    def test_agents_command_and_button_use_same_renderer(self):
+        with unittest.mock.patch.object(MODULE.Controller, "_show_agents") as show:
+            self.controller.handle_message({"text": "/agents"}, 12345)
+            self.controller.handle_callback(
+                {"id": "cb-agents", "data": "home:agents",
+                 "message": {"message_id": 5}}, 12345,
+            )
+        self.assertEqual(show.call_count, 2)
+        show.assert_any_call(12345)
+        show.assert_any_call(12345, 5)
+
     def test_menu_includes_help_models_and_list(self):
         names = {command for command, _description in MODULE.BOT_COMMANDS}
         self.assertTrue({"help", "models", "list"} <= names, names)
@@ -1133,6 +1213,54 @@ class TestDurableInbox(unittest.TestCase):
         self.assertIn("inbox:retry:707", callbacks)
 
 
+
+
+    def test_github_token_message_is_deleted_and_never_saved_to_inbox(self):
+        from ai_team import github_host
+        token = "github_pat_" + "A" * 40
+        self.controller.handle_callback(
+            {"id": "cb-github", "data": "repos:auth", "message": {"message_id": 4}},
+            12345,
+        )
+        self.assertTrue(self.controller.pending_github_token)
+        update = self._update(808, token)
+        update["message"]["message_id"] = 91
+        with unittest.mock.patch.object(github_host, "save_api_token",
+                                        return_value="zigzag523") as save:
+            self.controller._ingest_update(update)
+        save.assert_called_once_with(token)
+        self.assertNotIn("808", self.controller._inbox)
+        self.assertEqual(self.controller.offset, 809)
+        self.assertIn(("deleteMessage", {"chat_id": 12345, "message_id": 91}), self.api.calls)
+        self.assertTrue(all(token not in text for _chat, text, _keyboard in self.api.messages))
+
+    def test_unrequested_github_token_is_deleted_without_authentication_or_inbox_storage(self):
+        from ai_team import github_host
+        token = "ghp_" + "B" * 36
+        update = self._update(809, token)
+        update["message"]["message_id"] = 92
+        with unittest.mock.patch.object(github_host, "save_api_token") as save:
+            self.controller._ingest_update(update)
+        save.assert_not_called()
+        self.assertNotIn("809", self.controller._inbox)
+        self.assertEqual(self.controller.offset, 810)
+        self.assertIn(("deleteMessage", {"chat_id": 12345, "message_id": 92}), self.api.calls)
+
+    def test_github_token_is_not_saved_when_telegram_cannot_delete_message(self):
+        from ai_team import github_host
+        token = "github_pat_" + "C" * 40
+        self.controller.pending_github_token = True
+        self.api.delete_ok = False
+        update = self._update(810, token)
+        update["message"]["message_id"] = 93
+        with unittest.mock.patch.object(github_host, "save_api_token") as save:
+            self.controller._ingest_update(update)
+        save.assert_not_called()
+        self.assertNotIn("810", self.controller._inbox)
+        self.assertEqual(self.controller.offset, 811)
+        self.assertTrue(any("Удалите его вручную" in text for _c, text, _k in self.api.messages))
+
+
 class TestRepositoryUI(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -1184,6 +1312,7 @@ class TestRepositoryUI(unittest.TestCase):
         keyboard = self.api.messages[-1][2]
         callbacks = [b["callback_data"] for r in keyboard["inline_keyboard"] for b in r]
         self.assertIn("repos:add", callbacks)
+        self.assertIn("repos:auth", callbacks)
         self.assertIn("home:menu", callbacks)
 
     def test_repo_add_flow_enqueues_clone_job(self):
@@ -1239,6 +1368,32 @@ class TestRepositoryUI(unittest.TestCase):
         self.assertEqual(projects[0]["owner"], "zigzag523")
         self.assertEqual(active_project()["id"], projects[0]["id"])
         self.assertIn("Подключено", self._texts()[-1])
+
+    def test_repo_success_is_not_marked_failed_when_telegram_confirmation_fails(self):
+        from ai_team import github_host
+        from ai_team.project_registry import list_projects
+        job = {}
+        with unittest.mock.patch.object(
+                github_host, "auth_status",
+                return_value={"available": True, "authorized": True, "login": "u"}), \
+                unittest.mock.patch.object(github_host, "clone_repository") as clone, \
+                unittest.mock.patch.object(
+                    github_host, "repository_state",
+                    return_value={"branch": "main", "dirty_count": 0,
+                                  "dirty_files": [], "ahead": 0, "behind": 0,
+                                  "last_commit": "abc fix"}), \
+                unittest.mock.patch.object(
+                    self.api, "send", side_effect=RuntimeError("Telegram timeout")):
+            code = self.controller._connect_repo_sync(
+                77, {"action": "clone",
+                     "remote": "https://github.com/zigzag523/ai-team"},
+                job=job,
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(clone.called)
+        self.assertEqual(len(list_projects()), 1)
+        self.assertIn("Репозиторий подключён", job["notification_warning"])
+        self.assertNotIn("diagnostic", job)
 
     def test_select_repo_refused_while_tasks_active(self):
         first = self._add_repo("https://github.com/a/one")
