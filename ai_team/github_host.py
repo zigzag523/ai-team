@@ -123,9 +123,10 @@ if action == "get" and fields.get("host") == "github.com":
 
 
 def _add_git_credential_helper(env: dict[str, str]) -> dict[str, str]:
-    # Only the dedicated private token file may feed Git's helper. Never
-    # propagate GH_TOKEN/GITHUB_TOKEN into orchestrator or agent processes.
-    token = _load_stored_token()
+    # Direct gh subprocesses may use an explicitly supplied GH_TOKEN.
+    # process_environment() strips all token variables before launching agents,
+    # so only the private token file can feed their Git helper.
+    token = env.get("GH_TOKEN") or _load_stored_token()
     if not token:
         return env
     try:
