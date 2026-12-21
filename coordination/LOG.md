@@ -10,3 +10,4 @@ Only durable events are recorded here. Detailed command transcripts belong nowhe
 - **2026-12-21** — PR #44 confirmed open for the provider billing mutation race regression test. [PR #44](https://github.com/zigzag523/ai-team/pull/44).
 - **2026-12-21** — Created [AI Team Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45) after confirming no existing matching open Hub issue.
 - **2026-12-21** — Initial coordination records, registry, protocol and validator prepared on branch `feature/coordination-hub`; no main changes or merges.
+- **2026-12-21** — Opened [coordination PR #46](https://github.com/zigzag523/ai-team/pull/46) from `feature/coordination-hub` at `a78e25536eb03e1909687a4dfd320936a59253c5`; COORD-001 moved to `review`.
