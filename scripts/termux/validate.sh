@@ -1,0 +1,26 @@
+#!/usr/bin/env sh
+# Offline validation for AI TEAM on Termux/Android.
+set -eu
+
+TEAM_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+PYTHON_BIN="${PYTHON:-python}"
+cd "$TEAM_ROOT"
+
+"$PYTHON_BIN" -c 'import sys; print("Python", sys.version.split()[0]); sys.exit(0 if sys.version_info >= (3, 11) else "Python 3.11+ is required")'
+"$PYTHON_BIN" -m pytest --version >/dev/null 2>&1 || {
+  echo "pytest is missing. Install dependencies first: python -m pip install -r requirements-dev.txt" >&2
+  exit 2
+}
+
+echo "== Offline health check =="
+"$PYTHON_BIN" scripts/health_check.py
+
+echo "== Full test suite =="
+"$PYTHON_BIN" -m pytest -q
+
+echo "== CLI smoke checks =="
+"$PYTHON_BIN" -m ai_team --help >/dev/null
+"$PYTHON_BIN" llm_router.py --help >/dev/null
+sh scripts/ai-team-service help >/dev/null
+
+echo "[OK] Health check, full pytest suite and CLI smoke checks passed."
