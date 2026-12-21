@@ -6,7 +6,22 @@ Dispatcher и Telegram-контроллер, хранит heartbeat и сост�
 Старый `ai_team.service` оставлен для совместимости установки автозапуска;
 его команды `start/status/watch-all` не являются актуальным способом запуска.
 
-## Установка
+## Установка и запуск одной командой
+
+```bash
+pkg install git -y && git clone https://github.com/zigzag523/ai-team.git ~/ai-team && sh ~/ai-team/scripts/termux/setup.sh
+```
+
+Повторный запуск безопасен (идемпотентен): существующий `.env` не перезаписывается, значения секретов не выводятся, платные маршруты не включаются.
+
+Полезные флаги:
+- `--project-root /путь/к/проекту` — целевой каталог, которым управляет AI TEAM (по умолчанию `~/ai-team`);
+- `--with-tests` — дополнительно установить `requirements-dev.txt` (`pytest`);
+- `--no-start` — только подготовить и проверить окружение без запуска Supervisor;
+- `--no-autostart` — не ставить Termux:Boot hook;
+- `--no-pkg` — пропустить `pkg install`.
+
+## Ручная установка
 
 ```bash
 pkg update
@@ -16,7 +31,7 @@ git clone https://github.com/zigzag523/ai-team.git
 cd ~/ai-team
 python -m pip install -r requirements-dev.txt
 python scripts/health_check.py
-python -m pytest -q
+PYTHONPATH=. python -m pytest -q
 ```
 
 Для приватного репозитория сначала авторизуй GitHub CLI (`gh auth login`)

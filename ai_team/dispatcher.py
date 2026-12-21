@@ -282,8 +282,24 @@ class Dispatcher:
             return Decision(False, [], None,
                             "не удалось определить роль Router для паузы", True)
         error_text = str(item.get("error", "")).lower()
-        if any(marker in error_text for marker in
-               ("ключ не настроен", "http 401", "http 403", "http 404")):
+        permanent = (
+            "http 402" in error_text
+            or "billing" in error_text
+            or "router_stop:billing" in error_text
+            or "uncertain_result" in error_text
+        )
+        if permanent:
+            self._flag_intervention(item, reason="router-stop")
+            return Decision(
+                False, [], None,
+                "Router остановился по Billing или неопределённому результату; "
+                "автоматические повторы запрещены",
+                True,
+            )
+        if any(marker in error_text for marker in (
+            "ключ не настроен", "http 401", "http 403", "http 404",
+            "router_stop:auth", "router_stop:router_configuration",
+        )):
             # Устаревшая ошибка доступа не должна держать задачу в intervention
             # вечно: если владелец починил policy/ключ — безопасно продолжаем.
             try:
@@ -297,7 +313,10 @@ class Dispatcher:
             self._flag_intervention(item, reason="route-config")
             return Decision(False, [], None,
                             "маршрут требует исправления ключа/доступа владельцем", True)
-        if "внутренний лимит ai team router" in error_text:
+        if any(marker in error_text for marker in (
+            "локальный лимит ai team router",
+            "внутренний лимит ai team router",
+        )):
             return Decision(False, [], _utc_day_wait(now),
                             "дневной бюджет Router исчерпан; ожидание следующего UTC-дня")
         try:
@@ -456,8 +475,17 @@ class Dispatcher:
         env["PYTHONPATH"] = str(_TEAM_ROOT) + (os.pathsep + existing if existing else "")
         log_path = supervision_dir(self.root) / "dispatcher-child.log"
         log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            if log_path.is_file() and not log_path.is_symlink() and log_path.stat().st_size > 5 * 1024 * 1024:
+                os.replace(log_path, log_path.with_suffix(".log.1"))
+        except OSError:
+            pass
         started = time.monotonic()
         with open(log_path, "ab") as stream:
+            try:
+                os.chmod(log_path, 0o600)
+            except OSError:
+                pass
             try:
                 self._child = subprocess.Popen(
                     [sys.executable, str(ORCHESTRATOR_PATH), "--root",

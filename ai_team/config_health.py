@@ -300,6 +300,8 @@ def role_route_health(role: str) -> dict[str, Any]:
         route_retry_at = None  # type: ignore[assignment]
     import time as _time
     now = _time.time()
+    keyed_count = 0
+    ready_count = 0
     for pair in sorted(matched):
         provider, model = pair
         ok, env_name = provider_key_status(provider)
@@ -307,23 +309,36 @@ def role_route_health(role: str) -> dict[str, Any]:
             result["key_missing"].append(
                 {"provider": provider, "model": model, "env": env_name}
             )
+        else:
+            keyed_count += 1
+        in_cooldown = False
         if route_retry_at is not None:
             try:
                 retry_at = route_retry_at(provider, model, now)
             except Exception:  # noqa: BLE001
                 retry_at = None
             if retry_at is not None and retry_at > now:
+                in_cooldown = True
                 result["cooldown"].append(
                     {"provider": provider, "model": model,
                      "retry_in_seconds": round(retry_at - now, 1)}
                 )
-    if result["matched"] and not result["key_missing"] and not result["cooldown"]:
+        if ok and not in_cooldown:
+            ready_count += 1
+    if ready_count > 0:
         result["ready"] = True
     if result["key_missing"]:
         names = ", ".join(item["env"] or "?" for item in result["key_missing"])
         result["problems"].append(f"не задан API-ключ: {names}")
     if result["cooldown"]:
-        result["problems"].append("все совпавшие маршруты в cooldown")
+        if keyed_count > 0 and ready_count == 0:
+            result["problems"].append("все совпавшие маршруты в cooldown")
+        elif ready_count > 0:
+            result["problems"].append(
+                f"часть маршрутов в cooldown ({len(result['cooldown'])}/{len(matched)})"
+            )
+        else:
+            result["problems"].append("маршруты в cooldown")
     return result
 
 
@@ -333,13 +348,23 @@ def auth_error_recovered(role: str) -> bool:
     Используется диспетчером/watcher'ом, чтобы задача с устаревшей
     ошибкой ``HTTP 401``/«ключ не настроен» не оставалась навсегда в
     intervention после того, как владелец починил ключ или policy.
-    Возвращает True только при наличии совпавшего маршрута с ключом.
+    Возвращает True при наличии хотя бы одного совпавшего маршрута с ключом.
     """
     try:
         health = role_route_health(role)
     except Exception:  # noqa: BLE001
         return False
-    return bool(health.get("matched")) and not health.get("key_missing")
+    matched = health.get("matched") or []
+    missing_pairs = {
+        (item.get("provider"), item.get("model"))
+        for item in (health.get("key_missing") or [])
+        if isinstance(item, dict)
+    }
+    return any(
+        (item.get("provider"), item.get("model")) not in missing_pairs
+        for item in matched
+        if isinstance(item, dict)
+    )
 
 
 def preflight_report() -> dict[str, Any]:

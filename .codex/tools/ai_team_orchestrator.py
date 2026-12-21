@@ -3059,12 +3059,13 @@ def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, time
     status = item.get("status")
     error_text = str(item.get("error", "")).lower()
     if status == "router_paused" and ("router_stop:" in error_text or any(code in error_text for code in ("http 401", "http 402", "http 403", "http 404")) or "ключ не настроен" in error_text):
-        # Billing требует ручного вмешательства. Auth может восстановиться
-        # только после явной проверки исправленной конфигурации ниже.
+        # Billing и неопределённый результат POST требуют ручного вмешательства.
+        # Auth может восстановиться только после явной проверки исправленной конфигурации ниже.
         permanent = (
             "http 402" in error_text
             or "billing" in error_text
             or "router_stop:billing" in error_text
+            or "uncertain_result" in error_text
         )
         recovered = False
         if not permanent:
@@ -3077,8 +3078,17 @@ def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, time
                 except Exception:  # noqa: BLE001
                     recovered = False
         if not recovered:
-            return None, "Router требует вмешательства владельца по Auth/Billing/Policy; автоматические повторы запрещены."
+            return None, "Router требует вмешательства владельца по Auth/Billing/Policy/неопределённому результату; автоматические повторы запрещены."
         # Конфигурация здорова — проваливаемся в обычную логику паузы ниже.
+    if status == "router_paused" and any(marker in error_text for marker in (
+        "локальный лимит ai team router",
+        "внутренний лимит ai team router",
+    )):
+        from datetime import datetime, timezone
+        now = time.time()
+        moment = datetime.fromtimestamp(now, timezone.utc)
+        next_day = moment.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() + 86405
+        return max(float(poll_seconds), next_day - now), "Дневной бюджет Router исчерпан; ожидание следующего UTC-дня."
     if status == "quota_paused":
         try: usage = read_codex_usage(codex_bin, timeout=15.0)
         except CodexUsageError as exc: return float(poll_seconds), f"Квота Codex пока неизвестна: {exc}"
