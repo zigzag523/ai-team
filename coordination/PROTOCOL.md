@@ -8,6 +8,7 @@ Applies to **GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, ARENA-1 and ARENA-2** wor
 - **Bootstrap while PR #46 is open:** these files are not yet in `main`. Read them from [PR #46](https://github.com/zigzag523/ai-team/pull/46), branch `feature/coordination-hub`. After a GPT-2-approved merge, switch to `main`. Never assume an open PR is already in main.
 - Operational messages: [AI Team Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45).
 - Main baseline: read the live `main` SHA from GitHub; the SHA in STATUS/registry is a snapshot and must be refreshed before any new claim.
+- **PR #46 SHA semantics:** `pull_requests[].head_sha` plus `head_sha_checked_at` is the last externally verified GitHub HEAD and observation time. A commit updating this registry necessarily advances the branch, so the stored SHA is not a self-referential claim about the resulting commit. STATUS.md must show the same SHA/time pair. Re-fetch the live PR head before any action/review and update both records together only from an observed GitHub response.
 - PRs are proposals only. Open PRs are not part of main. This is a shared source of truth, not a live cross-session chat: each session must fetch updates and post its own Hub reports.
 
 ## Before starting any work
@@ -16,7 +17,7 @@ Applies to **GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, ARENA-1 and ARENA-2** wor
 2. Read all five required documents: STATUS, TASKS, DECISIONS, OWNERSHIP and PROTOCOL. Read LOG and state.json for latest events/structured details.
 3. Find your assigned task ID. Confirm that the task is not already locked by another executor and that dependencies are complete or explicitly allowed.
 4. Inspect current open PRs, each relevant PR's base/head SHA, changed file list, review comments and local worktree changes. Never assume an open PR is merged.
-5. Compare the exact files you need to edit with OWNERSHIP.md. If a file has another active owner or a pending overlapping PR diff, do not edit it. Every declared `allowed_scope` path must have a unique owner matching the task assignee; a blocked task may be narrowed to a harmless coordination-only scope until handoff.
+5. Compare the exact files you need to edit with OWNERSHIP.md and the task's `allowed_scope`/`forbidden_scope`. Every changed file in a PR must match an exact allowed path or a `/**` directory pattern for its linked task, must not match that task's forbidden scope, and must have the declared unique owner. Ownership of the same file under a different task does not grant scope. Only path-specific, documented legacy/frozen/historical exceptions accepted by the validator may cross these boundaries.
 6. Post a `CLAIM_REQUEST` to the Hub with executor, task ID, current main SHA, exact paths and related PRs. **Do not start editing until GPT-1 (or GPT-2) confirms the claim.** The confirmed claim is the lock; posting an unconfirmed request does not reserve the file.
 7. GPT-1 records `in_progress`, `locked_by`, `confirmed_by` and `expires_at` in the coordination registry. Claims expire and must be renewed after rechecking main/PR state. No self-service takeover.
 
@@ -49,7 +50,7 @@ Applies to **GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, ARENA-1 and ARENA-2** wor
 - `review`: implementation is submitted and awaiting independent review or final required evidence.
 - `done`: accepted and all required checks are evidenced.
 
-Locks are exclusive by exact resource or containing `/**` scope. The validator reports duplicate exclusive owners, tasks whose allowed scope belongs to another participant, PR changed-file ownership mismatches, undocumented cross-owner PR diffs, missing IDs/assignees, invalid statuses/links, PRs without task links, mismatched task/PR relations and expired/stale locks. Link syntax is checked locally; current GitHub existence/status must be refreshed from GitHub before acting.
+Locks are exclusive by exact resource or containing `/**` scope. For each PR changed file, the validator enforces the linked task's allowed/forbidden scope as well as unique ownership; a matching owner through another task does not bypass task scope. Narrow legacy/frozen/historical exceptions are path-specific, require a reason, and are limited to recorded PR/task combinations. It also reports duplicate owners, task scope/ownership mismatches, missing IDs/assignees, invalid statuses/links, PR/task relation errors and expired/stale locks. Link syntax is checked locally; current GitHub existence/status must be refreshed from GitHub before acting.
 
 ## Hub message templates
 

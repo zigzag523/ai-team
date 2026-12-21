@@ -62,6 +62,28 @@ def valid_state():
     }
 
 
+
+def add_pr(state, number, path, owner, exceptions=None):
+    task = state["tasks"][0]
+    task["prs"].append(number)
+    state["pull_requests"].append({
+        "number": number,
+        "title": "Scope regression",
+        "state": "open",
+        "merged": False,
+        "base": "main",
+        "base_sha": SHA,
+        "head": "feature/scope-test",
+        "head_sha": SHA,
+        "changed_files": [path],
+        "task_id": task["id"],
+        "url": f"https://github.com/zigzag523/ai-team/pull/{number}",
+        "ownership_checked": True,
+        "file_owners": {path: owner},
+        "ownership_exceptions": exceptions or [],
+    })
+
+
 class CoordinationValidationTests(unittest.TestCase):
     def assert_invalid(self, state, expected):
         errors, _warnings = validate_state(state, now=NOW)
@@ -200,6 +222,100 @@ class CoordinationValidationTests(unittest.TestCase):
         errors, warnings = validate_state(state, now=NOW)
         self.assertEqual(errors, [])
         self.assertTrue(any("lock has expired" in item for item in warnings), warnings)
+
+
+    def test_pr_scope_accepts_exact_allowed_file(self):
+        state = valid_state()
+        add_pr(state, 99, "tests/test_example.py", "GPT-1")
+        errors, _warnings = validate_state(state, now=NOW)
+        self.assertEqual(errors, [])
+
+    def test_pr_scope_accepts_file_inside_double_star_pattern(self):
+        state = valid_state()
+        state["tasks"][0]["allowed_scope"] = ["tests/**"]
+        state["ownership"][0]["resource"] = "tests/**"
+        add_pr(state, 99, "tests/unit/test_example.py", "GPT-1")
+        errors, _warnings = validate_state(state, now=NOW)
+        self.assertEqual(errors, [])
+
+    def test_pr_scope_rejects_other_file_even_when_same_executor_owns_it(self):
+        state = valid_state()
+        state["ownership"].append({
+            "resource": "docs/owned-by-gpt1.md",
+            "owner": "GPT-1",
+            "exclusive": True,
+        })
+        add_pr(state, 99, "docs/owned-by-gpt1.md", "GPT-1")
+        self.assert_invalid(state, "outside task TEST-001 allowed_scope")
+
+    def test_pr_scope_rejects_forbidden_file(self):
+        state = valid_state()
+        state["tasks"][0]["forbidden_scope"] = ["tests/private/**"]
+        state["ownership"].append({
+            "resource": "tests/private/test_example.py",
+            "owner": "GPT-1",
+            "exclusive": True,
+        })
+        add_pr(state, 99, "tests/private/test_example.py", "GPT-1")
+        self.assert_invalid(state, "matches task TEST-001 forbidden_scope")
+
+    def test_documented_legacy_and_frozen_scope_exceptions_remain_valid(self):
+        legacy = valid_state()
+        legacy_task = legacy["tasks"][0]
+        legacy_task["id"] = "PROVIDER-25-PORT"
+        legacy_task["status"] = "blocked"
+        legacy_task["allowed_scope"] = ["tests/test_example.py"]
+        legacy_task["forbidden_scope"] = ["legacy/**"]
+        legacy["ownership"].append({
+            "resource": "legacy/provider.py",
+            "owner": "GPT-1",
+            "exclusive": True,
+        })
+        add_pr(legacy, 25, "legacy/provider.py", "GPT-1", [{
+            "path": "legacy/provider.py",
+            "status": "legacy_pr_pending_port",
+            "reason": "Legacy PR scope is frozen pending read-only triage.",
+        }])
+        errors, _warnings = validate_state(legacy, now=NOW)
+        self.assertEqual(errors, [])
+
+        frozen = valid_state()
+        frozen_task = frozen["tasks"][0]
+        frozen_task["id"] = "SKILLS-043"
+        frozen_task["assignee"] = "ARENA-2"
+        frozen_task["status"] = "review"
+        frozen["ownership"][0]["owner"] = "ARENA-2"
+        frozen_task["forbidden_scope"] = [".codex/tools/ai_team_orchestrator.py"]
+        frozen["ownership"].append({
+            "resource": ".codex/tools/ai_team_orchestrator.py",
+            "owner": "ARENA-2",
+            "exclusive": True,
+        })
+        add_pr(frozen, 43, ".codex/tools/ai_team_orchestrator.py", "ARENA-2", [{
+            "path": ".codex/tools/ai_team_orchestrator.py",
+            "status": "frozen_pending_handoff",
+            "reason": "The existing PR #43 hunk remains frozen.",
+        }])
+        errors, _warnings = validate_state(frozen, now=NOW)
+        self.assertEqual(errors, [])
+
+        historical = valid_state()
+        historical_task = historical["tasks"][0]
+        historical_task["id"] = "RECOVERY-042"
+        historical_task["status"] = "review"
+        historical_task["forbidden_scope"] = [".codex/tools/ai_team_orchestrator.py"]
+        historical["ownership"].append({
+            "resource": ".codex/tools/ai_team_orchestrator.py",
+            "owner": "ARENA-2",
+            "exclusive": True,
+        })
+        add_pr(historical, 42, ".codex/tools/ai_team_orchestrator.py", "ARENA-2", [{
+            "path": ".codex/tools/ai_team_orchestrator.py",
+            "status": "historical_handoff_review",
+            "reason": "PR #42 contains an already-submitted historical diff.",
+        }])
+        errors, _warnings = validate_state(historical, now=NOW)
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

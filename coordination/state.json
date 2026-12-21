@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-21T16:49:00Z",
+  "updated_at": "2026-12-21T17:07:03Z",
   "main": {
     "ref": "main",
     "sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
@@ -42,14 +42,14 @@
       ],
       "dependencies": [],
       "branch": "feature/coordination-hub",
-      "commit": "8a20d53f962fedea91cb5b111f28bcc918075b94",
+      "commit": "291f1fa9a47aa2a577326b8690e9a14ecf180d5b",
       "prs": [
         46
       ],
-      "updated_at": "2026-12-21T16:49:00Z",
+      "updated_at": "2026-12-21T17:07:03Z",
       "lock": null,
-      "notes": "Submitted for review in PR #46. Registry SHA is the latest observed source head before this state snapshot refresh; always check the live PR head.",
-      "commit_url": "https://github.com/zigzag523/ai-team/commit/8a20d53f962fedea91cb5b111f28bcc918075b94",
+      "notes": "Submitted for independent GPT-2 review in open PR #46. The recorded commit/head is the last GitHub-observed branch HEAD at 2026-12-21T17:07:03Z; this coordination snapshot commit advances the branch. Treat head_sha as a timestamped last-verified observation, not as the resulting commit SHA; fetch the live PR head before each new action.",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/291f1fa9a47aa2a577326b8690e9a14ecf180d5b",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/feature/coordination-hub"
     },
     {
@@ -57,16 +57,16 @@
       "title": "Finish execute-stage Router recovery PR #42",
       "priority": "P1",
       "assignee": "ARENA-1",
-      "status": "in_progress",
+      "status": "review",
       "expected_result": "Finalize the bounded execute-stage snapshot/resume and watch/cooldown changes; provide exact final SHA and required local checks, then release Orchestrator/Dispatcher ownership.",
       "allowed_scope": [
-        ".codex/tools/ai_team_orchestrator.py",
         "ai_team/dispatcher.py",
         "tests/test_ai_team_orchestrator.py",
         "tests/test_autonomy3_dispatcher.py",
         "tests/test_free_router_guardrails.py"
       ],
       "forbidden_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
         "ai_team/skills.py",
         "tests/test_skills.py",
         "skills/**"
@@ -77,14 +77,9 @@
       "prs": [
         42
       ],
-      "updated_at": "2026-12-21T16:30:48Z",
-      "lock": {
-        "owner": "ARENA-1",
-        "confirmed_by": "GPT-1",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-22T16:30:48Z"
-      },
-      "notes": "Latest author-reported local result: Python 3.11, pytest 985 passed / 161 subtests; health check and diff-check reported successful. Need final evidence requested in PR comment. CI has failed before steps due billing annotations.",
+      "updated_at": "2026-12-21T17:07:03Z",
+      "lock": null,
+      "notes": "Arena-1 reported completion and release of .codex/tools/ai_team_orchestrator.py. PR #42 remains open in review; the final report records Python 3.11, pytest 985 passed / 161 subtests, health check and git diff --check successful. GitHub Actions did not execute jobs because of account billing/spending-limit annotations. Under GPT-2 decision D-0004 / Hub comment 7919865470, Orchestrator ownership is transferred to Arena-2 only for SKILLS-TESTER-001. Arena-1 retains ai_team/dispatcher.py and all three PR #42 test files until separate handoffs. No active lock while review is pending.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/arena/e92cdc42-ai-team",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/8227fa8fb7b66492d49d0bb427379555eea15b37"
     },
@@ -93,7 +88,7 @@
       "title": "Complete Skills PR #43 within owned files",
       "priority": "P1",
       "assignee": "ARENA-2",
-      "status": "in_progress",
+      "status": "review",
       "expected_result": "Finish/recheck safe data-only Skills discovery and tests; the explicit role allow-list is already present and rejects admin/system. Keep the PR's Orchestrator hunk frozen until ownership is transferred.",
       "allowed_scope": [
         "ai_team/skills.py",
@@ -113,14 +108,9 @@
       "prs": [
         43
       ],
-      "updated_at": "2026-12-21T16:30:48Z",
-      "lock": {
-        "owner": "ARENA-2",
-        "confirmed_by": "GPT-1",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-22T16:30:48Z"
-      },
-      "notes": "Existing PR #43 contains an Orchestrator prompt-integration diff, but Arena-2 is not authorized to edit that shared file while Arena-1 owns it.",
+      "updated_at": "2026-12-21T17:07:03Z",
+      "lock": null,
+      "notes": "PR #43 is submitted for independent review. The explicit agent_roles allow-list (planner/coder/reviewer/tester), including rejection of admin/system, is already implemented in commit 8ab01c5132d98630a30819da6728242cc9658217. Its pre-existing Orchestrator prompt hunk remains frozen: the limited GPT-2 transfer applies only to the separate SKILLS-TESTER-001 task, not edits to this PR #43 hunk.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/arena/f0f0314a-ai-team",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/8ab01c5132d98630a30819da6728242cc9658217"
     },
@@ -516,15 +506,19 @@
       "title": "Integrate selected Skills into Tester prompts",
       "priority": "P2",
       "assignee": "ARENA-2",
-      "status": "blocked",
+      "status": "ready",
       "expected_result": "Pass applicable Tester Skills to the tester prompt path and add a prompt-construction regression test without changing allow-list rules.",
       "allowed_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
         "tests/test_skills.py"
       ],
       "forbidden_scope": [
         "ai_team/skills.py",
         "tests/test_ai_team_orchestrator.py",
-        ".codex/tools/ai_team_orchestrator.py"
+        "ai_team/dispatcher.py",
+        "tests/test_autonomy3_dispatcher.py",
+        "tests/test_free_router_guardrails.py",
+        "llm_router.py"
       ],
       "dependencies": [
         "RECOVERY-042",
@@ -533,9 +527,9 @@
       "branch": null,
       "commit": null,
       "prs": [],
-      "updated_at": "2026-12-21T16:45:00Z",
+      "updated_at": "2026-12-21T17:07:03Z",
       "lock": null,
-      "notes": "Blocked until Arena-1 releases Orchestrator ownership and GPT-1 confirms the handoff. Arena-2 may prepare only its owned tests; Orchestrator prompt integration is not authorized yet."
+      "notes": "Unblocked by GPT-2 decision D-0004 in Hub #45 (comment 7919865470): Arena-2 may edit .codex/tools/ai_team_orchestrator.py only for this task, with tests limited to Arena-2-owned tests/test_skills.py. GPT-2 explicitly allowed this task while RECOVERY-042 is in review; Arena-2 must still obtain a confirmed claim/lock before editing. No active lock has been created by this registry update."
     },
     {
       "id": "INTEGRATION-001",
@@ -669,7 +663,19 @@
       "file_owners": {
         "ai_team/provider_platform.py": "GPT-1",
         "tests/test_provider_platform_security.py": "GPT-1"
-      }
+      },
+      "ownership_exceptions": [
+        {
+          "path": "ai_team/provider_platform.py",
+          "status": "legacy_pr_pending_port",
+          "reason": "PR #25 is a stale-base legacy proposal assigned to GPT-1 for read-only triage; this source file remains forbidden and must not be edited under PROVIDER-25-PORT."
+        },
+        {
+          "path": "tests/test_provider_platform_security.py",
+          "status": "legacy_pr_pending_port",
+          "reason": "PR #25 is a stale-base legacy proposal assigned to GPT-1 for read-only triage; this test file remains forbidden and must not be edited under PROVIDER-25-PORT."
+        }
+      ]
     },
     {
       "number": 26,
@@ -782,15 +788,22 @@
       ],
       "task_id": "RECOVERY-042",
       "url": "https://github.com/zigzag523/ai-team/pull/42",
-      "note": "Open. Arena-1 remains the confirmed Orchestrator/Dispatcher owner; local Python 3.11 checks reported by author.",
+      "note": "Open and awaiting independent review. Arena-1's Orchestrator diff is historical/review-only after D-0004; Arena-2 owns the file only for SKILLS-TESTER-001. Arena-1 retains Dispatcher and the three PR #42 test files.",
       "ownership_checked": true,
       "file_owners": {
-        ".codex/tools/ai_team_orchestrator.py": "ARENA-1",
+        ".codex/tools/ai_team_orchestrator.py": "ARENA-2",
         "ai_team/dispatcher.py": "ARENA-1",
         "tests/test_ai_team_orchestrator.py": "ARENA-1",
         "tests/test_autonomy3_dispatcher.py": "ARENA-1",
         "tests/test_free_router_guardrails.py": "ARENA-1"
-      }
+      },
+      "ownership_exceptions": [
+        {
+          "path": ".codex/tools/ai_team_orchestrator.py",
+          "status": "historical_handoff_review",
+          "reason": "This is the already-submitted Arena-1 PR #42 diff, retained for review after GPT-2's scoped handoff. Arena-1 has no further edit authority on this file; this exception does not authorize additional changes."
+        }
+      ]
     },
     {
       "number": 43,
@@ -817,17 +830,17 @@
       ],
       "task_id": "SKILLS-043",
       "url": "https://github.com/zigzag523/ai-team/pull/43",
-      "note": "Open. Explicit role allow-list already implemented. Orchestrator diff is frozen pending ownership transfer.",
+      "note": "Open and awaiting independent review. The role allow-list is implemented at 8ab01c5132d98630a30819da6728242cc9658217. The pre-existing Orchestrator hunk remains frozen despite the separate, task-limited ownership transfer for SKILLS-TESTER-001.",
       "ownership_checked": true,
       "ownership_exceptions": [
         {
           "path": ".codex/tools/ai_team_orchestrator.py",
           "status": "frozen_pending_handoff",
-          "reason": "PR #43's existing Skills prompt hunk is frozen; Arena-1 is the sole active Orchestrator owner through PR #42."
+          "reason": "The pre-existing Orchestrator hunk in PR #43 stays frozen. D-0004 grants Arena-2 edits only under the separate SKILLS-TESTER-001 task, not permission to revise this PR #43 hunk."
         }
       ],
       "file_owners": {
-        ".codex/tools/ai_team_orchestrator.py": "ARENA-1",
+        ".codex/tools/ai_team_orchestrator.py": "ARENA-2",
         "ai_team/skills.py": "ARENA-2",
         "skills/README.md": "ARENA-2",
         "skills/code-review/SKILL.md": "ARENA-2",
@@ -869,7 +882,7 @@
       "base": "main",
       "base_sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
       "head": "feature/coordination-hub",
-      "head_sha": "8a20d53f962fedea91cb5b111f28bcc918075b94",
+      "head_sha": "291f1fa9a47aa2a577326b8690e9a14ecf180d5b",
       "changed_files": [
         "AGENTS.md",
         "coordination/DECISIONS.md",
@@ -885,7 +898,7 @@
       ],
       "task_id": "COORD-001",
       "url": "https://github.com/zigzag523/ai-team/pull/46",
-      "note": "Open PR #46; docs/validator are available on this branch until the GPT-2-approved merge.",
+      "note": "Open; not merged. head_sha is the last GitHub-observed branch HEAD at 2026-12-21T17:07:03Z, before this coordination snapshot commit. It is not a claim about the resulting commit; refresh the live PR head before acting. Awaiting independent GPT-2 review.",
       "ownership_checked": true,
       "file_owners": {
         "AGENTS.md": "GPT-1",
@@ -899,7 +912,9 @@
         "coordination/state.json": "GPT-1",
         "coordination/validate.py": "GPT-1",
         "tests/test_coordination.py": "GPT-1"
-      }
+      },
+      "head_sha_checked_at": "2026-12-21T17:07:03Z",
+      "head_sha_semantics": "last_verified_snapshot"
     }
   ],
   "ownership": [
@@ -925,14 +940,14 @@
     },
     {
       "resource": ".codex/tools/ai_team_orchestrator.py",
-      "owner": "ARENA-1",
+      "owner": "ARENA-2",
       "exclusive": true,
       "additional": [
-        "ARENA-2 (existing PR #43 hunk frozen; no edits)",
-        "GPT-5 (future integration by explicit handoff only)"
+        "ARENA-1 (PR #42 Orchestrator diff is historical/review-only; no further edits)",
+        "GPT-5 (future integration by separate explicit handoff only)"
       ],
       "status": "active",
-      "notes": "PR #42 is active. PR #43 also contains an unmerged prompt-integration diff for this file; Arena-2 has been instructed not to edit it until GPT-1 confirms transfer. No verified handoff exists yet."
+      "notes": "GPT-2 decision D-0004 / Hub #45 comment 7919865470 releases this file from Arena-1 and grants Arena-2 scoped ownership only for SKILLS-TESTER-001. Arena-2 must obtain the task's confirmed claim/lock before editing. Do not treat the transfer as permission to change the frozen Orchestrator hunk already present in PR #43. Arena-1 retains ai_team/dispatcher.py and tests/test_ai_team_orchestrator.py, tests/test_autonomy3_dispatcher.py, tests/test_free_router_guardrails.py until separate handoffs."
     },
     {
       "resource": "ai_team/dispatcher.py",
@@ -1166,6 +1181,21 @@
         "ARENA-2"
       ],
       "source": "Owner-supplied task instructions and repository AGENTS.md."
+    },
+    {
+      "id": "D-0004",
+      "date": "2026-12-21",
+      "class": "GPT-2 ownership decision",
+      "source": "Coordination Hub #45, GPT-2 decision comment 7919865470",
+      "decision": "Arena-1 releases .codex/tools/ai_team_orchestrator.py; Arena-2 receives scoped edit ownership for SKILLS-TESTER-001 only. ai_team/dispatcher.py and the three PR #42 test files remain with Arena-1 until separate explicit handoff.",
+      "reason": "Arena-1 reported completion and release of the Orchestrator file; GPT-2 accepted the scoped-transfer option while preserving ownership boundaries on the remaining PR #42 resources.",
+      "consequences": "The Orchestrator active owner is Arena-2 only for SKILLS-TESTER-001 after coordination ownership is updated and a confirmed task claim/lock is obtained. The existing PR #43 Orchestrator hunk remains frozen. Arena-1 retains Dispatcher and PR #42 tests. RECOVERY-042 and SKILLS-043 move to review; SKILLS-TESTER-001 becomes ready.",
+      "applies_to": [
+        "GPT-1",
+        "GPT-2",
+        "ARENA-1",
+        "ARENA-2"
+      ]
     }
   ],
   "status_rules": {

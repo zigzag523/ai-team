@@ -1,6 +1,6 @@
 # AI Team — Current Status
 
-**Snapshot updated:** 2026-12-21T16:49:00Z (UTC)
+**Snapshot updated:** 2026-12-21T17:07:03Z (UTC)
 **Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)
 **Current main:** [`9487f082a985894e6ca5d4a548ecb81f657e64c5`](https://github.com/zigzag523/ai-team/commit/9487f082a985894e6ca5d4a548ecb81f657e64c5)
 **Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45)
@@ -15,6 +15,10 @@ The coordination documents in this PR are not yet in `main`. Until PR #46 is mer
 
 The current `main` ref was fetched from GitHub and points to `9487f082a985894e6ca5d4a548ecb81f657e64c5`. The repository tree on this SHA did not contain a `coordination/` directory before this change.
 
+## PR #46 SHA snapshot rule
+
+The stored PR #46 SHA is a **last-verified snapshot**, not a self-referential claim about the commit that writes this snapshot. GitHub reported branch HEAD `291f1fa9a47aa2a577326b8690e9a14ecf180d5b` at `2026-12-21T17:07:03Z` (UTC). The coordination update itself advances the branch; therefore this SHA/time pair intentionally records the last externally observed HEAD immediately before this update. Always fetch the live PR head before a new action or review; update `state.json` and this row together on the next refresh.
+
 ## Merged baseline
 
 - **PR #37** — merged. Integrated AUTONOMY 3.0 Supervisor/Dispatcher, Telegram Supervisor UI and Router reliability changes. Merge commit: `14084fc962f162ef47014b75949553f475543003`.
@@ -28,10 +32,10 @@ These changes are already represented in main; A-01–A-06 must be checked again
 |---|---|---|---|---|
 | [#25](https://github.com/zigzag523/ai-team/pull/25) | open | `fix/provider-transport-billing-safety` / `24324e5e7568` | `integration/validate-pr23-pr24` | Provider Platform hardening; diverged from main, 147 commits behind. Carry forward only missing behavior. |
 | [#26](https://github.com/zigzag523/ai-team/pull/26) | open | `fix/router-policy-budget-safety` / `7b8eed8c5c48` | `integration/validate-pr23-pr24` | Router policy/budget/cooldown; diverged from main, 147 commits behind. Do not merge/cherry-pick wholesale. |
-| [#42](https://github.com/zigzag523/ai-team/pull/42) | open | `arena/e92cdc42-ai-team` / `8227fa8fb7b6` | `main` | Arena-1 execute-stage recovery. Arena-1 still owns Orchestrator/Dispatcher pending final evidence and explicit handoff. |
-| [#43](https://github.com/zigzag523/ai-team/pull/43) | open | `arena/f0f0314a-ai-team` / `8ab01c5132d9` | `main` | Arena-2 Skills. Role allow-list is already implemented; Orchestrator diff is frozen until handoff. |
+| [#42](https://github.com/zigzag523/ai-team/pull/42) | open | `arena/e92cdc42-ai-team` / `8227fa8fb7b6` | `main` | Arena-1 submitted for review; Orchestrator released to Arena-2 only for SKILLS-TESTER-001. Arena-1 retains Dispatcher and three PR #42 test files. |
+| [#43](https://github.com/zigzag523/ai-team/pull/43) | open | `arena/f0f0314a-ai-team` / `8ab01c5132d9` | `main` | Arena-2 Skills submitted for review; role allow-list is implemented in `8ab01c5`; existing Orchestrator hunk stays frozen. |
 | [#44](https://github.com/zigzag523/ai-team/pull/44) | open | `gpt1/provider-billing-race-regression` / `88688e514b25` | `main` | GPT-1 isolated provider billing race test; py_compile passed, full pytest not locally run. |
-| [#46](https://github.com/zigzag523/ai-team/pull/46) | open | `feature/coordination-hub` / `7682bfdc6086` | `main` | Coordination documents, state registry, validator, tests and mandatory AGENTS.md protocol; awaiting independent review. |
+| [#46](https://github.com/zigzag523/ai-team/pull/46) | open | `feature/coordination-hub` / last-verified `291f1fa9a47aa2a577326b8690e9a14ecf180d5b` at `2026-12-21T17:07:03Z` (pre-snapshot commit) | `main` | Coordination docs, state registry, scoped PR-file validator and regressions; awaiting independent GPT-2 review. SHA is timestamped last-verified state, not resulting branch HEAD. |
 
 ## Implemented / known-good baseline
 
@@ -42,20 +46,20 @@ These changes are already represented in main; A-01–A-06 must be checked again
 
 ## Current stage and blockers
 
-- **Coordination-system implementation:** PR #46 is open for review. Hub Issue #45 is live; 22 tasks and exclusive ownership records are in the initial registry.
-
-1. Finish PR #42 and obtain explicit Orchestrator/Dispatcher ownership handoff from Arena-1.
-2. Finish PR #43 within Arena-2-owned Skills files. Do not modify Orchestrator until handoff.
-3. Router work is queued: confirmed RTR-02, RTR-05 and RTR-07. GPT-4 owns corresponding tests. RTR-03 is verification-only unless a bypass is reproduced.
-4. GPT-6 must first compare A-01–A-06 with merged #37/#38, then fix only demonstrated gaps.
-5. GPT-5 starts the Agent Result Contract vertical slice in new files; Orchestrator integration waits for explicit ownership transfer.
-6. GitHub Actions on this repository has produced runs/jobs that fail before execution due account billing/spending-limit annotations. Treat this as an infrastructure blocker, not a code-test result. Local tests remain required.
+- **Coordination-system implementation:** PR #46 is open and awaits independent GPT-2 review. Hub Issue #45 is live; the task registry and file-scope validator are maintained on this branch.
+- **PR #42 / RECOVERY-042:** Arena-1 has submitted its completed work for review. GPT-2 accepted the Orchestrator handoff. Arena-1 retains `ai_team/dispatcher.py` and `tests/test_ai_team_orchestrator.py`, `tests/test_autonomy3_dispatcher.py`, `tests/test_free_router_guardrails.py`.
+- **PR #43 / SKILLS-043:** Arena-2's Skills implementation is in review. The explicit `planner/coder/reviewer/tester` allow-list is already implemented in commit `8ab01c5132d98630a30819da6728242cc9658217`. Its pre-existing Orchestrator hunk remains frozen.
+- **SKILLS-TESTER-001:** Ready for a new confirmed Arena-2 claim. The post-handoff Orchestrator edit scope is restricted to this task and `tests/test_skills.py`; no active lock is assumed.
+- Router work is queued: confirmed RTR-02, RTR-05 and RTR-07. GPT-4 owns corresponding tests. RTR-03 is verification-only unless a bypass is reproduced.
+- GPT-6 must first compare A-01–A-06 with merged #37/#38, then fix only demonstrated gaps.
+- GPT-5 starts the Agent Result Contract vertical slice in new files; Orchestrator integration requires a separate explicit handoff.
+- GitHub Actions on this repository has produced runs/jobs that fail before execution due account billing/spending-limit annotations. Treat this as an infrastructure blocker, not a code-test result. Repository-local checks for this PR were not run in the current session because no checkout is mounted.
 
 ## Next priorities
 
-- Stage 1: finish/review #42 and #43, release shared-file ownership explicitly.
+- Stage 1: independently review PR #42 and #43; Arena-2 may begin SKILLS-TESTER-001 only after a fresh confirmed claim/lock.
 - Stage 2: implement Router RTR-02/RTR-05/RTR-07 with GPT-4 regression coverage; carry over only missing pieces of #25/#26.
-- Stage 3: Termux A-01–A-06 and Agent Result Contract; then Skills→Tester integration after Orchestrator release.
-- Stage 4: integrate compatible PRs, run full local suite, verify user scenarios and provide GPT-2 a merge decision package.
+- Stage 3: Termux A-01–A-06 and Agent Result Contract.
+- Stage 4: integrate compatible PRs, run the full local suite, verify user scenarios and provide GPT-2 a merge decision package.
 
 See [TASKS.md](TASKS.md), [OWNERSHIP.md](OWNERSHIP.md), [DECISIONS.md](DECISIONS.md), and [PROTOCOL.md](PROTOCOL.md).

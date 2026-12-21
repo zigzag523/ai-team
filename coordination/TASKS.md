@@ -9,38 +9,38 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 ### COORD-001 — Implement GitHub coordination hub, records and validator
 
 - **Priority / assignee / status:** P1 / GPT-1 / `review`
-- **Expected result:** Maintain the shared coordination source of truth, validated task/ownership/PR links and mandatory exchange protocol; implementation is submitted for independent review.
+- **Expected result:** Maintain the shared coordination source of truth, validated task scope/ownership/PR links and mandatory exchange protocol; submitted for independent GPT-2 review.
 - **Allowed scope:** `coordination/**`, `tests/test_coordination.py`, `AGENTS.md`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `llm_router.py`, `ai_team/dispatcher.py`
 - **Dependencies:** —
-- **Branch / commit / PR:** [`feature/coordination-hub`](https://github.com/zigzag523/ai-team/tree/feature/coordination-hub) / [`8a20d53f962f`](https://github.com/zigzag523/ai-team/commit/8a20d53f962fedea91cb5b111f28bcc918075b94) / [#46](https://github.com/zigzag523/ai-team/pull/46)
-- **Last updated:** 2026-12-21T16:42:00Z; no active lock (submitted for independent review).
+- **Branch / last verified commit / PR:** [`feature/coordination-hub`](https://github.com/zigzag523/ai-team/tree/feature/coordination-hub) / [`291f1fa9a47a`](https://github.com/zigzag523/ai-team/commit/291f1fa9a47aa2a577326b8690e9a14ecf180d5b) / [#46](https://github.com/zigzag523/ai-team/pull/46)
+- **Last updated:** 2026-12-21T17:07:03Z; no active lock (submitted for independent review).
 
-> Python 3.13.5 isolated harness: 12 validator tests passed, including PR/file ownership checks. Full repository pytest/git diff-check were not run because this session lacks a mounted worktree.
+> PR #46 SHA is a timestamped last-verified observation, not a promise that the value remains the live head after a commit. The repository worktree is unavailable in this session; repository-local checks have not been run.
 
 ### RECOVERY-042 — Finish execute-stage Router recovery PR #42
 
-- **Priority / assignee / status:** P1 / ARENA-1 / `in_progress`
-- **Expected result:** Finalize the bounded execute-stage snapshot/resume and watch/cooldown changes; provide exact final SHA and required local checks, then release Orchestrator/Dispatcher ownership.
-- **Allowed scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `tests/test_ai_team_orchestrator.py`, `tests/test_autonomy3_dispatcher.py`, `tests/test_free_router_guardrails.py`
-- **Forbidden scope:** `ai_team/skills.py`, `tests/test_skills.py`, `skills/**`
+- **Priority / assignee / status:** P1 / ARENA-1 / `review`
+- **Expected result:** Submit the completed execute-stage snapshot/resume and watch/cooldown changes in PR #42 for independent review. Orchestrator ownership is released; Arena-1 retains Dispatcher and the three PR #42 test files.
+- **Allowed scope:** `ai_team/dispatcher.py`, `tests/test_ai_team_orchestrator.py`, `tests/test_autonomy3_dispatcher.py`, `tests/test_free_router_guardrails.py`
+- **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/skills.py`, `tests/test_skills.py`, `skills/**`
 - **Dependencies:** —
 - **Branch / commit / PR:** `arena/e92cdc42-ai-team` / [`8227fa8fb7b6`](https://github.com/zigzag523/ai-team/commit/8227fa8fb7b66492d49d0bb427379555eea15b37) / [#42](https://github.com/zigzag523/ai-team/pull/42)
-- **Last updated:** 2026-12-21T16:30:48Z; lock: ARENA-1 until 2026-12-22T16:30:48Z
+- **Last updated:** 2026-12-21T17:07:03Z; lock released (review pending).
 
-> Latest author-reported local result: Python 3.11, pytest 985 passed / 161 subtests; health check and diff-check reported successful. Need final evidence requested in PR comment. CI has failed before steps due billing annotations.
+> Arena-1's PR #42 report records Python 3.11, pytest 985 passed / 161 subtests, health check and `git diff --check` successful. GitHub Actions did not execute jobs because of account billing/spending-limit annotations. No repository-local checks were rerun in this session.
 
 ### SKILLS-043 — Complete Skills PR #43 within owned files
 
-- **Priority / assignee / status:** P1 / ARENA-2 / `in_progress`
-- **Expected result:** Finish/recheck safe data-only Skills discovery and tests; the explicit role allow-list is already present and rejects admin/system. Keep the PR's Orchestrator hunk frozen until ownership is transferred.
+- **Priority / assignee / status:** P1 / ARENA-2 / `review`
+- **Expected result:** Submit the data-only Skills implementation and regression tests in PR #43 for independent review; the role allow-list is already implemented. The pre-existing Orchestrator hunk remains frozen.
 - **Allowed scope:** `ai_team/skills.py`, `tests/test_skills.py`, `skills/**`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`
 - **Dependencies:** `RECOVERY-042`
 - **Branch / commit / PR:** `arena/f0f0314a-ai-team` / [`8ab01c5132d9`](https://github.com/zigzag523/ai-team/commit/8ab01c5132d98630a30819da6728242cc9658217) / [#43](https://github.com/zigzag523/ai-team/pull/43)
-- **Last updated:** 2026-12-21T16:30:48Z; lock: ARENA-2 until 2026-12-22T16:30:48Z
+- **Last updated:** 2026-12-21T17:07:03Z; lock released (review pending).
 
-> Existing PR #43 contains an Orchestrator prompt-integration diff, but Arena-2 is not authorized to edit that shared file while Arena-1 owns it.
+> Allow-list confirmed in commit [`8ab01c5132d98630a30819da6728242cc9658217`](https://github.com/zigzag523/ai-team/commit/8ab01c5132d98630a30819da6728242cc9658217). GPT-2's D-0004 grants a separate scoped change to Arena-2 only under SKILLS-TESTER-001; it does not unfreeze the PR #43 Orchestrator hunk.
 
 ### PROVIDER-25-PORT — Triage Provider Platform PR #25 against current main
 
@@ -212,15 +212,15 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 
 ### SKILLS-TESTER-001 — Integrate selected Skills into Tester prompts
 
-- **Priority / assignee / status:** P2 / ARENA-2 / `blocked`
+- **Priority / assignee / status:** P2 / ARENA-2 / `ready`
 - **Expected result:** Pass applicable Tester Skills to the tester prompt path and add a prompt-construction regression test without changing allow-list rules.
-- **Allowed scope:** `tests/test_skills.py`
-- **Forbidden scope:** `ai_team/skills.py`, `tests/test_ai_team_orchestrator.py`, `.codex/tools/ai_team_orchestrator.py`
-- **Dependencies:** `RECOVERY-042`, `SKILLS-043`
+- **Allowed scope:** `.codex/tools/ai_team_orchestrator.py`, `tests/test_skills.py`
+- **Forbidden scope:** `ai_team/skills.py`, `tests/test_ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `tests/test_autonomy3_dispatcher.py`, `tests/test_free_router_guardrails.py`, `llm_router.py`
+- **Dependencies:** `RECOVERY-042`, `SKILLS-043` (GPT-2 D-0004 explicitly permits this scoped task while the related PRs are in review)
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-21T16:49:00Z; not claimed
+- **Last updated:** 2026-12-21T17:07:03Z; ready for a confirmed claim/lock, not yet in progress.
 
-> Blocked until Arena-1 releases Orchestrator ownership and GPT-1 confirms the handoff. Arena-2 may prepare only its owned tests; Orchestrator prompt integration is not authorized yet.
+> GPT-2 accepted the limited transfer in [Hub #45 comment 7919865470](https://github.com/zigzag523/ai-team/issues/45#issuecomment-7919865470). Arena-2 may edit the Orchestrator only for this task after a separate confirmed claim/lock; the existing PR #43 Orchestrator hunk remains frozen.
 
 ### INTEGRATION-001 — Cross-PR integration and critical-scenario regression
 

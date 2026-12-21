@@ -48,6 +48,41 @@ def _resource_overlap(left: str, right: str) -> bool:
     return False
 
 
+def _scope_matches(scope: object, path: str) -> bool:
+    """Match an exact file path or a directory pattern ending in /**."""
+    if not isinstance(scope, str):
+        return False
+    if scope.endswith("/**"):
+        prefix = scope[:-3].rstrip("/")
+        return path == prefix or path.startswith(prefix + "/")
+    return scope == path
+
+
+def _valid_pr_scope_exception(number: int, path: str, exception: object, task: dict) -> bool:
+    """Accept only the repository's explicitly documented historical exceptions."""
+    if not isinstance(exception, dict):
+        return False
+    status = exception.get("status")
+    reason = exception.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        return False
+    if status == "legacy_pr_pending_port":
+        return (
+            (number == 25 and task.get("id") == "PROVIDER-25-PORT" and task.get("status") == "blocked")
+            or (number == 26 and task.get("id") == "ROUTER-26-PORT" and task.get("status") == "blocked")
+        )
+    if status == "frozen_pending_handoff":
+        return number == 43 and task.get("id") == "SKILLS-043" and path == ".codex/tools/ai_team_orchestrator.py"
+    if status == "historical_handoff_review":
+        return (
+            number == 42
+            and task.get("id") == "RECOVERY-042"
+            and task.get("status") == "review"
+            and path == ".codex/tools/ai_team_orchestrator.py"
+        )
+    return False
+
+
 def _declared_owner_for_path(path: str, ownership: list[dict]) -> str | None:
     """Return the sole declared owner for an exact file or containing /** scope."""
     owners: set[str] = set()
@@ -251,19 +286,33 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
             errors.append(f"PR #{number}: changed_files must describe the actual PR scope")
         if item.get("state") == "open" and item.get("ownership_checked") is not True:
             errors.append(f"PR #{number}: open PR must declare ownership_checked")
+        if item.get("number") == 46:
+            if _parse_datetime(item.get("head_sha_checked_at")) is None:
+                errors.append("PR #46: head_sha_checked_at must be a timezone-aware ISO-8601 timestamp")
+            if item.get("head_sha_semantics") != "last_verified_snapshot":
+                errors.append("PR #46: head_sha must be explicitly marked as a last-verified snapshot")
         if item.get("ownership_checked") is True and isinstance(changed, list):
             file_owners = item.get("file_owners")
             if not isinstance(file_owners, dict) or set(file_owners) != set(changed):
                 errors.append(f"PR #{number}: file_owners must identify every changed file exactly once")
             else:
+                raw_exceptions = item.get("ownership_exceptions", [])
+                if not isinstance(raw_exceptions, list):
+                    errors.append(f"PR #{number}: ownership_exceptions must be a list")
+                    raw_exceptions = []
                 exceptions = {
                     entry.get("path"): entry
-                    for entry in item.get("ownership_exceptions", [])
+                    for entry in raw_exceptions
                     if isinstance(entry, dict) and isinstance(entry.get("path"), str)
                 }
                 linked_task = task_by_id.get(item.get("task_id"), {})
                 assignee = linked_task.get("assignee")
+                allowed_scope = linked_task.get("allowed_scope", [])
+                forbidden_scope = linked_task.get("forbidden_scope", [])
                 for path in changed:
+                    if not isinstance(path, str):
+                        errors.append(f"PR #{number}: changed_files contains a non-string path")
+                        continue
                     declared_owner = file_owners.get(path)
                     actual_owner = _declared_owner_for_path(path, ownership)
                     if actual_owner is None:
@@ -273,20 +322,39 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
                             f"PR #{number}: file owner mismatch for {path}; "
                             f"registry={actual_owner}, PR record={declared_owner}"
                         )
-                    if actual_owner and assignee and actual_owner != assignee:
-                        exception = exceptions.get(path)
-                        if not exception or exception.get("status") not in {
-                            "frozen_pending_handoff", "legacy_pr_pending_port"
-                        } or not isinstance(exception.get("reason"), str) or not exception["reason"].strip():
-                            errors.append(
-                                f"PR #{number}: {path} is owned by {actual_owner}, not task assignee "
-                                f"{assignee}, and has no documented ownership exception"
-                            )
-                        else:
-                            warnings.append(
-                                f"PR #{number}: {path} remains owned by {actual_owner}; "
-                                f"{exception['status']} ({exception['reason']})"
-                            )
+
+                    exception = exceptions.get(path)
+                    exception_valid = _valid_pr_scope_exception(number, path, exception, linked_task)
+                    if exception is not None and not exception_valid:
+                        errors.append(f"PR #{number}: {path} has an invalid or out-of-date ownership exception")
+                    in_allowed_scope = (
+                        isinstance(allowed_scope, list)
+                        and any(_scope_matches(scope, path) for scope in allowed_scope)
+                    )
+                    in_forbidden_scope = (
+                        isinstance(forbidden_scope, list)
+                        and any(_scope_matches(scope, path) for scope in forbidden_scope)
+                    )
+                    if not in_allowed_scope and not exception_valid:
+                        errors.append(
+                            f"PR #{number}: changed file {path} is outside task "
+                            f"{item.get('task_id')} allowed_scope"
+                        )
+                    if in_forbidden_scope and not exception_valid:
+                        errors.append(
+                            f"PR #{number}: changed file {path} matches task "
+                            f"{item.get('task_id')} forbidden_scope"
+                        )
+                    if actual_owner and assignee and actual_owner != assignee and not exception_valid:
+                        errors.append(
+                            f"PR #{number}: {path} is owned by {actual_owner}, not task assignee "
+                            f"{assignee}, and has no documented ownership exception"
+                        )
+                    if exception_valid:
+                        warnings.append(
+                            f"PR #{number}: {path} uses documented {exception.get('status')} exception "
+                            f"({exception.get('reason')})"
+                        )
 
     for ident, item in task_by_id.items():
         for number in item.get("prs", []) if isinstance(item.get("prs"), list) else []:
@@ -361,6 +429,7 @@ def validate_repository(root: Path = ROOT) -> tuple[list[str], list[str]]:
     decisions_text = (coordination / "DECISIONS.md").read_text(encoding="utf-8") if (coordination / "DECISIONS.md").is_file() else ""
     ownership_text = (coordination / "OWNERSHIP.md").read_text(encoding="utf-8") if (coordination / "OWNERSHIP.md").is_file() else ""
     protocol_text = (coordination / "PROTOCOL.md").read_text(encoding="utf-8") if (coordination / "PROTOCOL.md").is_file() else ""
+    log_text = (coordination / "LOG.md").read_text(encoding="utf-8") if (coordination / "LOG.md").is_file() else ""
     if isinstance(data, dict):
         main_sha = data.get("main", {}).get("sha") if isinstance(data.get("main"), dict) else None
         if main_sha and main_sha not in status_text:
@@ -368,12 +437,26 @@ def validate_repository(root: Path = ROOT) -> tuple[list[str], list[str]]:
         hub_url = data.get("coordination_hub", {}).get("url") if isinstance(data.get("coordination_hub"), dict) else None
         if hub_url and hub_url not in status_text:
             errors.append("STATUS.md does not link the Coordination Hub")
+        pr46 = next(
+            (item for item in data.get("pull_requests", []) if isinstance(item, dict) and item.get("number") == 46),
+            None,
+        )
+        if pr46 is not None:
+            for field in ("head_sha", "head_sha_checked_at"):
+                value = pr46.get(field)
+                if value and value not in status_text:
+                    errors.append(f"STATUS.md does not contain PR #46 {field}")
+            if "last-verified" not in status_text.lower():
+                errors.append("STATUS.md must explain that PR #46 SHA is a last-verified snapshot")
         for item in data.get("tasks", []) if isinstance(data.get("tasks"), list) else []:
             if isinstance(item, dict) and item.get("id") and item["id"] not in tasks_text:
                 errors.append(f"TASKS.md does not include {item['id']}")
         for item in data.get("decisions", []) if isinstance(data.get("decisions"), list) else []:
             if isinstance(item, dict) and item.get("id") and item["id"] not in decisions_text:
                 errors.append(f"DECISIONS.md does not include {item['id']}")
+            if isinstance(item, dict) and item.get("id") == "D-0004":
+                if "D-0004" not in log_text or "D-0004" not in ownership_text:
+                    errors.append("D-0004 must be linked from LOG.md and OWNERSHIP.md")
         for item in data.get("ownership", []) if isinstance(data.get("ownership"), list) else []:
             if isinstance(item, dict) and item.get("resource") and item["resource"] not in ownership_text:
                 errors.append(f"OWNERSHIP.md does not include {item['resource']}")

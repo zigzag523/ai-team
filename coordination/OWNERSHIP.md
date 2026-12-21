@@ -1,13 +1,13 @@
 # AI Team — File and Module Ownership
 
-**Last checked:** 2026-12-21T16:30:48Z (UTC). The machine-readable source is [state.json](state.json); this table is its human-readable view. One exclusive resource has one active owner. Ownership transfers only after an explicit handoff is confirmed in [Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45) and recorded here through a PR.
+**Last checked:** 2026-12-21T17:07:03Z (UTC). The machine-readable source is [state.json](state.json); this table is its human-readable view. One exclusive resource has one active owner. Ownership transfers only after an explicit handoff is confirmed in [Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45) and recorded here through a PR.
 
 | Exclusive resource | Active owner | Additional participants | State / restrictions |
 |---|---|---|---|
 | `coordination/**` | **GPT-1** | GPT-2 (decision authority; review only) | active; Coordination documents, registry and validator maintained by GPT-1; updates through PR. |
 | `AGENTS.md` | **GPT-1** | GPT-2 (review) | active; Coordination protocol entry is maintained with the coordination PR. |
-| `.codex/tools/ai_team_orchestrator.py` | **ARENA-1** | ARENA-2 (existing PR #43 hunk frozen; no edits); GPT-5 (future integration by explicit handoff only) | active; PR #42 is active. PR #43 also contains an unmerged prompt-integration diff for this file; Arena-2 has been instructed not to edit it until GPT-1 confirms transfer. No verified handoff exists yet. |
-| `ai_team/dispatcher.py` | **ARENA-1** | GPT-5 (future integration by explicit handoff only) | active; Part of PR #42 ownership. |
+| `.codex/tools/ai_team_orchestrator.py` | **ARENA-2** | ARENA-1 (PR #42 diff is historical/review-only; no further edits); GPT-5 (future integration by separate explicit handoff only) | active; scoped exclusively to `SKILLS-TESTER-001` under GPT-2 decision D-0004. Arena-2 must obtain a confirmed task claim/lock. The pre-existing PR #43 hunk remains frozen. |
+| `ai_team/dispatcher.py` | **ARENA-1** | GPT-5 (future integration by explicit handoff only) | active; retained by Arena-1 under D-0004; no Dispatcher transfer. |
 | `tests/test_ai_team_orchestrator.py` | **ARENA-1** | — | active; PR #42 tests. |
 | `tests/test_autonomy3_dispatcher.py` | **ARENA-1** | — | active; PR #42 tests. |
 | `tests/test_free_router_guardrails.py` | **ARENA-1** | — | active; PR #42 tests. |
@@ -27,12 +27,15 @@
 | `tests/test_provider_platform_dispatch_races.py` | **GPT-1** | — | active; Isolated PR #44 test; no production provider source edit. |
 | `ai_team/provider_platform.py` | **GPT-1** | GPT-3 (review only if requested) | review_only; PR #25 review/triage only; do not edit until ownership is explicitly assigned. |
 | `tests/test_provider_platform_security.py` | **GPT-1** | GPT-4 (no edits without transfer) | review_only; PR #25 proposed test file; review only while old-base port is decided. |
+| `tests/test_coordination.py` | **GPT-1** | — | active; Coordination registry/ownership validator tests. |
 
-## Current shared-file conflict
+## Scoped transfer and frozen historical diffs
 
-`.codex/tools/ai_team_orchestrator.py` is actively owned by **ARENA-1** for PR #42. PR #43 also contains a not-yet-merged Skills prompt-integration diff for the same file. Arena-2 has been told to freeze this hunk and must not edit the file. There is no verified handoff event in the current PR #42 discussion as of this snapshot, so Arena-1 remains the sole active owner. A user-supplied statement that work is complete is not treated as a file transfer until the GitHub handoff is recorded.
+GPT-2 accepted the transfer in [Hub #45 comment 7919865470](https://github.com/zigzag523/ai-team/issues/45#issuecomment-7919865470), recorded as D-0004. Arena-1 released `.codex/tools/ai_team_orchestrator.py`; Arena-2 may edit it **only for SKILLS-TESTER-001**, after obtaining a confirmed claim/lock. This is not a general ownership grant for other tasks.
+
+The already-submitted Orchestrator diff in PR #42 remains a historical review artifact; Arena-1 must not add further edits to that file. The pre-existing Orchestrator hunk in PR #43 remains frozen and is not authorized for revision under SKILLS-043. Arena-1 retains `ai_team/dispatcher.py` and `tests/test_ai_team_orchestrator.py`, `tests/test_autonomy3_dispatcher.py`, `tests/test_free_router_guardrails.py` until separate explicit handoffs.
 
 ## Transfer procedure
 
 The outgoing owner posts a `HANDOFF` in the Hub with exact file paths and last commit. GPT-1 checks that the old owner's work is complete and that no active PR remains unaccounted for, then confirms the effective point. Until the confirmation comment and ownership-record PR exist, the old owner remains responsible and the recipient must not edit the resource. GPT-2 decides critical/architecture ownership disputes.
-| `tests/test_coordination.py` | **GPT-1** | — | active; Coordination registry/ownership validator tests. |
+
