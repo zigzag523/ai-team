@@ -3070,7 +3070,7 @@ def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, time
         recovered = False
         if not permanent:
             stage = item.get("pause_stage") or item.get("interrupted_stage")
-            role = "planner" if stage == "plan" else "reviewer" if stage == "review" else None
+            role = {"plan": "planner", "execute": "coder", "review": "reviewer"}.get(stage)
             if role:
                 try:
                     from ai_team.config_health import auth_error_recovered
@@ -3099,7 +3099,7 @@ def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, time
         return (max(float(poll_seconds), min(resets)-now+5.0), reason) if resets else (float(poll_seconds), reason)
     if status == "router_paused":
         stage = item.get("pause_stage") or item.get("interrupted_stage")
-        role = "planner" if stage=="plan" else "reviewer" if stage=="review" else None
+        role = {"plan": "planner", "execute": "coder", "review": "reviewer"}.get(stage)
         if role is None: return None, "Не удалось определить роль Router."
         try:
             from ai_team.router_policy import approved_routes
