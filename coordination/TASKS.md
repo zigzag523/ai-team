@@ -13,10 +13,10 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 - **Allowed scope:** `coordination/**`, `tests/test_coordination.py`, `AGENTS.md`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `llm_router.py`, `ai_team/dispatcher.py`
 - **Dependencies:** —
-- **Branch / commit / PR:** [`feature/coordination-hub`](https://github.com/zigzag523/ai-team/tree/feature/coordination-hub) / [`041819286bd1`](https://github.com/zigzag523/ai-team/commit/041819286bd1db6273eb00fce471b62698a0a5cb) / [#46](https://github.com/zigzag523/ai-team/pull/46)
-- **Last updated:** 2026-12-21T16:39:00Z; no active lock (submitted for independent review).
+- **Branch / commit / PR:** [`feature/coordination-hub`](https://github.com/zigzag523/ai-team/tree/feature/coordination-hub) / [`184064064a10`](https://github.com/zigzag523/ai-team/commit/184064064a108e143900f6df1b25730e3972becb) / [#46](https://github.com/zigzag523/ai-team/pull/46)
+- **Last updated:** 2026-12-21T16:40:00Z; no active lock (submitted for independent review).
 
-> Python 3.13.5 isolated harness: 10 validator tests passed. Full repository pytest/git diff-check were not run because this session lacks a mounted worktree.
+> Python 3.13.5 isolated harness: 11 validator tests passed, including PR/file ownership checks. Full repository pytest/git diff-check were not run because this session lacks a mounted worktree.
 
 ### RECOVERY-042 — Finish execute-stage Router recovery PR #42
 
