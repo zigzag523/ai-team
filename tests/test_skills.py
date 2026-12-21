@@ -21,6 +21,9 @@ def test_builtin_discovery_and_selection_and_instructions():
     registry = SkillRegistry()
     found = registry.discover()
     assert {s.id for s in found} >= {"code-review", "test-design", "debugging", "documentation"}
+    assert {s.id for s in found if s.id in {"code-review", "test-design", "debugging", "documentation"}} == {
+        "code-review", "test-design", "debugging", "documentation"
+    }
     chosen = registry.select("Please debug this error", "coder")
     assert chosen and chosen.id == "debugging"
     assert "subordinate to system" in registry.render(chosen)
@@ -31,6 +34,13 @@ def test_missing_root_is_empty_and_missing_required_file_rejected(tmp_path):
     make_skill(tmp_path, "bad")
     (tmp_path / "bad" / "SKILL.md").unlink()
     with pytest.raises(SkillError, match="requires skill.json and SKILL.md"):
+        SkillRegistry([tmp_path]).discover()
+
+
+@pytest.mark.parametrize("unknown_role", ["admin", "system"])
+def test_unknown_agent_roles_are_rejected(tmp_path, unknown_role):
+    make_skill(tmp_path, "role-check", agent_roles=["coder", unknown_role])
+    with pytest.raises(SkillError, match="invalid agent_roles"):
         SkillRegistry([tmp_path]).discover()
 
 

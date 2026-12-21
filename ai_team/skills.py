@@ -12,6 +12,7 @@ from pathlib import Path
 SKILL_ID = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 REQUIRED = {"id", "name", "description", "version", "agent_roles", "triggers"}
 EXECUTABLE_SUFFIXES = {".py", ".sh", ".bash", ".zsh", ".js", ".ts", ".rb", ".pl", ".exe", ".so"}
+ALLOWED_AGENT_ROLES = frozenset({"planner", "coder", "reviewer", "tester"})
 
 
 class SkillError(ValueError):
@@ -75,8 +76,10 @@ class SkillRegistry:
                 if ident in loaded:
                     raise SkillError(f"Duplicate skill id: {ident}")
                 roles, triggers = data["agent_roles"], data["triggers"]
-                if not isinstance(roles, list) or not roles or not all(isinstance(x, str) and x.strip() for x in roles):
-                    raise SkillError(f"Skill '{ident}' has invalid agent_roles")
+                if not isinstance(roles, list) or not roles or not all(
+                    isinstance(x, str) and x in ALLOWED_AGENT_ROLES for x in roles
+                ):
+                    raise SkillError(f"Skill '{ident}' has invalid agent_roles; allowed roles: {', '.join(sorted(ALLOWED_AGENT_ROLES))}")
                 if not isinstance(triggers, list) or not triggers or not all(isinstance(x, str) and x.strip() for x in triggers):
                     raise SkillError(f"Skill '{ident}' has invalid triggers")
                 for key in ("name", "description", "version"):
