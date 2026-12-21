@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-21T16:39:00Z",
+  "updated_at": "2026-12-21T16:40:00Z",
   "main": {
     "ref": "main",
     "sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
@@ -802,8 +802,16 @@
       "changed_files": [
         ".codex/tools/ai_team_orchestrator.py",
         "ai_team/skills.py",
-        "tests/test_skills.py",
-        "skills/**"
+        "skills/README.md",
+        "skills/code-review/SKILL.md",
+        "skills/code-review/skill.json",
+        "skills/debugging/SKILL.md",
+        "skills/debugging/skill.json",
+        "skills/documentation/SKILL.md",
+        "skills/documentation/skill.json",
+        "skills/test-design/SKILL.md",
+        "skills/test-design/skill.json",
+        "tests/test_skills.py"
       ],
       "task_id": "SKILLS-043",
       "url": "https://github.com/zigzag523/ai-team/pull/43",
@@ -819,8 +827,16 @@
       "file_owners": {
         ".codex/tools/ai_team_orchestrator.py": "ARENA-1",
         "ai_team/skills.py": "ARENA-2",
-        "tests/test_skills.py": "ARENA-2",
-        "skills/**": "ARENA-2"
+        "skills/README.md": "ARENA-2",
+        "skills/code-review/SKILL.md": "ARENA-2",
+        "skills/code-review/skill.json": "ARENA-2",
+        "skills/debugging/SKILL.md": "ARENA-2",
+        "skills/debugging/skill.json": "ARENA-2",
+        "skills/documentation/SKILL.md": "ARENA-2",
+        "skills/documentation/skill.json": "ARENA-2",
+        "skills/test-design/SKILL.md": "ARENA-2",
+        "skills/test-design/skill.json": "ARENA-2",
+        "tests/test_skills.py": "ARENA-2"
       }
     },
     {
