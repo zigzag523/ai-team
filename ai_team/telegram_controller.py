@@ -2192,7 +2192,7 @@ class Controller:
             elif command == "/new":
                 self._new_task(chat_id)
             else:
-                self.api.send(chat_id, "Команды: /start, /help, /dashboard, /status, /events, /autonomy, /tasks, /list, /models, /agents, /stats, /queue, /routes, /routercheck, /quota, /doctor, /new, /cancel")
+                self.api.send(chat_id, "Команды: /start, /help, /dashboard, /status, /events, /autonomy, /tasks, /list, /models, /agents, /github, /stats, /queue, /routes, /routercheck, /quota, /doctor, /new, /cancel")
             return
         if self.pending_repo_add:
             self.pending_repo_add = False
@@ -3013,11 +3013,14 @@ class Controller:
             if job is not None:
                 job["exit_code"] = 1
                 job["diagnostic"] = detail
-            self.api.send(
-                chat_id,
-                f"❌ Не удалось подключить репозиторий: {detail[:400]}",
-                keyboard=_repos_back_keyboard(),
-            )
+            try:
+                self.api.send(
+                    chat_id,
+                    f"❌ Не удалось подключить репозиторий: {detail[:400]}",
+                    keyboard=_repos_back_keyboard(),
+                )
+            except Exception as notify_exc:  # noqa: BLE001 — keep original operation failure
+                print(f"GitHub failure notification failed: {type(notify_exc).__name__}.")
             return 1
 
     def _require_project_record(self, project_id: str) -> dict[str, Any]:
