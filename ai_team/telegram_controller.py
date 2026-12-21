@@ -16,6 +16,7 @@ import random
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -84,6 +85,7 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("models", "Модели и API: allow-list маршруты"),
     ("search", "Поиск задачи по тексту, ID или ошибке"),
     ("agents", "Состояние и управление агентами"),
+    ("github", "Подключить GitHub API"),
     ("stats", "Статистика AI Team"),
     ("queue", "Очередь операций"),
     ("routes", "Маршруты Router"),
@@ -434,8 +436,20 @@ class TelegramAPI:
             if retry_after is not None:
                 error.retry_after = retry_after  # type: ignore[attr-defined]
             raise error from None
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
-            raise RuntimeError(f"Не удалось связаться с Telegram API ({method}).") from None
+        except urllib.error.URLError as exc:
+            reason_name = type(exc.reason).__name__
+            categories = {
+                "gaierror": "ошибка DNS", "SSLError": "ошибка TLS",
+                "TimeoutError": "тайм-аут",
+                "ConnectionRefusedError": "соединение отклонено",
+                "ConnectionResetError": "соединение сброшено",
+            }
+            category = categories.get(reason_name, "сетевая ошибка")
+            raise RuntimeError(f"Telegram API: {category} ({method}).") from None
+        except TimeoutError:
+            raise RuntimeError(f"Telegram API: тайм-аут ({method}).") from None
+        except json.JSONDecodeError:
+            raise RuntimeError(f"Telegram API вернул некорректный JSON ({method}).") from None
         if not isinstance(result, dict) or not result.get("ok"):
             code = result.get("error_code", "unknown") if isinstance(result, dict) else "unknown"
             error = RuntimeError(f"Telegram API отклонил {method} (код {code}).")
@@ -583,6 +597,7 @@ def _redact_secrets(value: str) -> str:
     value = re.sub(r"\bAIza[0-9A-Za-z_-]{20,}\b", "[секрет скрыт]", value)
     value = re.sub(r"\bsk-[A-Za-z0-9_-]{16,}\b", "[секрет скрыт]", value)
     value = re.sub(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b", "[секрет скрыт]", value)
+    value = re.sub(r"\b(?:ghp_|github_pat_|gho_|ghs_|ghu_)[A-Za-z0-9_]{20,}\b", "[секрет скрыт]", value)
     return value
 
 
@@ -667,6 +682,7 @@ class Controller:
         self.pending_new_task = False
         self.pending_task_search = False
         self.pending_repo_add = False
+        self.pending_github_token = False
         # Images received but not yet bound to a task (staging store).
         try:
             from ai_team import attachments as _attachment_store
@@ -1198,7 +1214,8 @@ class Controller:
             # no offset bookkeeping, plain authorization + processing.
             ok, chat_id = self.authorized(update)
             if ok and chat_id is not None:
-                self.process_update(update)
+                if not self._consume_github_token_update(update, chat_id):
+                    self.process_update(update)
             return
         key = str(raw_id)
         record = self._inbox.get(key)
@@ -1211,6 +1228,11 @@ class Controller:
         ok, chat_id = self.authorized(update)
         if not ok or chat_id is None:
             self._save_offset(raw_id + 1)
+            return
+        if self._consume_github_token_update(update, chat_id):
+            # Token-bearing updates are intentionally skipped by the durable inbox.
+            if self.offset < raw_id + 1:
+                self._save_offset(raw_id + 1)
             return
         if record is None:
             self._inbox_put(key, "received", update=update)
@@ -2072,6 +2094,7 @@ class Controller:
             self.pending_new_task = False
             self.pending_task_search = False
             self.pending_repo_add = False
+            self.pending_github_token = False
             cleared = len(self.pending_images)
             self.pending_images = []
             if cleared:
@@ -2091,6 +2114,7 @@ class Controller:
             if command not in {"/search", "/new"}:
                 self.pending_new_task = False
                 self.pending_task_search = False
+                self.pending_github_token = False
                 if command not in {"/repoadd"}:
                     self.pending_repo_add = False
             if command in {"/start", "/menu"}:
@@ -2123,6 +2147,8 @@ class Controller:
                     self._show_tasks(chat_id)
             elif command == "/agents":
                 self._show_agents(chat_id)
+            elif command == "/github":
+                self._ask_github_token(chat_id)
             elif command == "/stats":
                 self._show_stats(chat_id)
             elif command == "/queue":
@@ -2619,6 +2645,7 @@ class Controller:
             "/routes — текущие маршруты Router\n"
             "/routercheck — локальная проверка ключей, policy и маршрутов\n"
             "/agents — управление агентами\n"
+            "/github — подключить GitHub API\n"
             "/stats — статистика\n"
             "/queue — очередь операций\n"
             "/quota — квота Codex\n"
@@ -2756,11 +2783,102 @@ class Controller:
             "XDG_STATE_HOME", str(Path.home() / ".local" / "state"))).expanduser()
         return base / "ai-team" / "workspaces"
 
+    def _ask_github_token(self, chat_id: int, message_id: int | None = None) -> None:
+        self.pending_github_token = True
+        self.pending_new_task = False
+        self.pending_task_search = False
+        self.pending_repo_add = False
+        self.api.send(
+            chat_id,
+            "🔐 Подключение GitHub API\n\n"
+            "Создай Fine-grained personal access token с доступом только к нужным репозиториям. "
+            "Для чтения/клонирования достаточно Contents: Read-only; права записи добавляй только "
+            "для функций, которым они действительно нужны.\n\n"
+            "Отправь токен следующим сообщением. Бот сначала удалит сообщение из чата, "
+            "затем проверит токен и сохранит его локально с правами 600. "
+            "Токен не попадёт в очередь команд и логи.\n\n"
+            "Важно: обычный Telegram-чат не является end-to-end encrypted. "
+            "Не отправляй токен, если такой канал хранения/передачи тебе не подходит. /cancel — отмена.",
+        )
+
+    def _consume_github_token_update(self, update: dict[str, Any], chat_id: int) -> bool:
+        message = update.get("message")
+        if not isinstance(message, dict):
+            return False
+        text = str(message.get("text") or "").strip()
+        if not text or text.startswith("/"):
+            return False
+        from ai_team.github_host import GITHUB_TOKEN_RE
+        waiting = self.pending_github_token
+        looks_like_token = bool(GITHUB_TOKEN_RE.fullmatch(text))
+        if not waiting and not looks_like_token:
+            return False
+
+        # Never persist this update to inbox.json: it contains credential material.
+        self.pending_github_token = False
+        message_id = message.get("message_id")
+        deleted = False
+        try:
+            if isinstance(message_id, bool) or not isinstance(message_id, int) or message_id <= 0:
+                raise RuntimeError("Telegram не передал корректный message_id.")
+            deleted = bool(self.api.call("deleteMessage", {
+                "chat_id": chat_id, "message_id": message_id,
+            }))
+            if not deleted:
+                raise RuntimeError("Telegram не подтвердил удаление сообщения.")
+        except Exception as exc:  # noqa: BLE001 — never persist the update or token
+            print(f"Не удалось удалить GitHub credential message ({type(exc).__name__}).")
+            try:
+                self.api.send(
+                    chat_id,
+                    "⚠️ Не удалось удалить сообщение с возможным токеном. "
+                    "Удалите его вручную из чата. Если это был действующий токен, отзовите его в GitHub. "
+                    "Токен не был сохранён AI TEAM.",
+                )
+            except Exception:
+                pass
+            return True
+
+        raw_id = update.get("update_id")
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id >= 0:
+            self._save_offset(raw_id + 1)
+
+        if not waiting:
+            self.api.send(
+                chat_id,
+                "✅ Сообщение удалено и не сохранено. Для подключения токена сначала нажми «GitHub API» в разделе «Репозитории».",
+            )
+            return True
+        if not looks_like_token:
+            self.api.send(
+                chat_id,
+                "✅ Сообщение удалено и не сохранено. Формат токена не распознан; отправь GitHub PAT с префиксом ghp_ или github_pat_, либо /cancel.",
+            )
+            return True
+        try:
+            from ai_team import github_host
+            login = github_host.save_api_token(text)
+            self.api.send(
+                chat_id,
+                f"✅ GitHub API подключён: <b>{login}</b>. Токен хранится локально; его значение не отображается.",
+                _repos_back_keyboard(),
+            )
+        except Exception as exc:  # noqa: BLE001 — error strings are designed not to contain credentials
+            safe_error = _redact_secrets(str(exc))[:240]
+            self.api.send(
+                chat_id,
+                f"❌ Не удалось подключить GitHub API: {type(exc).__name__}: {safe_error}",
+                _repos_back_keyboard(),
+            )
+        return True
+
     def _show_repos(self, chat_id: int, message_id: int | None = None) -> None:
         from ai_team import project_registry
         projects = project_registry.list_projects()
         active_id = project_registry.load().get("active_id")
-        lines = ["📁 Репозитории", ""]
+        from ai_team import github_host
+        token_state = "установлен" if github_host.has_api_token() else "не добавлен"
+        lines = ["📁 Репозитории", "", f"GitHub API: {token_state}", ""]
         if not projects:
             lines.append("Пока не подключено. Нажми «➕ Подключить» и пришли owner/repo "
                          "или ссылку на GitHub-репозиторий.")
@@ -2793,6 +2911,7 @@ class Controller:
                               "callback_data": f"repos:disable:{item['id']}"}])
             keyboard.extend(rows)
         keyboard.append([{"text": "➕ Подключить", "callback_data": "repos:add"}])
+        keyboard.append([{"text": "🔐 GitHub API", "callback_data": "repos:auth"}])
         keyboard.append([{"text": "🏠 Главное меню", "callback_data": "home:menu"}])
         self.api.send(chat_id, "\n".join(lines)[:MAX_TELEGRAM_TEXT],
                       keyboard={"inline_keyboard": keyboard})
@@ -3090,6 +3209,8 @@ class Controller:
                 self._show_repos(chat_id, message_id)
             elif data == "repos:add":
                 self._ask_repo_add(chat_id, message_id)
+            elif data == "repos:auth":
+                self._ask_github_token(chat_id, message_id)
             elif len(parts) == 3 and parts[0] == "repos" and parts[1] == "select":
                 self._select_repo(chat_id, message_id, parts[2])
             elif len(parts) == 3 and parts[0] == "repos" and parts[1] == "state":
