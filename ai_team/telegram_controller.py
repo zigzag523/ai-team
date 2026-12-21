@@ -964,6 +964,9 @@ class Controller:
                     stored["exit_code"] = current.get("exit_code")
                     if current.get("diagnostic"):
                         stored["diagnostic"] = _redact_secrets(str(current["diagnostic"]))[:600]
+                    if current.get("notification_warning"):
+                        stored["notification_warning"] = _redact_secrets(
+                            str(current["notification_warning"]))[:240]
                     if error:
                         stored["error"] = _redact_secrets(error)[:700]
                     try:
@@ -1021,6 +1024,8 @@ class Controller:
                     lines.append(str(item["error"])[:180])
                 if item.get("diagnostic"):
                     lines.append("Диагностика: " + str(item["diagnostic"])[:600])
+                if item.get("notification_warning"):
+                    lines.append("Уведомление: " + str(item["notification_warning"])[:240])
                 lines.append("")
             if inbox_records:
                 lines.extend(["📨 Inbox входящих команд:", ""])
@@ -1859,8 +1864,19 @@ class Controller:
                 stream.flush()
                 os.fsync(stream.fileno())
             before = {item["id"] for item in list_tasks(self.root)}
-            progress = self.api.send(chat_id, "⏳ Создаю план через Router. Codex не используется, файлы проекта не изменяются…")
-            progress_id = progress.get("message_id") if isinstance(progress, dict) else None
+            try:
+                progress = self.api.send(
+                    chat_id,
+                    "⏳ Создаю план через Router. Codex не используется, файлы проекта не изменяются…",
+                )
+                progress_id = progress.get("message_id") if isinstance(progress, dict) else None
+            except Exception as exc:  # noqa: BLE001 — notifications must not abort local work
+                progress_id = None
+                if job is not None:
+                    job["notification_warning"] = (
+                        f"Не удалось отправить сообщение о начале: {type(exc).__name__}."
+                    )
+                print(f"Telegram progress notification failed: {type(exc).__name__}.")
             code, output = _run_cli(
                 self.root, "plan", "--title", title, "--task-file", str(task_file),
                 "--planner", "router", "--reviewer", "router", timeout=1800,
@@ -1877,14 +1893,23 @@ class Controller:
                 try:
                     self._attach_pending_images(chat_id, created["id"])
                 except Exception as exc:  # noqa: BLE001
-                    self.api.send(chat_id, f"Изображения не прикреплены: "
-                                           f"{type(exc).__name__}: {str(exc)[:200]}")
+                    try:
+                        self.api.send(chat_id, f"Изображения не прикреплены: "
+                                               f"{type(exc).__name__}: {str(exc)[:200]}")
+                    except Exception as notify_exc:  # noqa: BLE001
+                        print(f"Image warning notification failed: {type(notify_exc).__name__}.")
             result = ("✅ Планирование завершено" if code == 0 else f"⚠️ Планирование остановлено (код {code})")
-            if created:
-                final_text = result + "\n\n" + output[:1300] + "\n\n" + task_summary(created)[:1900]
-                self._reply(chat_id, progress_id, final_text, task_keyboard(created))
-            else:
-                self._reply(chat_id, progress_id, result + "\n\n" + output[:3500], main_keyboard())
+            try:
+                if created:
+                    final_text = result + "\n\n" + output[:1300] + "\n\n" + task_summary(created)[:1900]
+                    self._reply(chat_id, progress_id, final_text, task_keyboard(created))
+                else:
+                    self._reply(chat_id, progress_id, result + "\n\n" + output[:3500], main_keyboard())
+            except Exception as exc:  # noqa: BLE001 — do not misreport a completed plan
+                warning = f"План сохранён, но Telegram не доставил итоговое сообщение: {type(exc).__name__}."
+                if job is not None:
+                    job["notification_warning"] = warning
+                print(warning)
             return code
         finally:
             try:
@@ -3000,13 +3025,19 @@ class Controller:
                     "dirty_count": state.get("dirty_count"),
                 }, ensure_ascii=False)[:2000],
             )
-            self.api.send(
-                chat_id,
-                f"✅ Подключено: <b>{owner_repo}</b>\n"
-                f"Ветка: {state.get('branch') or '—'}\n"
-                f"Путь: <code>{dest}</code>",
-                keyboard=_repos_back_keyboard(),
-            )
+            try:
+                self.api.send(
+                    chat_id,
+                    f"✅ Подключено: <b>{owner_repo}</b>\n"
+                    f"Ветка: {state.get('branch') or '—'}\n"
+                    f"Путь: <code>{dest}</code>",
+                    keyboard=_repos_back_keyboard(),
+                )
+            except Exception as exc:  # noqa: BLE001 — repository is already cloned and registered
+                warning = f"Репозиторий подключён, но Telegram не доставил подтверждение: {type(exc).__name__}."
+                if job is not None:
+                    job["notification_warning"] = warning
+                print(warning)
             return 0
         except Exception as exc:  # noqa: BLE001
             detail = _redact_secrets(f"{type(exc).__name__}: {str(exc)}")[:600]
