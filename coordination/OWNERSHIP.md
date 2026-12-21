@@ -35,3 +35,4 @@
 ## Transfer procedure
 
 The outgoing owner posts a `HANDOFF` in the Hub with exact file paths and last commit. GPT-1 checks that the old owner's work is complete and that no active PR remains unaccounted for, then confirms the effective point. Until the confirmation comment and ownership-record PR exist, the old owner remains responsible and the recipient must not edit the resource. GPT-2 decides critical/architecture ownership disputes.
+| `tests/test_coordination.py` | **GPT-1** | — | active; Coordination registry/ownership validator tests. |
