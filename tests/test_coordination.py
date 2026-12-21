@@ -87,6 +87,15 @@ class CoordinationValidationTests(unittest.TestCase):
         state["tasks"][0]["assignee"] = ""
         self.assert_invalid(state, "no assignee")
 
+    def test_task_allowed_scope_must_match_assignee_ownership(self):
+        state = valid_state()
+        state["tasks"][0]["status"] = "ready"
+        state["ownership"][0]["owner"] = "GPT-2"
+        self.assert_invalid(
+            state,
+            "allowed scope tests/test_example.py belongs to GPT-2",
+        )
+
     def test_duplicate_exclusive_ownership_is_rejected(self):
         state = valid_state()
         state["ownership"].append({
