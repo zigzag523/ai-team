@@ -939,10 +939,18 @@ class Controller:
             try:
                 code = self._execute_job(current)
                 status = "completed" if code == 0 else "failed"
-                error = None if code == 0 else f"Команда завершилась с кодом {code}."
+                diagnostic = _redact_secrets(str(current.get("diagnostic") or ""))[:600]
+                current["exit_code"] = code
+                error = None if code == 0 else (
+                    f"Команда завершилась с кодом {code}."
+                    + (f" Причина: {diagnostic}" if diagnostic else "")
+                )
             except Exception as exc:  # noqa: BLE001
                 status = "failed"
-                error = f"{type(exc).__name__}: {_redact_secrets(str(exc))[:300]}"
+                diagnostic = _redact_secrets(str(exc))[:600]
+                current["diagnostic"] = diagnostic
+                current["exit_code"] = 1
+                error = f"{type(exc).__name__}: {diagnostic[:300]}"
                 try:
                     self._reply(current["chat_id"], current.get("message_id"),
                                 f"⚠️ Операция «{current['label']}» завершилась ошибкой: {error}", main_keyboard())
@@ -954,8 +962,11 @@ class Controller:
                     stored["status"] = status
                     stored["updated_at"] = datetime.now(timezone.utc).isoformat()
                     stored["finished_at"] = stored["updated_at"]
+                    stored["exit_code"] = current.get("exit_code")
+                    if current.get("diagnostic"):
+                        stored["diagnostic"] = _redact_secrets(str(current["diagnostic"]))[:600]
                     if error:
-                        stored["error"] = error
+                        stored["error"] = _redact_secrets(error)[:700]
                     try:
                         self._save_job_queue_locked()
                     except Exception as exc:
@@ -977,7 +988,7 @@ class Controller:
                                       agent_role=role)
         if kind == "plan":
             self._require_agent("planner")
-            return self._create_plan_sync(chat_id, payload["request"])
+            return self._create_plan_sync(chat_id, payload["request"], job=job)
         if kind == "vision":
             return self._vision_sync(chat_id, payload)
         if kind == "routes":
@@ -985,7 +996,7 @@ class Controller:
         if kind == "router-diagnose":
             return self._show_router_diagnostics_sync(chat_id, message_id)
         if kind == "repo":
-            return self._connect_repo_sync(chat_id, payload)
+            return self._connect_repo_sync(chat_id, payload, job=job)
         raise RuntimeError("Неизвестный тип операции в очереди.")
 
     def _show_queue(self, chat_id: int, message_id: int | None = None) -> None:
@@ -1008,7 +1019,7 @@ class Controller:
             for item in reversed(jobs):
                 lines.append(f"{labels[item['status']]} · {item['id'][:8]}\n{item['label'][:100]}")
                 if item.get("error"):
-                    lines.append(str(item["error"])[:180])
+                    lines.append(str(item["error"])[:360])
                 lines.append("")
             if inbox_records:
                 lines.extend(["📨 Inbox входящих команд:", ""])
@@ -1820,7 +1831,8 @@ class Controller:
             raise RuntimeError(f"Текст повторной задачи должен содержать от 1 до {maximum} символов.")
         return self._enqueue_job("plan", chat_id, None, "Создание плана", {"request": request})
 
-    def _create_plan_sync(self, chat_id: int, request: str) -> int:
+    def _create_plan_sync(self, chat_id: int, request: str,
+                          job: dict[str, Any] | None = None) -> int:
         self._require_agent("planner")
         directory = task_state_dir(self.root) / "telegram-inbox"
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1843,6 +1855,9 @@ class Controller:
                 "--planner", "router", "--reviewer", "router", timeout=1800,
             )
             record_agent_result("planner", code == 0, "" if code == 0 else output[:500])
+            if job is not None:
+                job["exit_code"] = code
+                job["diagnostic"] = _redact_secrets(output)[:600] if code else ""
             current = list_tasks(self.root)
             created = next((item for item in current if item["id"] not in before), None)
             if created:
@@ -2928,20 +2943,31 @@ class Controller:
             "gh использует своё хранилище. /cancel — отмена.",
         )
 
-    def _connect_repo_sync(self, chat_id: int, payload: dict[str, Any]) -> int:
+    def _connect_repo_sync(self, chat_id: int, payload: dict[str, Any],
+                           job: dict[str, Any] | None = None) -> int:
         from ai_team import github_host, project_registry
         remote = str(payload.get("remote", "")).strip()
         try:
             auth = github_host.auth_status()
             if not auth["authorized"]:
+                if job is not None:
+                    job["exit_code"] = 1
+                    job["diagnostic"] = (
+                        "GitHub CLI не найден." if not auth.get("available")
+                        else "GitHub API не авторизован: добавь PAT в «Репозитории → GitHub API» "
+                             "или выполни gh auth login."
+                    )
                 self.api.send(
                     chat_id,
-                    "❌ GitHub CLI не авторизован. Выполни <code>gh auth login</code> "
-                    "в терминале устройства и повтори подключение.",
+                    "❌ GitHub API не авторизован. Добавь токен в «📁 Репозитории → 🔐 GitHub API» "
+                    "или авторизуй GitHub CLI командой <code>gh auth login</code>.",
                 )
                 return 1
             match = project_registry.REMOTE_RE.fullmatch(remote)
             if match is None:
+                if job is not None:
+                    job["exit_code"] = 1
+                    job["diagnostic"] = "Некорректный адрес репозитория."
                 self.api.send(chat_id, "❌ Некорректный адрес репозитория.")
                 return 1
             owner_repo = f"{match.group(1)}/{match.group(2)}"
@@ -2972,9 +2998,13 @@ class Controller:
             )
             return 0
         except Exception as exc:  # noqa: BLE001
+            detail = _redact_secrets(f"{type(exc).__name__}: {str(exc)}")[:600]
+            if job is not None:
+                job["exit_code"] = 1
+                job["diagnostic"] = detail
             self.api.send(
                 chat_id,
-                f"❌ Не удалось подключить репозиторий: {type(exc).__name__}: {str(exc)[:400]}",
+                f"❌ Не удалось подключить репозиторий: {detail[:400]}",
                 keyboard=_repos_back_keyboard(),
             )
             return 1
