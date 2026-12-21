@@ -1012,6 +1012,7 @@ class ModelRouter:
             raise ProviderError(
                 provider, message, True,
                 category=category, uncertain_result=uncertain,
+                not_sent=(category == "network" and uncertain is False),
             ) from None
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise ProviderError(
