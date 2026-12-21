@@ -119,6 +119,7 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         captured = {}
 
         def fake_run(command, **kwargs):
+            captured["command"] = command
             captured.update(kwargs)
             from types import SimpleNamespace
             return SimpleNamespace(returncode=0, stdout="ok", stderr="")
@@ -638,7 +639,10 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
         controller._show_task_logs(12345, None, "0123456789", "review")
         self.assertNotIn("sk-12345678901234567890", controller.api.messages[-1][1])
-        self.assertIn("[секрет скрыт]", controller.api.messages[-1][1])
+        self.assertIn(
+            "[диагностика скрыта: обнаружен секретоподобный фрагмент]",
+            controller.api.messages[-1][1],
+        )
 
 
     def test_dashboard_does_not_treat_legacy_runtime_snapshot_as_autonomy_state(self):
