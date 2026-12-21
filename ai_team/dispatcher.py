@@ -276,7 +276,7 @@ class Dispatcher:
 
     def _router_decision(self, item: dict[str, Any], now: float, task_id: str,
                          stage: str) -> Decision:
-        role = "planner" if stage == "plan" else "reviewer" if stage == "review" else None
+        role = {"plan": "planner", "execute": "coder", "review": "reviewer"}.get(stage)
         if role is None:
             self._flag_intervention(item, reason="unknown-stage")
             return Decision(False, [], None,
