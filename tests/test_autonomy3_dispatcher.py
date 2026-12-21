@@ -315,6 +315,18 @@ class Scenario16RouteAvailableTests(DispatcherFixture):
         self.assertEqual(result["action"], "ran")
         self.assertEqual(self.runner.calls, [["resume", item["id"]]])
 
+    def test_execute_router_pause_resumes_when_coder_free_route_exists(self):
+        self.write_policy({"coder": [dict(self.FREE_ROUTE)]})
+        item = self.create_task(
+            "router_paused", pause_stage="execute", error="HTTP 429 rate limited"
+        )
+
+        result = self.dispatcher.step()
+
+        self.assertEqual(result["action"], "ran")
+        self.assertEqual(self.runner.calls, [["resume", item["id"]]])
+        self.assertNotIn("intervention_required", self.sender.events())
+
     def test_scenario16_cooldown_defers_then_route_runs(self):
         self.write_policy({"planner": [dict(self.FREE_ROUTE)]})
         cooldown_path = (Path(os.environ["XDG_STATE_HOME"]) / "ai-team"
