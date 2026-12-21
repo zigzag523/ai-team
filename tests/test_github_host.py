@@ -211,6 +211,7 @@ class GithubHostTokenTests(unittest.TestCase):
             with patch.dict(os.environ, {
                 "XDG_CONFIG_HOME": str(config), "XDG_STATE_HOME": str(state),
                 "GH_TOKEN": token, "GITHUB_TOKEN": token,
+                "GH_ENTERPRISE_TOKEN": token, "GITHUB_ENTERPRISE_TOKEN": token,
                 "GIT_CONFIG_COUNT": "0", "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_GLOBAL": os.devnull,
             }):
@@ -218,8 +219,11 @@ class GithubHostTokenTests(unittest.TestCase):
             helper_config = env["GIT_CONFIG_VALUE_0"]
             self.assertTrue(helper_config.startswith("!"))
             helper = Path(shlex.split(helper_config[1:])[0])
-            self.assertNotIn("GH_TOKEN", env)
-            self.assertNotIn("GITHUB_TOKEN", env)
+            for name in (
+                "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+                "GITHUB_ENTERPRISE_TOKEN",
+            ):
+                self.assertNotIn(name, env)
             self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
             self.assertEqual(env["GIT_CONFIG_KEY_0"], "credential.helper")
             self.assertTrue(helper.is_file())
