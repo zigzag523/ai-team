@@ -70,12 +70,26 @@ def _command_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def process_environment(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for gh/orchestrator children, with a temporary Git credential helper."""
+    env = _command_env(overrides)
+    if env.get("GH_TOKEN"):
+        try:
+            count = max(0, min(100, int(env.get("GIT_CONFIG_COUNT", "0"))))
+        except ValueError:
+            count = 0
+        env[f"GIT_CONFIG_KEY_{count}"] = "credential.helper"
+        env[f"GIT_CONFIG_VALUE_{count}"] = "!gh auth git-credential"
+        env["GIT_CONFIG_COUNT"] = str(count + 1)
+    return env
+
+
 def _run(args: list[str], *, timeout: int = DEFAULT_TIMEOUT,
          cwd: Path | None = None,
          env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     try:
         process = subprocess.run(
-            args, cwd=str(cwd) if cwd else None, env=_command_env(env),
+            args, cwd=str(cwd) if cwd else None, env=process_environment(env),
             capture_output=True, text=True, timeout=timeout, check=False,
         )
     except FileNotFoundError as exc:
