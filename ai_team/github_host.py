@@ -70,26 +70,83 @@ def _command_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def process_environment(overrides: dict[str, str] | None = None) -> dict[str, str]:
-    """Environment for gh/orchestrator children, with a temporary Git credential helper."""
-    env = _command_env(overrides)
-    if env.get("GH_TOKEN"):
+def _git_helper_path() -> Path:
+    state_base = Path(os.environ.get(
+        "XDG_STATE_HOME", Path.home() / ".local" / "state")).expanduser()
+    parent = state_base / "ai-team" / "bin"
+    path = parent / "git-credential-ai-team"
+    if parent.is_symlink() or path.is_symlink():
+        raise GitHubHostError("Путь GitHub credential helper содержит symlink.")
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(parent, 0o700)
+    script = f"""#!/usr/bin/env python3
+from pathlib import Path
+import os
+import re
+import sys
+
+TOKEN_FILE = Path({str(token_path())!r})
+TOKEN_RE = re.compile(r"^(?:ghp_[A-Za-z0-9]{{20,}}|github_pat_[A-Za-z0-9_]{{20,}})$")
+action = sys.argv[1] if len(sys.argv) > 1 else ""
+fields = {{}}
+for line in sys.stdin:
+    key, sep, value = line.rstrip("\\\\n").partition("=")
+    if sep:
+        fields[key] = value
+if action == "get" and fields.get("host") == "github.com":
+    token = os.environ.get("GH_TOKEN", "")
+    if not token and not TOKEN_FILE.is_symlink() and TOKEN_FILE.is_file():
+        if TOKEN_FILE.stat().st_mode & 0o077 == 0:
+            token = TOKEN_FILE.read_text(encoding="utf-8").strip()
+    if TOKEN_RE.fullmatch(token):
+        sys.stdout.write("username=x-access-token\\\\npassword=" + token + "\\\\n\\\\n")
+"""
+    if not path.is_file() or path.read_text(encoding="utf-8") != script:
+        fd, temp_name = tempfile.mkstemp(prefix=".git-credential-", dir=str(parent))
         try:
-            count = max(0, min(100, int(env.get("GIT_CONFIG_COUNT", "0"))))
-        except ValueError:
-            count = 0
-        env[f"GIT_CONFIG_KEY_{count}"] = "credential.helper"
-        env[f"GIT_CONFIG_VALUE_{count}"] = "!gh auth git-credential"
-        env["GIT_CONFIG_COUNT"] = str(count + 1)
+            os.fchmod(fd, 0o700)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(script)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_name, path)
+            os.chmod(path, 0o700)
+        finally:
+            if os.path.exists(temp_name):
+                os.unlink(temp_name)
+    return path
+
+
+def _add_git_credential_helper(env: dict[str, str]) -> dict[str, str]:
+    token = env.get("GH_TOKEN") or _load_stored_token()
+    if not token:
+        return env
+    try:
+        count = max(0, min(100, int(env.get("GIT_CONFIG_COUNT", "0"))))
+    except ValueError:
+        count = 0
+    env[f"GIT_CONFIG_KEY_{count}"] = "credential.helper"
+    env[f"GIT_CONFIG_VALUE_{count}"] = str(_git_helper_path())
+    env["GIT_CONFIG_COUNT"] = str(count + 1)
     return env
+
+
+def process_environment(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for orchestrator children; do not expose the stored PAT in env."""
+    env = dict(os.environ)
+    if overrides:
+        env.update(overrides)
+    return _add_git_credential_helper(env)
 
 
 def _run(args: list[str], *, timeout: int = DEFAULT_TIMEOUT,
          cwd: Path | None = None,
          env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     try:
+        child_env = _command_env(env)
         process = subprocess.run(
-            args, cwd=str(cwd) if cwd else None, env=process_environment(env),
+            args, cwd=str(cwd) if cwd else None,
+            env=_add_git_credential_helper(child_env),
             capture_output=True, text=True, timeout=timeout, check=False,
         )
     except FileNotFoundError as exc:
