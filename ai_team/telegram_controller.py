@@ -595,7 +595,13 @@ def _run_cli(root: Path, *args: str, timeout: int = 1800) -> tuple[int, str]:
 
 
 def _redact_secrets(value: str) -> str:
-    """Hide common API-key and Telegram-token formats before Telegram output."""
+    """Fail closed: hide an entire diagnostic if shared secret scanning flags it."""
+    try:
+        from ai_team.secret_scan import contains_secret_like_text
+        if contains_secret_like_text(value):
+            return "[диагностика скрыта: обнаружен секретоподобный фрагмент]"
+    except Exception:  # noqa: BLE001 — keep the local fallback patterns below
+        pass
     value = re.sub(r"\bAIza[0-9A-Za-z_-]{20,}\b", "[секрет скрыт]", value)
     value = re.sub(r"\bsk-[A-Za-z0-9_-]{16,}\b", "[секрет скрыт]", value)
     value = re.sub(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b", "[секрет скрыт]", value)
