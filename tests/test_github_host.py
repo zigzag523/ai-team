@@ -173,7 +173,10 @@ class GithubHostTokenTests(unittest.TestCase):
                 calls.append((list(args), dict(kwargs)))
                 return _completed(args, 0, "zigzag523\n")
 
-            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(Path(directory) / "config")}), \
+            with patch.dict(os.environ, {
+                    "XDG_CONFIG_HOME": str(Path(directory) / "config"),
+                    "XDG_STATE_HOME": str(Path(directory) / "state"),
+                }), \
                     patch.object(github_host.shutil, "which", return_value="/usr/bin/gh"), \
                     patch.object(github_host.subprocess, "run", side_effect=fake_run):
                 login = github_host.save_api_token(token)
