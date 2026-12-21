@@ -5,6 +5,7 @@ Applies to **GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, ARENA-1 and ARENA-2** wor
 ## Source of truth
 
 - Versioned state: `coordination/STATUS.md`, `TASKS.md`, `DECISIONS.md`, `OWNERSHIP.md`, `LOG.md` and machine-readable `state.json`.
+- **Bootstrap while PR #46 is open:** these files are not yet in `main`. Read them from [PR #46](https://github.com/zigzag523/ai-team/pull/46), branch `feature/coordination-hub`. After a GPT-2-approved merge, switch to `main`. Never assume an open PR is already in main.
 - Operational messages: [AI Team Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45).
 - Main baseline: read the live `main` SHA from GitHub; the SHA in STATUS/registry is a snapshot and must be refreshed before any new claim.
 - PRs are proposals only. Open PRs are not part of main. This is a shared source of truth, not a live cross-session chat: each session must fetch updates and post its own Hub reports.
