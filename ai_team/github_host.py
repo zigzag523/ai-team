@@ -42,9 +42,11 @@ def token_path() -> Path:
 
 def _load_stored_token() -> str | None:
     path = token_path()
+    if path.parent.is_symlink() or path.is_symlink():
+        raise GitHubHostError("Путь хранения GitHub API-токена содержит symlink.")
     if not path.exists():
         return None
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_TOKEN_BYTES:
+    if not path.is_file() or path.stat().st_size > MAX_TOKEN_BYTES:
         raise GitHubHostError("Файл GitHub API-токена небезопасен или повреждён.")
     if os.name == "posix" and path.stat().st_mode & 0o077:
         raise GitHubHostError("Небезопасные права GitHub API-токена; требуются chmod 600.")
@@ -59,12 +61,12 @@ def _load_stored_token() -> str | None:
 
 def _command_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
+    if overrides:
+        env.update(overrides)
     if not env.get("GH_TOKEN"):
         token = _load_stored_token()
         if token:
             env["GH_TOKEN"] = token
-    if overrides:
-        env.update(overrides)
     return env
 
 
