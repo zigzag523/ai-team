@@ -13,10 +13,10 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 - **Allowed scope:** `coordination/**`, `tests/test_coordination.py`, `AGENTS.md`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `llm_router.py`, `ai_team/dispatcher.py`
 - **Dependencies:** —
-- **Branch / commit / PR:** [`feature/coordination-hub`](https://github.com/zigzag523/ai-team/tree/feature/coordination-hub) / [`c9b31d371d3c`](https://github.com/zigzag523/ai-team/commit/c9b31d371d3c4153431d889f854f4b46579c5105) / [#46](https://github.com/zigzag523/ai-team/pull/46)
+- **Branch / commit / PR:** [`feature/coordination-hub`](https://github.com/zigzag523/ai-team/tree/feature/coordination-hub) / [`7682bfdc6086`](https://github.com/zigzag523/ai-team/commit/7682bfdc60869f6fa3918a83fd04218f594af534) / [#46](https://github.com/zigzag523/ai-team/pull/46)
 - **Last updated:** 2026-12-21T16:42:00Z; no active lock (submitted for independent review).
 
-> Python 3.13.5 isolated harness: 11 validator tests passed, including PR/file ownership checks. Full repository pytest/git diff-check were not run because this session lacks a mounted worktree.
+> Python 3.13.5 isolated harness: 12 validator tests passed, including PR/file ownership checks. Full repository pytest/git diff-check were not run because this session lacks a mounted worktree.
 
 ### RECOVERY-042 — Finish execute-stage Router recovery PR #42
 
@@ -218,7 +218,7 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 - **Forbidden scope:** `ai_team/skills.py`, `tests/test_ai_team_orchestrator.py`, `.codex/tools/ai_team_orchestrator.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-21T16:45:00Z; not claimed
+- **Last updated:** 2026-12-21T16:47:00Z; not claimed
 
 > Blocked until Arena-1 releases Orchestrator ownership and GPT-1 confirms the handoff. Arena-2 may prepare only its owned tests; Orchestrator prompt integration is not authorized yet.
 
