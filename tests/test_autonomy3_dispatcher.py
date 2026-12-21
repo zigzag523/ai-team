@@ -315,6 +315,28 @@ class Scenario16RouteAvailableTests(DispatcherFixture):
         self.assertEqual(result["action"], "ran")
         self.assertEqual(self.runner.calls, [["resume", item["id"]]])
 
+    def test_execute_router_pause_waits_for_coder_cooldown_then_resumes(self):
+        self.write_policy({"coder": [dict(self.FREE_ROUTE)]})
+        item = self.create_task("router_paused", pause_stage="execute", error="HTTP 429")
+        with patch("ai_team.router_cooldowns.route_retry_at", return_value=self.now_value + 60):
+            decision = self.dispatcher.decide(item, self.now_value)
+        self.assertFalse(decision.run)
+        self.assertGreater(decision.wait, 0)
+        with patch("ai_team.router_cooldowns.route_retry_at", return_value=None):
+            decision = self.dispatcher.decide(item, self.now_value + 61)
+        self.assertTrue(decision.run)
+        self.assertEqual(decision.args, ["resume", item["id"]])
+
+    def test_recovered_auth_still_respects_cooldown(self):
+        self.write_policy({"coder": [dict(self.FREE_ROUTE)]})
+        item = self.create_task("router_paused", pause_stage="execute", error="HTTP 401")
+        with patch("ai_team.config_health.auth_error_recovered", return_value=True) as recovered, \
+             patch("ai_team.router_cooldowns.route_retry_at", return_value=self.now_value + 60):
+            decision = self.dispatcher.decide(item, self.now_value)
+        recovered.assert_called_once_with("coder")
+        self.assertFalse(decision.run)
+        self.assertGreater(decision.wait, 0)
+
     def test_scenario16_cooldown_defers_then_route_runs(self):
         self.write_policy({"planner": [dict(self.FREE_ROUTE)]})
         cooldown_path = (Path(os.environ["XDG_STATE_HOME"]) / "ai-team"

@@ -276,7 +276,7 @@ class Dispatcher:
 
     def _router_decision(self, item: dict[str, Any], now: float, task_id: str,
                          stage: str) -> Decision:
-        role = "planner" if stage == "plan" else "reviewer" if stage == "review" else None
+        role = {"plan": "planner", "execute": "coder", "review": "reviewer"}.get(stage)
         if role is None:
             self._flag_intervention(item, reason="unknown-stage")
             return Decision(False, [], None,
@@ -307,12 +307,12 @@ class Dispatcher:
                 recovered = auth_error_recovered(role)
             except Exception:  # noqa: BLE001
                 recovered = False
-            if recovered:
-                return Decision(True, ["resume", task_id], 0.0,
-                                "конфигурация восстановлена после ошибки доступа")
-            self._flag_intervention(item, reason="route-config")
-            return Decision(False, [], None,
-                            "маршрут требует исправления ключа/доступа владельцем", True)
+            if not recovered:
+                self._flag_intervention(item, reason="route-config")
+                return Decision(False, [], None,
+                                "маршрут требует исправления ключа/доступа владельцем", True)
+            # Recovered authentication does not cancel an active route cooldown.
+
         if any(marker in error_text for marker in (
             "локальный лимит ai team router",
             "внутренний лимит ai team router",

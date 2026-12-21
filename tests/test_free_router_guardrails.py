@@ -55,6 +55,26 @@ class FreeRouterGuardrailTests(unittest.TestCase):
             with self.assertRaises(RouterPolicyError):
                 load_policy(path)
 
+    def test_watch_execute_pause_uses_coder_and_respects_cooldown(self):
+        item = {"status": "router_paused", "pause_stage": "execute", "error": "HTTP 429"}
+        route = {"provider": "gemini", "model": "gemini-3.5-flash-lite"}
+        with patch("ai_team.router_policy.approved_routes", return_value=[route]) as routes, \
+             patch("ai_team.router_cooldowns.route_retry_at", return_value=1060), \
+             patch.object(TEAM.time, "time", return_value=1000):
+            delay, _ = TEAM._watch_delay(Path("."), item, 30, "unused", 5)
+        routes.assert_called_once_with("coder")
+        self.assertGreater(delay, 0)
+
+    def test_watch_execute_auth_recovery_uses_coder(self):
+        item = {"status": "router_paused", "pause_stage": "execute", "error": "HTTP 401"}
+        route = {"provider": "gemini", "model": "gemini-3.5-flash-lite"}
+        with patch("ai_team.config_health.auth_error_recovered", return_value=True) as recovered, \
+             patch("ai_team.router_policy.approved_routes", return_value=[route]), \
+             patch("ai_team.router_cooldowns.route_retry_at", return_value=None):
+            delay, _ = TEAM._watch_delay(Path("."), item, 30, "unused", 5)
+        recovered.assert_called_once_with("coder")
+        self.assertEqual(delay, 0)
+
     def test_auth_and_billing_router_pauses_never_auto_retry(self):
         with tempfile.TemporaryDirectory() as td:
             for code in ("auth_required", "billing_required"):

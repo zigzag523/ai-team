@@ -2880,15 +2880,16 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
     if item.get("status") == "interrupted":
         if current_paths != item.get("recovery_paths", []) or current_hashes != item.get("recovery_hashes", {}):
             raise RuntimeError("После recover рабочее состояние изменилось. Автоматическое продолжение остановлено; сначала проверь git status и diff.")
-    if item.get("status") == "quota_paused" and stage == "execute":
+    if item.get("status") in {"quota_paused", "router_paused"} and stage == "execute":
+        pause_kind = "квоты" if item.get("status") == "quota_paused" else "Router"
         if "after_paths" not in item or "after_hashes" not in item:
             raise RuntimeError(
-                "Для продолжения после паузы квоты нет snapshot частичных изменений. "
+                f"Для продолжения после паузы {pause_kind} нет snapshot частичных изменений. "
                 "Сначала проверь git status и создай новый план."
             )
         if current_paths != item.get("after_paths", []) or current_hashes != item.get("after_hashes", {}):
             raise RuntimeError(
-                "Рабочее дерево изменилось после паузы квоты во время execute. "
+                f"Рабочее дерево изменилось после паузы {pause_kind} во время execute. "
                 "Автоматическое продолжение остановлено; проверь частичные изменения и пересоздай план."
             )
     baseline_hashes = item.get("baseline_hashes") or {}
@@ -2976,6 +2977,9 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
                 latest["interrupted_stage"] = active_stage
                 latest["recovery_paths"] = git_status_paths(workspace_root)
                 latest["recovery_hashes"] = hash_dirty_paths(workspace_root, latest["recovery_paths"])
+            if active_stage == "execute" and latest.get("status") in {"quota_paused", "router_paused"}:
+                latest["after_paths"] = git_status_paths(workspace_root)
+                latest["after_hashes"] = hash_dirty_paths(workspace_root, latest["after_paths"])
             latest["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
             store.save(latest)
         raise
@@ -3070,7 +3074,7 @@ def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, time
         recovered = False
         if not permanent:
             stage = item.get("pause_stage") or item.get("interrupted_stage")
-            role = "planner" if stage == "plan" else "reviewer" if stage == "review" else None
+            role = {"plan": "planner", "execute": "coder", "review": "reviewer"}.get(stage)
             if role:
                 try:
                     from ai_team.config_health import auth_error_recovered
@@ -3099,7 +3103,7 @@ def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, time
         return (max(float(poll_seconds), min(resets)-now+5.0), reason) if resets else (float(poll_seconds), reason)
     if status == "router_paused":
         stage = item.get("pause_stage") or item.get("interrupted_stage")
-        role = "planner" if stage=="plan" else "reviewer" if stage=="review" else None
+        role = {"plan": "planner", "execute": "coder", "review": "reviewer"}.get(stage)
         if role is None: return None, "Не удалось определить роль Router."
         try:
             from ai_team.router_policy import approved_routes

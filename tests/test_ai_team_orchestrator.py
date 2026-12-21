@@ -405,6 +405,59 @@ class OrchestratorTests(unittest.TestCase):
                     team.resume_task(args)
             self.assertEqual(store.load(item["id"])["status"], "quota_paused")
 
+    def test_router_paused_execution_rejects_missing_or_changed_snapshot(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Router pause", "Resume safely", [], {})
+            item.update(status="router_paused", pause_stage="execute")
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
+            with patch.object(team, "run_codex", side_effect=AssertionError("must not run")):
+                with self.assertRaisesRegex(RuntimeError, "snapshot"):
+                    team.resume_task(args)
+                partial = root / "partial.py"
+                partial.write_text("partial", encoding="utf-8")
+                item["after_paths"] = team.git_status_paths(root)
+                item["after_hashes"] = team.hash_dirty_paths(root, item["after_paths"])
+                store.save(item)
+                partial.write_text("owner edit", encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "изменилось после паузы Router"):
+                    team.resume_task(args)
+            self.assertEqual(store.load(item["id"])["status"], "router_paused")
+
+    def test_repeated_execute_pause_snapshots_partial_work_and_resumes(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Router pause", "Resume safely", [], {})
+            item.update(status="router_paused", pause_stage="execute", allowed_paths=["partial.py"],
+                        plan="3. Разрешённые к изменению файлы\n- `partial.py`\n4. Этапы\n- Implement")
+            partial = root / "partial.py"
+            partial.write_text("first", encoding="utf-8")
+            item["after_paths"] = team.git_status_paths(root)
+            item["after_hashes"] = team.hash_dirty_paths(root, item["after_paths"])
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
+
+            def pause_again(*args, **kwargs):
+                partial.write_text("second", encoding="utf-8")
+                raise team.RouterPausedError("temporary")
+
+            with patch.object(team, "run_codex", side_effect=pause_again):
+                with self.assertRaises(team.RouterPausedError):
+                    team.resume_task(args)
+            paused = store.load(item["id"])
+            self.assertEqual(paused["status"], "router_paused")
+            self.assertEqual(paused["after_hashes"], team.hash_dirty_paths(root, paused["after_paths"]))
+            with patch.object(team, "run_codex", return_value="done"):
+                self.assertEqual(team.resume_task(args), 0)
+            self.assertEqual(store.load(item["id"])["status"], "executed")
+
     def test_resume_rejects_git_head_advance_after_quota_pause(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
             root = Path(td) / "repo"
