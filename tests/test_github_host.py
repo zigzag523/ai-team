@@ -244,6 +244,7 @@ class GithubHostTokenTests(unittest.TestCase):
 
     def test_git_credential_helper_emits_secret_only_for_github_get(self):
         import os
+        import shlex
         import subprocess
         import tempfile
         from pathlib import Path
@@ -264,7 +265,10 @@ class GithubHostTokenTests(unittest.TestCase):
                 "GIT_CONFIG_COUNT": "0",
             }):
                 env = github_host.process_environment()
-                helper = env["GIT_CONFIG_VALUE_0"]
+                helper_config = env["GIT_CONFIG_VALUE_0"]
+                self.assertTrue(helper_config.startswith("!"))
+                helper = shlex.split(helper_config[1:])[0]
+                # "!" is Git's shell-helper prefix, not part of the executable path.
                 result = subprocess.run(
                     [helper, "get"],
                     input="protocol=https\nhost=github.com\n\n",
