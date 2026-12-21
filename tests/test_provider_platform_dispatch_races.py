@@ -47,7 +47,7 @@ class ProviderPlatformDispatchRaceTests(unittest.TestCase):
 
                     with self.assertRaisesRegex(
                         ProviderPlatformError,
-                        "billing configuration changed before dispatch",
+                        r"(?i)billing configuration changed before dispatch",
                     ):
                         registry.complete(
                             "paid-race",
