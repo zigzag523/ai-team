@@ -8,15 +8,15 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 
 ### COORD-001 — Implement GitHub coordination hub, records and validator
 
-- **Priority / assignee / status:** P1 / GPT-1 / `in_progress`
-- **Expected result:** Publish five required coordination documents, canonical state registry, stdlib validator/tests, Hub Issue and mandatory AGENTS.md entry; open a PR to main.
+- **Priority / assignee / status:** P1 / GPT-1 / `review`
+- **Expected result:** Maintain the shared coordination source of truth, validated task/ownership/PR links and mandatory exchange protocol; implementation is submitted for independent review.
 - **Allowed scope:** `coordination/**`, `tests/test_coordination.py`, `AGENTS.md`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `llm_router.py`, `ai_team/dispatcher.py`
 - **Dependencies:** —
-- **Branch / commit / PR:** `feature/coordination-hub` / — / —
-- **Last updated:** 2026-12-21T16:30:48Z; lock: GPT-1 until 2026-12-22T16:30:48Z
+- **Branch / commit / PR:** [`feature/coordination-hub`](https://github.com/zigzag523/ai-team/tree/feature/coordination-hub) / [`a78e25536eb0`](https://github.com/zigzag523/ai-team/commit/a78e25536eb03e1909687a4dfd320936a59253c5) / [#46](https://github.com/zigzag523/ai-team/pull/46)
+- **Last updated:** 2026-12-21T16:36:55Z; no active lock (submitted for independent review).
 
-> This task is the initial coordination-system implementation; do not edit main directly.
+> Python 3.13.5 isolated harness: 10 validator tests passed. Full repository pytest/git diff-check were not run because this session lacks a mounted worktree.
 
 ### RECOVERY-042 — Finish execute-stage Router recovery PR #42
 
