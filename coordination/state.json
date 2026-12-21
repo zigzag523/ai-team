@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-21T16:42:00Z",
+  "updated_at": "2026-12-21T16:44:00Z",
   "main": {
     "ref": "main",
     "sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
@@ -132,13 +132,14 @@
       "status": "blocked",
       "expected_result": "Select only missing, still-valid Provider Platform changes from PR #25; do not count its old-base implementation as main or create duplicate work.",
       "allowed_scope": [
-        "ai_team/provider_platform.py",
-        "tests/test_provider_platform_security.py"
+        "coordination/TASKS.md"
       ],
       "forbidden_scope": [
         "llm_router.py",
         "ai_team/dispatcher.py",
-        ".codex/tools/ai_team_orchestrator.py"
+        ".codex/tools/ai_team_orchestrator.py",
+        "ai_team/provider_platform.py",
+        "tests/test_provider_platform_security.py"
       ],
       "dependencies": [
         "RECOVERY-042",
@@ -149,9 +150,9 @@
       "prs": [
         25
       ],
-      "updated_at": "2026-12-21T16:30:48Z",
+      "updated_at": "2026-12-21T16:44:00Z",
       "lock": null,
-      "notes": "Open PR based on integration/validate-pr23-pr24; compare shows diverged from main and 147 commits behind. Review/integration only; no source ownership transfer yet.",
+      "notes": "Open PR based on integration/validate-pr23-pr24; compare shows diverged from main and 147 commits behind. Review/integration only; no source ownership transfer yet. GPT-1's assigned work is read-only triage; editing the Provider Platform/Router source and test files remains prohibited by ownership.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/provider-transport-billing-safety",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/24324e5e7568f71e3dac863055dd2993e0a4f14b"
     },
@@ -163,15 +164,16 @@
       "status": "blocked",
       "expected_result": "Compare existing Router changes with current main, preserve already-present behavior, and define a safe non-duplicating carry-forward plan.",
       "allowed_scope": [
+        "coordination/TASKS.md"
+      ],
+      "forbidden_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "ai_team/dispatcher.py",
         "llm_router.py",
         "ai_team/router_cooldowns.py",
         "tests/test_universal_router.py",
         "tests/test_llm_router_usage.py",
         "tests/test_router_reliability.py"
-      ],
-      "forbidden_scope": [
-        ".codex/tools/ai_team_orchestrator.py",
-        "ai_team/dispatcher.py"
       ],
       "dependencies": [
         "RECOVERY-042",
@@ -182,9 +184,9 @@
       "prs": [
         26
       ],
-      "updated_at": "2026-12-21T16:30:48Z",
+      "updated_at": "2026-12-21T16:44:00Z",
       "lock": null,
-      "notes": "Open PR based on integration/validate-pr23-pr24; diverged from main and 147 commits behind. No blind merge or wholesale cherry-pick.",
+      "notes": "Open PR based on integration/validate-pr23-pr24; diverged from main and 147 commits behind. No blind merge or wholesale cherry-pick. GPT-1's assigned work is read-only triage; editing the Provider Platform/Router source and test files remains prohibited by ownership.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/router-policy-budget-safety",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/7b8eed8c5c48414a32ed5d2ced26addd99a7490c"
     },
