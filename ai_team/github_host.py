@@ -42,7 +42,9 @@ def token_path() -> Path:
 
 def _load_stored_token() -> str | None:
     path = token_path()
-    if path.parent.is_symlink() or path.is_symlink():
+    config_base = Path(os.environ.get(
+        "XDG_CONFIG_HOME", Path.home() / ".config")).expanduser()
+    if config_base.is_symlink() or path.parent.is_symlink() or path.is_symlink():
         raise GitHubHostError("Путь хранения GitHub API-токена содержит symlink.")
     if not path.exists():
         return None
@@ -75,7 +77,7 @@ def _git_helper_path() -> Path:
         "XDG_STATE_HOME", Path.home() / ".local" / "state")).expanduser()
     parent = state_base / "ai-team" / "bin"
     path = parent / "git-credential-ai-team"
-    if parent.is_symlink() or path.is_symlink():
+    if parent.is_symlink() or parent.parent.is_symlink() or path.is_symlink():
         raise GitHubHostError("Путь GitHub credential helper содержит symlink.")
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(parent, 0o700)
@@ -110,10 +112,10 @@ if action == "get" and fields.get("host") == "github.com":
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temp_name, path)
-            os.chmod(path, 0o700)
         finally:
             if os.path.exists(temp_name):
                 os.unlink(temp_name)
+    os.chmod(path, 0o700)
     return path
 
 
