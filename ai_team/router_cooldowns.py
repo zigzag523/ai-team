@@ -169,15 +169,24 @@ def mark_route_network_failed(provider: str, model: str) -> float:
     return _mark_route(provider, model, status="network", retry_after=None)
 
 
+def _is_cooldown_http_status(status: Any) -> bool:
+    """Accept the established transient statuses and every integer 5xx."""
+    return (
+        isinstance(status, int)
+        and not isinstance(status, bool)
+        and (status in {408, 409, 425, 429} or 500 <= status <= 599)
+    )
+
+
 def mark_route_failed(provider: str, model: str, status: int,
                       retry_after: float | None = None) -> float:
-    if status not in {408, 409, 425, 429, 500, 502, 503, 504}:
+    if not _is_cooldown_http_status(status):
         raise ValueError("Для cooldown допустима только временная HTTP-ошибка.")
     return _mark_route(provider, model, status=status, retry_after=retry_after)
 
 
 def _validate_mark(status: int | str | None, retry_after: float | None) -> float | None:
-    if status is not None and status != "network" and status not in {408, 409, 425, 429, 500, 502, 503, 504}:
+    if status is not None and status != "network" and not _is_cooldown_http_status(status):
         raise ValueError("Для cooldown допустима только временная HTTP-ошибка.")
     if retry_after is not None:
         if (isinstance(retry_after, bool)
