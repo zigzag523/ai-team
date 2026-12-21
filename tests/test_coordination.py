@@ -142,6 +142,26 @@ class CoordinationValidationTests(unittest.TestCase):
         })
         self.assert_invalid(state, "URL does not match")
 
+    def test_pr_changed_files_must_match_declared_ownership(self):
+        state = valid_state()
+        state["tasks"][0]["prs"] = [99]
+        state["pull_requests"].append({
+            "number": 99,
+            "title": "Ownership mismatch",
+            "state": "open",
+            "merged": False,
+            "base": "main",
+            "base_sha": SHA,
+            "head": "feature/example",
+            "head_sha": SHA,
+            "changed_files": ["tests/test_example.py"],
+            "task_id": "TEST-001",
+            "url": "https://github.com/zigzag523/ai-team/pull/99",
+            "ownership_checked": True,
+            "file_owners": {"tests/test_example.py": "GPT-2"},
+        })
+        self.assert_invalid(state, "file owner mismatch")
+
     def test_pr_must_be_referenced_by_its_task(self):
         state = valid_state()
         state["pull_requests"].append({
