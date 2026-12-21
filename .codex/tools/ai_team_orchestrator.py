@@ -1562,6 +1562,7 @@ def run_tester_stage(root: Path, item: dict, workspace_root: Path) -> dict:
             "tools_used": [],
         }
 
+    skill_context = _skill_context(item, "tester")
     task = f"""Проведи независимую проверку реализации (только чтение и разрешённые проверки; изменение файлов запрещено).
 
 ЗАДАЧА:
@@ -1572,7 +1573,7 @@ def run_tester_stage(root: Path, item: dict, workspace_root: Path) -> dict:
 
 ИЗМЕНЁННЫЕ ФАЙЛЫ (текущий git status):
 {chr(10).join('- ' + p for p in current[:200]) or '- нет'}
-
+{skill_context}
 Порядок работы:
 1. Получи фактический diff (git_diff/git_status) и определи затронутые участки.
 2. Найди соответствующие тесты (repo_search/repo_list_dir) и измени файлы тестов read-only.
