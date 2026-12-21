@@ -105,6 +105,34 @@ class TestTelegramControllerHelpers(unittest.TestCase):
         self.assertEqual(captured["cwd"], self.root)
         self.assertIn("--root", captured["command"])
 
+    def test_cli_receives_stored_github_token_and_temporary_git_helper(self):
+        import os
+        config = Path(os.environ["XDG_CONFIG_HOME"])
+        secret_dir = config / "ai-team"
+        secret_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(secret_dir, 0o700)
+        token = "ghp_" + "D" * 36
+        secret = secret_dir / "github-token"
+        secret.write_text(token + "\n", encoding="utf-8")
+        os.chmod(secret, 0o600)
+        captured = {}
+
+        def fake_run(command, **kwargs):
+            captured.update(kwargs)
+            from types import SimpleNamespace
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        with unittest.mock.patch.dict(os.environ, {"GH_TOKEN": "", "GIT_CONFIG_COUNT": "0"}), \
+                unittest.mock.patch.object(MODULE.subprocess, "run", side_effect=fake_run):
+            code, _output = MODULE._run_cli(self.root, "doctor", timeout=10)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(captured["env"]["GH_TOKEN"], token)
+        self.assertEqual(captured["env"]["GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(captured["env"]["GIT_CONFIG_KEY_0"], "credential.helper")
+        self.assertEqual(captured["env"]["GIT_CONFIG_VALUE_0"], "!gh auth git-credential")
+        self.assertNotIn(token, " ".join(captured["command"]))
+
     def test_task_storage_uses_same_project_digest_as_orchestrator(self):
         expected = hashlib.sha256(str(self.root.resolve()).encode("utf-8")).hexdigest()[:20]
         self.assertTrue(str(MODULE.task_state_dir(self.root)).endswith(expected))
@@ -962,6 +990,17 @@ class TestBotCommandsAndRegistryDisplay(unittest.TestCase):
                         if text.startswith("Команды: /start")
                     ]
                     self.assertEqual(fallbacks, [], f"/{command} не имеет обработчика")
+
+    def test_agents_command_and_button_use_same_renderer(self):
+        with unittest.mock.patch.object(MODULE.Controller, "_show_agents") as show:
+            self.controller.handle_message({"text": "/agents"}, 12345)
+            self.controller.handle_callback(
+                {"id": "cb-agents", "data": "home:agents",
+                 "message": {"message_id": 5}}, 12345,
+            )
+        self.assertEqual(show.call_count, 2)
+        show.assert_any_call(12345)
+        show.assert_any_call(12345, 5)
 
     def test_menu_includes_help_models_and_list(self):
         names = {command for command, _description in MODULE.BOT_COMMANDS}
