@@ -186,8 +186,10 @@ def save_api_token(token: str) -> str:
         )
 
     path = token_path()
+    config_base = Path(os.environ.get(
+        "XDG_CONFIG_HOME", Path.home() / ".config")).expanduser()
     parent = path.parent
-    if parent.is_symlink() or path.is_symlink():
+    if config_base.is_symlink() or parent.is_symlink() or path.is_symlink():
         raise GitHubHostError("Путь хранения GitHub API-токена содержит symlink.")
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(parent, 0o700)
