@@ -143,8 +143,11 @@ def process_environment(overrides: dict[str, str] | None = None) -> dict[str, st
     env = dict(os.environ)
     if overrides:
         env.update(overrides)
-    env.pop("GH_TOKEN", None)
-    env.pop("GITHUB_TOKEN", None)
+    for name in (
+        "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+    ):
+        env.pop(name, None)
     return _add_git_credential_helper(env)
 
 
