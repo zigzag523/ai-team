@@ -853,7 +853,14 @@ def _router_generate_ex(
         raise RouterPausedError(message) from None
     finally:
         if ticket is not None and not settled:
-            settle_router_budget(ticket, None, max(1, attempts))
+            try:
+                settle_router_budget(ticket, None, max(1, attempts))
+            except Exception:
+                # The reservation was already charged by reserve(); a failed
+                # terminal marking (e.g. corrupt budget file) must never mask
+                # the primary outcome propagating from the try block. The
+                # full reservation stays charged, which is the safe side.
+                pass
 def build_repository_outline(root: Path, max_files: int = 450) -> str:
     """Build a bounded local index; never reads protected paths or file contents beyond AST names."""
     skip_dirs = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", "secret_store", "logs", "private_logs", "cookies", "sessions"}

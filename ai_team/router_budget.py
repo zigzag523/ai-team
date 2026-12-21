@@ -14,6 +14,19 @@ Production callers (verified 2026-12-20):
 removed) as the explicit reservation-release API and is covered by regression
 tests, including lock-release and idempotency guarantees.
 
+Terminal-state idempotence: a ticket reaches exactly ONE terminal state —
+successful settle, failed settle (``actual_tokens=None``/negative, full
+reservation retained) or release — and every later settle/release attempt
+with the same ticket, a copy of it, or a re-loaded ticket after a process
+restart is a no-op. The check-and-mark happens under the same flock that
+updates the counters and is persisted in the same atomic save
+(``finalized_ids`` per day record; the legacy ``released_ids`` key written
+by the previous version is honoured on load and migrated). Tickets issued
+by ``reserve_router_budget`` always carry a ``ticket_id``; hand-made tickets
+without one get only same-object idempotence (the in-memory ``adjusted``
+marker) — cross-copy deduplication is impossible without a persistent id
+and is not promised for them.
+
 The primary financial ledger is ``llm_router.BudgetLedger``; this module is an
 additional per-day request/token guardrail on top of it and must never weaken
 those protections.
@@ -23,6 +36,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import secrets
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -33,6 +47,13 @@ from typing import Any
 MAX_DAILY_REQUESTS = 30
 MAX_DAILY_TOKENS = 30_000
 MAX_COUNTER_VALUE = 10**15
+MAX_TICKET_ID_LENGTH = 64
+# Finalized ticket ids are remembered per day record for as long as that
+# record is retained (the rolling 7-day window in reserve()). The cap is a
+# fail-closed bound, never a silent truncation: legitimate traffic can
+# finalize at most a few dozen tickets per day under the daily limits, and
+# 256 ids/day * 7 days stays well inside the 128 KiB ledger size limit.
+MAX_FINALIZED_IDS_PER_DAY = 256
 
 
 class RouterBudgetError(RuntimeError):
@@ -141,6 +162,81 @@ def _positive_arg(value: Any, name: str) -> int:
     return value
 
 
+def _valid_ticket_id(value: Any) -> str | None:
+    """A usable persistent ticket id, or None for hand-made/legacy tickets."""
+    if isinstance(value, str) and 0 < len(value) <= MAX_TICKET_ID_LENGTH:
+        return value
+    return None
+
+
+def _ticket_day(ticket: Any) -> str:
+    """Validate the ticket shape and its ISO day before any ledger access."""
+    if not isinstance(ticket, dict) or not isinstance(ticket.get("day"), str):
+        raise ValueError("Некорректный ticket бюджета Router.")
+    day = ticket["day"]
+    try:
+        parsed = datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError("Некорректный ticket бюджета Router.") from None
+    if parsed.strftime("%Y-%m-%d") != day:
+        raise ValueError("Некорректный ticket бюджета Router.")
+    return day
+
+
+def _finalized_ids(record: dict) -> list[str]:
+    """Terminal ticket ids for one day record (new + legacy keys, in order).
+
+    A non-list ``finalized_ids``/``released_ids`` field means the persisted
+    dedupe state is corrupt: fail closed instead of silently forgetting
+    every finalized ticket (which would let a stale copy adjust twice).
+    """
+    ids: list[str] = []
+    for field in ("finalized_ids", "released_ids"):
+        if field not in record:
+            continue
+        raw = record[field]
+        if not isinstance(raw, list):
+            raise _corrupt(field)
+        for item in raw:
+            if isinstance(item, str) and 0 < len(item) <= MAX_TICKET_ID_LENGTH and item not in ids:
+                ids.append(item)
+    return ids
+
+
+def _append_finalized(record: dict, ticket_id: str) -> list[str]:
+    """Mark ``ticket_id`` terminal in ``record`` (in memory; caller saves).
+
+    Migrates the legacy ``released_ids`` key into ``finalized_ids`` and
+    removes it. Raises fail-closed when the per-day cap is reached — needed
+    ids are never silently truncated away while the day record lives.
+    """
+    ids = _finalized_ids(record)
+    if ticket_id not in ids:
+        if len(ids) >= MAX_FINALIZED_IDS_PER_DAY:
+            raise RouterBudgetError(
+                f"Превышен лимит завершённых билетов бюджета Router за день "
+                f"({MAX_FINALIZED_IDS_PER_DAY}); операция отменена fail-closed.")
+        ids.append(ticket_id)
+    record["finalized_ids"] = ids
+    record.pop("released_ids", None)
+    return ids
+
+
+def _prune_days(data: dict) -> None:
+    """Keep a small rolling history (newest 7 days), as reserve() always did.
+
+    Finalized ids live inside their day record, so pruning a day also drops
+    its ids — at that point no counter mutation against the ticket is
+    possible anymore (settle finds no record and fails closed, release
+    finds no record and changes nothing), which is exactly the lifetime
+    the ids need to cover.
+    """
+    days = data.get("days")
+    if isinstance(days, dict):
+        for old_day in sorted(days)[:-7]:
+            days.pop(old_day, None)
+
+
 def reserve_router_budget(prompt_tokens: int, output_tokens: int, max_attempts: int) -> dict:
     prompt_tokens = _positive_arg(prompt_tokens, "prompt_tokens")
     output_tokens = _positive_arg(output_tokens, "output_tokens")
@@ -163,14 +259,12 @@ def reserve_router_budget(prompt_tokens: int, output_tokens: int, max_attempts: 
         today["requests"] = requests + max_attempts
         today["tokens"] = tokens + reserved_tokens
         days[day] = today
-        # Keep a small rolling history, not an unbounded ledger.
-        for old_day in sorted(days)[:-7]:
-            days.pop(old_day, None)
+        _prune_days(data)
         _save_and_unlock(stream, data)
         saved = True
         return {
             "day": day,
-            "ticket_id": f"{os.getpid()}-{time.time_ns()}",
+            "ticket_id": f"{os.getpid()}-{time.time_ns()}-{secrets.token_hex(6)}",
             "reserved_tokens": reserved_tokens,
             "per_attempt_tokens": prompt_tokens + output_tokens,
             "reserved_attempts": max_attempts,
@@ -183,23 +277,77 @@ def reserve_router_budget(prompt_tokens: int, output_tokens: int, max_attempts: 
             _release_lock_quietly(stream)
 
 
+def _finalize_failed_settlement(ticket: dict, day: str, ticket_id: str | None) -> None:
+    """Terminal failure settlement: keep the full reservation, persist the mark.
+
+    The counters are deliberately NOT changed (a failed or interrupted
+    provider request may have consumed unknown usage), but the ticket_id is
+    recorded under the flock in the same atomic save, so a later
+    ``release_router_budget`` with a copy of this ticket cannot un-charge
+    the failed request. The in-memory ``adjusted`` marker is set only after
+    the save succeeds; if saving fails the exception propagates and the
+    ticket stays non-terminal (a retry may still finalize it exactly once).
+    Tickets without a valid ``ticket_id`` can only be marked in memory.
+    """
+    if ticket_id is None:
+        ticket["adjusted"] = True
+        return
+    stream, data = _locked_state()
+    saved = False
+    try:
+        record = data.get("days", {}).get(day)
+        if record is None:
+            # The day record vanished (manual deletion / pruning) while the
+            # request was in flight. Recreate a zero stub carrying the
+            # finalized id so a stale copy cannot subtract a reservation
+            # created later under the same day.
+            record = {"requests": 0, "tokens": 0}
+            data["days"][day] = record
+            _append_finalized(record, ticket_id)
+            _prune_days(data)
+            _save_and_unlock(stream, data)
+            saved = True
+        elif not isinstance(record, dict):
+            raise RouterBudgetError("Неверная запись дневного бюджета Router.")
+        elif ticket_id in _finalized_ids(record):
+            ticket["adjusted"] = True
+            return  # already terminal: finally block releases the flock
+        else:
+            _append_finalized(record, ticket_id)
+            _save_and_unlock(stream, data)
+            saved = True
+        ticket["adjusted"] = True
+    finally:
+        if not saved:
+            _release_lock_quietly(stream)
+
+
 def settle_router_budget(ticket: dict, actual_tokens: int | None, actual_attempts: int) -> None:
-    """Adjust a successful call; failures intentionally retain the full reservation."""
-    if not isinstance(ticket, dict) or not isinstance(ticket.get("day"), str):
-        raise ValueError("Некорректный ticket бюджета Router.")
+    """Adjust a successful call; failures intentionally retain the full reservation.
+
+    Idempotent: the first terminal transition (this settle, a failed settle
+    with ``actual_tokens=None``/negative, or a release) wins; any later
+    settle/release with the same ticket or a copy of it — in this process,
+    another process, or after a restart — leaves the persisted counters
+    untouched. The already-finalized check, the counter adjustment and the
+    ``finalized_ids`` append happen in one locked section and one atomic
+    save, so concurrent finalizers cannot double-adjust.
+    """
+    day = _ticket_day(ticket)
     if ticket.get("adjusted") is True:
         return  # already settled/released once: never adjust the same ticket twice
     reserved = _coerce_count(ticket.get("reserved_tokens", 0), "reserved_tokens")
     max_attempts = _coerce_count(ticket.get("reserved_attempts", 0), "reserved_attempts")
     per_attempt = _coerce_count(ticket.get("per_attempt_tokens", 0), "per_attempt_tokens")
+    ticket_id = _valid_ticket_id(ticket.get("ticket_id"))
     if actual_tokens is None:
-        # Failures keep the reservation charged; mark the ticket so a later
-        # release() cannot silently un-charge a failed request.
-        ticket["adjusted"] = True
+        _finalize_failed_settlement(ticket, day, ticket_id)
         return
     # Overflow-safe input validation: int(float("inf")) raises OverflowError
     # and garbage types must not escape raw from settle (it is called from
     # exception handlers and finally blocks that mask the original error).
+    # Invalid input raises BEFORE any finalization, so the ticket remains
+    # settleable with correct data.
     if isinstance(actual_tokens, bool) or not isinstance(actual_tokens, (int, float)):
         raise RouterBudgetError("Некорректные токены запроса в бюджете Router.")
     try:
@@ -207,6 +355,10 @@ def settle_router_budget(ticket: dict, actual_tokens: int | None, actual_attempt
     except (OverflowError, ValueError):
         raise RouterBudgetError("Некорректные токены запроса в бюджете Router.") from None
     if tokens_value < 0:
+        # Corrupt usage data: fail conservatively like a failed request —
+        # keep the full reservation and finalize terminally, never raise
+        # from what callers invoke in finally/except paths.
+        _finalize_failed_settlement(ticket, day, ticket_id)
         return
     if tokens_value > MAX_COUNTER_VALUE:
         raise RouterBudgetError("Некорректные токены запроса в бюджете Router.")
@@ -215,22 +367,21 @@ def settle_router_budget(ticket: dict, actual_tokens: int | None, actual_attempt
     stream, data = _locked_state()
     saved = False
     try:
-        record = data.get("days", {}).get(ticket["day"])
+        record = data.get("days", {}).get(day)
         if not isinstance(record, dict):
             raise RouterBudgetError("Запись бюджета Router исчезла до завершения запроса.")
-        # Persist the finalized ticket id so a re-loaded copy of the ticket
-        # can never release() the already-settled reservation again.
-        ticket_id = ticket.get("ticket_id")
-        if isinstance(ticket_id, str) and 0 < len(ticket_id) <= 64:
-            released_ids = record.get("released_ids")
-            if not isinstance(released_ids, list):
-                released_ids = []
-            released_ids = [item for item in released_ids if isinstance(item, str)]
-            if ticket_id not in released_ids:
-                released_ids.append(ticket_id)
-            record["released_ids"] = released_ids[-64:]
-        record["tokens"] = max(0, _coerce_count(record.get("tokens", 0), "tokens") - reserved + consumed)
-        record["requests"] = max(0, _coerce_count(record.get("requests", 0), "requests") - max_attempts + attempts)
+        if ticket_id is not None and ticket_id in _finalized_ids(record):
+            # Already terminal (settled/released/failed, possibly by another
+            # process or before a restart): never adjust counters twice.
+            ticket["adjusted"] = True
+            return  # finally block releases the flock; file untouched
+        # Validate both counters BEFORE mutating anything.
+        tokens_now = _coerce_count(record.get("tokens", 0), "tokens")
+        requests_now = _coerce_count(record.get("requests", 0), "requests")
+        if ticket_id is not None:
+            _append_finalized(record, ticket_id)
+        record["tokens"] = max(0, tokens_now - reserved + consumed)
+        record["requests"] = max(0, requests_now - max_attempts + attempts)
         _save_and_unlock(stream, data)
         saved = True
         ticket["adjusted"] = True
@@ -246,39 +397,39 @@ def release_router_budget(ticket: dict, reason: str = "not_sent") -> None:
     below, so a missing day record, a non-dictionary day record, corrupted
     counters or a serialization failure can never leave the flock held.
 
-    Repeated releases are idempotent: the in-memory ``adjusted`` marker stops
-    same-object repeats and the persisted ``released_ids`` list (written for
-    tickets that carry a ``ticket_id``) stops repeats through re-loaded or
-    copied tickets, so accounting is subtracted at most once per reservation.
+    Idempotent and terminal-aware: releasing is a terminal transition, so
+    it is a no-op after a successful settle, after a failed settle
+    (``actual_tokens=None`` — the retained reservation stays charged), and
+    after an earlier release. The already-finalized check, the subtraction
+    and the ``finalized_ids`` append happen in one locked section and one
+    atomic save. Tickets without a valid ``ticket_id`` keep only the
+    same-object ``adjusted`` protection (see module docstring).
     """
-    if not isinstance(ticket, dict) or not isinstance(ticket.get("day"), str):
-        raise ValueError("Некорректный ticket бюджета Router.")
+    day = _ticket_day(ticket)
     if ticket.get("adjusted") is True:
         return  # already released/settled: never subtract twice
     reserved = _coerce_count(ticket.get("reserved_tokens", 0), "reserved_tokens")
     max_attempts = _coerce_count(ticket.get("reserved_attempts", 0), "reserved_attempts")
     if reserved <= 0 or max_attempts <= 0:
         return
-    ticket_id = ticket.get("ticket_id")
-    if not isinstance(ticket_id, str) or not (0 < len(ticket_id) <= 64):
-        ticket_id = None
+    ticket_id = _valid_ticket_id(ticket.get("ticket_id"))
     stream, data = _locked_state()
     saved = False
     try:
-        record = data.get("days", {}).get(ticket["day"])
+        record = data.get("days", {}).get(day)
         if isinstance(record, dict):
-            released_ids = record.get("released_ids")
-            if not isinstance(released_ids, list):
-                released_ids = []
-            released_ids = [item for item in released_ids if isinstance(item, str)]
-            if ticket_id is None or ticket_id not in released_ids:
-                record["tokens"] = max(0, _coerce_count(record.get("tokens", 0), "tokens") - reserved)
-                record["requests"] = max(0, _coerce_count(record.get("requests", 0), "requests") - max_attempts)
-                if ticket_id is not None:
-                    released_ids.append(ticket_id)
-                    record["released_ids"] = released_ids[-64:]
-                _save_and_unlock(stream, data)
-                saved = True
+            if ticket_id is not None and ticket_id in _finalized_ids(record):
+                ticket["adjusted"] = True
+                return  # already terminal: finally releases the flock
+            # Validate both counters BEFORE mutating anything.
+            tokens_now = _coerce_count(record.get("tokens", 0), "tokens")
+            requests_now = _coerce_count(record.get("requests", 0), "requests")
+            if ticket_id is not None:
+                _append_finalized(record, ticket_id)
+            record["tokens"] = max(0, tokens_now - reserved)
+            record["requests"] = max(0, requests_now - max_attempts)
+            _save_and_unlock(stream, data)
+            saved = True
             ticket["adjusted"] = True
         # Missing or non-dictionary day record: nothing to adjust — fall
         # through so the finally block releases the lock (no bare return

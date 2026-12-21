@@ -1,17 +1,21 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
 from ai_team.router_budget import (
-    MAX_DAILY_REQUESTS, MAX_DAILY_TOKENS, RouterBudgetError,
-    release_router_budget, reserve_router_budget, router_budget_status,
-    settle_router_budget,
+    MAX_DAILY_REQUESTS, MAX_DAILY_TOKENS, MAX_FINALIZED_IDS_PER_DAY,
+    RouterBudgetError, release_router_budget, reserve_router_budget,
+    router_budget_status, settle_router_budget,
 )
+
+TEAM_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _budget_paths() -> tuple[Path, Path]:
@@ -336,6 +340,407 @@ class ReleaseLockSafetyTests(unittest.TestCase):
                 _write_budget({"schema_version": 1, "days": {}})
                 ticket = reserve_router_budget(10, 10, 1)
                 self.assertEqual(ticket["reserved_tokens"], 20)
+
+
+class TerminalIdempotenceTests(unittest.TestCase):
+    """One ticket -> exactly one terminal transition, in any process.
+
+    Covers every reserve/settle/release combination with the same object,
+    copies of it, concurrent processes/threads, a fresh process (restart),
+    corrupted persisted state and the legacy ``released_ids`` format. Every
+    test asserts the concrete persisted JSON, not just absence of errors.
+    """
+
+    def setUp(self):
+        self.td = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.td, ignore_errors=True)
+        self._env = patch.dict(os.environ, {
+            "XDG_STATE_HOME": self.td,
+            "TZ": "UTC",
+        }, clear=False)
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        from datetime import datetime, timezone
+        self.day = datetime.now(timezone.utc).date().isoformat()
+        self.lock_path = _budget_paths()[1]
+
+    def _record(self) -> dict:
+        return _read_budget()["days"][self.day]
+
+    def _assert_lock_free(self):
+        self.assertTrue(_second_process_can_lock(self.lock_path),
+                        "flock leaked (second process cannot lock)")
+
+    def _finalizer_cmd(self, mode: str, ticket_path: Path, barrier: Path) -> list[str]:
+        code = (
+            "import json, os, sys, time\n"
+            "barrier = sys.argv[3]\n"
+            "if barrier != '-':\n"
+            "    deadline = time.time() + 60\n"
+            "    while not os.path.exists(barrier):\n"
+            "        if time.time() > deadline: sys.exit(3)\n"
+            "        time.sleep(0.01)\n"
+            "from ai_team.router_budget import release_router_budget, settle_router_budget\n"
+            "ticket = json.loads(open(sys.argv[2], encoding='utf-8').read())\n"
+            "mode = sys.argv[1]\n"
+            "if mode == 'settle':\n"
+            "    settle_router_budget(ticket, 5, 1)\n"
+            "elif mode == 'settle_none':\n"
+            "    settle_router_budget(ticket, None, 1)\n"
+            "elif mode == 'release':\n"
+            "    release_router_budget(ticket)\n"
+            "else:\n"
+            "    sys.exit(4)\n"
+        )
+        return [sys.executable, "-c", code, mode, str(ticket_path), str(barrier)]
+
+    def _finalizer_env(self) -> dict:
+        env = dict(os.environ)
+        env["XDG_STATE_HOME"] = self.td
+        env["PYTHONPATH"] = str(TEAM_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+        return env
+
+    def _run_finalizer(self, mode: str, ticket: dict, barrier: str = "-") -> subprocess.CompletedProcess:
+        ticket_path = Path(self.td) / "ticket.json"
+        ticket_path.write_text(json.dumps(ticket), encoding="utf-8")
+        return subprocess.run(
+            self._finalizer_cmd(mode, ticket_path, Path(barrier)),
+            cwd=str(TEAM_ROOT), env=self._finalizer_env(),
+            capture_output=True, text=True, timeout=90,
+        )
+
+    # -- same object / copies, in-process ---------------------------------
+
+    def test_double_settle_same_object_changes_counters_once(self):
+        ticket = reserve_router_budget(100, 50, 2)  # requests=2, tokens=300
+        settle_router_budget(ticket, 120, 1)
+        after_first = self._record()
+        self.assertEqual(after_first["requests"], 1)
+        self.assertEqual(after_first["tokens"], 120)
+        self.assertEqual(after_first["finalized_ids"], [ticket["ticket_id"]])
+        settle_router_budget(ticket, 120, 1)
+        settle_router_budget(ticket, 999, 2)
+        self.assertEqual(self._record(), after_first)
+        self._assert_lock_free()
+
+    def test_double_settle_with_copies_changes_counters_once(self):
+        ticket = reserve_router_budget(100, 50, 2)
+        copy_before = dict(ticket)
+        settle_router_budget(ticket, 120, 1)
+        after_first = self._record()
+        settle_router_budget(copy_before, 120, 1)
+        self.assertEqual(self._record(), after_first)
+        # A copy stripped of the in-memory marker (e.g. re-loaded from disk
+        # by a restarted process) must still be stopped by finalized_ids.
+        reloaded = dict(ticket)
+        reloaded.pop("adjusted", None)
+        settle_router_budget(reloaded, 1, 1)
+        settle_router_budget(dict(copy_before), 300, 2)
+        self.assertEqual(self._record(), after_first)
+        self.assertEqual(len(self._record()["finalized_ids"]), 1)
+        self._assert_lock_free()
+
+    def test_settle_none_then_release_copies_keep_reservation(self):
+        ticket = reserve_router_budget(100, 50, 1)  # requests=1, tokens=150
+        copy_before = dict(ticket)
+        settle_router_budget(ticket, None, 1)
+        after_failure = self._record()
+        self.assertEqual(after_failure["requests"], 1)
+        self.assertEqual(after_failure["tokens"], 150)
+        self.assertEqual(after_failure["finalized_ids"], [ticket["ticket_id"]])
+        # Release with a pre-settle copy must NOT un-charge the failure.
+        release_router_budget(copy_before)
+        self.assertEqual(self._record(), after_failure)
+        release_router_budget(ticket)
+        settle_router_budget(copy_before, 10, 1)
+        self.assertEqual(self._record(), after_failure)
+        self._assert_lock_free()
+
+    def test_release_then_settle_copies_do_not_reuse_reservation(self):
+        ticket = reserve_router_budget(10, 5, 2)  # requests=2, tokens=30
+        copy_before = dict(ticket)
+        release_router_budget(ticket)
+        after_release = self._record()
+        self.assertEqual(after_release["requests"], 0)
+        self.assertEqual(after_release["tokens"], 0)
+        self.assertEqual(after_release["finalized_ids"], [ticket["ticket_id"]])
+        settle_router_budget(copy_before, 5, 1)
+        settle_router_budget(ticket, 5, 1)
+        self.assertEqual(self._record(), after_release)
+        self._assert_lock_free()
+
+    def test_settle_then_release_copy_does_not_uncharge(self):
+        ticket = reserve_router_budget(10, 5, 2)
+        copy_before = dict(ticket)
+        settle_router_budget(ticket, 5, 1)  # requests=1, tokens=5
+        after_settle = self._record()
+        self.assertEqual((after_settle["requests"], after_settle["tokens"]), (1, 5))
+        release_router_budget(copy_before)
+        release_router_budget(ticket)
+        self.assertEqual(self._record(), after_settle)
+        self._assert_lock_free()
+
+    def test_repeated_release_with_copies_subtracts_once(self):
+        ticket = reserve_router_budget(10, 5, 2)
+        release_router_budget(ticket)
+        after_first = self._record()
+        for _ in range(3):
+            release_router_budget(dict(ticket))
+            release_router_budget(ticket)
+        self.assertEqual(self._record(), after_first)
+        self.assertEqual(len(self._record()["finalized_ids"]), 1)
+
+    def test_negative_actual_tokens_finalizes_as_failure(self):
+        ticket = reserve_router_budget(100, 50, 1)
+        copy_before = dict(ticket)
+        settle_router_budget(ticket, -5, 1)
+        after = self._record()
+        self.assertEqual((after["requests"], after["tokens"]), (1, 150))
+        release_router_budget(copy_before)
+        settle_router_budget(copy_before, 10, 1)
+        self.assertEqual(self._record(), after)
+
+    def test_bad_actual_tokens_raise_without_finalizing(self):
+        ticket = reserve_router_budget(10, 10, 1)
+        reserved_state = self._record()
+        for bad in ["lots", True, float("inf"), float("nan"), 10**400, [5]]:
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(RouterBudgetError):
+                    settle_router_budget(ticket, bad, 1)
+                self.assertIsNot(ticket.get("adjusted"), True)
+                self.assertEqual(self._record(), reserved_state)
+        settle_router_budget(ticket, 5, 1)
+        self.assertEqual((self._record()["requests"], self._record()["tokens"]), (1, 5))
+
+    def test_ticket_without_id_same_object_idempotence_only(self):
+        # Hand-made legacy ticket: no ticket_id -> same-object marker only.
+        # Cross-copy dedupe without a persistent id is impossible and is
+        # explicitly not promised (see module docstring); the production
+        # reserve() always issues a ticket_id.
+        reserve_router_budget(10, 5, 2)  # requests=2, tokens=30 for today
+        forged = {"day": self.day, "reserved_tokens": 30,
+                  "per_attempt_tokens": 15, "reserved_attempts": 2}
+        settle_router_budget(forged, 5, 1)
+        after_first = self._record()
+        self.assertEqual((after_first["requests"], after_first["tokens"]), (1, 5))
+        settle_router_budget(forged, 5, 1)
+        release_router_budget(forged)
+        self.assertEqual(self._record(), after_first)
+
+    def test_settle_none_missing_day_record_creates_finalized_stub(self):
+        _write_budget({"schema_version": 1, "days": {}})
+        ticket = {"day": self.day, "ticket_id": "stub-1",
+                  "reserved_tokens": 15, "per_attempt_tokens": 15,
+                  "reserved_attempts": 1}
+        settle_router_budget(ticket, None, 1)
+        stub = self._record()
+        self.assertEqual(stub["requests"], 0)
+        self.assertEqual(stub["tokens"], 0)
+        self.assertEqual(stub["finalized_ids"], ["stub-1"])
+        # A new reservation under the same day must not be subtractable by
+        # the stale finalized ticket.
+        reserve_router_budget(10, 5, 1)
+        release_router_budget(dict(ticket))
+        settle_router_budget(dict(ticket), 1, 1)
+        record = self._record()
+        self.assertEqual((record["requests"], record["tokens"]), (1, 15))
+        self._assert_lock_free()
+
+    # -- persistence across processes -------------------------------------
+
+    def test_finalize_after_process_restart_is_noop_in_both_directions(self):
+        ticket = reserve_router_budget(10, 5, 2)
+        fresh_copy = dict(ticket)
+        # First finalization happens in a separate (short-lived) process.
+        result = self._run_finalizer("settle", fresh_copy)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        after_settle = self._record()
+        self.assertEqual((after_settle["requests"], after_settle["tokens"]), (1, 5))
+        self.assertEqual(after_settle["finalized_ids"], [ticket["ticket_id"]])
+        # Parent process copy and another fresh process: both no-ops.
+        settle_router_budget(fresh_copy, 5, 1)
+        release_router_budget(fresh_copy)
+        result = self._run_finalizer("settle", fresh_copy)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self._run_finalizer("release", fresh_copy)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._record(), after_settle)
+        self._assert_lock_free()
+
+    def test_concurrent_processes_settle_same_ticket_exactly_once(self):
+        ticket = reserve_router_budget(10, 5, 2)
+        ticket_path = Path(self.td) / "ticket.json"
+        ticket_path.write_text(json.dumps(ticket), encoding="utf-8")
+        barrier = Path(self.td) / "go"
+        procs = [
+            subprocess.Popen(
+                self._finalizer_cmd("settle", ticket_path, barrier),
+                cwd=str(TEAM_ROOT), env=self._finalizer_env(),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for _ in range(6)
+        ]
+        barrier.touch()  # release all finalizers at once
+        for proc in procs:
+            _, stderr = proc.communicate(timeout=90)
+            self.assertEqual(proc.returncode, 0, stderr)
+        record = self._record()
+        self.assertEqual((record["requests"], record["tokens"]), (1, 5))
+        self.assertEqual(record["finalized_ids"], [ticket["ticket_id"]])
+        self._assert_lock_free()
+
+    def test_concurrent_settle_and_release_exactly_one_terminal_wins(self):
+        ticket = reserve_router_budget(10, 5, 2)
+        ticket_path = Path(self.td) / "ticket.json"
+        ticket_path.write_text(json.dumps(ticket), encoding="utf-8")
+        barrier = Path(self.td) / "go"
+        modes = ["settle", "release"] * 3
+        procs = [
+            subprocess.Popen(
+                self._finalizer_cmd(mode, ticket_path, barrier),
+                cwd=str(TEAM_ROOT), env=self._finalizer_env(),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for mode in modes
+        ]
+        barrier.touch()
+        for proc in procs:
+            _, stderr = proc.communicate(timeout=90)
+            self.assertEqual(proc.returncode, 0, stderr)
+        record = self._record()
+        # Exactly one terminal outcome: settled (1/5) XOR released (0/0),
+        # never both applied and never neither.
+        self.assertIn((record["requests"], record["tokens"]), [(1, 5), (0, 0)])
+        self.assertEqual(record["finalized_ids"], [ticket["ticket_id"]])
+        self.assertGreaterEqual(record["requests"], 0)
+        self.assertGreaterEqual(record["tokens"], 0)
+        # And the winner stays winner for later copies.
+        settle_router_budget(dict(ticket), 5, 1)
+        release_router_budget(dict(ticket))
+        self.assertEqual(self._record(), record)
+        self._assert_lock_free()
+
+    def test_concurrent_threads_settle_copies_exactly_once(self):
+        ticket = reserve_router_budget(10, 5, 2)
+        copies = [dict(ticket) for _ in range(8)]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda c: settle_router_budget(c, 5, 1), copies))
+        record = self._record()
+        self.assertEqual((record["requests"], record["tokens"]), (1, 5))
+        self.assertEqual(record["finalized_ids"], [ticket["ticket_id"]])
+        self._assert_lock_free()
+
+    # -- corrupted persisted state / legacy format / caps ------------------
+
+    def test_corrupt_finalized_state_fails_closed_and_frees_lock(self):
+        corrupt_payloads = [
+            {"requests": 1, "tokens": 15, "finalized_ids": "corrupt"},
+            {"requests": 1, "tokens": 15, "finalized_ids": 123},
+            {"requests": 1, "tokens": 15, "released_ids": {"x": 1}},
+        ]
+        ticket = {"day": self.day, "ticket_id": "cap-1",
+                  "reserved_tokens": 15, "per_attempt_tokens": 15,
+                  "reserved_attempts": 1}
+        for record in corrupt_payloads:
+            with self.subTest(record=str(record)):
+                _write_budget({"schema_version": 1, "days": {self.day: record}})
+                before = _budget_paths()[0].read_bytes()
+                with self.assertRaises(RouterBudgetError):
+                    settle_router_budget(dict(ticket), 5, 1)
+                with self.assertRaises(RouterBudgetError):
+                    settle_router_budget(dict(ticket), None, 1)
+                with self.assertRaises(RouterBudgetError):
+                    release_router_budget(dict(ticket))
+                self.assertEqual(_budget_paths()[0].read_bytes(), before)
+                self._assert_lock_free()
+
+    def test_corrupt_budget_file_fails_closed_and_frees_lock(self):
+        data_path, _ = _budget_paths()
+        data_path.parent.mkdir(parents=True, exist_ok=True)
+        data_path.write_text("{not json", encoding="utf-8")
+        before = data_path.read_bytes()
+        ticket = {"day": self.day, "ticket_id": "cap-1",
+                  "reserved_tokens": 15, "per_attempt_tokens": 15,
+                  "reserved_attempts": 1}
+        with self.assertRaises(RouterBudgetError):
+            settle_router_budget(dict(ticket), None, 1)
+        with self.assertRaises(RouterBudgetError):
+            settle_router_budget(dict(ticket), 5, 1)
+        with self.assertRaises(RouterBudgetError):
+            release_router_budget(dict(ticket))
+        self.assertEqual(data_path.read_bytes(), before)
+        self._assert_lock_free()
+
+    def test_legacy_released_ids_are_honoured(self):
+        # Files written by the previous version carry released_ids; a ticket
+        # finalized there must stay terminal after reload/migration checks.
+        payload = {"schema_version": 1, "days": {self.day: {
+            "requests": 1, "tokens": 5, "released_ids": ["legacy-1"]}}}
+        _write_budget(payload)
+        ticket = {"day": self.day, "ticket_id": "legacy-1",
+                  "reserved_tokens": 30, "per_attempt_tokens": 15,
+                  "reserved_attempts": 2}
+        settle_router_budget(dict(ticket), 5, 1)
+        release_router_budget(dict(ticket))
+        settle_router_budget(dict(ticket), None, 1)
+        self.assertEqual(_read_budget(), payload)
+        self._assert_lock_free()
+
+    def test_finalized_cap_fails_closed_without_truncation(self):
+        ids = [f"id-{i}" for i in range(MAX_FINALIZED_IDS_PER_DAY)]
+        payload = {"schema_version": 1, "days": {self.day: {
+            "requests": 1, "tokens": 5, "finalized_ids": ids}}}
+        _write_budget(payload)
+        new_ticket = {"day": self.day, "ticket_id": "brand-new-id",
+                      "reserved_tokens": 15, "per_attempt_tokens": 15,
+                      "reserved_attempts": 1}
+        with self.assertRaises(RouterBudgetError):
+            settle_router_budget(dict(new_ticket), 5, 1)
+        with self.assertRaises(RouterBudgetError):
+            release_router_budget(dict(new_ticket))
+        self.assertEqual(_read_budget(), payload)
+        self._assert_lock_free()
+        # An already-finalized id at cap is still a clean no-op.
+        known = dict(new_ticket, ticket_id="id-0")
+        settle_router_budget(known, 5, 1)
+        self.assertEqual(_read_budget(), payload)
+
+    def test_settle_serialization_failure_is_atomic_and_retryable(self):
+        ticket = reserve_router_budget(10, 10, 1)  # requests=1, tokens=20
+        reserved_state = self._record()
+        with patch("ai_team.router_budget.json.dump",
+                   side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                settle_router_budget(ticket, 5, 1)
+        # Nothing persisted, ticket not marked, lock free: retry is safe.
+        self.assertIsNot(ticket.get("adjusted"), True)
+        self.assertEqual(self._record(), reserved_state)
+        self._assert_lock_free()
+        settle_router_budget(ticket, 5, 1)
+        record = self._record()
+        self.assertEqual((record["requests"], record["tokens"]), (1, 5))
+        self.assertEqual(record["finalized_ids"], [ticket["ticket_id"]])
+
+    def test_no_negative_counters_after_terminal_stale_operations(self):
+        ticket = reserve_router_budget(10, 5, 2)
+        release_router_budget(ticket)
+        for _ in range(3):
+            settle_router_budget(dict(ticket), 5, 1)
+            release_router_budget(dict(ticket))
+            settle_router_budget(dict(ticket), None, 1)
+        record = self._record()
+        self.assertEqual(record["requests"], 0)
+        self.assertEqual(record["tokens"], 0)
+        self.assertEqual(record["finalized_ids"], [ticket["ticket_id"]])
+        # Give the lock-free check a moment-free second process probe.
+        self.assertTrue(_second_process_can_lock(self.lock_path))
+
+    def test_reserve_issued_ticket_ids_are_unique(self):
+        _write_budget({"schema_version": 1, "days": {}})
+        ids = {reserve_router_budget(1, 1, 1)["ticket_id"] for _ in range(20)}
+        self.assertEqual(len(ids), 20)
+        for ticket_id in ids:
+            self.assertLessEqual(len(ticket_id), 64)
 
 
 if __name__ == "__main__":
