@@ -7,12 +7,16 @@ be installed as Python entry points or registered by an embedding application.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
+import http.client
 import importlib.metadata
 import json
 import math
 import os
 import re
+import socket
+import ssl
 import tempfile
 import time
 import urllib.error
@@ -224,7 +228,7 @@ class AdapterError(ProviderPlatformError):
         self.status = status
         self.transient = transient
         self.retry_after = retry_after
-        self.uncertain_result = uncertain_result
+        self.uncertain_result = uncertain_result is True
         # Bounded upstream diagnostics (no message text, no credentials).
         self.provider_name = _safe_diag_text(provider_name, 80)
         self.provider_code = _safe_diag_text(provider_code, 40)
@@ -444,6 +448,66 @@ def _classify_http(status: int, body: bytes | str) -> tuple[str, str, bool]:
     return "provider_error", "Provider rejected the request", False
 
 
+def network_error_classification(exc: BaseException, *, sent: bool = True) -> tuple[str, bool]:
+    """Classify a transport failure as certain (pre-send) or uncertain.
+
+    Only failures that provably happened before any request bytes could
+    reach the provider are certain and may fall back to another approved
+    route: DNS resolution failures (``socket.gaierror``) and connection
+    refusals (no connection was ever established). Everything else raised
+    after a POST was handed to the opener -- timeouts, connection resets,
+    broken pipes, TLS failures, disconnected/truncated responses and any
+    other ``URLError``/``OSError`` -- may already have reached the
+    provider, so the outcome is uncertain and the operation must not be
+    repeated or fallen back. With ``sent=False`` (discovery GETs) no
+    completion operation exists, so failures stay certain.
+    """
+    reason: Any = getattr(exc, "reason", exc)
+    if isinstance(reason, BaseException):
+        # Typed causes win over message text: a reset/TLS failure is
+        # uncertain even if its message also mentions DNS.
+        # Provably pre-connection failures: the request never reached a peer.
+        if isinstance(reason, (socket.gaierror, ConnectionRefusedError)):
+            return "network", False
+        if getattr(reason, "errno", None) == errno.ECONNREFUSED:
+            return "network", False
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return ("timeout_uncertain", True) if sent else ("network", False)
+        if isinstance(reason, (
+            ConnectionResetError, BrokenPipeError, ConnectionAbortedError,
+            ssl.SSLError, http.client.HTTPException,
+        )):
+            return ("network_uncertain", True) if sent else ("network", False)
+        if isinstance(reason, OSError) and getattr(reason, "errno", None) in {
+            errno.ECONNRESET, errno.EPIPE, errno.ECONNABORTED, errno.ETIMEDOUT,
+        }:
+            return ("network_uncertain", True) if sent else ("network", False)
+        return ("network_uncertain", True) if sent else ("network", False)
+    if isinstance(reason, str):
+        text = reason.lower()
+        # Uncertain markers win if a message mentions both DNS and a break.
+        if "timed out" in text or "timeout" in text:
+            return ("timeout_uncertain", True) if sent else ("network", False)
+        if any(marker in text for marker in (
+            "connection reset", "reset by peer", "broken pipe", "eof",
+            "ssl", "tls", "handshake", "disconnect", "remote end closed",
+            "connection aborted",
+        )):
+            return ("network_uncertain", True) if sent else ("network", False)
+        if any(marker in text for marker in (
+            "name or service not known",
+            "temporary failure in name resolution",
+            "nodename nor servname",
+            "name resolution",
+            "dns",
+        )):
+            return "network", False
+        if "connection refused" in text:
+            return "network", False
+        return ("network_uncertain", True) if sent else ("network", False)
+    return ("network_uncertain", True) if sent else ("network", False)
+
+
 def _safe_base_url(value: str) -> str:
     if not isinstance(value, str) or len(value) > 500:
         raise ProviderPlatformError("base_url must be a URL shorter than 500 characters.")
@@ -539,18 +603,18 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 generation_id=diagnostics["generation_id"],
                 rate_limits=diagnostics["rate_limits"],
             ) from None
-        except (TimeoutError, urllib.error.URLError, OSError) as exc:
-            reason = getattr(exc, "reason", None)
-            is_timeout = isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError)
-            category = "timeout_uncertain" if is_timeout and sent else "network"
+        except (
+            TimeoutError, urllib.error.URLError, OSError, http.client.HTTPException,
+        ) as exc:
+            # Only DNS/refused (provably before connect) stay certain for a
+            # transmitted POST; resets, TLS failures, disconnects, timeouts
+            # and every other transport error are uncertain because the
+            # request may already have reached the provider.
+            category, uncertain = network_error_classification(exc, sent=sent)
             raise AdapterError(
                 "Provider request timed out; remote completion may be unknown."
                 if category == "timeout_uncertain" else "Provider network request failed.",
-                category=category, transient=True,
-                # A timeout after sending leaves the outcome unknown; a plain
-                # connection failure (DNS/refused/reset before any response)
-                # produced no completion, so the Router may fall back.
-                uncertain_result=(category == "timeout_uncertain"),
+                category=category, transient=True, uncertain_result=uncertain,
             ) from None
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise AdapterError(
@@ -1439,8 +1503,22 @@ class ProviderRegistry:
             return adapter.complete(provider, key, request, opener, model)
         except AdapterError:
             raise
-        except Exception:
-            raise AdapterError("Provider adapter failed without a safe diagnostic.", category="adapter_error") from None
+        except Exception as exc:
+            # The adapter was already invoked for a completion POST. Unless
+            # the failure provably happened before connect (DNS/refused),
+            # its outcome is ambiguous and must not be blindly retried or
+            # fallen back by the Router.
+            if isinstance(exc, (
+                TimeoutError, urllib.error.URLError, OSError, http.client.HTTPException,
+            )):
+                category, uncertain = network_error_classification(exc, sent=True)
+            else:
+                category, uncertain = "adapter_error", True
+            raise AdapterError(
+                "Provider adapter failed without a safe diagnostic.",
+                category=category, transient=uncertain or category == "network",
+                uncertain_result=uncertain,
+            ) from None
 
     def cancel(self, provider_id: str, request_id: str) -> bool:
         provider = self.provider(provider_id)

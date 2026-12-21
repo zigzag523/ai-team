@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import http.client
 import inspect
 import json
 import math
@@ -30,6 +31,7 @@ from ai_team.router_policy import confirmed_free_route
 from ai_team.router_errors import (
     RouterAuthError, RouterBillingError, RouterConfigError,
     RouterRateLimitError, RouterTransientError, classify_router_error,
+    is_uncertain_router_error,
 )
 from ai_team.router_limits import cap_output_tokens
 from ai_team.router_routes import free_route_decision
@@ -37,7 +39,7 @@ from ai_team.secret_scan import contains_secret_in_payload, contains_secret_like
 from ai_team.provider_platform import (
     AdapterError, ProviderPlatformError, ProviderRegistry, ProviderRequest,
     SecretResolver, configured_provider_ids, configured_key_names,
-    extract_http_diagnostics,
+    extract_http_diagnostics, network_error_classification,
 )
 
 # API credentials are deliberately environment-only in the standalone release.
@@ -671,6 +673,7 @@ class ProviderError(Exception):
     model: str | None = None
 
     def __post_init__(self):
+        self.uncertain_result = self.uncertain_result is True
         self.provider_name = _safe_diag_value(self.provider_name, 80)
         self.provider_code = _safe_diag_value(self.provider_code, 40)
         self.error_type = _safe_diag_value(self.error_type, 80)
@@ -905,10 +908,16 @@ class ModelRouter:
             with self.opener(request, timeout=timeout) as response:
                 raw = response.read(8 * 1024 * 1024 + 1)
                 if len(raw) > 8 * 1024 * 1024:
-                    raise ProviderError(provider, "ответ больше 8 МБ")
+                    raise ProviderError(
+                        provider, "ответ больше 8 МБ",
+                        category="invalid_response", uncertain_result=True,
+                    )
             data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
-                raise ProviderError(provider, "неожиданный формат JSON")
+                raise ProviderError(
+                    provider, "неожиданный формат JSON",
+                    category="invalid_response", uncertain_result=True,
+                )
             return data
         except urllib.error.HTTPError as exc:
             transient = exc.code in TRANSIENT_HTTP
@@ -944,6 +953,10 @@ class ModelRouter:
             )
             raise ProviderError(
                 provider, message, transient, exc.code, retry_after, category,
+                # This helper only sends POST completions. A transient
+                # 408/5xx may already have been processed remotely, so it
+                # is uncertain; definite 429 stays certain and may fall back.
+                uncertain_result=exc.code == 408 or exc.code in {500, 502, 503, 504},
                 provider_name=diagnostics["provider_name"],
                 provider_code=diagnostics["provider_code"],
                 error_type=diagnostics["error_type"],
@@ -951,30 +964,39 @@ class ModelRouter:
                 rate_limits=diagnostics["rate_limits"],
             ) from None
         except urllib.error.URLError as exc:
-            reason = getattr(exc, "reason", None)
-            if isinstance(reason, TimeoutError):
-                # The request may already have reached the provider; its
-                # outcome is unknown and it must not be repeated blindly.
-                raise ProviderError(
-                    provider, "тайм-аут; результат запроса может быть неизвестен",
-                    True, category="timeout_uncertain", uncertain_result=True,
-                ) from None
-            reason_name = reason.__class__.__name__ if reason is not None else "NetworkError"
+            # Only DNS/refused (provably before connect) stay certain; every
+            # other transport failure after the POST was handed to the
+            # opener may already have reached the provider.
+            category, uncertain = network_error_classification(exc, sent=True)
+            if category == "timeout_uncertain":
+                message = "тайм-аут; результат запроса может быть неизвестен"
+            elif uncertain:
+                message = "сетевая ошибка; результат запроса может быть неизвестен"
+            else:
+                reason = getattr(exc, "reason", None)
+                reason_name = reason.__class__.__name__ if reason is not None else "NetworkError"
+                message = f"сетевая ошибка ({reason_name})"
             raise ProviderError(
-                provider, f"сетевая ошибка ({reason_name})", True,
-                category="network",
+                provider, message, True,
+                category=category, uncertain_result=uncertain,
             ) from None
-        except TimeoutError:
+        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+            category, uncertain = network_error_classification(exc, sent=True)
+            if category == "timeout_uncertain":
+                message = "тайм-аут; результат запроса может быть неизвестен"
+            elif uncertain:
+                message = "сетевая ошибка; результат запроса может быть неизвестен"
+            else:
+                message = f"сетевая ошибка ({exc.__class__.__name__})"
             raise ProviderError(
-                provider, "тайм-аут; результат запроса может быть неизвестен",
-                True, category="timeout_uncertain", uncertain_result=True,
-            ) from None
-        except OSError:
-            raise ProviderError(
-                provider, "ошибка сети", True, category="network",
+                provider, message, True,
+                category=category, uncertain_result=uncertain,
             ) from None
         except (UnicodeDecodeError, json.JSONDecodeError):
-            raise ProviderError(provider, "провайдер вернул невалидный JSON") from None
+            raise ProviderError(
+                provider, "провайдер вернул невалидный JSON",
+                category="invalid_response", uncertain_result=True,
+            ) from None
 
     def _call_legacy(self, provider: str, model: str, prompt: str, system: str, max_output: int, timeout: int) -> tuple[str, int | None, int | None, int | None]:
         meta = PROVIDERS[provider]
@@ -1029,6 +1051,7 @@ class ModelRouter:
             raise ProviderError(
                 meta["label"],
                 "модель не вернула текст (" + "; ".join(details) + ")",
+                category="invalid_response", uncertain_result=True,
                 input_tokens=inp,
                 output_tokens=out,
                 total_tokens=total,
@@ -1055,6 +1078,7 @@ class ModelRouter:
         if not isinstance(choices, list) or not choices:
             raise ProviderError(
                 meta["label"], "ответ не содержит choices",
+                category="invalid_response", uncertain_result=True,
                 input_tokens=inp, output_tokens=out, total_tokens=total,
             )
         choice = choices[0] if isinstance(choices[0], dict) else {}
@@ -1068,6 +1092,7 @@ class ModelRouter:
         if not text.strip():
             raise ProviderError(
                 meta["label"], "пустой ответ модели",
+                category="invalid_response", uncertain_result=True,
                 input_tokens=inp, output_tokens=out, total_tokens=total,
                 finish_reason=finish_reason,
             )
@@ -1562,6 +1587,7 @@ class ModelRouter:
                         raise ProviderError(
                             PROVIDERS.get(provider, {}).get("label", provider),
                             "пустой ответ модели",
+                            category="invalid_response", uncertain_result=True,
                             input_tokens=inp, output_tokens=out, total_tokens=total,
                         )
                     actual = _reported_usage_total(inp, out, total)
@@ -1613,30 +1639,27 @@ class ModelRouter:
                             raise classified from None
                         raise exc
                     is_uncertain = (
-                        getattr(exc, "uncertain_result", False)
-                        or exc.category == "timeout_uncertain"
+                        is_uncertain_router_error(exc)
+                        or bool(getattr(classified, "uncertain_result", False) is True)
                     )
-                    if is_uncertain and billing != "paid" and exc.status is not None:
-                        # Free route: a transmitted request that failed with a
-                        # definite transient HTTP status (408/5xx) cools this
-                        # route down and the Router may use the next approved
-                        # free route. The uncertain flag is drop-on-fallback:
-                        # nothing was charged, so a free fallback is safe.
-                        # (Paid routes keep the strict terminal branch below.)
-                        if callable(mark_route_failed) and exc.status in TRANSIENT_HTTP:
+                    if is_uncertain:
+                        # The request was sent (or may have been sent) but its
+                        # outcome is unknown: timeout awaiting a response,
+                        # reset/TLS/disconnect during the exchange, a
+                        # transient 5xx with no certain outcome, or a
+                        # malformed/empty completion. NEVER repeat it -- not
+                        # on this route, not on another route, and not via a
+                        # cross-provider fallback (e.g. OpenRouter -> direct
+                        # Gemini). Definite HTTP 429 is the sole fallback
+                        # exception and is classified certain upstream.
+                        # Cool the route down and surface the uncertainty.
+                        exc.uncertain_result = True
+                        if exc.status is not None and callable(mark_route_failed):
                             try:
                                 mark_route_failed(provider, model, exc.status, exc.retry_after)
                             except Exception:
                                 pass
-                        break
-                    if is_uncertain:
-                        # The request was sent but its outcome is unknown
-                        # (e.g. a timeout while awaiting the response).
-                        # Never repeat it on this route, and do not silently
-                        # re-issue the same operation on another route:
-                        # cool this route down and surface the uncertainty.
-                        exc.uncertain_result = True
-                        if callable(mark_route_network_failed):
+                        elif callable(mark_route_network_failed):
                             try:
                                 mark_route_network_failed(provider, model)
                             except Exception:

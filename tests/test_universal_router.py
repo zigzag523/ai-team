@@ -418,8 +418,12 @@ class UniversalRouterTests(unittest.TestCase):
         def opener(request, timeout):
             calls.append(request.full_url)
             if "first.example" in request.full_url:
+                # Definite HTTP 429 is the certain transient response that
+                # may cool this route down and use the configured fallback.
+                # (A transmitted 503 is uncertain and terminal; see the P0
+                # regression tests in test_openrouter_gemini_reliability.py.)
                 raise urllib.error.HTTPError(
-                    request.full_url, 503, "Unavailable", {}, io.BytesIO(b'{"error":"temporary"}')
+                    request.full_url, 429, "Too Many Requests", {}, io.BytesIO(b'{"error":"temporary"}')
                 )
             return MockResponse(
                 b'{"choices":[{"message":{"content":"temporary fallback"},"finish_reason":"stop"}]}'
@@ -609,6 +613,36 @@ class UniversalRouterTests(unittest.TestCase):
                 "planner", "Do not duplicate this paid request", allow_paid=True,
             )
         self.assertEqual(caught.exception.category, "timeout_uncertain")
+        self.assertTrue(caught.exception.uncertain_result)
+        self.assertEqual(registry.post_attempts, ["paid-api"])
+        self.assertEqual([item["provider_id"] for item in registry.complete_calls], ["paid-api"])
+
+    def test_paid_connection_reset_after_send_is_never_retried_or_fallback(self):
+        config = self._config(
+            ("paid-api", "model-a"), ("free-api", "model-a"), max_fallbacks=1,
+        )
+        config["paid_roles"] = ["planner"]
+        llm_router.save_config(config, llm_router.config_path())
+        registry = _DispatchGuardRegistry({
+            "paid-api": {"billing_type": "paid", "allow_paid": True},
+            "free-api": {"billing_type": "free", "allow_paid": False},
+        })
+        registry.after_guard = lambda *_args: (_ for _ in ()).throw(
+            AdapterError(
+                "synthetic connection reset after paid POST",
+                category="network_uncertain", status=503,
+                transient=True, uncertain_result=True,
+            )
+        )
+        router = llm_router.ModelRouter(
+            config=config, provider_registry=registry,
+            ledger=llm_router.BudgetLedger(self.usage_path),
+        )
+        with self.assertRaises(llm_router.ProviderError) as caught:
+            router.generate(
+                "planner", "Do not duplicate this paid request", allow_paid=True,
+            )
+        self.assertEqual(caught.exception.category, "network_uncertain")
         self.assertTrue(caught.exception.uncertain_result)
         self.assertEqual(registry.post_attempts, ["paid-api"])
         self.assertEqual([item["provider_id"] for item in registry.complete_calls], ["paid-api"])

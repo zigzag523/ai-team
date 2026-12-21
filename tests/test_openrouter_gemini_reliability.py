@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import time
@@ -23,7 +24,10 @@ from ai_team import router_cooldowns as cooldowns
 from ai_team.provider_platform import (
     AdapterError, OpenAICompatibleAdapter, extract_http_diagnostics,
 )
-from ai_team.router_errors import RouterRateLimitError, classify_router_error
+from ai_team.router_errors import (
+    RouterRateLimitError, RouterTransientError, classify_router_error,
+    is_uncertain_router_error,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -64,6 +68,22 @@ def _http_error(status=429, body=UPSTREAM_429_BODY, extra_headers=None):
         "https://provider.invalid/v1/chat/completions", status,
         "mock provider error", headers, io.BytesIO(body),
     )
+
+
+class _MockResponse:
+    """Minimal context-manager response for the legacy transport tests."""
+
+    def __init__(self, payload: bytes):
+        self._payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def read(self, _size=-1):
+        return self._payload
 
 
 def _config(routes, *, role="general", max_fallbacks=2, retry_attempts=1):
@@ -729,6 +749,33 @@ class RealOrderOrchestratorTests(_EnvTestCase):
         self.assertEqual(len(calls), 3)
         self.assertNotIn("gemini-3.6-flash", [route["model"] for route in calls])
 
+    def test_orchestrator_uncertain_result_never_reaches_gemini(self):
+        calls = []
+
+        class FakeRouter:
+            def __init__(self, config):
+                self.config = config
+
+            def generate(self, role, prompt, system=None, max_output_tokens=None,
+                         *, allow_paid=False, messages=None, tools=None):
+                route = dict(self.config["roles"][role][0])
+                calls.append(route)
+                if route["model"] == "gemini-3.6-flash":
+                    raise AssertionError("unconfirmed gemini-3.6-flash reached generate()")
+                raise ROUTER.ProviderError(
+                    "OpenRouter", "temporarily unavailable outcome unknown",
+                    True, 503, None, "provider_unavailable", uncertain_result=True,
+                )
+
+        with self.assertRaises(ORCH.RouterPausedError) as caught:
+            self._run(self._policy_routes(), self._cfg_routes(), FakeRouter)
+        self.assertIn("uncertain_result", str(caught.exception))
+        # Terminal at the Orchestrator layer too: no second route, and in
+        # particular no OpenRouter -> direct Gemini fallback.
+        self.assertEqual(calls, [
+            {"provider": "openrouter", "model": "google/gemma-4-31b-it:free"},
+        ])
+
     def test_orchestrator_policy_containing_unconfirmed_gemini_fails_closed(self):
         calls = []
 
@@ -1070,6 +1117,175 @@ class DiagnosticsSanitizationTests(_EnvTestCase):
         self.assertEqual(len(record["generation_id"]), 80)
         self.assertNotIn("sk-", json.dumps(record))
 
+
+
+
+class P0UncertainResultRegressionTests(_EnvTestCase):
+    """P0: uncertain_result is terminal at the transport, Router and
+    classifier layers. Definite HTTP 429 is the sole fallback exception;
+    DNS-before-connect is the sole certain network failure."""
+
+    _GEMINI_PAYLOAD = json.dumps({
+        "candidates": [{
+            "content": {"parts": [{"text": "gemini ok"}]},
+            "finishReason": "STOP",
+        }],
+        "usageMetadata": {
+            "promptTokenCount": 5, "completionTokenCount": 2, "totalTokenCount": 7,
+        },
+    }).encode("utf-8")
+
+    def _generate_with_openrouter_failure(self, failure):
+        calls = []
+
+        def opener(request, timeout=None):
+            url = request.full_url
+            calls.append(url)
+            if "generativelanguage" in url:
+                return _MockResponse(self._GEMINI_PAYLOAD)
+            if callable(failure):
+                return failure(request)
+            raise failure
+
+        router = _make_router(_config(
+            [("openrouter", OR_FREE), ("gemini", GEMINI_MODEL)],
+            max_fallbacks=2, retry_attempts=3,
+        ), opener=opener)
+        return router, calls
+
+    def _assert_only_openrouter_called(self, calls):
+        self.assertEqual(len(calls), 1)
+        self.assertIn("openrouter", calls[0])
+        self.assertFalse(any("generativelanguage" in url for url in calls))
+
+    def test_http429_openrouter_falls_back_to_direct_gemini_via_transport(self):
+        router, calls = self._generate_with_openrouter_failure(
+            lambda _req: (_ for _ in ()).throw(_http_error())
+        )
+        result = router.generate("general", NORMAL_PROMPT)
+        self.assertEqual(result.provider, "gemini")
+        self.assertEqual(result.model, GEMINI_MODEL)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("openrouter", calls[0])
+        self.assertIn("generativelanguage", calls[1])
+        self.assertIsNotNone(cooldowns.route_retry_at("openrouter", OR_FREE))
+        self.assertIsNone(cooldowns.route_retry_at("gemini", GEMINI_MODEL))
+
+    def test_http503_uncertain_never_calls_gemini_via_transport(self):
+        router, calls = self._generate_with_openrouter_failure(
+            lambda _req: (_ for _ in ()).throw(
+                _http_error(status=503, body=b'{"error":"temporary"}')
+            )
+        )
+        with self.assertRaises(ROUTER.ProviderError) as caught:
+            router.generate("general", NORMAL_PROMPT)
+        self.assertTrue(caught.exception.uncertain_result)
+        self.assertTrue(is_uncertain_router_error(caught.exception))
+        self._assert_only_openrouter_called(calls)
+        self.assertIsNotNone(cooldowns.route_retry_at("openrouter", OR_FREE))
+
+    def test_timeout_after_send_never_retries_or_falls_back_via_transport(self):
+        router, calls = self._generate_with_openrouter_failure(TimeoutError("timed out"))
+        with self.assertRaises(ROUTER.ProviderError) as caught:
+            router.generate("general", NORMAL_PROMPT)
+        self.assertEqual(caught.exception.category, "timeout_uncertain")
+        self.assertTrue(caught.exception.uncertain_result)
+        self._assert_only_openrouter_called(calls)
+
+    def test_connection_reset_after_send_never_retries_or_falls_back_via_transport(self):
+        router, calls = self._generate_with_openrouter_failure(
+            urllib.error.URLError(ConnectionResetError("Connection reset by peer"))
+        )
+        with self.assertRaises(ROUTER.ProviderError) as caught:
+            router.generate("general", NORMAL_PROMPT)
+        self.assertEqual(caught.exception.category, "network_uncertain")
+        self.assertTrue(caught.exception.uncertain_result)
+        self._assert_only_openrouter_called(calls)
+        self.assertIsNotNone(cooldowns.route_retry_at("openrouter", OR_FREE))
+
+    def test_malformed_response_after_send_never_retries_or_falls_back_via_transport(self):
+        router, calls = self._generate_with_openrouter_failure(
+            lambda _req: _MockResponse(b"{not-json")
+        )
+        with self.assertRaises(ROUTER.ProviderError) as caught:
+            router.generate("general", NORMAL_PROMPT)
+        self.assertEqual(caught.exception.category, "invalid_response")
+        self.assertTrue(caught.exception.uncertain_result)
+        self._assert_only_openrouter_called(calls)
+
+    def test_dns_failure_before_connect_is_certain_and_may_fallback(self):
+        router, calls = self._generate_with_openrouter_failure(
+            urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
+        )
+        result = router.generate("general", NORMAL_PROMPT)
+        self.assertEqual(result.provider, "gemini")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("openrouter", calls[0])
+        self.assertIn("generativelanguage", calls[1])
+        self.assertIsNotNone(cooldowns.route_retry_at("openrouter", OR_FREE))
+
+    def test_uncertain_503_cooldown_survives_corrupt_persistent_file(self):
+        self._cooldown_file("{corrupt json")
+        router, calls = self._generate_with_openrouter_failure(
+            lambda _req: (_ for _ in ()).throw(
+                _http_error(status=503, body=b'{"error":"temporary"}')
+            )
+        )
+        with self.assertRaises(ROUTER.ProviderError):
+            router.generate("general", NORMAL_PROMPT)
+        self._assert_only_openrouter_called(calls)
+        # The process-local fallback bucket preserves the cooldown even
+        # though the persistent cooldown file is corrupt.
+        self.assertIsNotNone(cooldowns.route_retry_at("openrouter", OR_FREE))
+
+    def test_adapter_connection_reset_after_send_is_uncertain(self):
+        adapter = OpenAICompatibleAdapter()
+
+        def opener(_request, timeout=None):
+            raise urllib.error.URLError(ConnectionResetError("Connection reset by peer"))
+
+        with self.assertRaises(AdapterError) as caught:
+            adapter._request(opener, "https://provider.invalid/x", "POST", {}, {}, 5, sent=True)
+        self.assertEqual(caught.exception.category, "network_uncertain")
+        self.assertTrue(caught.exception.uncertain_result)
+
+    def test_adapter_dns_before_connect_is_certain(self):
+        adapter = OpenAICompatibleAdapter()
+
+        def opener(_request, timeout=None):
+            raise urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
+
+        with self.assertRaises(AdapterError) as caught:
+            adapter._request(opener, "https://provider.invalid/x", "POST", {}, {}, 5, sent=True)
+        self.assertEqual(caught.exception.category, "network")
+        self.assertFalse(caught.exception.uncertain_result)
+
+    def test_classifier_preserves_uncertainty_and_definite_429(self):
+        uncertain_503 = ROUTER.ProviderError(
+            "OpenRouter", "temporarily unavailable", True, 503, None,
+            "provider_unavailable", uncertain_result=True,
+        )
+        classified = classify_router_error(uncertain_503)
+        self.assertIsInstance(classified, RouterTransientError)
+        self.assertTrue(classified.uncertain_result)
+        self.assertTrue(is_uncertain_router_error(classified))
+        self.assertTrue(classified.to_record()["uncertain_result"])
+
+        definite_429 = ROUTER.ProviderError(
+            "OpenRouter", "rate limited", True, 429, 60, "rate_limited",
+        )
+        classified_429 = classify_router_error(definite_429)
+        self.assertIsInstance(classified_429, RouterRateLimitError)
+        self.assertFalse(classified_429.uncertain_result)
+
+        uncertain_429 = ROUTER.ProviderError(
+            "OpenRouter", "rate limited outcome unknown", True, 429, 60,
+            "rate_limited", uncertain_result=True,
+        )
+        classified_uncertain_429 = classify_router_error(uncertain_429)
+        self.assertIsInstance(classified_uncertain_429, RouterTransientError)
+        self.assertNotIsInstance(classified_uncertain_429, RouterRateLimitError)
+        self.assertTrue(classified_uncertain_429.uncertain_result)
 
 if __name__ == "__main__":
     unittest.main()

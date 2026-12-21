@@ -667,7 +667,8 @@ def _router_generate_ex(
     from ai_team.router_cooldowns import RouterCooldownError, format_retry_time, mark_route_failed, mark_route_success, route_retry_at
     from ai_team.router_errors import (
         RouterAuthError, RouterBillingError, RouterRateLimitError, RouterSafetyError,
-        RouterTransientError, classify_router_error, router_error_record, safe_error_summary,
+        RouterTransientError, classify_router_error, is_uncertain_router_error,
+        router_error_record, safe_error_summary,
     )
     from ai_team.router_policy import approved_routes_for_role, restrict_router_config
     from llm_router import ModelRouter, load_config
@@ -736,6 +737,22 @@ def _router_generate_ex(
                 )
             except Exception as exc:
                 classified = classify_router_error(exc)
+                # An uncertain transmitted request is terminal at every
+                # layer: never repeat it on this route, never fall back to
+                # another route/provider (including OpenRouter -> direct
+                # Gemini). Definite HTTP 429 is classified certain and is
+                # the only rate-limit case allowed to fall back below.
+                if is_uncertain_router_error(exc) or bool(
+                    getattr(classified, "uncertain_result", False) is True
+                ):
+                    record = router_error_record(classified or exc) or {}
+                    code = str(record.get("code") or "uncertain_result")
+                    settle_router_budget(ticket, None, attempts)
+                    settled = True
+                    raise RouterPausedError(
+                        f"ROUTER_STOP:{code}:uncertain_result:"
+                        f"{safe_error_summary(classified or exc)}"
+                    ) from None
                 # 429/transient failures may try a different already-approved free route.
                 # They must be handled before RouterSafetyError (their common base class).
                 if isinstance(classified, (RouterRateLimitError, RouterTransientError)):

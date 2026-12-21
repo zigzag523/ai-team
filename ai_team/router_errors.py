@@ -116,11 +116,13 @@ class RouterSafetyError(RuntimeError):
         error_type: str | None = None,
         generation_id: str | None = None,
         rate_limits: dict[str, Any] | None = None,
+        uncertain_result: bool = False,
     ) -> None:
         super().__init__(message)
         self.status = status if isinstance(status, int) and not isinstance(status, bool) else None
         self.provider = _safe_field(provider, 40)
         self.model = _safe_field(model, 120)
+        self.uncertain_result = uncertain_result is True
         # Bounded upstream diagnostics; never credentials or response text.
         self.provider_name = _safe_field(provider_name, 80)
         self.provider_code = _safe_code(provider_code)
@@ -161,6 +163,7 @@ class RouterSafetyError(RuntimeError):
             "rate_limits": diagnostics["rate_limits"],
             "retryable": bool(self.retryable),
             "requires_user_action": bool(self.requires_user_action),
+            "uncertain_result": bool(getattr(self, "uncertain_result", False)),
             "retry_after": retry_after,
         }
 
@@ -196,6 +199,7 @@ class RouterRateLimitError(RouterSafetyError):
     error_type: str | None = None
     generation_id: str | None = None
     rate_limits: dict[str, str] = field(default_factory=dict, compare=False, hash=False)
+    uncertain_result: bool = field(default=False, compare=False, hash=False)
 
     code = "rate_limited"
     retryable = True
@@ -214,6 +218,7 @@ class RouterRateLimitError(RouterSafetyError):
         object.__setattr__(self, "error_type", _safe_field(self.error_type, 80))
         object.__setattr__(self, "generation_id", _safe_field(self.generation_id, 80))
         object.__setattr__(self, "rate_limits", _safe_rate_limits(self.rate_limits))
+        object.__setattr__(self, "uncertain_result", self.uncertain_result is True)
 
     def __str__(self) -> str:
         suffix = f"; повтор после {self.retry_after:g} с" if self.retry_after else ""
@@ -231,6 +236,7 @@ class RouterTransientError(RouterSafetyError):
     error_type: str | None = None
     generation_id: str | None = None
     rate_limits: dict[str, str] = field(default_factory=dict, compare=False, hash=False)
+    uncertain_result: bool = field(default=False, compare=False, hash=False)
 
     code = "provider_transient"
     retryable = True
@@ -249,6 +255,7 @@ class RouterTransientError(RouterSafetyError):
         object.__setattr__(self, "error_type", _safe_field(self.error_type, 80))
         object.__setattr__(self, "generation_id", _safe_field(self.generation_id, 80))
         object.__setattr__(self, "rate_limits", _safe_rate_limits(self.rate_limits))
+        object.__setattr__(self, "uncertain_result", self.uncertain_result is True)
 
     def __str__(self) -> str:
         suffix = f"; повтор после {self.retry_after:g} с" if self.retry_after else ""
@@ -276,6 +283,19 @@ def category_of(exc: BaseException) -> str:
     return value.lower() if isinstance(value, str) else ""
 
 
+def is_uncertain_router_error(exc: BaseException) -> bool:
+    """True when a transmitted request's outcome cannot be known safely.
+
+    Definite HTTP 429 remains certain (the provider answered and did not
+    execute the request); transmitted 408/5xx, timeouts and post-send
+    transport/malformed-response failures are uncertain and must never be
+    repeated or fallen back automatically.
+    """
+    if getattr(exc, "uncertain_result", False) is True:
+        return True
+    return category_of(exc) in {"timeout_uncertain", "network_uncertain"}
+
+
 def classify_router_error(exc: BaseException) -> RouterSafetyError | None:
     """Classify by typed attributes/status, never by provider message text."""
     if isinstance(exc, RouterSafetyError):
@@ -286,6 +306,7 @@ def classify_router_error(exc: BaseException) -> RouterSafetyError | None:
     model = _safe_field(getattr(exc, "model", None), 120)
     retry_after = retry_after_of(exc)
     diagnostics = _diagnostics_of(exc)
+    uncertain = is_uncertain_router_error(exc)
 
     # HTTP status is authoritative. In particular, an ambiguous or
     # provider-controlled response category must never reclassify HTTP 403
@@ -293,42 +314,54 @@ def classify_router_error(exc: BaseException) -> RouterSafetyError | None:
     if status in {401, 403}:
         return RouterAuthError(
             "Ключ или права доступа Router требуют проверки владельца.",
-            status=status, provider=provider, model=model, **diagnostics,
+            status=status, provider=provider, model=model,
+            uncertain_result=uncertain, **diagnostics,
         )
     if status == 402:
         return RouterBillingError(
             "Провайдер сообщил об оплате; автоматический платный fallback запрещён.",
-            status=status, provider=provider, model=model, **diagnostics,
+            status=status, provider=provider, model=model,
+            uncertain_result=uncertain, **diagnostics,
         )
-    # A 429 is always handled as a per-route rate/quota limit, even when a
+    # A definite 429 is handled as a per-route rate/quota limit, even when a
     # provider labels its body "quota_exhausted". Do not retry that route;
     # only another exact owner-approved Gemini/OpenRouter route may be tried.
     # The exact upstream cause (RPM/TPM/quota) is only reported when the
     # provider itself supplied it via the preserved diagnostic fields; a
-    # bare 429 stays a generic rate-limit classification.
-    if status == 429:
+    # bare 429 stays a generic rate-limit classification. An *uncertain*
+    # 429 is different: classify as transient-but-uncertain so callers stop
+    # instead of falling back.
+    if status == 429 and not uncertain:
         return RouterRateLimitError(
             provider or "router", retry_after, status=429, model=model, **diagnostics,
         )
     if category in {"invalid_key", "permission_denied", "paid_permission_denied"}:
         return RouterAuthError(
             "Ключ или права доступа Router требуют проверки владельца.",
-            status=status, provider=provider, model=model, **diagnostics,
+            status=status, provider=provider, model=model,
+            uncertain_result=uncertain, **diagnostics,
         )
     if category in {"billing_required", "quota_or_billing", "quota_exhausted"}:
         return RouterBillingError(
             "Провайдер сообщил об оплате или квоте; автоматический платный fallback запрещён.",
-            status=status, provider=provider, model=model, **diagnostics,
+            status=status, provider=provider, model=model,
+            uncertain_result=uncertain, **diagnostics,
         )
-    if "rate_limit" in category:
+    if "rate_limit" in category and not uncertain:
         return RouterRateLimitError(
             provider or "router", retry_after,
             status=status if status is not None else 429,
             model=model, **diagnostics,
         )
-    if status in {408, 409, 425, 500, 502, 503, 504}:
+    if status in {408, 409, 425, 429, 500, 502, 503, 504}:
         return RouterTransientError(
-            provider or "router", status, retry_after, model=model, **diagnostics,
+            provider or "router", status, retry_after, model=model,
+            uncertain_result=uncertain, **diagnostics,
+        )
+    if uncertain:
+        return RouterTransientError(
+            provider or "router", status if status is not None else 503,
+            retry_after, model=model, uncertain_result=True, **diagnostics,
         )
     return None
 
