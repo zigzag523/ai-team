@@ -25,7 +25,13 @@ by the previous version is honoured on load and migrated). Tickets issued
 by ``reserve_router_budget`` always carry a ``ticket_id``; hand-made tickets
 without one get only same-object idempotence (the in-memory ``adjusted``
 marker) — cross-copy deduplication is impossible without a persistent id
-and is not promised for them.
+and is not promised for them. A release whose day record has vanished
+while the ticket was in flight persists a zero-counter tombstone carrying
+the finalized ``ticket_id`` (the same mechanism as a failed settlement),
+so a stale copy can never subtract a reservation created later under the
+same UTC day; a non-dictionary day record instead fails closed with
+``RouterBudgetError``, the file preserved byte-for-byte for manual
+recovery by the operator (see ``release_router_budget``).
 
 The primary financial ledger is ``llm_router.BudgetLedger``; this module is an
 additional per-day request/token guardrail on top of it and must never weaken
@@ -227,8 +233,10 @@ def _prune_days(data: dict) -> None:
 
     Finalized ids live inside their day record, so pruning a day also drops
     its ids — at that point no counter mutation against the ticket is
-    possible anymore (settle finds no record and fails closed, release
-    finds no record and changes nothing), which is exactly the lifetime
+    possible anymore against a current-day record (a successful settle
+    finds no record and fails closed; a release with a valid ticket_id
+    recreates only a zero-counter tombstone for that same day, which a
+    same-day reservation then preserves), which is exactly the lifetime
     the ids need to cover.
     """
     days = data.get("days")
@@ -404,6 +412,31 @@ def release_router_budget(ticket: dict, reason: str = "not_sent") -> None:
     and the ``finalized_ids`` append happen in one locked section and one
     atomic save. Tickets without a valid ``ticket_id`` keep only the
     same-object ``adjusted`` protection (see module docstring).
+
+    Missing day record: when the record for the ticket's day has vanished
+    (manual deletion of that day entry while preserving the JSON schema)
+    and the ticket carries a valid persistent ``ticket_id``, release
+    persists a zero-counter tombstone record carrying the finalized id —
+    the same mechanism ``_finalize_failed_settlement`` uses — under the
+    same flock and atomic save, and only then marks the in-memory ticket.
+    A later reservation on that day preserves the finalized id, so a stale
+    copy of this ticket can never subtract the later reservation's
+    counters. Without persisting this marker, the first release would be
+    silently forgotten and a copied stale ticket could subtract a
+    reservation created afterwards under the same day. Tickets without a
+    valid ``ticket_id`` cannot be tombstoned (there is no persistent id to
+    store) and get only the same-object in-memory marker, mirroring
+    ``_finalize_failed_settlement``.
+
+    Non-dictionary day record: fail closed. ``RouterBudgetError`` is
+    raised, the ticket is NOT marked released, no successful release is
+    reported, and the original file is preserved byte-for-byte (no
+    overwrite, no silent repair). Recovery is manual and deliberate: the
+    operator must back up the ledger and repair or remove the corrupt day
+    record before any budget operation on that day can proceed — the code
+    never guesses counters or finalized ids for a corrupt record, because
+    silently resetting them would reopen exactly the replay / double-spend
+    holes the finalized-id tombstones exist to close.
     """
     day = _ticket_day(ticket)
     if ticket.get("adjusted") is True:
@@ -416,11 +449,40 @@ def release_router_budget(ticket: dict, reason: str = "not_sent") -> None:
     stream, data = _locked_state()
     saved = False
     try:
-        record = data.get("days", {}).get(day)
-        if isinstance(record, dict):
-            if ticket_id is not None and ticket_id in _finalized_ids(record):
+        days = data.get("days", {})
+        if not isinstance(days, dict):
+            raise RouterBudgetError("Неподдерживаемый формат бюджета Router.")
+        # ``day not in days`` (not ``record is None``): an explicit JSON null
+        # day record EXISTS but is not a dictionary and must fail closed
+        # below, not be mistaken for a missing record and overwritten.
+        if day not in days:
+            # Day record vanished while the request was in flight. Persist
+            # a zero-counter tombstone carrying the finalized id (mirrors
+            # _finalize_failed_settlement) so a stale copy cannot subtract
+            # a reservation created later under the same day. The in-memory
+            # marker is set only after the atomic save succeeds.
+            if ticket_id is None:
                 ticket["adjusted"] = True
-                return  # already terminal: finally releases the flock
+                return  # no persistent id to save: finally releases the flock
+            record = {"requests": 0, "tokens": 0}
+            data["days"][day] = record
+            _append_finalized(record, ticket_id)
+            _prune_days(data)
+            _save_and_unlock(stream, data)
+            saved = True
+            ticket["adjusted"] = True
+        elif not isinstance(days[day], dict):
+            # Corrupt day record: fail closed, never silently repair. The
+            # finally block releases the flock; nothing is saved, so the
+            # original file stays byte-for-byte intact for manual recovery.
+            raise RouterBudgetError(
+                "Неверная запись дневного бюджета Router; файл не изменён, "
+                "требуется ручное восстановление записи дня.")
+        elif ticket_id is not None and ticket_id in _finalized_ids(days[day]):
+            ticket["adjusted"] = True
+            return  # already terminal: finally releases the flock
+        else:
+            record = days[day]
             # Validate both counters BEFORE mutating anything.
             tokens_now = _coerce_count(record.get("tokens", 0), "tokens")
             requests_now = _coerce_count(record.get("requests", 0), "requests")
@@ -431,9 +493,6 @@ def release_router_budget(ticket: dict, reason: str = "not_sent") -> None:
             _save_and_unlock(stream, data)
             saved = True
             ticket["adjusted"] = True
-        # Missing or non-dictionary day record: nothing to adjust — fall
-        # through so the finally block releases the lock (no bare return
-        # while the lock is held).
     finally:
         if not saved:
             _release_lock_quietly(stream)

@@ -220,18 +220,29 @@ class ReleaseLockSafetyTests(unittest.TestCase):
         ticket.update(overrides)
         return ticket
 
-    def test_release_on_missing_day_record_frees_lock_and_keeps_file(self):
-        original = {"schema_version": 1, "days": {}}
-        _write_budget(original)
-        # Must not raise, must not leave the lock held.
-        release_router_budget(self._ticket(day="2000-01-01"))
-        self.assertEqual(_read_budget(), original)
+    def test_release_on_missing_day_record_creates_tombstone_and_frees_lock(self):
+        _write_budget({"schema_version": 1, "days": {}})
+        ticket = self._ticket(day="2000-01-01")
+        # Must not raise, must persist a zero-counter tombstone carrying the
+        # finalized id (not silently forget the release), and must not
+        # leave the lock held.
+        release_router_budget(ticket)
+        self.assertEqual(_read_budget(), {"schema_version": 1, "days": {
+            "2000-01-01": {"requests": 0, "tokens": 0,
+                           "finalized_ids": ["42-123456789"]}}})
+        self.assertTrue(ticket.get("adjusted"))
         self.assertTrue(_second_process_can_lock(self.lock_path))
 
-    def test_release_on_non_dict_day_record_frees_lock_and_keeps_file(self):
+    def test_release_on_non_dict_day_record_raises_and_preserves_file_bytes(self):
         original = {"schema_version": 1, "days": {self.day: "corrupt-not-a-dict"}}
         _write_budget(original)
-        release_router_budget(self._ticket())
+        before = self.data_path.read_bytes()
+        ticket = self._ticket()
+        # Fail closed: no successful release, no silent repair/overwrite.
+        with self.assertRaises(RouterBudgetError):
+            release_router_budget(ticket)
+        self.assertIsNot(ticket.get("adjusted"), True)
+        self.assertEqual(self.data_path.read_bytes(), before)
         self.assertEqual(_read_budget(), original)
         self.assertTrue(_second_process_can_lock(self.lock_path))
 
@@ -320,7 +331,10 @@ class ReleaseLockSafetyTests(unittest.TestCase):
         for _ in range(3):
             release_router_budget(self._ticket())
             self.assertTrue(_second_process_can_lock(self.lock_path))
-        self.assertEqual(_read_budget(), {"schema_version": 1, "days": {}})
+        # First release persists the tombstone; repeats are no-ops.
+        self.assertEqual(_read_budget(), {"schema_version": 1, "days": {
+            self.day: {"requests": 0, "tokens": 0,
+                       "finalized_ids": ["42-123456789"]}}})
 
     def test_reserve_failure_path_also_frees_lock_for_second_process(self):
         with patch("ai_team.router_budget.MAX_DAILY_TOKENS", 30000):
@@ -544,6 +558,93 @@ class TerminalIdempotenceTests(unittest.TestCase):
         settle_router_budget(dict(ticket), 1, 1)
         record = self._record()
         self.assertEqual((record["requests"], record["tokens"]), (1, 15))
+        self._assert_lock_free()
+
+    def test_release_missing_record_replay_cannot_subtract_later_reservation(self):
+        # Regression: release with a vanished day record used to return
+        # without persisting anything, so a copied stale ticket could later
+        # subtract a NEW reservation created under the same UTC day.
+        ticket_a = reserve_router_budget(10, 5, 2)  # requests=2, tokens=30
+        stale_a = dict(ticket_a)  # copy taken before any finalization
+        # Remove A's day record while preserving the JSON schema.
+        payload = _read_budget()
+        self.assertIn(self.day, payload["days"])
+        del payload["days"][self.day]
+        _write_budget(payload)
+        # Release with a copy of A: a zero-counter tombstone carrying A's
+        # finalized id must be persisted.
+        first_copy = dict(ticket_a)
+        release_router_budget(first_copy)
+        tombstone = self._record()
+        self.assertEqual(tombstone["requests"], 0)
+        self.assertEqual(tombstone["tokens"], 0)
+        self.assertEqual(tombstone["finalized_ids"], [ticket_a["ticket_id"]])
+        self.assertTrue(first_copy.get("adjusted"))
+        # Reserve B on the same day: the tombstone's finalized id survives.
+        ticket_b = reserve_router_budget(100, 50, 2)  # requests=2, tokens=300
+        after_b_reserve = self._record()
+        self.assertEqual((after_b_reserve["requests"],
+                          after_b_reserve["tokens"]), (2, 300))
+        self.assertEqual(after_b_reserve["finalized_ids"],
+                         [ticket_a["ticket_id"]])
+        # Another stale copy of A must never alter B's accounting.
+        release_router_budget(dict(stale_a))
+        self.assertEqual(self._record(), after_b_reserve)
+        settle_router_budget(dict(stale_a), 1, 1)
+        self.assertEqual(self._record(), after_b_reserve)
+        # Settle B: its accounting is exact and complete.
+        settle_router_budget(ticket_b, 120, 1)
+        record = self._record()
+        self.assertEqual((record["requests"], record["tokens"]), (1, 120))
+        self.assertEqual(record["finalized_ids"],
+                         [ticket_a["ticket_id"], ticket_b["ticket_id"]])
+        self.assertGreaterEqual(record["requests"], 0)
+        self.assertGreaterEqual(record["tokens"], 0)
+        # Stale A still cannot touch the settled B accounting.
+        release_router_budget(dict(stale_a))
+        self.assertEqual(self._record(), record)
+        self._assert_lock_free()
+
+    def test_release_non_dict_day_record_raises_preserves_bytes_and_frees_lock(self):
+        # Fail closed: a present-but-non-dictionary day record (including an
+        # explicit JSON null) raises, is never silently repaired or
+        # overwritten, the ticket is not reported released, and a second
+        # process can take the flock immediately afterwards.
+        for bad in ["corrupt-not-a-dict", 42, ["not", "a", "dict"], None, True]:
+            with self.subTest(bad=repr(bad)):
+                _write_budget({"schema_version": 1, "days": {self.day: bad}})
+                before = _budget_paths()[0].read_bytes()
+                ticket = {"day": self.day, "ticket_id": "replay-x",
+                          "reserved_tokens": 30, "per_attempt_tokens": 15,
+                          "reserved_attempts": 2}
+                with self.assertRaises(RouterBudgetError):
+                    release_router_budget(ticket)
+                self.assertIsNot(ticket.get("adjusted"), True)
+                self.assertEqual(_budget_paths()[0].read_bytes(), before)
+                self.assertTrue(_second_process_can_lock(self.lock_path),
+                                f"lock leaked for non-dict record {bad!r}")
+
+    def test_release_missing_record_save_failure_does_not_mark_and_is_retryable(self):
+        ticket_a = reserve_router_budget(10, 5, 2)
+        payload = _read_budget()
+        del payload["days"][self.day]
+        _write_budget(payload)
+        before = _budget_paths()[0].read_bytes()
+        copy_a = dict(ticket_a)
+        with patch("ai_team.router_budget.json.dump",
+                   side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                release_router_budget(copy_a)
+        # Not marked before the persistent save succeeds; file untouched.
+        self.assertIsNot(copy_a.get("adjusted"), True)
+        self.assertEqual(_budget_paths()[0].read_bytes(), before)
+        self._assert_lock_free()
+        # Retry persists the tombstone exactly once.
+        release_router_budget(copy_a)
+        self.assertTrue(copy_a.get("adjusted"))
+        tombstone = self._record()
+        self.assertEqual((tombstone["requests"], tombstone["tokens"]), (0, 0))
+        self.assertEqual(tombstone["finalized_ids"], [ticket_a["ticket_id"]])
         self._assert_lock_free()
 
     # -- persistence across processes -------------------------------------
