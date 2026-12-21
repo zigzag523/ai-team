@@ -188,6 +188,16 @@ class GithubHostTokenTests(unittest.TestCase):
             self.assertEqual(kwargs["env"]["GH_TOKEN"], token)
             self.assertNotIn(token, " ".join(args))
 
+    def test_process_environment_adds_temporary_git_helper_for_pat(self):
+        import os
+        token = "ghp_" + "E" * 36
+        with patch.dict(os.environ, {"GH_TOKEN": token, "GIT_CONFIG_COUNT": "0"}):
+            env = github_host.process_environment()
+        self.assertEqual(env["GH_TOKEN"], token)
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "credential.helper")
+        self.assertEqual(env["GIT_CONFIG_VALUE_0"], "!gh auth git-credential")
+
     def test_invalid_token_is_rejected_before_any_process(self):
         with patch.object(github_host.shutil, "which", return_value="/usr/bin/gh"), \
                 patch.object(github_host.subprocess, "run") as run:
@@ -209,7 +219,7 @@ class GithubHostTokenTests(unittest.TestCase):
             target.write_text(token + "\n", encoding="utf-8")
             os.chmod(secret_dir, 0o700)
             os.chmod(target, 0o600)
-            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}, clear=False):
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config), "GH_TOKEN": ""}, clear=False):
                 env = github_host._command_env()
             self.assertEqual(env["GH_TOKEN"], token)
 
