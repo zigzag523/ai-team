@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path
@@ -75,9 +76,11 @@ def _command_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
 def _git_helper_path() -> Path:
     state_base = Path(os.environ.get(
         "XDG_STATE_HOME", Path.home() / ".local" / "state")).expanduser()
-    parent = state_base / "ai-team" / "bin"
+    team_dir = state_base / "ai-team"
+    parent = team_dir / "bin"
     path = parent / "git-credential-ai-team"
-    if parent.is_symlink() or parent.parent.is_symlink() or path.is_symlink():
+    if (state_base.is_symlink() or team_dir.is_symlink()
+            or parent.is_symlink() or path.is_symlink()):
         raise GitHubHostError("Путь GitHub credential helper содержит symlink.")
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(parent, 0o700)
@@ -120,7 +123,9 @@ if action == "get" and fields.get("host") == "github.com":
 
 
 def _add_git_credential_helper(env: dict[str, str]) -> dict[str, str]:
-    token = env.get("GH_TOKEN") or _load_stored_token()
+    # Only the dedicated private token file may feed Git's helper. Never
+    # propagate GH_TOKEN/GITHUB_TOKEN into orchestrator or agent processes.
+    token = _load_stored_token()
     if not token:
         return env
     try:
@@ -128,7 +133,7 @@ def _add_git_credential_helper(env: dict[str, str]) -> dict[str, str]:
     except ValueError:
         count = 0
     env[f"GIT_CONFIG_KEY_{count}"] = "credential.helper"
-    env[f"GIT_CONFIG_VALUE_{count}"] = str(_git_helper_path())
+    env[f"GIT_CONFIG_VALUE_{count}"] = "!" + shlex.quote(str(_git_helper_path()))
     env["GIT_CONFIG_COUNT"] = str(count + 1)
     return env
 
@@ -138,6 +143,8 @@ def process_environment(overrides: dict[str, str] | None = None) -> dict[str, st
     env = dict(os.environ)
     if overrides:
         env.update(overrides)
+    env.pop("GH_TOKEN", None)
+    env.pop("GITHUB_TOKEN", None)
     return _add_git_credential_helper(env)
 
 
