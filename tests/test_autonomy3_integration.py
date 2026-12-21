@@ -110,6 +110,25 @@ class ServiceScriptTests(unittest.TestCase):
 
 
 class TermuxScriptTests(unittest.TestCase):
+    def test_doctor_recognizes_both_supported_boot_hook_names(self):
+        from ai_team import supervisor
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            boot_dir = home / ".termux" / "boot"
+            boot_dir.mkdir(parents=True)
+            generated = boot_dir / "ai-team-service"
+            generated.write_text("#!/bin/sh\n", encoding="utf-8")
+            self.assertEqual(supervisor._installed_termux_boot_hook(home), generated)
+
+            generated.unlink()
+            static = boot_dir / "50-ai-team.sh"
+            static.write_text("#!/bin/sh\n", encoding="utf-8")
+            self.assertEqual(supervisor._installed_termux_boot_hook(home), static)
+
+            static.unlink()
+            self.assertIsNone(supervisor._installed_termux_boot_hook(home))
+
     boot_script = TEAM_ROOT / "scripts" / "termux" / "boot" / "50-ai-team.sh"
     installer = TEAM_ROOT / "scripts" / "termux" / "install-boot.sh"
 
@@ -121,6 +140,9 @@ class TermuxScriptTests(unittest.TestCase):
         self.assertIn("/data/data/com.termux/files/usr/bin/sh", content)
         self.assertIn("termux-wake-lock", content)
         self.assertIn("ai-team-service", content)
+        self.assertIn("service.env", content)
+        self.assertIn("AI_TEAM_PROJECT_ROOT", content)
+        self.assertIn('--project-root "$AI_TEAM_PROJECT_ROOT"', content)
         self.assertIn("start", content)
         self.assertIn("start", self.installer.read_text(encoding="utf-8"))
         self.assertIn(".termux/boot", self.installer.read_text(encoding="utf-8"))
