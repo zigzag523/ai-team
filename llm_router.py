@@ -1310,11 +1310,9 @@ class ModelRouter:
                 "permission_denied" if billing == "paid"
                 else "provider_configuration"
             )
-            # ProviderRegistry raises its own configuration/authorization
-            # errors before the adapter sends the request.
-            raise ProviderError(
-                provider, str(exc), False, category=category, not_sent=True
-            ) from None
+            # This error can escape a third-party adapter too; without a
+            # positive pre-send signal, keep the reservation conservatively.
+            raise ProviderError(provider, str(exc), False, category=category) from None
         except TypeError:
             # A wrapper that advertises keyword support but drops the
             # authorization arguments into an old complete() fails closed.
