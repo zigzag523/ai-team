@@ -3062,7 +3062,7 @@ def retry_task(args: argparse.Namespace) -> int:
 def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, timeout: int) -> tuple[float | None, str]:
     status = item.get("status")
     error_text = str(item.get("error", "")).lower()
-    if status == "router_paused" and ("router_stop:" in error_text or any(code in error_text for code in ("http 401", "http 402", "http 403", "http 404")) or "ключ не настроен" in error_text):
+    if status == "router_paused" and ("router_stop:" in error_text or any(code in error_text for code in ("http 401", "http 402", "http 403", "http 404", "billing", "uncertain_result")) or "ключ не настроен" in error_text):
         # Billing и неопределённый результат POST требуют ручного вмешательства.
         # Auth может восстановиться только после явной проверки исправленной конфигурации ниже.
         permanent = (
@@ -3109,7 +3109,9 @@ def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, time
             from ai_team.router_policy import approved_routes
             from ai_team.router_cooldowns import route_retry_at
             routes=approved_routes(role)
-        except Exception as exc: return None, f"Требуется настройка Router policy ({exc.__class__.__name__})."
+        except Exception as exc: return None, f"Требуется настройка Router policy и подтверждённый бесплатный маршрут ({exc.__class__.__name__})."
+        if not routes:
+            return None, f"Для роли {role} требуется подтверждённый бесплатный маршрут в Router policy; задача остаётся на паузе."
         waits=[retry for route in routes if (retry:=route_retry_at(route["provider"],route["model"])) is not None]
         if len(waits)==len(routes) and waits:
             return max(float(poll_seconds),min(waits)-time.time()+2.0),"Все бесплатные маршруты в cooldown."
