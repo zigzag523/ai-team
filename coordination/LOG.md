@@ -1,0 +1,12 @@
+# AI Team — Coordination Event Log
+
+Only durable events are recorded here. Detailed command transcripts belong nowhere in the coordination log.
+
+- **2026-12-21** — Main ref checked at `9487f082a985894e6ca5d4a548ecb81f657e64c5`; no prior `coordination/` directory found. [Commit](https://github.com/zigzag523/ai-team/commit/9487f082a985894e6ca5d4a548ecb81f657e64c5).
+- **2026-12-21** — PR #37 confirmed merged (merge commit `14084fc962f162ef47014b75949553f475543003`); AUTONOMY/Telegram/Router integration is in main. [PR #37](https://github.com/zigzag523/ai-team/pull/37).
+- **2026-12-21** — PR #38 confirmed merged (merge commit `4d97b894c4c37ef7031fcc014b9fc2d07c9061cf`); Termux setup/readiness additions are in main. [PR #38](https://github.com/zigzag523/ai-team/pull/38).
+- **2026-12-21** — PR #25/#26 confirmed open and based on `integration/validate-pr23-pr24`; both compare as diverged from main and 147 commits behind. [#25](https://github.com/zigzag523/ai-team/pull/25) · [#26](https://github.com/zigzag523/ai-team/pull/26).
+- **2026-12-21** — PR #42/#43 confirmed open. Arena-1 retains active Orchestrator ownership; Arena-2's overlapping PR #43 hunk remains frozen pending explicit handoff. [#42](https://github.com/zigzag523/ai-team/pull/42) · [#43](https://github.com/zigzag523/ai-team/pull/43).
+- **2026-12-21** — PR #44 confirmed open for the provider billing mutation race regression test. [PR #44](https://github.com/zigzag523/ai-team/pull/44).
+- **2026-12-21** — Created [AI Team Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45) after confirming no existing matching open Hub issue.
+- **2026-12-21** — Initial coordination records, registry, protocol and validator prepared on branch `feature/coordination-hub`; no main changes or merges.

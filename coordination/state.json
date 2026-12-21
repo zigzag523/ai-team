@@ -1,0 +1,1036 @@
+{
+  "schema_version": 1,
+  "repo": "zigzag523/ai-team",
+  "updated_at": "2026-12-21T16:30:48Z",
+  "main": {
+    "ref": "main",
+    "sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
+    "url": "https://github.com/zigzag523/ai-team/commit/9487f082a985894e6ca5d4a548ecb81f657e64c5"
+  },
+  "coordination_hub": {
+    "issue": 45,
+    "url": "https://github.com/zigzag523/ai-team/issues/45",
+    "state": "open"
+  },
+  "participants": [
+    "GPT-1",
+    "GPT-2",
+    "GPT-3",
+    "GPT-4",
+    "GPT-5",
+    "GPT-6",
+    "ARENA-1",
+    "ARENA-2"
+  ],
+  "tasks": [
+    {
+      "id": "COORD-001",
+      "title": "Implement GitHub coordination hub, records and validator",
+      "priority": "P1",
+      "assignee": "GPT-1",
+      "status": "in_progress",
+      "expected_result": "Publish five required coordination documents, canonical state registry, stdlib validator/tests, Hub Issue and mandatory AGENTS.md entry; open a PR to main.",
+      "allowed_scope": [
+        "coordination/**",
+        "tests/test_coordination.py",
+        "AGENTS.md"
+      ],
+      "forbidden_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "llm_router.py",
+        "ai_team/dispatcher.py"
+      ],
+      "dependencies": [],
+      "branch": "feature/coordination-hub",
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": {
+        "owner": "GPT-1",
+        "confirmed_by": "GPT-1",
+        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
+        "expires_at": "2026-12-22T16:30:48Z"
+      },
+      "notes": "This task is the initial coordination-system implementation; do not edit main directly."
+    },
+    {
+      "id": "RECOVERY-042",
+      "title": "Finish execute-stage Router recovery PR #42",
+      "priority": "P1",
+      "assignee": "ARENA-1",
+      "status": "in_progress",
+      "expected_result": "Finalize the bounded execute-stage snapshot/resume and watch/cooldown changes; provide exact final SHA and required local checks, then release Orchestrator/Dispatcher ownership.",
+      "allowed_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "ai_team/dispatcher.py",
+        "tests/test_ai_team_orchestrator.py",
+        "tests/test_autonomy3_dispatcher.py",
+        "tests/test_free_router_guardrails.py"
+      ],
+      "forbidden_scope": [
+        "ai_team/skills.py",
+        "tests/test_skills.py",
+        "skills/**"
+      ],
+      "dependencies": [],
+      "branch": "arena/e92cdc42-ai-team",
+      "commit": "8227fa8fb7b66492d49d0bb427379555eea15b37",
+      "prs": [
+        42
+      ],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": {
+        "owner": "ARENA-1",
+        "confirmed_by": "GPT-1",
+        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
+        "expires_at": "2026-12-22T16:30:48Z"
+      },
+      "notes": "Latest author-reported local result: Python 3.11, pytest 985 passed / 161 subtests; health check and diff-check reported successful. Need final evidence requested in PR comment. CI has failed before steps due billing annotations."
+    },
+    {
+      "id": "SKILLS-043",
+      "title": "Complete Skills PR #43 within owned files",
+      "priority": "P1",
+      "assignee": "ARENA-2",
+      "status": "in_progress",
+      "expected_result": "Finish/recheck safe data-only Skills discovery and tests; the explicit role allow-list is already present and rejects admin/system. Keep the PR's Orchestrator hunk frozen until ownership is transferred.",
+      "allowed_scope": [
+        "ai_team/skills.py",
+        "tests/test_skills.py",
+        "skills/**"
+      ],
+      "forbidden_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "ai_team/dispatcher.py",
+        "llm_router.py"
+      ],
+      "dependencies": [
+        "RECOVERY-042"
+      ],
+      "branch": "arena/f0f0314a-ai-team",
+      "commit": "8ab01c5132d98630a30819da6728242cc9658217",
+      "prs": [
+        43
+      ],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": {
+        "owner": "ARENA-2",
+        "confirmed_by": "GPT-1",
+        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
+        "expires_at": "2026-12-22T16:30:48Z"
+      },
+      "notes": "Existing PR #43 contains an Orchestrator prompt-integration diff, but Arena-2 is not authorized to edit that shared file while Arena-1 owns it."
+    },
+    {
+      "id": "PROVIDER-25-PORT",
+      "title": "Triage Provider Platform PR #25 against current main",
+      "priority": "P1",
+      "assignee": "GPT-1",
+      "status": "blocked",
+      "expected_result": "Select only missing, still-valid Provider Platform changes from PR #25; do not count its old-base implementation as main or create duplicate work.",
+      "allowed_scope": [
+        "ai_team/provider_platform.py",
+        "tests/test_provider_platform_security.py"
+      ],
+      "forbidden_scope": [
+        "llm_router.py",
+        "ai_team/dispatcher.py",
+        ".codex/tools/ai_team_orchestrator.py"
+      ],
+      "dependencies": [
+        "RECOVERY-042",
+        "SKILLS-043"
+      ],
+      "branch": "fix/provider-transport-billing-safety",
+      "commit": "24324e5e7568f71e3dac863055dd2993e0a4f14b",
+      "prs": [
+        25
+      ],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Open PR based on integration/validate-pr23-pr24; compare shows diverged from main and 147 commits behind. Review/integration only; no source ownership transfer yet."
+    },
+    {
+      "id": "ROUTER-26-PORT",
+      "title": "Triage Router PR #26 against current main",
+      "priority": "P1",
+      "assignee": "GPT-1",
+      "status": "blocked",
+      "expected_result": "Compare existing Router changes with current main, preserve already-present behavior, and define a safe non-duplicating carry-forward plan.",
+      "allowed_scope": [
+        "llm_router.py",
+        "ai_team/router_cooldowns.py",
+        "tests/test_universal_router.py",
+        "tests/test_llm_router_usage.py",
+        "tests/test_router_reliability.py"
+      ],
+      "forbidden_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "ai_team/dispatcher.py"
+      ],
+      "dependencies": [
+        "RECOVERY-042",
+        "SKILLS-043"
+      ],
+      "branch": "fix/router-policy-budget-safety",
+      "commit": "7b8eed8c5c48414a32ed5d2ced26addd99a7490c",
+      "prs": [
+        26
+      ],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Open PR based on integration/validate-pr23-pr24; diverged from main and 147 commits behind. No blind merge or wholesale cherry-pick."
+    },
+    {
+      "id": "RTR-02",
+      "title": "Reject dynamic routes with connection_state=unavailable",
+      "priority": "P1",
+      "assignee": "GPT-3",
+      "status": "ready",
+      "expected_result": "Fail closed during route eligibility and dispatch revalidation; prove that unavailable provider/model state never reaches the transport opener.",
+      "allowed_scope": [
+        "llm_router.py"
+      ],
+      "forbidden_scope": [
+        "tests/test_universal_router.py",
+        "tests/test_llm_router_usage.py",
+        "ai_team/dispatcher.py"
+      ],
+      "dependencies": [
+        "RECOVERY-042",
+        "SKILLS-043"
+      ],
+      "branch": null,
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Confirmed gap in current main: connection_state is represented in ModelSpec but ModelRouter.generate does not currently reject unavailable state."
+    },
+    {
+      "id": "RTR-03",
+      "title": "Verify role allow-list enforcement and close only a reproducible gap",
+      "priority": "P2",
+      "assignee": "GPT-3",
+      "status": "done",
+      "expected_result": "Verify role values fail closed at ModelRouter.generate and config load; add code only if a reproducible bypass is found.",
+      "allowed_scope": [
+        "llm_router.py"
+      ],
+      "forbidden_scope": [
+        "tests/test_universal_router.py"
+      ],
+      "dependencies": [],
+      "branch": null,
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Current-main inspection found role in ROLES checks and strict paid_roles validation. No bypass reproduced; no source change is authorized by this task."
+    },
+    {
+      "id": "RTR-05",
+      "title": "Apply finite USD validation to every settlement path",
+      "priority": "P1",
+      "assignee": "GPT-3",
+      "status": "ready",
+      "expected_result": "Use the shared bounded non-negative USD validator for actual_cost_usd in BudgetLedger.settle; reject bool, negative, NaN, infinity and values above MAX_USD_VALUE.",
+      "allowed_scope": [
+        "llm_router.py"
+      ],
+      "forbidden_scope": [
+        "tests/test_llm_router_usage.py",
+        "tests/test_universal_router.py"
+      ],
+      "dependencies": [
+        "RECOVERY-042",
+        "SKILLS-043"
+      ],
+      "branch": null,
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Confirmed narrow gap: settle checks type/finite but currently does not reject negative or above-limit actual_cost_usd."
+    },
+    {
+      "id": "RTR-07",
+      "title": "Release budget reservations only for provably not-sent requests",
+      "priority": "P1",
+      "assignee": "GPT-3",
+      "status": "ready",
+      "expected_result": "Wire BudgetLedger.release into the correct not-sent path; never release on uncertain/sent errors; ensure tokens, money and request count are restored exactly once.",
+      "allowed_scope": [
+        "llm_router.py"
+      ],
+      "forbidden_scope": [
+        "tests/test_llm_router_usage.py",
+        "tests/test_universal_router.py"
+      ],
+      "dependencies": [
+        "RECOVERY-042",
+        "SKILLS-043"
+      ],
+      "branch": null,
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Confirmed gap: release() exists but ModelRouter.generate currently does not call it. The implementation must use an explicit reliable not-sent signal, not infer from uncertain_result=False."
+    },
+    {
+      "id": "RTR-QA-001",
+      "title": "Add Router regression tests for RTR-02/03/05/07",
+      "priority": "P1",
+      "assignee": "GPT-4",
+      "status": "ready",
+      "expected_result": "Add boundary/regression tests including unavailable/no transport, allowed and denied roles, financial settlement boundaries, idempotent not-sent release, and preservation for uncertain requests.",
+      "allowed_scope": [
+        "tests/test_universal_router.py",
+        "tests/test_llm_router_usage.py",
+        "tests/test_router_reliability.py"
+      ],
+      "forbidden_scope": [
+        "llm_router.py",
+        "ai_team/dispatcher.py",
+        ".codex/tools/ai_team_orchestrator.py"
+      ],
+      "dependencies": [
+        "RTR-02",
+        "RTR-03",
+        "RTR-05",
+        "RTR-07"
+      ],
+      "branch": null,
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Test-only ownership. Any required production-code change must be handed to GPT-3."
+    },
+    {
+      "id": "TERMUX-A-01",
+      "title": "Require validated configuration before start",
+      "priority": "P1",
+      "assignee": "GPT-6",
+      "status": "ready",
+      "expected_result": "Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.",
+      "allowed_scope": [
+        "scripts/termux/**",
+        "scripts/health_check.py",
+        "tests/test_completion_regressions.py"
+      ],
+      "forbidden_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "ai_team/dispatcher.py",
+        "llm_router.py"
+      ],
+      "dependencies": [
+        "RECOVERY-042",
+        "SKILLS-043"
+      ],
+      "branch": null,
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken."
+    },
+    {
+      "id": "TERMUX-A-02",
+      "title": "Report setup/installation failures accurately",
+      "priority": "P1",
+      "assignee": "GPT-6",
+      "status": "ready",
+      "expected_result": "Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.",
+      "allowed_scope": [
+        "scripts/termux/**",
+        "scripts/health_check.py",
+        "tests/test_completion_regressions.py"
+      ],
+      "forbidden_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "ai_team/dispatcher.py",
+        "llm_router.py"
+      ],
+      "dependencies": [
+        "RECOVERY-042",
+        "SKILLS-043"
+      ],
+      "branch": null,
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken."
+    },
+    {
+      "id": "TERMUX-A-03",
+      "title": "Detect and report a hung/stale process",
+      "priority": "P1",
+      "assignee": "GPT-6",
+      "status": "ready",
+      "expected_result": "Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.",
+      "allowed_scope": [
+        "scripts/termux/**",
+        "scripts/health_check.py",
+        "tests/test_completion_regressions.py"
+      ],
+      "forbidden_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "ai_team/dispatcher.py",
+        "llm_router.py"
+      ],
+      "dependencies": [
+        "RECOVERY-042",
+        "SKILLS-043"
+      ],
+      "branch": null,
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken."
+    },
+    {
+      "id": "TERMUX-A-04",
+      "title": "Make doctor checks match actual readiness",
+      "priority": "P1",
+      "assignee": "GPT-6",
+      "status": "ready",
+      "expected_result": "Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.",
+      "allowed_scope": [
+        "scripts/termux/**",
+        "scripts/health_check.py",
+        "tests/test_completion_regressions.py"
+      ],
+      "forbidden_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "ai_team/dispatcher.py",
+        "llm_router.py"
+      ],
+      "dependencies": [
+        "RECOVERY-042",
+        "SKILLS-043"
+      ],
+      "branch": null,
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken."
+    },
+    {
+      "id": "TERMUX-A-05",
+      "title": "Return correct Boot hook exit status",
+      "priority": "P1",
+      "assignee": "GPT-6",
+      "status": "ready",
+      "expected_result": "Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.",
+      "allowed_scope": [
+        "scripts/termux/**",
+        "scripts/health_check.py",
+        "tests/test_completion_regressions.py"
+      ],
+      "forbidden_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "ai_team/dispatcher.py",
+        "llm_router.py"
+      ],
+      "dependencies": [
+        "RECOVERY-042",
+        "SKILLS-043"
+      ],
+      "branch": null,
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken."
+    },
+    {
+      "id": "TERMUX-A-06",
+      "title": "Wait for and verify application readiness",
+      "priority": "P1",
+      "assignee": "GPT-6",
+      "status": "ready",
+      "expected_result": "Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.",
+      "allowed_scope": [
+        "scripts/termux/**",
+        "scripts/health_check.py",
+        "tests/test_completion_regressions.py"
+      ],
+      "forbidden_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "ai_team/dispatcher.py",
+        "llm_router.py"
+      ],
+      "dependencies": [
+        "RECOVERY-042",
+        "SKILLS-043"
+      ],
+      "branch": null,
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken."
+    },
+    {
+      "id": "AUT-RESULT-001",
+      "title": "Implement integrated Agent Result Contract vertical slice",
+      "priority": "P1",
+      "assignee": "GPT-5",
+      "status": "ready",
+      "expected_result": "Define a minimal typed result contract for success/partial/error/retry/wait/blocked/needs-approval, connect it to the current task lifecycle, and test safe transitions without false success or infinite retries.",
+      "allowed_scope": [
+        "ai_team/agent_result.py",
+        "tests/test_agent_result.py"
+      ],
+      "forbidden_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "ai_team/dispatcher.py",
+        "ai_team/supervisor.py"
+      ],
+      "dependencies": [
+        "RECOVERY-042"
+      ],
+      "branch": null,
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Start with a standalone contract module and tests; request Orchestrator/Dispatcher ownership transfer before integration into shared files."
+    },
+    {
+      "id": "SKILLS-TESTER-001",
+      "title": "Integrate selected Skills into Tester prompts",
+      "priority": "P2",
+      "assignee": "ARENA-2",
+      "status": "blocked",
+      "expected_result": "Pass applicable Tester Skills to the tester prompt path and add a prompt-construction regression test without changing allow-list rules.",
+      "allowed_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "tests/test_skills.py"
+      ],
+      "forbidden_scope": [
+        "ai_team/skills.py",
+        "tests/test_ai_team_orchestrator.py"
+      ],
+      "dependencies": [
+        "RECOVERY-042",
+        "SKILLS-043"
+      ],
+      "branch": null,
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Blocked until Arena-1 releases Orchestrator ownership and GPT-1 confirms the handoff. Existing Skills prompt integration covers Planner/Coder/Reviewer; Tester integration remains separate."
+    },
+    {
+      "id": "INTEGRATION-001",
+      "title": "Cross-PR integration and critical-scenario regression",
+      "priority": "P1",
+      "assignee": "GPT-1",
+      "status": "blocked",
+      "expected_result": "Check compatible bases, conflicts and integrated user scenarios after #42/#43 and Router/Termux/Agent Result PRs are review-ready; prepare a factual GPT-2 handoff.",
+      "allowed_scope": [
+        "coordination/**",
+        "tests/**"
+      ],
+      "forbidden_scope": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "llm_router.py",
+        "ai_team/dispatcher.py"
+      ],
+      "dependencies": [
+        "RECOVERY-042",
+        "SKILLS-043",
+        "RTR-02",
+        "RTR-05",
+        "RTR-07",
+        "RTR-QA-001",
+        "AUT-RESULT-001"
+      ],
+      "branch": null,
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "GPT-1 coordinates integration but cannot merge; GPT-2 retains merge authority."
+    },
+    {
+      "id": "PROVIDER-RACE-044",
+      "title": "Review provider billing mutation race regression test PR #44",
+      "priority": "P1",
+      "assignee": "GPT-1",
+      "status": "review",
+      "expected_result": "Independently review the isolated test that rejects paid→free/unknown billing changes during secret resolution and confirm it never invokes a real transport.",
+      "allowed_scope": [
+        "tests/test_provider_platform_dispatch_races.py"
+      ],
+      "forbidden_scope": [
+        "ai_team/provider_platform.py",
+        "llm_router.py"
+      ],
+      "dependencies": [],
+      "branch": "gpt1/provider-billing-race-regression",
+      "commit": "88688e514b250e6d164cdb44d6141c2330eb41f0",
+      "prs": [
+        44
+      ],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "py_compile succeeded. GitHub Actions jobs had zero steps and failed before execution; full pytest was not run in this session."
+    },
+    {
+      "id": "HISTORY-037",
+      "title": "Track merged AUTONOMY/Telegram/Router integration PR #37",
+      "priority": "P3",
+      "assignee": "GPT-1",
+      "status": "done",
+      "expected_result": "Historical baseline: PR #37 integrated AUTONOMY 3.0, Telegram Supervisor UI and Router hardening into main.",
+      "allowed_scope": [
+        "ai_team/**",
+        "scripts/termux/**",
+        "tests/**"
+      ],
+      "forbidden_scope": [],
+      "dependencies": [],
+      "branch": "integration/termux-validation",
+      "commit": "d00fc09bae9817e07898cac99fdbce267b83f53f",
+      "prs": [
+        37
+      ],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Merged; merge commit 14084fc962f162ef47014b75949553f475543003."
+    },
+    {
+      "id": "HISTORY-038",
+      "title": "Track merged Termux setup/readiness PR #38",
+      "priority": "P3",
+      "assignee": "GPT-1",
+      "status": "done",
+      "expected_result": "Historical baseline: PR #38 added one-command Termux setup and additional recovery/readiness checks on top of #37.",
+      "allowed_scope": [
+        "scripts/termux/**",
+        "scripts/health_check.py",
+        "tests/test_completion_regressions.py"
+      ],
+      "forbidden_scope": [],
+      "dependencies": [],
+      "branch": "feat/complete-ai-team",
+      "commit": "03482628f1acbaf4ebb569de00c14522d91decaa",
+      "prs": [
+        38
+      ],
+      "updated_at": "2026-12-21T16:30:48Z",
+      "lock": null,
+      "notes": "Merged; merge commit 4d97b894c4c37ef7031fcc014b9fc2d07c9061cf. Physical Android reboot and live provider/Telegram checks are not implied."
+    }
+  ],
+  "pull_requests": [
+    {
+      "number": 25,
+      "title": "Harden provider transport and paid dispatch safety",
+      "state": "open",
+      "merged": false,
+      "base": "integration/validate-pr23-pr24",
+      "base_sha": "23f4a2d51f3b3f6962df4b66b0b51454a8ba6e0d",
+      "head": "fix/provider-transport-billing-safety",
+      "head_sha": "24324e5e7568f71e3dac863055dd2993e0a4f14b",
+      "merge_base_sha": "23f4a2d51f3b3f6962df4b66b0b51454a8ba6e0d",
+      "behind_main": 147,
+      "changed_files": [
+        "ai_team/provider_platform.py",
+        "tests/test_provider_platform_security.py"
+      ],
+      "task_id": "PROVIDER-25-PORT",
+      "url": "https://github.com/zigzag523/ai-team/pull/25",
+      "note": "Open, stale-base/diverged; not in main."
+    },
+    {
+      "number": 26,
+      "title": "Harden Router policy, budget validation and cooldown accounting",
+      "state": "open",
+      "merged": false,
+      "base": "integration/validate-pr23-pr24",
+      "base_sha": "23f4a2d51f3b3f6962df4b66b0b51454a8ba6e0d",
+      "head": "fix/router-policy-budget-safety",
+      "head_sha": "7b8eed8c5c48414a32ed5d2ced26addd99a7490c",
+      "merge_base_sha": "23f4a2d51f3b3f6962df4b66b0b51454a8ba6e0d",
+      "behind_main": 147,
+      "changed_files": [
+        "ai_team/router_cooldowns.py",
+        "llm_router.py",
+        "tests/test_llm_router_usage.py",
+        "tests/test_router_reliability.py",
+        "tests/test_universal_router.py"
+      ],
+      "task_id": "ROUTER-26-PORT",
+      "url": "https://github.com/zigzag523/ai-team/pull/26",
+      "note": "Open, stale-base/diverged; main already contains substantial later router protections; carry forward only missing behavior."
+    },
+    {
+      "number": 37,
+      "title": "Integration: AUTONOMY 3.0 + Telegram Supervisor UI + Router hardening",
+      "state": "merged",
+      "merged": true,
+      "base": "main",
+      "base_sha": "f11c237d6fc6e196513429b7c35b868c3bd645af",
+      "head": "integration/termux-validation",
+      "head_sha": "d00fc09bae9817e07898cac99fdbce267b83f53f",
+      "merge_commit_sha": "14084fc962f162ef47014b75949553f475543003",
+      "changed_files": [
+        "79 files (see GitHub PR)"
+      ],
+      "task_id": "HISTORY-037",
+      "url": "https://github.com/zigzag523/ai-team/pull/37",
+      "note": "Merged 2026-12-21; main has moved forward since."
+    },
+    {
+      "number": 38,
+      "title": "Complete AI TEAM: Termux setup and recovery/readiness",
+      "state": "merged",
+      "merged": true,
+      "base": "main",
+      "base_sha": "14084fc962f162ef47014b75949553f475543003",
+      "head": "feat/complete-ai-team",
+      "head_sha": "03482628f1acbaf4ebb569de00c14522d91decaa",
+      "merge_commit_sha": "4d97b894c4c37ef7031fcc014b9fc2d07c9061cf",
+      "changed_files": [
+        "10 files"
+      ],
+      "task_id": "HISTORY-038",
+      "url": "https://github.com/zigzag523/ai-team/pull/38",
+      "note": "Merged 2026-12-21; physical device reboot and live integrations still require separate verification."
+    },
+    {
+      "number": 42,
+      "title": "Safely resume execute-stage Router pauses",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
+      "head": "arena/e92cdc42-ai-team",
+      "head_sha": "8227fa8fb7b66492d49d0bb427379555eea15b37",
+      "changed_files": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "ai_team/dispatcher.py",
+        "tests/test_ai_team_orchestrator.py",
+        "tests/test_autonomy3_dispatcher.py",
+        "tests/test_free_router_guardrails.py"
+      ],
+      "task_id": "RECOVERY-042",
+      "url": "https://github.com/zigzag523/ai-team/pull/42",
+      "note": "Open. Arena-1 remains the confirmed Orchestrator/Dispatcher owner; local Python 3.11 checks reported by author."
+    },
+    {
+      "number": 43,
+      "title": "Add safe data-only Skills system",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
+      "head": "arena/f0f0314a-ai-team",
+      "head_sha": "8ab01c5132d98630a30819da6728242cc9658217",
+      "changed_files": [
+        ".codex/tools/ai_team_orchestrator.py",
+        "ai_team/skills.py",
+        "tests/test_skills.py",
+        "skills/**"
+      ],
+      "task_id": "SKILLS-043",
+      "url": "https://github.com/zigzag523/ai-team/pull/43",
+      "note": "Open. Explicit role allow-list already implemented. Orchestrator diff is frozen pending ownership transfer."
+    },
+    {
+      "number": 44,
+      "title": "Test fail-closed provider billing mutation during dispatch",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
+      "head": "gpt1/provider-billing-race-regression",
+      "head_sha": "88688e514b250e6d164cdb44d6141c2330eb41f0",
+      "changed_files": [
+        "tests/test_provider_platform_dispatch_races.py"
+      ],
+      "task_id": "PROVIDER-RACE-044",
+      "url": "https://github.com/zigzag523/ai-team/pull/44",
+      "note": "Open. Focused test added; py_compile passed; Actions created jobs but none executed; local full pytest unavailable."
+    }
+  ],
+  "ownership": [
+    {
+      "resource": "coordination/**",
+      "owner": "GPT-1",
+      "exclusive": true,
+      "additional": [
+        "GPT-2 (decision authority; review only)"
+      ],
+      "status": "active",
+      "notes": "Coordination documents, registry and validator maintained by GPT-1; updates through PR."
+    },
+    {
+      "resource": "AGENTS.md",
+      "owner": "GPT-1",
+      "exclusive": true,
+      "additional": [
+        "GPT-2 (review)"
+      ],
+      "status": "active",
+      "notes": "Coordination protocol entry is maintained with the coordination PR."
+    },
+    {
+      "resource": ".codex/tools/ai_team_orchestrator.py",
+      "owner": "ARENA-1",
+      "exclusive": true,
+      "additional": [
+        "ARENA-2 (existing PR #43 hunk frozen; no edits)",
+        "GPT-5 (future integration by explicit handoff only)"
+      ],
+      "status": "active",
+      "notes": "PR #42 is active. PR #43 also contains an unmerged prompt-integration diff for this file; Arena-2 has been instructed not to edit it until GPT-1 confirms transfer. No verified handoff exists yet."
+    },
+    {
+      "resource": "ai_team/dispatcher.py",
+      "owner": "ARENA-1",
+      "exclusive": true,
+      "additional": [
+        "GPT-5 (future integration by explicit handoff only)"
+      ],
+      "status": "active",
+      "notes": "Part of PR #42 ownership."
+    },
+    {
+      "resource": "tests/test_ai_team_orchestrator.py",
+      "owner": "ARENA-1",
+      "exclusive": true,
+      "additional": [],
+      "status": "active",
+      "notes": "PR #42 tests."
+    },
+    {
+      "resource": "tests/test_autonomy3_dispatcher.py",
+      "owner": "ARENA-1",
+      "exclusive": true,
+      "additional": [],
+      "status": "active",
+      "notes": "PR #42 tests."
+    },
+    {
+      "resource": "tests/test_free_router_guardrails.py",
+      "owner": "ARENA-1",
+      "exclusive": true,
+      "additional": [],
+      "status": "active",
+      "notes": "PR #42 tests."
+    },
+    {
+      "resource": "ai_team/skills.py",
+      "owner": "ARENA-2",
+      "exclusive": true,
+      "additional": [],
+      "status": "active",
+      "notes": "Skills implementation; PR #43."
+    },
+    {
+      "resource": "tests/test_skills.py",
+      "owner": "ARENA-2",
+      "exclusive": true,
+      "additional": [],
+      "status": "active",
+      "notes": "Skills regression tests; PR #43."
+    },
+    {
+      "resource": "skills/**",
+      "owner": "ARENA-2",
+      "exclusive": true,
+      "additional": [],
+      "status": "active",
+      "notes": "Built-in data-only skill definitions; PR #43."
+    },
+    {
+      "resource": "llm_router.py",
+      "owner": "GPT-3",
+      "exclusive": true,
+      "additional": [],
+      "status": "reserved",
+      "notes": "Router source ownership for RTR tasks after stage 1; no active implementation claim yet."
+    },
+    {
+      "resource": "ai_team/router_cooldowns.py",
+      "owner": "GPT-3",
+      "exclusive": true,
+      "additional": [],
+      "status": "reserved",
+      "notes": "Router cooldown source only if a confirmed RTR task requires it."
+    },
+    {
+      "resource": "tests/test_universal_router.py",
+      "owner": "GPT-4",
+      "exclusive": true,
+      "additional": [],
+      "status": "reserved",
+      "notes": "Router QA only; no production source edits."
+    },
+    {
+      "resource": "tests/test_llm_router_usage.py",
+      "owner": "GPT-4",
+      "exclusive": true,
+      "additional": [],
+      "status": "reserved",
+      "notes": "Router budget/ledger QA only."
+    },
+    {
+      "resource": "tests/test_router_reliability.py",
+      "owner": "GPT-4",
+      "exclusive": true,
+      "additional": [],
+      "status": "reserved",
+      "notes": "Router reliability QA only."
+    },
+    {
+      "resource": "scripts/termux/**",
+      "owner": "GPT-6",
+      "exclusive": true,
+      "additional": [],
+      "status": "reserved",
+      "notes": "Termux setup, boot hooks and validation; first compare against merged #37/#38."
+    },
+    {
+      "resource": "scripts/health_check.py",
+      "owner": "GPT-6",
+      "exclusive": true,
+      "additional": [],
+      "status": "reserved",
+      "notes": "Termux readiness/doctor checks."
+    },
+    {
+      "resource": "tests/test_completion_regressions.py",
+      "owner": "GPT-6",
+      "exclusive": true,
+      "additional": [],
+      "status": "reserved",
+      "notes": "Termux/startup regression tests, limited to A-01…A-06."
+    },
+    {
+      "resource": "ai_team/agent_result.py",
+      "owner": "GPT-5",
+      "exclusive": true,
+      "additional": [],
+      "status": "reserved",
+      "notes": "New Agent Result Contract module only."
+    },
+    {
+      "resource": "tests/test_agent_result.py",
+      "owner": "GPT-5",
+      "exclusive": true,
+      "additional": [],
+      "status": "reserved",
+      "notes": "Agent Result Contract tests."
+    },
+    {
+      "resource": "tests/test_provider_platform_dispatch_races.py",
+      "owner": "GPT-1",
+      "exclusive": true,
+      "additional": [],
+      "status": "active",
+      "notes": "Isolated PR #44 test; no production provider source edit."
+    },
+    {
+      "resource": "ai_team/provider_platform.py",
+      "owner": "GPT-1",
+      "exclusive": true,
+      "additional": [
+        "GPT-3 (review only if requested)"
+      ],
+      "status": "review_only",
+      "notes": "PR #25 review/triage only; do not edit until ownership is explicitly assigned."
+    },
+    {
+      "resource": "tests/test_provider_platform_security.py",
+      "owner": "GPT-1",
+      "exclusive": true,
+      "additional": [
+        "GPT-4 (no edits without transfer)"
+      ],
+      "status": "review_only",
+      "notes": "PR #25 proposed test file; review only while old-base port is decided."
+    }
+  ],
+  "decisions": [
+    {
+      "id": "D-0001",
+      "date": "2026-12-21",
+      "class": "owner-approved governance constraint",
+      "decision": "GPT-2 remains final authority for architecture, priority changes, policy changes, conflict resolution, critical ownership transfers, and PR merges. GPT-1 coordinates execution and records.",
+      "reason": "Explicit project operating instructions.",
+      "consequences": "Executors may propose changes but cannot self-authorize architecture changes, critical ownership transfers, or merges.",
+      "applies_to": [
+        "GPT-1",
+        "GPT-2",
+        "GPT-3",
+        "GPT-4",
+        "GPT-5",
+        "GPT-6",
+        "ARENA-1",
+        "ARENA-2"
+      ],
+      "source": "Owner-supplied task instructions; not represented as a new GPT-2 architecture vote."
+    },
+    {
+      "id": "D-0002",
+      "date": "2026-12-21",
+      "class": "owner-approved safety constraint",
+      "decision": "Free-first is mandatory. No paid API/routes/models, no Tooken Club, and no bypass of Router, Budget, or Policy limits without explicit owner approval; current work uses free-only behavior.",
+      "reason": "Cost and authorization boundaries must remain fail-closed.",
+      "consequences": "Unknown billing/permissions must fail closed. Tests use mocks; no real paid requests.",
+      "applies_to": [
+        "GPT-1",
+        "GPT-2",
+        "GPT-3",
+        "GPT-4",
+        "GPT-5",
+        "GPT-6",
+        "ARENA-1",
+        "ARENA-2"
+      ],
+      "source": "Owner-supplied task instructions and repository AGENTS.md."
+    },
+    {
+      "id": "D-0003",
+      "date": "2026-12-21",
+      "class": "owner-approved repository governance",
+      "decision": "Do not modify main directly, force-push, or merge PRs without GPT-2's separate approval. An open PR is not part of main.",
+      "reason": "Preserve reviewability, branch protection and explicit integration authority.",
+      "consequences": "Implementation changes are made on separate branches and proposed as PRs; all status snapshots distinguish main from open PR heads.",
+      "applies_to": [
+        "GPT-1",
+        "GPT-2",
+        "GPT-3",
+        "GPT-4",
+        "GPT-5",
+        "GPT-6",
+        "ARENA-1",
+        "ARENA-2"
+      ],
+      "source": "Owner-supplied task instructions and repository AGENTS.md."
+    }
+  ],
+  "status_rules": {
+    "allowed": [
+      "backlog",
+      "ready",
+      "in_progress",
+      "blocked",
+      "review",
+      "done"
+    ],
+    "stale_after_days": 3,
+    "claim_confirmation_required": true
+  }
+}

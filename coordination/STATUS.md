@@ -1,0 +1,54 @@
+# AI Team — Current Status
+
+**Snapshot updated:** 2026-12-21T16:30:48Z (UTC)  
+**Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)  
+**Current main:** [`9487f082a985894e6ca5d4a548ecb81f657e64c5`](https://github.com/zigzag523/ai-team/commit/9487f082a985894e6ca5d4a548ecb81f657e64c5)  
+**Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45)
+
+> This snapshot distinguishes the merged main branch from open pull requests. An open PR is not part of main until it is merged.
+
+## Main baseline
+
+The current `main` ref was fetched from GitHub and points to `9487f082a985894e6ca5d4a548ecb81f657e64c5`. The repository tree on this SHA did not contain a `coordination/` directory before this change.
+
+## Merged baseline
+
+- **PR #37** — merged. Integrated AUTONOMY 3.0 Supervisor/Dispatcher, Telegram Supervisor UI and Router reliability changes. Merge commit: `14084fc962f162ef47014b75949553f475543003`.
+- **PR #38** — merged. Added Termux setup/startup and further recovery/readiness changes. Merge commit: `4d97b894c4c37ef7031fcc014b9fc2d07c9061cf`.
+
+These changes are already represented in main; A-01–A-06 must be checked against them before any new patch is proposed. A merge does not prove physical Android reboot, live provider API, or Telegram integration tests were performed.
+
+## Open pull requests — not in main
+
+| PR | State | Branch / HEAD | Base | Current disposition |
+|---|---|---|---|---|
+| [#25](https://github.com/zigzag523/ai-team/pull/25) | open | `fix/provider-transport-billing-safety` / `24324e5e7568` | `integration/validate-pr23-pr24` | Provider Platform hardening; diverged from main, 147 commits behind. Carry forward only missing behavior. |
+| [#26](https://github.com/zigzag523/ai-team/pull/26) | open | `fix/router-policy-budget-safety` / `7b8eed8c5c48` | `integration/validate-pr23-pr24` | Router policy/budget/cooldown; diverged from main, 147 commits behind. Do not merge/cherry-pick wholesale. |
+| [#42](https://github.com/zigzag523/ai-team/pull/42) | open | `arena/e92cdc42-ai-team` / `8227fa8fb7b6` | `main` | Arena-1 execute-stage recovery. Arena-1 still owns Orchestrator/Dispatcher pending final evidence and explicit handoff. |
+| [#43](https://github.com/zigzag523/ai-team/pull/43) | open | `arena/f0f0314a-ai-team` / `8ab01c5132d9` | `main` | Arena-2 Skills. Role allow-list is already implemented; Orchestrator diff is frozen until handoff. |
+| [#44](https://github.com/zigzag523/ai-team/pull/44) | open | `gpt1/provider-billing-race-regression` / `88688e514b25` | `main` | GPT-1 isolated provider billing race test; py_compile passed, full pytest not locally run. |
+
+## Implemented / known-good baseline
+
+- AUTONOMY 3.0, Supervisor/Dispatcher and Telegram Supervisor integration are included through merged #37/#38.
+- Termux one-command setup and offline validation tooling were introduced in #38; actual Android reboot and live integration validation remain separate physical checks.
+- Current main has role validation in Router configuration: `ModelRouter.generate` checks `role in ROLES`, and config loading validates `paid_roles`. RTR-03 is currently treated as verified/no defect reproduced, not an open implementation defect.
+- PR #43 already has a real Skills role allow-list `planner/coder/reviewer/tester`, with regression tests rejecting `admin` and `system`; do not duplicate it.
+
+## Current stage and blockers
+
+1. Finish PR #42 and obtain explicit Orchestrator/Dispatcher ownership handoff from Arena-1.
+2. Finish PR #43 within Arena-2-owned Skills files. Do not modify Orchestrator until handoff.
+3. Router work is queued: confirmed RTR-02, RTR-05 and RTR-07. GPT-4 owns corresponding tests. RTR-03 is verification-only unless a bypass is reproduced.
+4. GPT-6 must first compare A-01–A-06 with merged #37/#38, then fix only demonstrated gaps.
+5. GPT-5 starts the Agent Result Contract vertical slice in new files; Orchestrator integration waits for explicit ownership transfer.
+6. GitHub Actions on this repository has produced runs/jobs that fail before execution due account billing/spending-limit annotations. Treat this as an infrastructure blocker, not a code-test result. Local tests remain required.
+
+## Next priorities
+
+- Stage 1: finish/review #42 and #43, release shared-file ownership explicitly.
+- Stage 2: implement Router RTR-02/RTR-05/RTR-07 with GPT-4 regression coverage; carry over only missing pieces of #25/#26.
+- Stage 3: Termux A-01–A-06 and Agent Result Contract; then Skills→Tester integration after Orchestrator release.
+- Stage 4: integrate compatible PRs, run full local suite, verify user scenarios and provide GPT-2 a merge decision package.
+
+See [TASKS.md](TASKS.md), [OWNERSHIP.md](OWNERSHIP.md), [DECISIONS.md](DECISIONS.md), and [PROTOCOL.md](PROTOCOL.md).

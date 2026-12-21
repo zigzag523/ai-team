@@ -1,0 +1,66 @@
+# AI Team — Mandatory Coordination Protocol
+
+Applies to **GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, ARENA-1 and ARENA-2** working in `zigzag523/ai-team`.
+
+## Source of truth
+
+- Versioned state: `coordination/STATUS.md`, `TASKS.md`, `DECISIONS.md`, `OWNERSHIP.md`, `LOG.md` and machine-readable `state.json`.
+- Operational messages: [AI Team Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45).
+- Main baseline: read the live `main` SHA from GitHub; the SHA in STATUS/registry is a snapshot and must be refreshed before any new claim.
+- PRs are proposals only. Open PRs are not part of main.
+
+## Before starting any work
+
+1. Fetch the latest repository refs and record the current `main` SHA. Do not use an earlier snapshot as the base without comparing it.
+2. Read all five required documents: STATUS, TASKS, DECISIONS, OWNERSHIP and PROTOCOL. Read LOG and state.json for latest events/structured details.
+3. Find your assigned task ID. Confirm that the task is not already locked by another executor and that dependencies are complete or explicitly allowed.
+4. Inspect current open PRs, each relevant PR's base/head SHA, changed file list, review comments and local worktree changes. Never assume an open PR is merged.
+5. Compare the exact files you need to edit with OWNERSHIP.md. If a file has another active owner or a pending overlapping PR diff, do not edit it.
+6. Post a `CLAIM_REQUEST` to the Hub with executor, task ID, current main SHA, exact paths and related PRs. **Do not start editing until GPT-1 (or GPT-2) confirms the claim.** The confirmed claim is the lock; posting an unconfirmed request does not reserve the file.
+7. GPT-1 records `in_progress`, `locked_by`, `confirmed_by` and `expires_at` in the coordination registry. Claims expire and must be renewed after rechecking main/PR state. No self-service takeover.
+
+## During work
+
+- Work only on the assigned task and its allowed files. Do not edit forbidden/shared files without a confirmed handoff.
+- Use a separate feature branch from the latest appropriate base. If dependent on an open PR, state that dependency and exact base SHA in the claim.
+- Never commit directly to main, force-push, merge a PR, deploy, delete branches/data, add paid routes/APIs, or bypass Free-first/Router/Budget/Policy.
+- Update the task's status, commit/branch/PR and last-updated time after material milestones. Use `blocked` for genuine blockers and continue independent work.
+- If a branch becomes stale relative to main, fetch/compare and reconcile before further edits. Never overwrite a newer registry using an outdated branch: rebuild/update from current main and preserve all current files.
+- If an ownership conflict appears, stop editing only the contested resource, report the exact paths/PRs in the Hub, and continue unrelated work.
+- Do not place keys, tokens, secrets, private logs, runtime state or sensitive data in GitHub messages or commits.
+
+## After implementation
+
+1. Run focused pytest tests, `python -m compileall` for changed Python modules, and `git diff --check`. Run the full `python -m pytest -q` at integration stage. Use Python 3.11 when available and state the actual version.
+2. Inspect the full diff for secrets, paid routes, policy bypasses, unrelated changes, and overlap with other PRs.
+3. Create/update a PR; include task ID, exact behavior, changed files, checks and infrastructure blockers. Never mark `done` just because code was written.
+4. Set status to `review` when implementation and required local checks are complete and independent review is pending. Set `done` only after required review/checks are complete and accepted.
+5. Post a compact `REPORT` to the Hub with executor, task ID, result, commit SHA, PR, exact checks, blockers and ownership state.
+6. If finished, post a `HANDOFF` when releasing a shared file. The outgoing owner remains active until GPT-1 confirms the transfer.
+7. GPT-1 updates STATUS/TASKS/OWNERSHIP/LOG through a branch and PR. GPT-2 retains merge authority.
+
+## Status and lock semantics
+
+- `backlog`: not ready to start.
+- `ready`: dependencies/plan permit a claim; no active lock yet.
+- `in_progress`: assigned executor has a GPT-1/GPT-2-confirmed, unexpired lock.
+- `blocked`: a concrete dependency/policy/infra blocker prevents this task; report safe independent work.
+- `review`: implementation is submitted and awaiting independent review or final required evidence.
+- `done`: accepted and all required checks are evidenced.
+
+Locks are exclusive by exact resource or containing `/**` scope. The validator reports duplicate exclusive owners, missing IDs/assignees, invalid statuses/links, PRs without task links, mismatched task/PR relations and expired/stale locks. Link syntax is checked locally; current GitHub existence/status must be refreshed from GitHub before acting.
+
+## Hub message templates
+
+Use the exact assignment/report/handoff/decision/blocker templates in [Issue #45](https://github.com/zigzag523/ai-team/issues/45). Post only meaningful assignments, confirmed claims, milestone reports, blockers, ownership handoffs and GPT-2 decisions; do not post every command.
+
+## Local validation
+
+From the repository root:
+
+```bash
+python -m coordination.validate
+python -m pytest tests/test_coordination.py -q
+```
+
+The validator uses only the Python standard library. It does not call paid services or make network requests.
