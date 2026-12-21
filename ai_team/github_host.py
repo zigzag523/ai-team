@@ -10,16 +10,20 @@ Rules:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 DEFAULT_TIMEOUT = 60
 CLONE_TIMEOUT = 600
 MAX_OUTPUT_BYTES = 256 * 1024
-LOGIN_RE = re.compile(r"Logged in to\s+\S+\s+as\s+([A-Za-z0-9-]+)")
+LOGIN_RE = re.compile(r"Logged in to\s+\S+\s+(?:as|account)\s+([A-Za-z0-9-]+)")
+GITHUB_TOKEN_RE = re.compile(r"^(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})$")
+MAX_TOKEN_BYTES = 8 * 1024
 
 
 class GitHubHostError(RuntimeError):
@@ -30,12 +34,47 @@ def gh_path() -> str | None:
     return shutil.which("gh")
 
 
+def token_path() -> Path:
+    """Private local storage for a GitHub PAT; never part of the project registry."""
+    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).expanduser()
+    return base / "ai-team" / "github-token"
+
+
+def _load_stored_token() -> str | None:
+    path = token_path()
+    if not path.exists():
+        return None
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_TOKEN_BYTES:
+        raise GitHubHostError("Файл GitHub API-токена небезопасен или повреждён.")
+    if os.name == "posix" and path.stat().st_mode & 0o077:
+        raise GitHubHostError("Небезопасные права GitHub API-токена; требуются chmod 600.")
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        raise GitHubHostError("Не удалось прочитать GitHub API-токен.") from None
+    if not GITHUB_TOKEN_RE.fullmatch(value):
+        raise GitHubHostError("Сохранённый GitHub API-токен имеет неверный формат.")
+    return value
+
+
+def _command_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    if not env.get("GH_TOKEN"):
+        token = _load_stored_token()
+        if token:
+            env["GH_TOKEN"] = token
+    if overrides:
+        env.update(overrides)
+    return env
+
+
 def _run(args: list[str], *, timeout: int = DEFAULT_TIMEOUT,
-         cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+         cwd: Path | None = None,
+         env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     try:
         process = subprocess.run(
-            args, cwd=str(cwd) if cwd else None, capture_output=True, text=True,
-            timeout=timeout, check=False,
+            args, cwd=str(cwd) if cwd else None, env=_command_env(env),
+            capture_output=True, text=True, timeout=timeout, check=False,
         )
     except FileNotFoundError as exc:
         raise GitHubHostError("Команда gh не найдена. Установи GitHub CLI.") from exc
@@ -45,6 +84,59 @@ def _run(args: list[str], *, timeout: int = DEFAULT_TIMEOUT,
     stderr = (process.stderr or "")[:MAX_OUTPUT_BYTES]
     return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
 
+
+def save_api_token(token: str) -> str:
+    """Validate a PAT against GitHub, then store it privately for gh API calls.
+
+    The token is supplied only through the child process environment (GH_TOKEN),
+    never argv, stdout/stderr, the project registry, or the Telegram inbox.
+    """
+    value = token.strip() if isinstance(token, str) else ""
+    if not GITHUB_TOKEN_RE.fullmatch(value):
+        raise GitHubHostError(
+            "Ожидается GitHub token формата ghp_… или github_pat_… (без пробелов)."
+        )
+    executable = gh_path()
+    if executable is None:
+        raise GitHubHostError("GitHub CLI (gh) не установлен. Установи его в Termux: pkg install gh.")
+    process = _run(
+        [executable, "api", "user", "--jq", ".login"],
+        timeout=30,
+        env={"GH_TOKEN": value},
+    )
+    login = (process.stdout or "").strip()
+    if process.returncode != 0 or not re.fullmatch(r"[A-Za-z0-9-]{1,39}", login):
+        raise GitHubHostError(
+            "GitHub отклонил токен или у него нет доступа к профилю. Проверь токен и его срок действия."
+        )
+
+    path = token_path()
+    parent = path.parent
+    if parent.is_symlink() or path.is_symlink():
+        raise GitHubHostError("Путь хранения GitHub API-токена содержит symlink.")
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(parent, 0o700)
+    fd, temp_name = tempfile.mkstemp(prefix=".github-token-", dir=str(parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(value + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, path)
+        os.chmod(path, 0o600)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+    return login
+
+
+def has_api_token() -> bool:
+    """Return a boolean only; never expose token contents."""
+    try:
+        return bool(os.environ.get("GH_TOKEN") or _load_stored_token())
+    except GitHubHostError:
+        return False
 
 def auth_status() -> dict[str, Any]:
     """Только флаги и login; токен не читается и не выводится никогда."""
@@ -57,6 +149,13 @@ def auth_status() -> dict[str, Any]:
     if match:
         login = match.group(1)
     authorized = process.returncode == 0 and login is not None
+    if not authorized and (os.environ.get("GH_TOKEN") or has_api_token()):
+        # gh auth status wording varies between CLI releases; verify the token
+        # independently through the authenticated GitHub user endpoint.
+        api = _run(["gh", "api", "user", "--jq", ".login"], timeout=30)
+        candidate = (api.stdout or "").strip()
+        if api.returncode == 0 and re.fullmatch(r"[A-Za-z0-9-]{1,39}", candidate):
+            login, authorized = candidate, True
     return {"available": True, "authorized": authorized, "login": login}
 
 
