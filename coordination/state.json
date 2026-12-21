@@ -42,14 +42,14 @@
       ],
       "dependencies": [],
       "branch": "feature/coordination-hub",
-      "commit": "041819286bd1db6273eb00fce471b62698a0a5cb",
+      "commit": "184064064a108e143900f6df1b25730e3972becb",
       "prs": [
         46
       ],
-      "updated_at": "2026-12-21T16:39:00Z",
+      "updated_at": "2026-12-21T16:40:00Z",
       "lock": null,
-      "notes": "Implementation submitted in PR #46; registry's commit link records the last observed PR head before this snapshot commit. Re-read the live PR head before acting.",
-      "commit_url": "https://github.com/zigzag523/ai-team/commit/041819286bd1db6273eb00fce471b62698a0a5cb",
+      "notes": "Implementation submitted in PR #46; commit points to the latest observed implementation snapshot. Re-read live PR metadata before taking follow-up action.",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/184064064a108e143900f6df1b25730e3972becb",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/feature/coordination-hub"
     },
     {
@@ -867,7 +867,7 @@
       "base": "main",
       "base_sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
       "head": "feature/coordination-hub",
-      "head_sha": "041819286bd1db6273eb00fce471b62698a0a5cb",
+      "head_sha": "184064064a108e143900f6df1b25730e3972becb",
       "changed_files": [
         "AGENTS.md",
         "coordination/DECISIONS.md",
@@ -883,7 +883,7 @@
       ],
       "task_id": "COORD-001",
       "url": "https://github.com/zigzag523/ai-team/pull/46",
-      "note": "Open coordination implementation PR; state snapshot records the last observed head immediately before this registry refresh.",
+      "note": "Open coordination implementation PR; ownership-aware registry and validator included; state snapshot records the last observed PR head before this snapshot update.",
       "ownership_checked": true,
       "file_owners": {
         "AGENTS.md": "GPT-1",
