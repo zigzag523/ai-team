@@ -1,6 +1,6 @@
 # AI Team — Current Status
 
-**Snapshot updated:** 2026-12-21T17:07:03Z (UTC)
+**Snapshot updated:** 2026-12-21T17:11:17Z (UTC)
 **Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)
 **Current main:** [`9487f082a985894e6ca5d4a548ecb81f657e64c5`](https://github.com/zigzag523/ai-team/commit/9487f082a985894e6ca5d4a548ecb81f657e64c5)
 **Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45)
@@ -17,7 +17,7 @@ The current `main` ref was fetched from GitHub and points to `9487f082a985894e6c
 
 ## PR #46 SHA snapshot rule
 
-The stored PR #46 SHA is a **last-verified snapshot**, not a self-referential claim about the commit that writes this snapshot. GitHub reported branch HEAD `291f1fa9a47aa2a577326b8690e9a14ecf180d5b` at `2026-12-21T17:07:03Z` (UTC). The coordination update itself advances the branch; therefore this SHA/time pair intentionally records the last externally observed HEAD immediately before this update. Always fetch the live PR head before a new action or review; update `state.json` and this row together on the next refresh.
+The stored PR #46 SHA is a **last-verified snapshot**, not a self-referential claim about the commit that writes this snapshot. GitHub reported branch HEAD `7de4d27d142c0d96868a093438917a16dfe955c2` at `2026-12-21T17:11:17Z` (UTC). The coordination update itself advances the branch; therefore this SHA/time pair intentionally records the last externally observed HEAD immediately before this update. Always fetch the live PR head before a new action or review; update `state.json` and this row together on the next refresh.
 
 ## Merged baseline
 
@@ -35,7 +35,7 @@ These changes are already represented in main; A-01–A-06 must be checked again
 | [#42](https://github.com/zigzag523/ai-team/pull/42) | open | `arena/e92cdc42-ai-team` / `8227fa8fb7b6` | `main` | Arena-1 submitted for review; Orchestrator released to Arena-2 only for SKILLS-TESTER-001. Arena-1 retains Dispatcher and three PR #42 test files. |
 | [#43](https://github.com/zigzag523/ai-team/pull/43) | open | `arena/f0f0314a-ai-team` / `8ab01c5132d9` | `main` | Arena-2 Skills submitted for review; role allow-list is implemented in `8ab01c5`; existing Orchestrator hunk stays frozen. |
 | [#44](https://github.com/zigzag523/ai-team/pull/44) | open | `gpt1/provider-billing-race-regression` / `88688e514b25` | `main` | GPT-1 isolated provider billing race test; py_compile passed, full pytest not locally run. |
-| [#46](https://github.com/zigzag523/ai-team/pull/46) | open | `feature/coordination-hub` / last-verified `291f1fa9a47aa2a577326b8690e9a14ecf180d5b` at `2026-12-21T17:07:03Z` (pre-snapshot commit) | `main` | Coordination docs, state registry, scoped PR-file validator and regressions; awaiting independent GPT-2 review. SHA is timestamped last-verified state, not resulting branch HEAD. |
+| [#46](https://github.com/zigzag523/ai-team/pull/46) | open | `feature/coordination-hub` / last-verified `7de4d27d142c0d96868a093438917a16dfe955c2` at `2026-12-21T17:11:17Z` (pre-snapshot commit) | `main` | Coordination docs, state registry, scoped PR-file validator and regressions; awaiting independent GPT-2 review. SHA is timestamped last-verified state, not resulting branch HEAD. |
 
 ## Implemented / known-good baseline
 

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-21T17:07:03Z",
+  "updated_at": "2026-12-21T17:11:17Z",
   "main": {
     "ref": "main",
     "sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
@@ -42,14 +42,14 @@
       ],
       "dependencies": [],
       "branch": "feature/coordination-hub",
-      "commit": "291f1fa9a47aa2a577326b8690e9a14ecf180d5b",
+      "commit": "7de4d27d142c0d96868a093438917a16dfe955c2",
       "prs": [
         46
       ],
-      "updated_at": "2026-12-21T17:07:03Z",
+      "updated_at": "2026-12-21T17:11:17Z",
       "lock": null,
-      "notes": "Submitted for independent GPT-2 review in open PR #46. The recorded commit/head is the last GitHub-observed branch HEAD at 2026-12-21T17:07:03Z; this coordination snapshot commit advances the branch. Treat head_sha as a timestamped last-verified observation, not as the resulting commit SHA; fetch the live PR head before each new action.",
-      "commit_url": "https://github.com/zigzag523/ai-team/commit/291f1fa9a47aa2a577326b8690e9a14ecf180d5b",
+      "notes": "Submitted for independent GPT-2 review in open PR #46. The recorded SHA is the last GitHub-observed branch HEAD at 2026-12-21T17:11:17Z; the snapshot commit created from that observation advances the branch. It is not a claim about the resulting HEAD. Fetch the live PR head before every new action.",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/7de4d27d142c0d96868a093438917a16dfe955c2",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/feature/coordination-hub"
     },
     {
@@ -58,7 +58,7 @@
       "priority": "P1",
       "assignee": "ARENA-1",
       "status": "review",
-      "expected_result": "Finalize the bounded execute-stage snapshot/resume and watch/cooldown changes; provide exact final SHA and required local checks, then release Orchestrator/Dispatcher ownership.",
+      "expected_result": "Submit the completed execute-stage snapshot/resume and watch/cooldown changes in PR #42 for independent review. Orchestrator ownership is released by GPT-2 D-0004; Arena-1 retains Dispatcher and the three PR #42 test files until separate handoffs.",
       "allowed_scope": [
         "ai_team/dispatcher.py",
         "tests/test_ai_team_orchestrator.py",
@@ -882,7 +882,7 @@
       "base": "main",
       "base_sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
       "head": "feature/coordination-hub",
-      "head_sha": "291f1fa9a47aa2a577326b8690e9a14ecf180d5b",
+      "head_sha": "7de4d27d142c0d96868a093438917a16dfe955c2",
       "changed_files": [
         "AGENTS.md",
         "coordination/DECISIONS.md",
@@ -898,7 +898,7 @@
       ],
       "task_id": "COORD-001",
       "url": "https://github.com/zigzag523/ai-team/pull/46",
-      "note": "Open; not merged. head_sha is the last GitHub-observed branch HEAD at 2026-12-21T17:07:03Z, before this coordination snapshot commit. It is not a claim about the resulting commit; refresh the live PR head before acting. Awaiting independent GPT-2 review.",
+      "note": "Open; not merged. head_sha is the last GitHub-observed branch HEAD at 2026-12-21T17:11:17Z, before this coordinated snapshot commit. It is not a claim about the resulting HEAD; refresh the live PR head before acting. Awaiting independent GPT-2 review.",
       "ownership_checked": true,
       "file_owners": {
         "AGENTS.md": "GPT-1",
@@ -913,7 +913,7 @@
         "coordination/validate.py": "GPT-1",
         "tests/test_coordination.py": "GPT-1"
       },
-      "head_sha_checked_at": "2026-12-21T17:07:03Z",
+      "head_sha_checked_at": "2026-12-21T17:11:17Z",
       "head_sha_semantics": "last_verified_snapshot"
     }
   ],
