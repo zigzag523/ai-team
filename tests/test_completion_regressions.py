@@ -1,0 +1,331 @@
+"""Regression tests for AI TEAM completion fixes.
+
+Covers:
+1. Multi-route readiness and auth recovery in ai_team.config_health.
+2. Dispatcher handling of local daily Router budget, billing and uncertain stops.
+3. Orchestrator _watch_delay safety for uncertain_result and local daily budget.
+4. Telegram controller resilience when startup setMyCommands fails transiently.
+5. One-command Termux setup script (scripts/termux/setup.sh) offline behavior.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import ai_team.config_health as config_health
+import ai_team.dispatcher as disp
+import ai_team.notify as notify_mod
+import ai_team.telegram_controller as tg
+from ai_team.task_store import TaskStore
+
+TEAM_ROOT = Path(__file__).resolve().parents[1]
+GEMINI_ROUTE = {"provider": "gemini", "model": "gemini-3.5-flash-lite"}
+OPENROUTER_ROUTE = {"provider": "openrouter", "model": "openrouter/free"}
+
+
+def _load_orchestrator():
+    spec = importlib.util.spec_from_file_location(
+        "ai_team_orchestrator_completion_tests",
+        TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class _IsolatedEnvCase(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self._old_env = dict(os.environ)
+        self.xdg_config = Path(self.temp.name) / "config"
+        self.xdg_state = Path(self.temp.name) / "state"
+        self.xdg_config.mkdir()
+        self.xdg_state.mkdir()
+        os.environ["XDG_CONFIG_HOME"] = str(self.xdg_config)
+        os.environ["XDG_STATE_HOME"] = str(self.xdg_state)
+        os.environ.pop("AI_TEAM_ENV_FILE", None)
+        for name in ("GEMINI_API_KEY", "OPENROUTER_API_KEY"):
+            os.environ.pop(name, None)
+        self._reset_loader()
+
+        def restore():
+            os.environ.clear()
+            os.environ.update(self._old_env)
+            self._reset_loader()
+
+        self.addCleanup(restore)
+
+    @staticmethod
+    def _reset_loader():
+        config_health._env_loaded = False
+        config_health._env_files_loaded = ()
+
+    @property
+    def config_dir(self) -> Path:
+        path = self.xdg_config / "ai-team"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def state_dir(self) -> Path:
+        path = self.xdg_state / "ai-team"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def write_policy(self, roles: dict) -> None:
+        (self.config_dir / "ai-team-policy.json").write_text(
+            json.dumps({"schema_version": 1, "router_free_routes": roles}),
+            encoding="utf-8",
+        )
+
+    def write_router(self, roles: dict) -> None:
+        (self.config_dir / "router.json").write_text(
+            json.dumps({"schema_version": 1, "roles": roles}),
+            encoding="utf-8",
+        )
+
+    def write_cooldowns(self, routes: dict) -> None:
+        (self.state_dir / "router-cooldowns.json").write_text(
+            json.dumps({"schema_version": 1, "routes": routes}),
+            encoding="utf-8",
+        )
+
+
+class MultiRouteConfigHealthTests(_IsolatedEnvCase):
+    def test_partial_cooldown_keeps_role_ready(self):
+        os.environ["GEMINI_API_KEY"] = "g-key"
+        os.environ["OPENROUTER_API_KEY"] = "o-key"
+        routes = [dict(GEMINI_ROUTE), dict(OPENROUTER_ROUTE)]
+        self.write_policy({"planner": routes})
+        self.write_router({"planner": routes})
+        self.write_cooldowns({
+            "gemini/gemini-3.5-flash-lite": {
+                "failures": 1, "status": 429, "retry_at": time.time() + 600,
+            }
+        })
+        health = config_health.role_route_health("planner")
+        self.assertTrue(health["ready"])
+        self.assertEqual(len(health["cooldown"]), 1)
+        self.assertTrue(any("часть маршрутов в cooldown (1/2)" in p for p in health["problems"]))
+
+    def test_partial_missing_key_keeps_role_ready_and_auth_recovered(self):
+        os.environ["GEMINI_API_KEY"] = "g-key"
+        routes = [dict(GEMINI_ROUTE), dict(OPENROUTER_ROUTE)]
+        self.write_policy({"planner": routes})
+        self.write_router({"planner": routes})
+        health = config_health.role_route_health("planner")
+        self.assertTrue(health["ready"])
+        self.assertEqual(len(health["key_missing"]), 1)
+        self.assertTrue(config_health.auth_error_recovered("planner"))
+
+    def test_all_keyed_routes_in_cooldown_reports_not_ready(self):
+        os.environ["GEMINI_API_KEY"] = "g-key"
+        os.environ["OPENROUTER_API_KEY"] = "o-key"
+        routes = [dict(GEMINI_ROUTE), dict(OPENROUTER_ROUTE)]
+        self.write_policy({"planner": routes})
+        self.write_router({"planner": routes})
+        future = time.time() + 600
+        self.write_cooldowns({
+            "gemini/gemini-3.5-flash-lite": {"failures": 1, "status": 429, "retry_at": future},
+            "openrouter/openrouter/free": {"failures": 1, "status": 429, "retry_at": future},
+        })
+        health = config_health.role_route_health("planner")
+        self.assertFalse(health["ready"])
+        self.assertTrue(any("все совпавшие маршруты в cooldown" in p for p in health["problems"]))
+
+
+class DispatcherRouterSafetyTests(_IsolatedEnvCase):
+    def _make_dispatcher(self):
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir(exist_ok=True)
+        self.calls: list[list[str]] = []
+        self.events: list[str] = []
+        notifier = notify_mod.Notifier(
+            self.root,
+            sender=lambda event, _text: self.events.append(event),
+            now=lambda: 1_000_000.0,
+        )
+        return disp.Dispatcher(
+            self.root,
+            runner=lambda args, _timeout: (self.calls.append(list(args)) or 0),
+            notifier=notifier,
+            now=lambda: 1_000_000.0,
+        )
+
+    def _paused(self, error: str) -> dict:
+        store = TaskStore(self.root)
+        item = store.create("T", "req", [])
+        item = store.load(item["id"])
+        item.update({
+            "status": "router_paused",
+            "pause_stage": "plan",
+            "planner_mode": "router",
+            "error": error,
+        })
+        store.save(item)
+        return item
+
+    def test_local_daily_budget_error_waits_for_utc_day(self):
+        os.environ["GEMINI_API_KEY"] = "g-key"
+        self.write_policy({"planner": [dict(GEMINI_ROUTE)]})
+        self.write_router({"planner": [dict(GEMINI_ROUTE)]})
+        dispatcher = self._make_dispatcher()
+        item = self._paused(
+            "RouterPausedError: Достигнут локальный лимит AI Team Router: 10 попыток в сутки"
+        )
+        decision = dispatcher.decide(item, 1_000_000.0)
+        self.assertFalse(decision.run)
+        self.assertFalse(decision.intervention)
+        self.assertIsNotNone(decision.wait)
+        self.assertGreater(decision.wait, 60.0)
+
+    def test_billing_and_uncertain_router_stops_require_intervention(self):
+        os.environ["GEMINI_API_KEY"] = "g-key"
+        self.write_policy({"planner": [dict(GEMINI_ROUTE)]})
+        self.write_router({"planner": [dict(GEMINI_ROUTE)]})
+        dispatcher = self._make_dispatcher()
+        for err in (
+            "RouterPausedError: ROUTER_STOP:billing_required:HTTP 402 payment",
+            "RouterPausedError: ROUTER_STOP:provider_transient:uncertain_result:timeout",
+        ):
+            with self.subTest(error=err):
+                item = self._paused(err)
+                decision = dispatcher.decide(item, 1_000_000.0)
+                self.assertFalse(decision.run)
+                self.assertTrue(decision.intervention)
+                self.assertIsNone(decision.wait)
+
+    def test_router_stop_auth_recovers_only_after_config_fixed(self):
+        dispatcher = self._make_dispatcher()
+        item = self._paused("RouterPausedError: ROUTER_STOP:auth_required:HTTP 401")
+        blocked = dispatcher.decide(item, 1_000_000.0)
+        self.assertFalse(blocked.run)
+        self.assertTrue(blocked.intervention)
+        os.environ["GEMINI_API_KEY"] = "g-key"
+        self.write_policy({"planner": [dict(GEMINI_ROUTE)]})
+        self.write_router({"planner": [dict(GEMINI_ROUTE)]})
+        resumed = dispatcher.decide(item, 1_000_000.0)
+        self.assertTrue(resumed.run)
+        self.assertEqual(resumed.args, ["resume", item["id"]])
+
+
+class OrchestratorWatchDelayTests(_IsolatedEnvCase):
+    def test_uncertain_result_never_auto_retries_even_with_healthy_config(self):
+        os.environ["GEMINI_API_KEY"] = "g-key"
+        self.write_policy({"planner": [dict(GEMINI_ROUTE)]})
+        self.write_router({"planner": [dict(GEMINI_ROUTE)]})
+        orchestrator = _load_orchestrator()
+        root = Path(self.temp.name) / "project"
+        root.mkdir(exist_ok=True)
+        item = {
+            "status": "router_paused",
+            "pause_stage": "plan",
+            "error": "RouterPausedError: ROUTER_STOP:provider_transient:uncertain_result:timeout",
+        }
+        delay, message = orchestrator._watch_delay(root, item, 30, "codex", 5)
+        self.assertIsNone(delay)
+        self.assertIn("вмешательства", message.lower())
+
+    def test_local_daily_budget_waits_for_next_utc_day(self):
+        os.environ["GEMINI_API_KEY"] = "g-key"
+        self.write_policy({"planner": [dict(GEMINI_ROUTE)]})
+        self.write_router({"planner": [dict(GEMINI_ROUTE)]})
+        orchestrator = _load_orchestrator()
+        root = Path(self.temp.name) / "project"
+        root.mkdir(exist_ok=True)
+        item = {
+            "status": "router_paused",
+            "pause_stage": "plan",
+            "error": "RouterPausedError: Достигнут локальный лимит AI Team Router: 10 попыток в сутки",
+        }
+        delay, message = orchestrator._watch_delay(root, item, 30, "codex", 5)
+        self.assertIsNotNone(delay)
+        self.assertGreater(delay, 30.0)
+        self.assertIn("utc", message.lower())
+
+
+class TelegramStartupResilienceTests(_IsolatedEnvCase):
+    def test_set_my_commands_failure_does_not_crash_startup(self):
+        root = Path(self.temp.name) / "project"
+        root.mkdir(exist_ok=True)
+
+        class FakeAPI:
+            def __init__(self):
+                self.calls: list[str] = []
+
+            def call(self, method: str, payload: dict, timeout: int = 30):
+                self.calls.append(method)
+                if method == "setMyCommands":
+                    raise RuntimeError("network unreachable")
+                if method == "getUpdates":
+                    raise KeyboardInterrupt()
+                return []
+
+        api = FakeAPI()
+        controller = tg.Controller(root, api, 123456)
+        with patch.object(controller, "_start_heartbeat"):
+            controller.run()
+        self.assertIn("setMyCommands", api.calls)
+        self.assertIn("getUpdates", api.calls)
+
+
+class TermuxSetupScriptTests(_IsolatedEnvCase):
+    def test_setup_script_is_executable_and_valid_shell(self):
+        script = TEAM_ROOT / "scripts" / "termux" / "setup.sh"
+        self.assertTrue(script.is_file())
+        mode = stat.S_IMODE(script.stat().st_mode)
+        self.assertTrue(mode & stat.S_IXUSR, f"setup.sh must be executable, mode={oct(mode)}")
+        res = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_setup_script_creates_private_env_without_overwriting_secrets(self):
+        script = TEAM_ROOT / "scripts" / "termux" / "setup.sh"
+        env = dict(os.environ)
+        env["XDG_CONFIG_HOME"] = str(self.xdg_config)
+        env["XDG_STATE_HOME"] = str(self.xdg_state)
+        env["PREFIX"] = "/usr"
+        env["PYTHON"] = sys.executable
+        first = subprocess.run(
+            ["sh", str(script), "--no-pkg", "--no-autostart", "--no-start",
+             "--project-root", str(TEAM_ROOT)],
+            cwd=str(TEAM_ROOT), env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        env_file = self.xdg_config / "ai-team" / ".env"
+        self.assertTrue(env_file.is_file())
+        self.assertEqual(stat.S_IMODE(env_file.stat().st_mode), 0o600)
+        env_file.write_text("GEMINI_API_KEY=keep-existing-secret\n", encoding="utf-8")
+        second = subprocess.run(
+            ["sh", str(script), "--no-pkg", "--no-autostart", "--no-start",
+             "--project-root", str(TEAM_ROOT)],
+            cwd=str(TEAM_ROOT), env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertIn("keep-existing-secret", env_file.read_text(encoding="utf-8"))
+        self.assertNotIn("keep-existing-secret", second.stdout + second.stderr)
+
+    def test_setup_script_rejects_missing_project_root(self):
+        script = TEAM_ROOT / "scripts" / "termux" / "setup.sh"
+        missing = Path(self.temp.name) / "does-not-exist"
+        res = subprocess.run(
+            ["sh", str(script), "--no-pkg", "--no-autostart", "--no-start",
+             "--project-root", str(missing)],
+            cwd=str(TEAM_ROOT), capture_output=True, text=True,
+        )
+        self.assertEqual(res.returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

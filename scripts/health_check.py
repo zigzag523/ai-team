@@ -28,6 +28,7 @@ REQUIRED = [
     "ai_team/config_health.py",
     "scripts/ai-team-service",
     "scripts/termux/boot/50-ai-team.sh",
+    "scripts/termux/setup.sh",
     "llm_router.py",
     "tests",
 ]

@@ -16,10 +16,10 @@ echo "== Offline health check =="
 "$PYTHON_BIN" scripts/health_check.py
 
 echo "== Full test suite =="
-"$PYTHON_BIN" -m pytest -q
+PYTHONPATH="$TEAM_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" -m pytest -q
 
 echo "== Shell syntax checks =="
-sh -n scripts/ai-team-service scripts/termux/boot/50-ai-team.sh scripts/termux/install-boot.sh scripts/termux/validate.sh
+sh -n scripts/ai-team-service scripts/termux/boot/50-ai-team.sh scripts/termux/install-boot.sh scripts/termux/setup.sh scripts/termux/validate.sh
 
 echo "== CLI smoke checks =="
 "$PYTHON_BIN" -m ai_team --help >/dev/null

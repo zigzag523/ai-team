@@ -3439,10 +3439,13 @@ class Controller:
 
     def run(self) -> None:
         self._start_heartbeat()
-        self.api.call("setMyCommands", {"commands": [
-            {"command": command, "description": description}
-            for command, description in BOT_COMMANDS
-        ]})
+        try:
+            self.api.call("setMyCommands", {"commands": [
+                {"command": command, "description": description}
+                for command, description in BOT_COMMANDS
+            ]})
+        except Exception as exc:  # noqa: BLE001 — transient boot network outage must not crash startup
+            print(f"Не удалось обновить меню команд Telegram ({type(exc).__name__}); продолжаю запуск.")
         print("AI Team Telegram controller запущен. Разрешён только настроенный owner ID.")
         # Consume a stale stop flag left by a previous run so it cannot
         # immediately terminate this instance.
