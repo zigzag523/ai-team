@@ -11,3 +11,4 @@ Only durable events are recorded here. Detailed command transcripts belong nowhe
 - **2026-12-21** — Created [AI Team Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45) after confirming no existing matching open Hub issue.
 - **2026-12-21** — Initial coordination records, registry, protocol and validator prepared on branch `feature/coordination-hub`; no main changes or merges.
 - **2026-12-21** — Opened [coordination PR #46](https://github.com/zigzag523/ai-team/pull/46) from `feature/coordination-hub` at `a78e25536eb03e1909687a4dfd320936a59253c5`; COORD-001 moved to `review`.
+- **2026-12-21** — Refreshed the coordination snapshot after PR #46 creation; task/PR links point to the last externally observed head `041819286bd1db6273eb00fce471b62698a0a5cb`. Recheck live PR metadata before claiming follow-up work.
