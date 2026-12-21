@@ -1220,6 +1220,71 @@ class P0UncertainResultRegressionTests(_EnvTestCase):
         self._assert_only_openrouter_called(calls)
         self.assertIsNotNone(cooldowns.route_retry_at("openrouter", OR_FREE))
 
+    def test_all_integer_5xx_statuses_are_persisted_as_cooldowns(self):
+        with patch("ai_team.router_cooldowns.time.time", return_value=1000):
+            for status in range(500, 600):
+                model = f"status-{status}"
+                retry_at = cooldowns.mark_route_failed("gemini", model, status)
+                self.assertEqual(retry_at, 1060)
+            stored = json.loads(
+                (self.state_home / "ai-team" / "router-cooldowns.json").read_text(encoding="utf-8")
+            )
+            for status in range(500, 600):
+                entry = stored["routes"][f"gemini/status-{status}"]
+                self.assertEqual(entry["status"], status)
+            self.assertEqual(
+                cooldowns.route_retry_at("gemini", "status-501", now=1059), 1060,
+            )
+            self.assertIsNone(
+                cooldowns.route_retry_at("gemini", "status-501", now=1060),
+            )
+            with self.assertRaises(ValueError):
+                cooldowns.mark_route_failed("gemini", "float-status", 501.0)
+
+    def test_http501_cooldown_blocks_next_request_until_expiry(self):
+        calls = []
+        success_payload = json.dumps({
+            "choices": [{
+                "message": {"content": "cooldown expired"},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }).encode("utf-8")
+
+        def opener(request, timeout=None):
+            calls.append(request.full_url)
+            if len(calls) == 1:
+                raise _http_error(status=501, body=b'{"error":"not implemented"}')
+            return _MockResponse(success_payload)
+
+        router = _make_router(_config(
+            [("openrouter", OR_FREE)], max_fallbacks=0, retry_attempts=3,
+        ), opener=opener)
+
+        with patch("ai_team.router_cooldowns.time.time", return_value=1000):
+            with self.assertRaises(ROUTER.ProviderError) as caught:
+                router.generate("general", NORMAL_PROMPT)
+            self.assertEqual(caught.exception.status, 501)
+            self.assertTrue(caught.exception.uncertain_result)
+            retry_at = cooldowns.route_retry_at("openrouter", OR_FREE, now=1000)
+            self.assertEqual(retry_at, 1060)
+            stored = json.loads(
+                (self.state_home / "ai-team" / "router-cooldowns.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                stored["routes"][f"openrouter/{OR_FREE}"]["status"], 501,
+            )
+
+        with patch("ai_team.router_cooldowns.time.time", return_value=1059):
+            with self.assertRaises(ROUTER.RouterRateLimitError):
+                router.generate("general", NORMAL_PROMPT)
+        self.assertEqual(len(calls), 1)
+
+        with patch("ai_team.router_cooldowns.time.time", return_value=1060):
+            result = router.generate("general", NORMAL_PROMPT)
+        self.assertEqual(result.text, "cooldown expired")
+        self.assertEqual(len(calls), 2)
+
     def _assert_transient_http_status_terminal(self, status):
         router, calls = self._generate_with_openrouter_failure(
             lambda _req: (_ for _ in ()).throw(
