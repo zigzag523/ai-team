@@ -228,7 +228,7 @@ class GithubHostTokenTests(unittest.TestCase):
 
             result = subprocess.run(
                 ["git", "credential", "fill"],
-                input="protocol=https\\nhost=github.com\\n\\n",
+                input="protocol=https\nhost=github.com\n\n",
                 capture_output=True, text=True, env=env, check=True,
             )
             self.assertIn("username=x-access-token", result.stdout)
