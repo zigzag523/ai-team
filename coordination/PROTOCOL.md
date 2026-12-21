@@ -15,7 +15,7 @@ Applies to **GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, ARENA-1 and ARENA-2** wor
 2. Read all five required documents: STATUS, TASKS, DECISIONS, OWNERSHIP and PROTOCOL. Read LOG and state.json for latest events/structured details.
 3. Find your assigned task ID. Confirm that the task is not already locked by another executor and that dependencies are complete or explicitly allowed.
 4. Inspect current open PRs, each relevant PR's base/head SHA, changed file list, review comments and local worktree changes. Never assume an open PR is merged.
-5. Compare the exact files you need to edit with OWNERSHIP.md. If a file has another active owner or a pending overlapping PR diff, do not edit it.
+5. Compare the exact files you need to edit with OWNERSHIP.md. If a file has another active owner or a pending overlapping PR diff, do not edit it. Every declared `allowed_scope` path must have a unique owner matching the task assignee; a blocked task may be narrowed to a harmless coordination-only scope until handoff.
 6. Post a `CLAIM_REQUEST` to the Hub with executor, task ID, current main SHA, exact paths and related PRs. **Do not start editing until GPT-1 (or GPT-2) confirms the claim.** The confirmed claim is the lock; posting an unconfirmed request does not reserve the file.
 7. GPT-1 records `in_progress`, `locked_by`, `confirmed_by` and `expires_at` in the coordination registry. Claims expire and must be renewed after rechecking main/PR state. No self-service takeover.
 
@@ -48,7 +48,7 @@ Applies to **GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, ARENA-1 and ARENA-2** wor
 - `review`: implementation is submitted and awaiting independent review or final required evidence.
 - `done`: accepted and all required checks are evidenced.
 
-Locks are exclusive by exact resource or containing `/**` scope. The validator reports duplicate exclusive owners, PR changed-file ownership mismatches, undocumented cross-owner PR diffs, missing IDs/assignees, invalid statuses/links, PRs without task links, mismatched task/PR relations and expired/stale locks. Link syntax is checked locally; current GitHub existence/status must be refreshed from GitHub before acting.
+Locks are exclusive by exact resource or containing `/**` scope. The validator reports duplicate exclusive owners, tasks whose allowed scope belongs to another participant, PR changed-file ownership mismatches, undocumented cross-owner PR diffs, missing IDs/assignees, invalid statuses/links, PRs without task links, mismatched task/PR relations and expired/stale locks. Link syntax is checked locally; current GitHub existence/status must be refreshed from GitHub before acting.
 
 ## Hub message templates
 
