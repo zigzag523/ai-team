@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-21T16:40:00Z",
+  "updated_at": "2026-12-21T16:42:00Z",
   "main": {
     "ref": "main",
     "sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
@@ -42,14 +42,14 @@
       ],
       "dependencies": [],
       "branch": "feature/coordination-hub",
-      "commit": "184064064a108e143900f6df1b25730e3972becb",
+      "commit": "c9b31d371d3c4153431d889f854f4b46579c5105",
       "prs": [
         46
       ],
-      "updated_at": "2026-12-21T16:40:00Z",
+      "updated_at": "2026-12-21T16:42:00Z",
       "lock": null,
-      "notes": "Implementation submitted in PR #46; commit points to the latest observed implementation snapshot. Re-read live PR metadata before taking follow-up action.",
-      "commit_url": "https://github.com/zigzag523/ai-team/commit/184064064a108e143900f6df1b25730e3972becb",
+      "notes": "Implementation submitted in PR #46; this is the last observed PR head before the coordination snapshot commit. Always re-read the live PR head before follow-up work.",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/c9b31d371d3c4153431d889f854f4b46579c5105",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/feature/coordination-hub"
     },
     {
@@ -867,7 +867,7 @@
       "base": "main",
       "base_sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
       "head": "feature/coordination-hub",
-      "head_sha": "184064064a108e143900f6df1b25730e3972becb",
+      "head_sha": "c9b31d371d3c4153431d889f854f4b46579c5105",
       "changed_files": [
         "AGENTS.md",
         "coordination/DECISIONS.md",
@@ -883,7 +883,7 @@
       ],
       "task_id": "COORD-001",
       "url": "https://github.com/zigzag523/ai-team/pull/46",
-      "note": "Open coordination implementation PR; ownership-aware registry and validator included; state snapshot records the last observed PR head before this snapshot update.",
+      "note": "Open coordination PR; head SHA is the last externally observed PR head before this registry refresh commit.",
       "ownership_checked": true,
       "file_owners": {
         "AGENTS.md": "GPT-1",
