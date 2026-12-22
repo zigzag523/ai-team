@@ -347,6 +347,109 @@ class OrchestratorTests(unittest.TestCase):
             self.assertIsNone(delay)
             self.assertIn("policy", reason.lower())
 
+    def test_watch_empty_routes_never_resumes_and_can_restart_when_route_appears(self):
+        route = {"provider": "gemini", "model": "gemini-3.5-flash-lite"}
+        for stage, role in (("plan", "planner"), ("execute", "coder"), ("review", "reviewer")):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as td, patch.dict(
+                os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+            ):
+                root = Path(td) / "repo"
+                root.mkdir()
+                subprocess.run(["git", "init", "-q", str(root)], check=True)
+                store = team.TaskStore(root)
+                item = store.create("Router pause", "Wait for free route", [])
+                item.update(status="router_paused", pause_stage=stage, error="HTTP 429")
+                store.save(item)
+                args = SimpleNamespace(root=str(root), id=item["id"], poll_seconds=15,
+                                       max_wait_hours=1, codex_bin="unused", timeout=10)
+                with patch("ai_team.router_policy.approved_routes", return_value=[]) as routes, \
+                     patch("ai_team.router_cooldowns.route_retry_at") as cooldown, \
+                     patch.object(team, "resume_task") as resume, \
+                     patch.object(team.time, "sleep") as sleep:
+                    self.assertEqual(team.watch_task(args), 2)
+                    routes.assert_called_once_with(role)
+                    cooldown.assert_not_called()
+                    resume.assert_not_called()
+                    sleep.assert_not_called()
+                self.assertEqual(store.load(item["id"])["status"], "router_paused")
+
+                def finish(_args):
+                    saved = store.load(item["id"])
+                    saved["status"] = "reviewed"
+                    store.save(saved)
+                    return 0
+
+                with patch("ai_team.router_policy.approved_routes", return_value=[route]) as routes, \
+                     patch("ai_team.router_cooldowns.route_retry_at", return_value=None), \
+                     patch.object(team, "resume_task", side_effect=finish) as resume:
+                    self.assertEqual(team.watch_task(args), 0)
+                    routes.assert_called_once_with(role)
+                    resume.assert_called_once()
+
+    def test_watch_empty_routes_report_required_free_route(self):
+        for stage, role in (("plan", "planner"), ("execute", "coder"), ("review", "reviewer")):
+            with self.subTest(role=role), patch("ai_team.router_policy.approved_routes", return_value=[]) as routes:
+                delay, reason = team._watch_delay(
+                    Path("."), {"status": "router_paused", "pause_stage": stage, "error": "HTTP 429"},
+                    30, "unused", 5,
+                )
+                routes.assert_called_once_with(role)
+                self.assertIsNone(delay)
+                self.assertIn("бесплатный маршрут", reason)
+                self.assertIn("паузе", reason)
+
+    def test_watch_waits_for_cooldown_before_resuming(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Router pause", "Wait for cooldown", [])
+            item.update(status="router_paused", pause_stage="execute", error="HTTP 429")
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], poll_seconds=15,
+                                   max_wait_hours=1, codex_bin="unused", timeout=10)
+            route = {"provider": "gemini", "model": "gemini-3.5-flash-lite"}
+
+            def finish(_args):
+                saved = store.load(item["id"])
+                saved["status"] = "reviewed"
+                store.save(saved)
+                return 0
+
+            with patch("ai_team.router_policy.approved_routes", return_value=[route]), \
+                 patch("ai_team.router_cooldowns.route_retry_at", side_effect=[1060, None]), \
+                 patch.object(team.time, "time", return_value=1000), \
+                 patch.object(team.time, "sleep") as sleep, \
+                 patch.object(team, "resume_task", side_effect=finish) as resume:
+                self.assertEqual(team.watch_task(args), 0)
+                sleep.assert_called_once_with(62.0)
+                resume.assert_called_once()
+                self.assertEqual(store.load(item["id"])["status"], "reviewed")
+
+    def test_watch_recovered_auth_still_requires_free_route(self):
+        item = {"status": "router_paused", "pause_stage": "execute", "error": "HTTP 401"}
+        with patch("ai_team.config_health.auth_error_recovered", return_value=True) as auth, \
+             patch("ai_team.router_policy.approved_routes", return_value=[]):
+            delay, reason = team._watch_delay(Path("."), item, 30, "unused", 5)
+        auth.assert_called_once_with("coder")
+        self.assertIsNone(delay)
+        self.assertIn("бесплатный маршрут", reason)
+
+    def test_watch_blocks_unprefixed_billing_and_uncertain_results(self):
+        for error in ("billing_required", "uncertain_result"):
+            with self.subTest(error=error), \
+                 patch("ai_team.config_health.auth_error_recovered", return_value=True) as auth, \
+                 patch("ai_team.router_policy.approved_routes") as routes:
+                delay, reason = team._watch_delay(
+                    Path("."), {"status": "router_paused", "pause_stage": "execute", "error": error},
+                    30, "unused", 5,
+                )
+                self.assertIsNone(delay)
+                self.assertIn("вмешательства", reason)
+                auth.assert_not_called()
+                routes.assert_not_called()
+
     def test_execution_scope_rejects_missing_or_protected_paths(self):
         with self.assertRaises(RuntimeError):
             team.validate_execution_scope({"plan": "1. Task\n2. Research\n3. Разрешённые к изменению файлы\n- нет\n4. Steps", "baseline_paths": []}, Path("/repo"))
@@ -404,6 +507,59 @@ class OrchestratorTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "изменилось после паузы квоты"):
                     team.resume_task(args)
             self.assertEqual(store.load(item["id"])["status"], "quota_paused")
+
+    def test_router_paused_execution_rejects_missing_or_changed_snapshot(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Router pause", "Resume safely", [], {})
+            item.update(status="router_paused", pause_stage="execute")
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
+            with patch.object(team, "run_codex", side_effect=AssertionError("must not run")):
+                with self.assertRaisesRegex(RuntimeError, "snapshot"):
+                    team.resume_task(args)
+                partial = root / "partial.py"
+                partial.write_text("partial", encoding="utf-8")
+                item["after_paths"] = team.git_status_paths(root)
+                item["after_hashes"] = team.hash_dirty_paths(root, item["after_paths"])
+                store.save(item)
+                partial.write_text("owner edit", encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "изменилось после паузы Router"):
+                    team.resume_task(args)
+            self.assertEqual(store.load(item["id"])["status"], "router_paused")
+
+    def test_repeated_execute_pause_snapshots_partial_work_and_resumes(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Router pause", "Resume safely", [], {})
+            item.update(status="router_paused", pause_stage="execute", allowed_paths=["partial.py"],
+                        plan="3. Разрешённые к изменению файлы\n- `partial.py`\n4. Этапы\n- Implement")
+            partial = root / "partial.py"
+            partial.write_text("first", encoding="utf-8")
+            item["after_paths"] = team.git_status_paths(root)
+            item["after_hashes"] = team.hash_dirty_paths(root, item["after_paths"])
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
+
+            def pause_again(*args, **kwargs):
+                partial.write_text("second", encoding="utf-8")
+                raise team.RouterPausedError("temporary")
+
+            with patch.object(team, "run_codex", side_effect=pause_again):
+                with self.assertRaises(team.RouterPausedError):
+                    team.resume_task(args)
+            paused = store.load(item["id"])
+            self.assertEqual(paused["status"], "router_paused")
+            self.assertEqual(paused["after_hashes"], team.hash_dirty_paths(root, paused["after_paths"]))
+            with patch.object(team, "run_codex", return_value="done"):
+                self.assertEqual(team.resume_task(args), 0)
+            self.assertEqual(store.load(item["id"])["status"], "executed")
 
     def test_resume_rejects_git_head_advance_after_quota_pause(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
