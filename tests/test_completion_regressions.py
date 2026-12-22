@@ -332,7 +332,7 @@ class TermuxSetupScriptTests(_IsolatedEnvCase):
         content = script.read_text(encoding="utf-8")
         self.assertNotIn("install-autostart || true", content)
         self.assertIn("did not become healthy within 20 seconds", content)
-        self.assertIn(" status; then", content)
+        self.assertIn("STATUS_OUTPUT=$(PYTHON=", content)
 
     def test_boot_hook_propagates_service_start_failure(self):
         root = Path(self.temp.name) / "ai-team"
