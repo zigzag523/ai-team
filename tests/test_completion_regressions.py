@@ -364,23 +364,23 @@ class TermuxSetupScriptTests(_IsolatedEnvCase):
         (root / "ai_team").mkdir()
         (root / "ai_team" / "__init__.py").write_text("", encoding="utf-8")
         (root / "scripts" / "health_check.py").write_text(
-            "raise SystemExit(0)\\n", encoding="utf-8",
+            "raise SystemExit(0)\n", encoding="utf-8",
         )
         (root / "ai_team" / "config_health.py").write_text(
-            "def preflight_report(): return {'verdict': %r}\\n"
-            "def format_preflight(report): return ['mock preflight']\\n" % verdict,
+            "def preflight_report(): return {'verdict': %r}\n"
+            "def format_preflight(report): return ['mock preflight']\n" % verdict,
             encoding="utf-8",
         )
         service = root / "scripts" / "ai-team-service"
         service.write_text(
-            "#!/bin/sh\\n"
-            "case \\"$3\\" in\\n"
-            "  install-autostart) exit 17 ;;\\n"
-            "  start) exit 0 ;;\\n"
-            "  status) exit 1 ;;\\n"
-            "  logs) exit 0 ;;\\n"
-            "  *) exit 0 ;;\\n"
-            "esac\\n",
+            "#!/bin/sh\n"
+            "case \"$3\" in\n"
+            "  install-autostart) exit 17 ;;\n"
+            "  start) exit 0 ;;\n"
+            "  status) exit 1 ;;\n"
+            "  logs) exit 0 ;;\n"
+            "  *) exit 0 ;;\n"
+            "esac\n",
             encoding="utf-8",
         )
         service.chmod(0o700)
