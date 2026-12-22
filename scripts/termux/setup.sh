@@ -176,7 +176,7 @@ if (report.get("verdict") == "errors"
   ATTEMPT=0
   while [ "$ATTEMPT" -lt 20 ]; do
     if STATUS_OUTPUT=$(PYTHON="$PYTHON_BIN" sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$PROJECT_ROOT" status 2>&1); then
-      printf '%s\\n' "$STATUS_OUTPUT"
+      printf '%s\n' "$STATUS_OUTPUT"
       case "$STATUS_OUTPUT" in
         *"Диспетчер:"*"Telegram:"*"Статус: здоров."*)
           READY=1
