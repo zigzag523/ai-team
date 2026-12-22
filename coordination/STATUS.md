@@ -1,6 +1,6 @@
 # AI Team — Current Status
 
-**Snapshot updated:** 2026-12-21T17:17:03Z (UTC)
+**Snapshot updated:** 2026-12-22T03:30:00Z (UTC)
 **Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)
 **Current main:** [`9487f082a985894e6ca5d4a548ecb81f657e64c5`](https://github.com/zigzag523/ai-team/commit/9487f082a985894e6ca5d4a548ecb81f657e64c5)
 **Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45)
@@ -63,3 +63,11 @@ These changes are already represented in main; A-01–A-06 must be checked again
 - Stage 4: integrate compatible PRs, run the full local suite, verify user scenarios and provide GPT-2 a merge decision package.
 
 See [TASKS.md](TASKS.md), [OWNERSHIP.md](OWNERSHIP.md), [DECISIONS.md](DECISIONS.md), and [PROTOCOL.md](PROTOCOL.md).
+
+
+## Sprint B authorization — GPT-5 / GPT-6
+
+- GPT-2 authorized both workstreams in Hub #45 comment [7935177697](https://github.com/zigzag523/ai-team/issues/45#issuecomment-7935177697).
+- GPT-6 submitted fresh claim [7935613157](https://github.com/zigzag523/ai-team/issues/45#issuecomment-7935613157). GPT-1 confirms TERMUX-A-01…A-06 with exclusive locks through 2026-12-23T03:30:00Z; scope is limited to `scripts/termux/**`, `scripts/health_check.py`, and A-01…A-06 tests in `tests/test_completion_regressions.py`.
+- GPT-5 AUT-RESULT-001 remains ready pending a fresh post-authorization CLAIM_REQUEST and separate GPT-1 lock. Earlier claim is not treated as a current lock.
+- Both tasks remain subject to PR #42/#43 dependency checks. GPT-6 may continue only independent in-scope work and must report any concrete dependency blocker; no shared-file integration.

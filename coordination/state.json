@@ -1,11 +1,12 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-21T17:17:03Z",
+  "updated_at": "2026-12-22T03:30:00Z",
   "main": {
     "ref": "main",
     "sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
-    "url": "https://github.com/zigzag523/ai-team/commit/9487f082a985894e6ca5d4a548ecb81f657e64c5"
+    "url": "https://github.com/zigzag523/ai-team/commit/9487f082a985894e6ca5d4a548ecb81f657e64c5",
+    "checked_at": "2026-12-22T03:30:00Z"
   },
   "coordination_hub": {
     "issue": 45,
@@ -312,7 +313,7 @@
       "title": "Require validated configuration before start",
       "priority": "P1",
       "assignee": "GPT-6",
-      "status": "ready",
+      "status": "in_progress",
       "expected_result": "Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.",
       "allowed_scope": [
         "scripts/termux/**",
@@ -331,16 +332,21 @@
       "branch": null,
       "commit": null,
       "prs": [],
-      "updated_at": "2026-12-21T16:30:48Z",
-      "lock": null,
-      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken."
+      "updated_at": "2026-12-22T03:30:00Z",
+      "lock": {
+        "locked_by": "GPT-6",
+        "confirmed_by": "GPT-1",
+        "expires_at": "2026-12-23T03:30:00Z",
+        "claim_comment_id": 7935613157
+      },
+      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken. GPT-2 authorized Sprint B in Hub comment 7935177697; GPT-1 confirmed fresh claim 7935613157. Implement only reproducible remaining gaps; check dependencies per item."
     },
     {
       "id": "TERMUX-A-02",
       "title": "Report setup/installation failures accurately",
       "priority": "P1",
       "assignee": "GPT-6",
-      "status": "ready",
+      "status": "in_progress",
       "expected_result": "Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.",
       "allowed_scope": [
         "scripts/termux/**",
@@ -359,16 +365,21 @@
       "branch": null,
       "commit": null,
       "prs": [],
-      "updated_at": "2026-12-21T16:30:48Z",
-      "lock": null,
-      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken."
+      "updated_at": "2026-12-22T03:30:00Z",
+      "lock": {
+        "locked_by": "GPT-6",
+        "confirmed_by": "GPT-1",
+        "expires_at": "2026-12-23T03:30:00Z",
+        "claim_comment_id": 7935613157
+      },
+      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken. GPT-2 authorized Sprint B in Hub comment 7935177697; GPT-1 confirmed fresh claim 7935613157. Implement only reproducible remaining gaps; check dependencies per item."
     },
     {
       "id": "TERMUX-A-03",
       "title": "Detect and report a hung/stale process",
       "priority": "P1",
       "assignee": "GPT-6",
-      "status": "ready",
+      "status": "in_progress",
       "expected_result": "Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.",
       "allowed_scope": [
         "scripts/termux/**",
@@ -387,16 +398,21 @@
       "branch": null,
       "commit": null,
       "prs": [],
-      "updated_at": "2026-12-21T16:30:48Z",
-      "lock": null,
-      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken."
+      "updated_at": "2026-12-22T03:30:00Z",
+      "lock": {
+        "locked_by": "GPT-6",
+        "confirmed_by": "GPT-1",
+        "expires_at": "2026-12-23T03:30:00Z",
+        "claim_comment_id": 7935613157
+      },
+      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken. GPT-2 authorized Sprint B in Hub comment 7935177697; GPT-1 confirmed fresh claim 7935613157. Implement only reproducible remaining gaps; check dependencies per item."
     },
     {
       "id": "TERMUX-A-04",
       "title": "Make doctor checks match actual readiness",
       "priority": "P1",
       "assignee": "GPT-6",
-      "status": "ready",
+      "status": "in_progress",
       "expected_result": "Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.",
       "allowed_scope": [
         "scripts/termux/**",
@@ -415,16 +431,21 @@
       "branch": null,
       "commit": null,
       "prs": [],
-      "updated_at": "2026-12-21T16:30:48Z",
-      "lock": null,
-      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken."
+      "updated_at": "2026-12-22T03:30:00Z",
+      "lock": {
+        "locked_by": "GPT-6",
+        "confirmed_by": "GPT-1",
+        "expires_at": "2026-12-23T03:30:00Z",
+        "claim_comment_id": 7935613157
+      },
+      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken. GPT-2 authorized Sprint B in Hub comment 7935177697; GPT-1 confirmed fresh claim 7935613157. Implement only reproducible remaining gaps; check dependencies per item."
     },
     {
       "id": "TERMUX-A-05",
       "title": "Return correct Boot hook exit status",
       "priority": "P1",
       "assignee": "GPT-6",
-      "status": "ready",
+      "status": "in_progress",
       "expected_result": "Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.",
       "allowed_scope": [
         "scripts/termux/**",
@@ -443,16 +464,21 @@
       "branch": null,
       "commit": null,
       "prs": [],
-      "updated_at": "2026-12-21T16:30:48Z",
-      "lock": null,
-      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken."
+      "updated_at": "2026-12-22T03:30:00Z",
+      "lock": {
+        "locked_by": "GPT-6",
+        "confirmed_by": "GPT-1",
+        "expires_at": "2026-12-23T03:30:00Z",
+        "claim_comment_id": 7935613157
+      },
+      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken. GPT-2 authorized Sprint B in Hub comment 7935177697; GPT-1 confirmed fresh claim 7935613157. Implement only reproducible remaining gaps; check dependencies per item."
     },
     {
       "id": "TERMUX-A-06",
       "title": "Wait for and verify application readiness",
       "priority": "P1",
       "assignee": "GPT-6",
-      "status": "ready",
+      "status": "in_progress",
       "expected_result": "Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.",
       "allowed_scope": [
         "scripts/termux/**",
@@ -471,9 +497,14 @@
       "branch": null,
       "commit": null,
       "prs": [],
-      "updated_at": "2026-12-21T16:30:48Z",
-      "lock": null,
-      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken."
+      "updated_at": "2026-12-22T03:30:00Z",
+      "lock": {
+        "locked_by": "GPT-6",
+        "confirmed_by": "GPT-1",
+        "expires_at": "2026-12-23T03:30:00Z",
+        "claim_comment_id": 7935613157
+      },
+      "notes": "Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken. GPT-2 authorized Sprint B in Hub comment 7935177697; GPT-1 confirmed fresh claim 7935613157. Implement only reproducible remaining gaps; check dependencies per item."
     },
     {
       "id": "AUT-RESULT-001",
@@ -882,7 +913,7 @@
       "base": "main",
       "base_sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
       "head": "feature/coordination-hub",
-      "head_sha": "ca6ba55166ccb9ce50f78ef5c8982032051869cd",
+      "head_sha": "f877ef23f2b38d6647dbacecd4ac8f8428f492bb",
       "changed_files": [
         "AGENTS.md",
         "coordination/DECISIONS.md",
@@ -913,7 +944,7 @@
         "coordination/validate.py": "GPT-1",
         "tests/test_coordination.py": "GPT-1"
       },
-      "head_sha_checked_at": "2026-12-21T17:17:03Z",
+      "head_sha_checked_at": "2026-12-22T03:30:00Z",
       "head_sha_semantics": "last_verified_snapshot"
     }
   ],

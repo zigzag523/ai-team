@@ -128,73 +128,73 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 
 ### TERMUX-A-01 — Require validated configuration before start
 
-- **Priority / assignee / status:** P1 / GPT-6 / `ready`
+- **Priority / assignee / status:** P1 / GPT-6 / `in_progress`
 - **Expected result:** Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.
 - **Allowed scope:** `scripts/termux/**`, `scripts/health_check.py`, `tests/test_completion_regressions.py`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-21T16:30:48Z; not claimed
+- **Last updated:** 2026-12-22T03:30:00Z; lock GPT-6, confirmed by GPT-1, expires 2026-12-23T03:30:00Z.
 
 > Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken.
 
 ### TERMUX-A-02 — Report setup/installation failures accurately
 
-- **Priority / assignee / status:** P1 / GPT-6 / `ready`
+- **Priority / assignee / status:** P1 / GPT-6 / `in_progress`
 - **Expected result:** Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.
 - **Allowed scope:** `scripts/termux/**`, `scripts/health_check.py`, `tests/test_completion_regressions.py`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-21T16:30:48Z; not claimed
+- **Last updated:** 2026-12-22T03:30:00Z; lock GPT-6, confirmed by GPT-1, expires 2026-12-23T03:30:00Z.
 
 > Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken.
 
 ### TERMUX-A-03 — Detect and report a hung/stale process
 
-- **Priority / assignee / status:** P1 / GPT-6 / `ready`
+- **Priority / assignee / status:** P1 / GPT-6 / `in_progress`
 - **Expected result:** Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.
 - **Allowed scope:** `scripts/termux/**`, `scripts/health_check.py`, `tests/test_completion_regressions.py`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-21T16:30:48Z; not claimed
+- **Last updated:** 2026-12-22T03:30:00Z; lock GPT-6, confirmed by GPT-1, expires 2026-12-23T03:30:00Z.
 
 > Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken.
 
 ### TERMUX-A-04 — Make doctor checks match actual readiness
 
-- **Priority / assignee / status:** P1 / GPT-6 / `ready`
+- **Priority / assignee / status:** P1 / GPT-6 / `in_progress`
 - **Expected result:** Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.
 - **Allowed scope:** `scripts/termux/**`, `scripts/health_check.py`, `tests/test_completion_regressions.py`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-21T16:30:48Z; not claimed
+- **Last updated:** 2026-12-22T03:30:00Z; lock GPT-6, confirmed by GPT-1, expires 2026-12-23T03:30:00Z.
 
 > Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken.
 
 ### TERMUX-A-05 — Return correct Boot hook exit status
 
-- **Priority / assignee / status:** P1 / GPT-6 / `ready`
+- **Priority / assignee / status:** P1 / GPT-6 / `in_progress`
 - **Expected result:** Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.
 - **Allowed scope:** `scripts/termux/**`, `scripts/health_check.py`, `tests/test_completion_regressions.py`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-21T16:30:48Z; not claimed
+- **Last updated:** 2026-12-22T03:30:00Z; lock GPT-6, confirmed by GPT-1, expires 2026-12-23T03:30:00Z.
 
 > Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken.
 
 ### TERMUX-A-06 — Wait for and verify application readiness
 
-- **Priority / assignee / status:** P1 / GPT-6 / `ready`
+- **Priority / assignee / status:** P1 / GPT-6 / `in_progress`
 - **Expected result:** Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.
 - **Allowed scope:** `scripts/termux/**`, `scripts/health_check.py`, `tests/test_completion_regressions.py`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-21T16:30:48Z; not claimed
+- **Last updated:** 2026-12-22T03:30:00Z; lock GPT-6, confirmed by GPT-1, expires 2026-12-23T03:30:00Z.
 
 > Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken.
 
