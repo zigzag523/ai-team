@@ -180,9 +180,9 @@ def select_affected_tests(
 
         if matches:
             selected.update(matches)
-        elif normalized.startswith(("ai_team/", ".codex/", "scripts/")) or "/" not in normalized:
-            # Unknown production-code mapping: do not silently claim targeted
-            # coverage. Fall back to the complete suite for this PR.
+        elif not normalized.startswith(("docs/", "examples/")):
+            # Any unmapped production Python file is conservatively treated as
+            # cross-cutting, regardless of its package/directory name.
             full_suite = True
 
     return sorted(selected), full_suite
