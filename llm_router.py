@@ -477,7 +477,15 @@ class BudgetLedger:
                 event["finish_reason"] = reason
             if actual_tokens is None:
                 event["reservation_retained"] = True
-                if actual_cost_usd is None:
+                reserved_cost = float(event.get("reserved_cost_usd", 0.0))
+                if actual_cost_usd is not None:
+                    # Cost is known even when token usage is not: book the spend,
+                    # but keep the token reservation conservatively.
+                    day["reserved_cost_usd"] = max(0.0, float(day.get("reserved_cost_usd", 0.0)) - reserved_cost)
+                    day["used_cost_usd"] = float(day.get("used_cost_usd", 0.0)) + float(actual_cost_usd)
+                    event["cost_usd"] = float(actual_cost_usd)
+                    event["cost_reservation_retained"] = False
+                elif reserved_cost:
                     event["cost_reservation_retained"] = True
                 return
             reserved = int(event.get("reserved_tokens", 0))
