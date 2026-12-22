@@ -327,5 +327,36 @@ class TermuxSetupScriptTests(_IsolatedEnvCase):
         self.assertEqual(res.returncode, 2)
 
 
+    def test_setup_does_not_mask_mandatory_autostart_or_status_failures(self):
+        script = TEAM_ROOT / "scripts" / "termux" / "setup.sh"
+        content = script.read_text(encoding="utf-8")
+        self.assertNotIn("install-autostart || true", content)
+        self.assertIn("did not become healthy within 20 seconds", content)
+        self.assertIn('status"; then', content)
+
+    def test_boot_hook_propagates_service_start_failure(self):
+        root = Path(self.temp.name) / "ai-team"
+        service = root / "scripts" / "ai-team-service"
+        service.parent.mkdir(parents=True)
+        service.write_text("#!/bin/sh\nexit 23\n", encoding="utf-8")
+        service.chmod(0o700)
+        hook = TEAM_ROOT / "scripts" / "termux" / "boot" / "50-ai-team.sh"
+        env = dict(os.environ)
+        env["HOME"] = str(Path(self.temp.name) / "home")
+        env["AI_TEAM_ROOT"] = str(root)
+        env["AI_TEAM_PROJECT_ROOT"] = str(root)
+        result = subprocess.run(
+            ["sh", str(hook)], env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 23)
+        log = Path(env["HOME"]) / ".ai-team-boot.log"
+        self.assertIn("start failed (exit 23)", log.read_text(encoding="utf-8"))
+
+    def test_boot_hook_shell_syntax_is_valid(self):
+        hook = TEAM_ROOT / "scripts" / "termux" / "boot" / "50-ai-team.sh"
+        result = subprocess.run(["sh", "-n", str(hook)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
