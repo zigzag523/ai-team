@@ -55,3 +55,20 @@ This section supersedes earlier ownership rows where they conflict:
 | `ai_team/agent_result.py`, `tests/test_agent_result.py` | **GPT-5** | review_only | Submitted in DRAFT PR #51; standalone contract only; local checks NOT RUN. |
 
 GPT-3/GPT-4 locks and the GPT-5/GPT-6 prior lock expiries are recorded in state.json. GPT-2 retains review and merge authority.
+
+
+## GPT-2 merge/validation ownership reconciliation — 2026-12-22T04:21:29Z
+
+This section supersedes prior task-state wording above where it conflicts. GPT-2 merged PRs #42/#43/#48/#51. Arena-1 and Arena-2 implementation tasks are complete and both agents are on standby; the merged files remain under their domain ownership, but no active task lock exists. GPT-5's standalone AgentResult task is complete; no active lock.
+
+| Resource group | Owner | Current state |
+|---|---|---|
+| `ai_team/dispatcher.py` and PR #42 tests | ARENA-1 | Merged in #42; implementation complete; standby. |
+| Skills registry/definitions and `tests/test_skills.py` | ARENA-2 | Merged in #43/#48; implementation complete; standby. |
+| `llm_router.py`, `ai_team/provider_platform.py` | GPT-3 | PR #49 OPEN/frozen after GPT-2 static acceptance; offline focused runtime tests required; fresh lock before edits. |
+| Router QA tests | GPT-4 | PR #47 OPEN/frozen after GPT-2 static acceptance; offline focused runtime tests required; fresh lock before edits. |
+| AgentResult files | GPT-5 | PR #51 merged; task done; no active lock. |
+| Termux scripts/health/tests | GPT-6 | PR #50 OPEN DRAFT/frozen; checks and physical reboot NOT RUN; fresh lock before edits. |
+| `coordination/**`, `AGENTS.md`, `tests/test_coordination.py` | GPT-1 | COORD-001 remains review/incomplete; four repository-local checks NOT RUN because no Git checkout is mounted. |
+
+GPT-2 retains all review and merge authority. No owner may interpret merged historical work or a previous expired lock as authorization for new changes.

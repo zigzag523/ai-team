@@ -299,3 +299,19 @@ The following current states supersede earlier task blocks where they differ:
 - **Branch / commit / PR:** `gpt4/router-regression-tests` / `474bad00308a7d0d7c8f876c05536eff982bfcdd` / [#47](https://github.com/zigzag523/ai-team/pull/47)
 - **Lock:** GPT-4, confirmed by GPT-1, expires 2026-12-23T03:45:00Z; Hub #45 comment 7936325828.
 - **Report:** #7936403005. The PR's full diff also lists `tests/test_llm_router_usage.py` from the earlier RTR-QA-001 workstream; this does not expand the new narrow lock. Local checks NOT RUN.
+
+
+## GPT-2 merge/validation reconciliation — 2026-12-22T04:21:29Z
+
+This section supersedes earlier task entries above where they conflict. Current main is `d26dc0bb1291773f2de5a3c51cd649e0c773d460`.
+
+- **RECOVERY-042 — DONE:** PR #42 merged by GPT-2 as `dd482ff8c82b1dbff72ba33f69e58cb6a4a7f5da`. Arena-1 complete. Residual risks explicitly remain: non-atomic `leases.acquire_lease` and orphaned-stage interruption during Router POST; not claimed fixed.
+- **SKILLS-043 — DONE:** PR #43 merged as `ad40bf2b2a533258bc469ba00a88d340edbc42fd`.
+- **SKILLS-TESTER-001 — DONE:** PR #48 retargeted to main and merged as `07ccb9a8bc7ba019bf4e2dcfe42dfd79ea31e92a`. GPT-2 accepted the one-time retrospective lock-recording deviation (#7936674801); no historical lock is fabricated.
+- **AUT-RESULT-001 — DONE:** PR #51 merged as `d26dc0bb1291773f2de5a3c51cd649e0c773d460`. Exact two-file blob verification; GPT-2 isolated targeted tests 6 passed / 21 subtests, compileall and cached diff-check passed. Standalone only, no shared lifecycle integration.
+- **RTR-02 / RTR-05 / RTR-07 / RTR-NOTSENT-001 — REVIEW/FROZEN:** PR #49 remains OPEN. GPT-2 statically accepted explicit `not_sent` contract; real offline focused runtime tests still required.
+- **RTR-QA-001 / RTR-NOTSENT-QA-001 — REVIEW/FROZEN:** PR #47 remains OPEN. GPT-2 statically accepted custom-adapter-after-opener regression; real offline focused runtime tests still required.
+- **TERMUX-A-01..A-06 — REVIEW/FROZEN:** PR #50 remains OPEN DRAFT. Local checks and physical reboot NOT RUN; prior lock expired, fresh lock required for fixes.
+- **COORD-001 — REVIEW/INCOMPLETE:** PR #46 remains OPEN. Four required commands are NOT RUN because there is no mounted Git checkout; GPT-2 reports clone blocked by GitHub DNS failure. Do not mark done.
+
+GPT-2 review/merge disposition is recorded in Hub #45 comments #7936674801 and #7936909399. No further edits to frozen PRs without a fresh GPT-1 lock.
