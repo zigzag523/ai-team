@@ -358,5 +358,93 @@ class TermuxSetupScriptTests(_IsolatedEnvCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+    def _make_fake_setup_root(self, verdict="ok"):
+        root = Path(self.temp.name) / ("fake-ai-team-" + verdict)
+        (root / "scripts").mkdir(parents=True)
+        (root / "ai_team").mkdir()
+        (root / "ai_team" / "__init__.py").write_text("", encoding="utf-8")
+        (root / "scripts" / "health_check.py").write_text(
+            "raise SystemExit(0)\\n", encoding="utf-8",
+        )
+        (root / "ai_team" / "config_health.py").write_text(
+            "def preflight_report(): return {'verdict': %r}\\n"
+            "def format_preflight(report): return ['mock preflight']\\n" % verdict,
+            encoding="utf-8",
+        )
+        service = root / "scripts" / "ai-team-service"
+        service.write_text(
+            "#!/bin/sh\\n"
+            "case \\"$3\\" in\\n"
+            "  install-autostart) exit 17 ;;\\n"
+            "  start) exit 0 ;;\\n"
+            "  status) exit 1 ;;\\n"
+            "  logs) exit 0 ;;\\n"
+            "  *) exit 0 ;;\\n"
+            "esac\\n",
+            encoding="utf-8",
+        )
+        service.chmod(0o700)
+        return root
+
+    def test_setup_fails_closed_on_invalid_required_config(self):
+        root = self._make_fake_setup_root("errors")
+        env = dict(os.environ)
+        env.update({
+            "AI_TEAM_ROOT": str(root),
+            "PYTHON": sys.executable,
+            "PREFIX": "/usr",
+            "XDG_CONFIG_HOME": str(self.xdg_config),
+            "XDG_STATE_HOME": str(self.xdg_state),
+        })
+        result = subprocess.run(
+            ["sh", str(TEAM_ROOT / "scripts" / "termux" / "setup.sh"),
+             "--no-pkg", "--no-autostart", "--project-root", str(root)],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("startup refused", result.stderr)
+
+    def test_setup_propagates_mandatory_autostart_failure(self):
+        root = self._make_fake_setup_root("ok")
+        env = dict(os.environ)
+        env.update({
+            "AI_TEAM_ROOT": str(root),
+            "PYTHON": sys.executable,
+            "PREFIX": "/data/data/com.termux/files/usr",
+            "XDG_CONFIG_HOME": str(self.xdg_config),
+            "XDG_STATE_HOME": str(self.xdg_state),
+        })
+        result = subprocess.run(
+            ["sh", str(TEAM_ROOT / "scripts" / "termux" / "setup.sh"),
+             "--no-pkg", "--project-root", str(root)],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
+
+    def test_setup_readiness_wait_is_bounded_and_fails_on_timeout(self):
+        root = self._make_fake_setup_root("ok")
+        fakebin = Path(self.temp.name) / "fakebin"
+        fakebin.mkdir()
+        sleeper = fakebin / "sleep"
+        sleeper.write_text("#!/bin/sh\\nexit 0\\n", encoding="utf-8")
+        sleeper.chmod(0o700)
+        env = dict(os.environ)
+        env.update({
+            "AI_TEAM_ROOT": str(root),
+            "PYTHON": sys.executable,
+            "PREFIX": "/usr",
+            "PATH": str(fakebin) + os.pathsep + env.get("PATH", ""),
+            "XDG_CONFIG_HOME": str(self.xdg_config),
+            "XDG_STATE_HOME": str(self.xdg_state),
+        })
+        result = subprocess.run(
+            ["sh", str(TEAM_ROOT / "scripts" / "termux" / "setup.sh"),
+             "--no-pkg", "--no-autostart", "--project-root", str(root)],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("did not become healthy within 20 seconds", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
