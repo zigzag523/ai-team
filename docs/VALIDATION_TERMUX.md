@@ -22,7 +22,7 @@
 Создай отдельное виртуальное окружение и установи тестовую зависимость:
 
     python -m venv ~/.venvs/ai-team-validation
-    source ~/.venvs/ai-team-validation/bin/activate
+    . ~/.venvs/ai-team-validation/bin/activate
     python -m pip install -r requirements-dev.txt
 
 Авторизуй GitHub CLI один раз (если ещё не делал):
@@ -38,7 +38,7 @@
 
     cd ~/ai-team
     git fetch origin
-    git switch tools/termux-project-validator 2>/dev/null || git switch --track -c tools/termux-project-validator origin/tools/termux-project-validator
+    git switch --detach origin/tools/termux-project-validator
     source ~/.venvs/ai-team-validation/bin/activate
     python -m pytest tests/test_validate_project.py -q
 
