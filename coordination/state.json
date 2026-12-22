@@ -46,14 +46,14 @@
       ],
       "dependencies": [],
       "branch": "feature/coordination-hub",
-      "commit": "ca6ba55166ccb9ce50f78ef5c8982032051869cd",
+      "commit": "00bf5c20bd23e8fa294fc38db16cb18baea171a2",
       "prs": [
         46
       ],
       "updated_at": "2026-12-22T04:00:00Z",
       "lock": null,
-      "notes": "Registry refresh in this commit records Hub activity through GPT-4/GPT-3 reports #7936395975/#7936403005 and GPT-5 report #7936360584. PR #46 remains OPEN; repository-local validation remains NOT RUN until a real checkout is available. Await GPT-2 independent review.",
-      "commit_url": "https://github.com/zigzag523/ai-team/commit/ca6ba55166ccb9ce50f78ef5c8982032051869cd",
+      "notes": "Registry refresh committed at 27a7ed89e45cfc72c6d27acf6b56d2d5b6ed6c16 after verifying prior PR #46 head 00bf5c20bd23e8fa294fc38db16cb18baea171a2. Repository-local validation NOT RUN (no mounted checkout); awaiting GPT-2 independent review.",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/00bf5c20bd23e8fa294fc38db16cb18baea171a2",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/feature/coordination-hub"
     },
     {
@@ -533,7 +533,7 @@
         "locked_by": "GPT-5",
         "confirmed_by": "GPT-1",
         "expires_at": "2026-12-23T03:35:00Z",
-        "claim_comment_id": 7935837618
+        "claim_comment_id": 7935743733
       },
       "notes": "Submitted as OPEN DRAFT PR #51. GPT-5 report #7936360584: exactly ai_team/agent_result.py and tests/test_agent_result.py; static inspection/GitHub compare only, local pytest/compileall/diff-check NOT RUN. Standalone only; no integration; lock expiry remains 2026-12-23T03:35:00Z."
     },
