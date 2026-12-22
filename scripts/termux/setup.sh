@@ -163,7 +163,8 @@ from ai_team.config_health import format_preflight, preflight_report
 report = preflight_report()
 for line in format_preflight(report):
     print(line)
-if report.get("verdict") == "errors":
+if (report.get("verdict") == "errors"
+        or not report.get("policy_ok") or not report.get("router_ok")):
     print("[FAIL] Required configuration is missing or invalid; startup refused.", file=sys.stderr)
     raise SystemExit(1)
 '
@@ -174,9 +175,16 @@ if report.get("verdict") == "errors":
   READY=0
   ATTEMPT=0
   while [ "$ATTEMPT" -lt 20 ]; do
-    if PYTHON="$PYTHON_BIN" sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$PROJECT_ROOT" status; then
-      READY=1
-      break
+    if STATUS_OUTPUT=$(PYTHON="$PYTHON_BIN" sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$PROJECT_ROOT" status 2>&1); then
+      printf '%s\\n' "$STATUS_OUTPUT"
+      case "$STATUS_OUTPUT" in
+        *"Диспетчер:"*"Telegram:"*"Статус: здоров."*)
+          READY=1
+          break
+          ;;
+      esac
+    else
+      printf '%s\\n' "$STATUS_OUTPUT"
     fi
     ATTEMPT=$((ATTEMPT + 1))
     if [ "$ATTEMPT" -lt 20 ]; then sleep 1; fi
