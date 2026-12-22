@@ -23,7 +23,9 @@
 
     python -m venv ~/.venvs/ai-team-validation
     . ~/.venvs/ai-team-validation/bin/activate
-    python -m pip install -r requirements-dev.txt
+    python -m pip install 'pytest>=8.2,<10'
+
+Для самого валидатора нужен только pytest. Ruff и Rust toolchain ему не требуются; не устанавливай весь набор линтеров проекта ради проверки.
 
 Авторизуй GitHub CLI один раз (если ещё не делал):
 
@@ -73,7 +75,7 @@
 
 ## Требования и ограничения
 
-- Python 3.11+, Git 2.38+, GitHub CLI (`gh`) с авторизацией к `zigzag523/ai-team`, pytest из `requirements-dev.txt`.
+- Python 3.11+, Git 2.38+, GitHub CLI (`gh`) с авторизацией к `zigzag523/ai-team`, pytest (`python -m pip install 'pytest>=8.2,<10'`). Ruff и Rust toolchain не требуются.
 - Git 2.38+ нужен для `git merge-tree --write-tree`; версия проверяется до начала длительного прогона.
 - Исходный checkout должен быть чистым. Валидатор не коммитит, не пушит, не меняет PR и не выполняет merge.
 - Временные worktree удаляются после проверки; исходная ветка не переключается самим валидатором.
