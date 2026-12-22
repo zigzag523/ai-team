@@ -1280,18 +1280,10 @@ class ModelRouter:
             return (result.text, result.input_tokens, result.output_tokens,
                     result.total_tokens, tuple(getattr(result, "tool_calls", ()) or ()))
         except AdapterError as exc:
-            # Only categories that prove rejection before the HTTP opener may
-            # carry the positive not_sent marker. HTTP responses (including
-            # 429) and uncertain transport failures remain reserved.
-            not_sent = (
-                exc.status is None
-                and exc.uncertain_result is not True
-                and exc.category in {
-                    "network", "dispatch_denied", "secret_guard",
-                    "incompatible_model", "provider_configuration",
-                    "permission_denied",
-                }
-            )
+            # AdapterError carries positive pre-send proof explicitly.
+            # A generic/custom adapter error with category="network" is not
+            # enough: it may have been raised after the opener was invoked.
+            not_sent = exc.not_sent is True
             raise ProviderError(
                 provider, str(exc), exc.transient, exc.status, exc.retry_after,
                 exc.category, uncertain_result=exc.uncertain_result,
