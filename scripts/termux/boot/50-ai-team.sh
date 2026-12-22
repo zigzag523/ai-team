@@ -7,6 +7,8 @@
 # guarantee 24/7 operation; run `scripts/ai-team-service doctor` after boot to
 # verify the actual state on the device.
 #
+set -eu
+
 # Configuration:
 #   AI_TEAM_ROOT          checkout path (default: $HOME/ai-team)
 #   AI_TEAM_PROJECT_ROOT  target project (default: unchanged)
@@ -21,16 +23,24 @@ LOG_FILE="${HOME}/.ai-team-boot.log"
 {
   echo "[ $(date '+%F %T') ] AI Team Termux:Boot: starting supervisor"
   if command -v termux-wake-lock >/dev/null 2>&1; then
-    termux-wake-lock && echo "termux-wake-lock: held"
+    if termux-wake-lock; then
+      echo "termux-wake-lock: held"
+    else
+      echo "WARNING: termux-wake-lock failed; continuing without optional wake lock"
+    fi
   else
-    echo "termux-wake-lock: not available (continuing without it)"
+    echo "WARNING: termux-wake-lock not available (continuing without optional wake lock)"
   fi
   if [ -x "$AI_TEAM_ROOT/scripts/ai-team-service" ]; then
-    "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$AI_TEAM_PROJECT_ROOT" start
+    if "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$AI_TEAM_PROJECT_ROOT" start; then
+      echo "AI Team Supervisor start command completed."
+    else
+      rc=$?
+      echo "ERROR: AI Team Supervisor start failed (exit $rc)."
+      exit "$rc"
+    fi
   else
     echo "ERROR: $AI_TEAM_ROOT/scripts/ai-team-service not found or not executable"
     exit 1
   fi
-} >>"$LOG_FILE" 2>&1 || true
-
-exit 0
+} >>"$LOG_FILE" 2>&1
