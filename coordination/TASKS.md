@@ -198,17 +198,17 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 
 > Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken.
 
-### AUT-RESULT-001 — Implement integrated Agent Result Contract vertical slice
+### AUT-RESULT-001 — Implement standalone Agent Result Contract
 
-- **Priority / assignee / status:** P1 / GPT-5 / `ready`
-- **Expected result:** Define a minimal typed result contract for success/partial/error/retry/wait/blocked/needs-approval, connect it to the current task lifecycle, and test safe transitions without false success or infinite retries.
+- **Priority / assignee / status:** P1 / GPT-5 / `in_progress`
+- **Expected result:** Define a standalone typed, versioned, strictly validated result contract for success/partial/error/retry/wait/blocked/needs_approval, with safe serialization and bounded transitions; no shared lifecycle integration.
 - **Allowed scope:** `ai_team/agent_result.py`, `tests/test_agent_result.py`
-- **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `ai_team/supervisor.py`
-- **Dependencies:** `RECOVERY-042`
+- **Forbidden scope:** `ai_team/dispatcher.py`, `ai_team/supervisor.py`, `.codex/tools/ai_team_orchestrator.py`, shared lifecycle/TaskStore files, Router/Budget/Policy files, `coordination/**`, all other paths.
+- **Dependencies:** `RECOVERY-042` (PR #42 remains in review; stop any dependent change if blocked).
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-21T16:30:48Z; not claimed
+- **Last updated:** 2026-12-22T03:35:00Z; lock GPT-5, confirmed by GPT-1, expires 2026-12-23T03:35:00Z; claim #45 comment 7935743733.
 
-> Start with a standalone contract module and tests; request Orchestrator/Dispatcher ownership transfer before integration into shared files.
+> Standalone vertical slice only. Coordinate the proposed interface with ARENA-1; Dispatcher/Orchestrator integration requires a separate task and explicit ownership handoff.
 
 ### SKILLS-TESTER-001 — Integrate selected Skills into Tester prompts
 

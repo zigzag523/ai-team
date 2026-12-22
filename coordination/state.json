@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-22T03:30:00Z",
+  "updated_at": "2026-12-22T03:35:00Z",
   "main": {
     "ref": "main",
     "sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
     "url": "https://github.com/zigzag523/ai-team/commit/9487f082a985894e6ca5d4a548ecb81f657e64c5",
-    "checked_at": "2026-12-22T03:30:00Z"
+    "checked_at": "2026-12-22T03:35:00Z"
   },
   "coordination_hub": {
     "issue": 45,
@@ -511,16 +511,21 @@
       "title": "Implement integrated Agent Result Contract vertical slice",
       "priority": "P1",
       "assignee": "GPT-5",
-      "status": "ready",
-      "expected_result": "Define a minimal typed result contract for success/partial/error/retry/wait/blocked/needs-approval, connect it to the current task lifecycle, and test safe transitions without false success or infinite retries.",
+      "status": "in_progress",
+      "expected_result": "Define a standalone typed, versioned, strictly validated Agent Result Contract for success/partial/error/retry/wait/blocked/needs_approval, with safe serialization and bounded transitions; no shared lifecycle integration.",
       "allowed_scope": [
         "ai_team/agent_result.py",
         "tests/test_agent_result.py"
       ],
       "forbidden_scope": [
-        ".codex/tools/ai_team_orchestrator.py",
         "ai_team/dispatcher.py",
-        "ai_team/supervisor.py"
+        "ai_team/supervisor.py",
+        ".codex/tools/ai_team_orchestrator.py",
+        "shared lifecycle/TaskStore files",
+        "llm_router.py",
+        "Router/Budget/Policy files",
+        "coordination/**",
+        "all other paths"
       ],
       "dependencies": [
         "RECOVERY-042"
@@ -528,9 +533,14 @@
       "branch": null,
       "commit": null,
       "prs": [],
-      "updated_at": "2026-12-21T16:30:48Z",
-      "lock": null,
-      "notes": "Start with a standalone contract module and tests; request Orchestrator/Dispatcher ownership transfer before integration into shared files."
+      "updated_at": "2026-12-22T03:35:00Z",
+      "lock": {
+        "locked_by": "GPT-5",
+        "confirmed_by": "GPT-1",
+        "expires_at": "2026-12-23T03:35:00Z",
+        "claim_comment_id": 7935743733
+      },
+      "notes": "GPT-2 authorized AUT-RESULT-001 in Hub comment 7935177697. GPT-1 confirmed fresh exact-scope claim 7935743733. Work is standalone only; RECOVERY-042 / PR #42 remains a review dependency, so stop dependent changes if blocked. Coordinate the proposed interface with ARENA-1; any Dispatcher/Orchestrator integration requires a separate task and explicit ownership handoff."
     },
     {
       "id": "SKILLS-TESTER-001",

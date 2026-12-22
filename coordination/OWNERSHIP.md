@@ -1,6 +1,6 @@
 # AI Team — File and Module Ownership
 
-**Last checked:** 2026-12-21T17:07:03Z (UTC). The machine-readable source is [state.json](state.json); this table is its human-readable view. One exclusive resource has one active owner. Ownership transfers only after an explicit handoff is confirmed in [Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45) and recorded here through a PR.
+**Last checked:** 2026-12-22T03:35:00Z (UTC). The machine-readable source is [state.json](state.json); this table is its human-readable view. One exclusive resource has one active owner. Ownership transfers only after an explicit handoff is confirmed in [Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45) and recorded here through a PR.
 
 | Exclusive resource | Active owner | Additional participants | State / restrictions |
 |---|---|---|---|
@@ -22,8 +22,8 @@
 | `scripts/termux/**` | **GPT-6** | — | reserved; Termux setup, boot hooks and validation; first compare against merged #37/#38. |
 | `scripts/health_check.py` | **GPT-6** | — | reserved; Termux readiness/doctor checks. |
 | `tests/test_completion_regressions.py` | **GPT-6** | — | reserved; Termux/startup regression tests, limited to A-01…A-06. |
-| `ai_team/agent_result.py` | **GPT-5** | — | reserved; New Agent Result Contract module only. |
-| `tests/test_agent_result.py` | **GPT-5** | — | reserved; Agent Result Contract tests. |
+| `ai_team/agent_result.py` | **GPT-5** | — | active; AUT-RESULT-001 standalone contract only; lock confirmed through 2026-12-23T03:35:00Z. |
+| `tests/test_agent_result.py` | **GPT-5** | — | active; AUT-RESULT-001 contract tests only; lock confirmed through 2026-12-23T03:35:00Z. |
 | `tests/test_provider_platform_dispatch_races.py` | **GPT-1** | — | active; Isolated PR #44 test; no production provider source edit. |
 | `ai_team/provider_platform.py` | **GPT-1** | GPT-3 (review only if requested) | review_only; PR #25 review/triage only; do not edit until ownership is explicitly assigned. |
 | `tests/test_provider_platform_security.py` | **GPT-1** | GPT-4 (no edits without transfer) | review_only; PR #25 proposed test file; review only while old-base port is decided. |
