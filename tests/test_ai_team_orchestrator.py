@@ -434,13 +434,21 @@ class OrchestratorTests(unittest.TestCase):
                 store.save(saved)
                 return 0
 
+            main_sleeps = []
+            real_sleep = time.sleep
+
+            def record_main_sleep(seconds):
+                if threading.current_thread() is threading.main_thread():
+                    main_sleeps.append(seconds)
+                return real_sleep(seconds)
+
             with patch("ai_team.router_policy.approved_routes", return_value=[route]), \
                  patch("ai_team.router_cooldowns.route_retry_at", side_effect=[1060, None]), \
                  patch.object(team.time, "time", return_value=1000), \
-                 patch.object(team.time, "sleep") as sleep, \
+                 patch.object(team.time, "sleep", side_effect=record_main_sleep), \
                  patch.object(team, "resume_task", side_effect=finish) as resume:
                 self.assertEqual(team.watch_task(args), 0)
-                sleep.assert_called_once_with(62.0)
+                self.assertEqual(main_sleeps, [62.0])
                 resume.assert_called_once()
                 self.assertEqual(store.load(item["id"])["status"], "reviewed")
 
