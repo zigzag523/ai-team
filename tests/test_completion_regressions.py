@@ -345,6 +345,7 @@ class TermuxSetupScriptTests(_IsolatedEnvCase):
         env["HOME"] = str(Path(self.temp.name) / "home")
         env["AI_TEAM_ROOT"] = str(root)
         env["AI_TEAM_PROJECT_ROOT"] = str(root)
+        Path(env["HOME"]).mkdir(parents=True)
         result = subprocess.run(
             ["sh", str(hook)], env=env, capture_output=True, text=True,
         )
@@ -426,7 +427,7 @@ class TermuxSetupScriptTests(_IsolatedEnvCase):
         fakebin = Path(self.temp.name) / "fakebin"
         fakebin.mkdir()
         sleeper = fakebin / "sleep"
-        sleeper.write_text("#!/bin/sh\\nexit 0\\n", encoding="utf-8")
+        sleeper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         sleeper.chmod(0o700)
         env = dict(os.environ)
         env.update({
