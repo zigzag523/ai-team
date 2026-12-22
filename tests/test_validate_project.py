@@ -95,3 +95,10 @@ def test_unknown_nested_production_module_falls_back_to_full_suite():
 
     assert selected == []
     assert needs_full
+
+
+def test_parse_git_version_accepts_termux_version_output():
+    from scripts.validate_project import parse_git_version
+
+    assert parse_git_version("git version 2.52.0") == (2, 52, 0)
+    assert parse_git_version("git version 2.38") == (2, 38, 0)
