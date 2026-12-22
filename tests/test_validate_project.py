@@ -1,4 +1,4 @@
-from scripts.validate_project import select_affected_tests
+from scripts.validate_project import select_affected_tests, validation_env
 
 
 def test_changed_test_file_is_run_directly():
@@ -68,3 +68,20 @@ def test_project_test_configuration_change_requires_full_suite():
 
     assert selected == []
     assert needs_full
+
+
+def test_validation_environment_does_not_inherit_owner_credentials(monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "must-not-propagate")
+    monkeypatch.setenv("GEMINI_API_KEY", "must-not-propagate")
+    monkeypatch.setenv("GITHUB_TOKEN", "must-not-propagate")
+    monkeypatch.setenv("PATH", "/usr/bin")
+
+    env = validation_env(tmp_path)
+
+    assert env["PATH"] == "/usr/bin"
+    assert env["HOME"].startswith(str(tmp_path))
+    assert env["XDG_CONFIG_HOME"].startswith(str(tmp_path))
+    assert env["PYTHONPATH"] == str(tmp_path)
+    assert "OPENROUTER_API_KEY" not in env
+    assert "GEMINI_API_KEY" not in env
+    assert "GITHUB_TOKEN" not in env
