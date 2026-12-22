@@ -85,3 +85,13 @@ def test_validation_environment_does_not_inherit_owner_credentials(monkeypatch, 
     assert "OPENROUTER_API_KEY" not in env
     assert "GEMINI_API_KEY" not in env
     assert "GITHUB_TOKEN" not in env
+
+
+def test_unknown_nested_production_module_falls_back_to_full_suite():
+    selected, needs_full = select_affected_tests(
+        ["modules/new_runtime_component.py"],
+        ["tests/test_skills.py"],
+    )
+
+    assert selected == []
+    assert needs_full
