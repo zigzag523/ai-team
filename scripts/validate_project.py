@@ -81,8 +81,9 @@ def git(root: Path, *args: str, timeout: int = 120) -> subprocess.CompletedProce
 
 def require_success(proc: subprocess.CompletedProcess[str], what: str) -> str:
     if proc.returncode != 0:
-        detail = (proc.stdout or "").strip()
-        raise RuntimeError(f"{what} failed (exit {proc.returncode}): {detail[-1200:]}")
+        # Never persist or echo arbitrary tool output: Git/CLI errors can contain
+        # private remote URLs or credentials supplied by the local environment.
+        raise RuntimeError(f"{what} failed (exit {proc.returncode})")
     return proc.stdout.strip()
 
 
@@ -446,7 +447,7 @@ def validate_ref(
     except Exception as exc:
         report_entry["status"] = "error"
         report_entry["error"] = f"{type(exc).__name__}: {str(exc)[:500]}"
-        print(f"[ERROR] {label}: {type(exc).__name__}: {str(exc)[:240]}")
+        print(f"[ERROR] {label}: {type(exc).__name__}")
         return False
     finally:
         remove_worktree(root, worktree)
@@ -677,9 +678,9 @@ def main() -> int:
 
     except Exception as exc:
         report["status"] = "error"
-        report["error"] = f"{type(exc).__name__}: {str(exc)[:700]}"
+        report["error"] = f"{type(exc).__name__}: validation preflight or runner failed"
         report["finished_at"] = datetime.now(timezone.utc).isoformat()
-        print(f"[FATAL] {type(exc).__name__}: {str(exc)[:400]}")
+        print(f"[FATAL] {type(exc).__name__}: validation preflight or runner failed")
         try:
             report_path = save_report(report)
             print(f"Отчёт: {report_path}")
