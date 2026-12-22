@@ -187,8 +187,6 @@ if report.get("verdict") == "errors":
     exit 1
   fi
 else
-  echo "[OK] Setup completed (--no-start); runtime readiness was not requested."
-
   echo "[OK] Setup completed (--no-start). Start later with:"
   echo "  sh \"$AI_TEAM_ROOT/scripts/ai-team-service\" --project-root \"$PROJECT_ROOT\" start"
 fi
