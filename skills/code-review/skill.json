@@ -1,0 +1,16 @@
+{
+  "id": "code-review",
+  "name": "Code review",
+  "description": "Inspect changed code for correctness, security, regressions, and maintainability. Report concrete findings with file and line references; distinguish verified defects from questions.",
+  "version": "1.0.0",
+  "agent_roles": [
+    "reviewer",
+    "planner"
+  ],
+  "triggers": [
+    "review",
+    "review code",
+    "code review",
+    "audit"
+  ]
+}
