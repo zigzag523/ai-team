@@ -367,8 +367,8 @@ class TermuxSetupScriptTests(_IsolatedEnvCase):
             "raise SystemExit(0)\n", encoding="utf-8",
         )
         (root / "ai_team" / "config_health.py").write_text(
-            "def preflight_report(): return {'verdict': %r}\n"
-            "def format_preflight(report): return ['mock preflight']\n" % verdict,
+            "def preflight_report(): return {'verdict': %r, 'policy_ok': %r, 'router_ok': %r}\n"
+            "def format_preflight(report): return ['mock preflight']\n" % (verdict, verdict == "ok", verdict == "ok"),
             encoding="utf-8",
         )
         service = root / "scripts" / "ai-team-service"
