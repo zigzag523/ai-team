@@ -97,6 +97,45 @@ def sanitize(text: str) -> str:
     return text
 
 
+def validation_env(worktree: Path) -> dict[str, str]:
+    """Build a clean test environment without the owner's credentials or config."""
+    home = worktree / ".validator-home"
+    tmp = home / "tmp"
+    config = home / ".config"
+    state = home / ".local" / "state"
+    cache = home / ".cache"
+    for directory in (tmp, config, state, cache):
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            directory.chmod(0o700)
+        except OSError:
+            pass
+
+    # Deliberately allow-list only runtime essentials. Provider keys, GitHub
+    # tokens, user PYTHONPATH, and personal XDG paths are not inherited.
+    allowed = (
+        "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
+        "PREFIX", "ANDROID_ROOT", "ANDROID_DATA", "LD_LIBRARY_PATH",
+        "SYSTEMROOT", "WINDIR",
+    )
+    env = {key: os.environ[key] for key in allowed if key in os.environ}
+    env.update({
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(config),
+        "XDG_STATE_HOME": str(state),
+        "XDG_CACHE_HOME": str(cache),
+        "TMPDIR": str(tmp),
+        "TMP": str(tmp),
+        "TEMP": str(tmp),
+        "PYTHONPATH": str(worktree),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "CI": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GH_PROMPT_DISABLED": "1",
+    })
+    return env
+
+
 def select_affected_tests(
     changed_paths: Sequence[str],
     test_paths: Sequence[str],
@@ -262,8 +301,7 @@ def run_common_checks(
     verbose: bool,
     include_collect: bool = True,
 ) -> bool:
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(worktree)
+    env = validation_env(worktree)
     python = sys.executable
     checks = [
         ("offline health check", [python, "scripts/health_check.py"]),
@@ -295,14 +333,14 @@ def run_common_checks(
 
 
 def create_worktree(root: Path, path: Path, ref: str) -> None:
-    proc = git(root, "worktree", "add", "--detach", str(path), ref, timeout=180)
+    proc = git(root, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(path), ref, timeout=180)
     require_success(proc, f"create worktree {ref}")
 
 
 def remove_worktree(root: Path, path: Path) -> None:
     if path.exists():
+        # Remove only this temporary worktree; do not prune the user's others.
         git(root, "worktree", "remove", "--force", str(path), timeout=180)
-    git(root, "worktree", "prune", "--expire", "now", timeout=60)
 
 
 def validate_main(root: Path, temp_root: Path, report: dict[str, Any], args: argparse.Namespace) -> bool:
@@ -319,8 +357,7 @@ def validate_main(root: Path, temp_root: Path, report: dict[str, Any], args: arg
     try:
         create_worktree(root, worktree, ref)
         ok = run_common_checks(entry, worktree, timeout=args.timeout, verbose=args.verbose)
-        env = os.environ.copy()
-        env["PYTHONPATH"] = str(worktree)
+        env = validation_env(worktree)
         ok = record_check(
             entry,
             "full pytest suite on main",
