@@ -112,8 +112,20 @@ def _load_dispatcher_state(root: Path) -> dict[str, Any]:
     try:
         value = read_json_file(path, None)
     except SupervisionError:
-        return default_dispatcher_state()
+        value = None
     if not isinstance(value, dict) or value.get("schema_version") != 1:
+        # Quarantine instead of silently erasing (mirrors SupervisorStateStore):
+        # the corrupt copy stays for forensics, a fresh state is rebuilt.
+        stamp = int(time.time())
+        quarantine = path.parent / f"{DISPATCHER_STATE_FILE}.corrupt-{stamp}"
+        suffix = 0
+        while quarantine.exists():
+            suffix += 1
+            quarantine = path.parent / f"{DISPATCHER_STATE_FILE}.corrupt-{stamp}-{suffix}"
+        try:
+            os.replace(path, quarantine)
+        except OSError:
+            pass
         return default_dispatcher_state()
     state = default_dispatcher_state()
     for key in ("intervention_notified", "paused_notified", "task_failures"):
@@ -215,7 +227,8 @@ class Dispatcher:
             return self.quota_probe(now)
         if self._quota_cache is not None:
             checked_at, result = self._quota_cache
-            if now - checked_at < QUOTA_PROBE_TTL_SECONDS:
+            # A backwards clock jump must not resurrect a stale quota answer.
+            if 0 <= now - checked_at < QUOTA_PROBE_TTL_SECONDS:
                 return result
         try:
             from ai_team.codex_usage import quota_decision, read_codex_usage
@@ -336,8 +349,9 @@ class Dispatcher:
             from ai_team.router_cooldowns import route_retry_at
             retries = [route_retry_at(route["provider"], route["model"], now)
                        for route in routes]
-        except Exception:  # noqa: BLE001
-            retries = []
+        except Exception:  # noqa: BLE001 — unknown cooldown pauses, never resumes blind
+            return Decision(False, [], max(15.0, float(self.poll_seconds)),
+                            "не удалось проверить cooldown маршрутов; пауза")
         pending = [stamp for stamp in retries if stamp is not None]
         if len(pending) == len(routes) and pending:
             return Decision(False, [], max(2.0, min(pending) - now + 2.0),
@@ -379,22 +393,39 @@ class Dispatcher:
 
     def _failure_backoff(self, state: dict[str, Any], task_id: str,
                          now: float) -> float | None:
-        entry = state.get("task_failures", {}).get(task_id)
+        failures = state.get("task_failures")
+        if not isinstance(failures, dict):
+            return None
+        entry = failures.get(task_id)
         if not isinstance(entry, dict):
             return None
         next_retry = ts_from_iso(entry.get("next_retry_at"))
         if next_retry is None:
             return None
         if next_retry > now:
+            if next_retry - now > FAILURE_BACKOFF_MAX_SECONDS:
+                # A legitimate entry can never lie beyond the max backoff
+                # horizon; an absurd future stamp is corruption, not a wait.
+                return None
             return next_retry - now
         return None
 
     def _record_failure(self, state: dict[str, Any], task_id: str, now: float) -> None:
-        entry = state.get("task_failures", {}).get(task_id)
-        count = int(entry.get("count", 0)) + 1 if isinstance(entry, dict) else 1
-        delay = min(FAILURE_BACKOFF_BASE_SECONDS * (2 ** (count - 1)),
-                    FAILURE_BACKOFF_MAX_SECONDS)
-        state.setdefault("task_failures", {})[task_id] = {
+        failures = state.get("task_failures")
+        if not isinstance(failures, dict):
+            failures = {}
+            state["task_failures"] = failures
+        entry = failures.get(task_id)
+        raw = entry.get("count") if isinstance(entry, dict) else None
+        # Persisted state is untrusted input: only a real int count may
+        # escalate the backoff; anything else restarts the escalation
+        # instead of crashing or silently disabling the delay.
+        count = min(raw + 1, 10_000) if type(raw) is int and raw >= 1 else 1
+        if count >= 7:  # 60 * 2**6 already exceeds the cap
+            delay = FAILURE_BACKOFF_MAX_SECONDS
+        else:
+            delay = FAILURE_BACKOFF_BASE_SECONDS * (2 ** (count - 1))
+        failures[task_id] = {
             "count": count,
             "next_retry_at": iso_from_ts(now + delay),
             "updated_at": iso_from_ts(now),
@@ -602,7 +633,12 @@ class Dispatcher:
         for item in items:
             status = item.get("status")
             if status in RUNNING_STATUSES:
-                state, item = self._handle_active_stage(item)
+                try:
+                    state, item = self._handle_active_stage(item)
+                except Exception as exc:  # noqa: BLE001 — one broken task must not starve the scan
+                    print(f"Диспетчер: задача {item.get('id')} не прошла проверку "
+                          f"активного этапа ({type(exc).__name__}); пропуск.")
+                    continue
                 if state == "busy":
                     continue
                 if state == "changed" and item.get("status") not in (
@@ -621,9 +657,19 @@ class Dispatcher:
             if backoff_wait is not None:
                 min_wait = backoff_wait if min_wait is None else min(min_wait, backoff_wait)
                 continue
-            decision = self.decide(item, current)
+            try:
+                decision = self.decide(item, current)
+            except Exception as exc:  # noqa: BLE001 — isolate per-task failures
+                print(f"Диспетчер: не удалось оценить задачу {task_id} "
+                      f"({type(exc).__name__}); пропуск.")
+                continue
             if decision.run:
-                code = self._execute(item, decision, current)
+                try:
+                    code = self._execute(item, decision, current)
+                except Exception as exc:  # noqa: BLE001 — a post-run bookkeeping error must not abort the scan
+                    print(f"Диспетчер: ошибка после запуска задачи {task_id} "
+                          f"({type(exc).__name__}); пропуск.")
+                    continue
                 if code is None:
                     continue  # lease busy; scan the remaining tasks
                 return {"action": "ran", "task": task_id, "args": decision.args,

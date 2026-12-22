@@ -847,5 +847,204 @@ class TaskPauseNotificationTests(DispatcherFixture):
         self.assertEqual(self.store.load(item["id"])["status"], "quota_paused")
 
 
+# ---------------------------------------------------------------------------
+# RECOVERY-HARDEN-001: corrupt persisted state, poisoned backoff, fail-open
+# cooldown checks and per-task failure isolation (all offline/deterministic)
+# ---------------------------------------------------------------------------
+
+class RecoveryHardeningTests(DispatcherFixture):
+    def _write_dispatcher_state(self, payload: dict) -> Path:
+        path = disp.dispatcher_state_path(self.root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def _quarantine_files(self) -> list[Path]:
+        directory = disp.dispatcher_state_path(self.root).parent
+        return sorted(directory.glob(f"{disp.DISPATCHER_STATE_FILE}.corrupt-*"))
+
+    def test_record_failure_survives_untrusted_counts(self):
+        tid = "abcdef0123"
+        for bad in ("x", None, 10 ** 6, [1], {"n": 1}, 2.5, True, -5, 0):
+            with self.subTest(bad=repr(bad)):
+                state = {"task_failures": {tid: {
+                    "count": bad, "next_retry_at": "1970-01-01T00:00:00+00:00"}}}
+                self.dispatcher._record_failure(state, tid, self.now_value)
+                entry = state["task_failures"][tid]
+                self.assertGreaterEqual(entry["count"], 1)
+                wait = sup.ts_from_iso(entry["next_retry_at"]) - self.now_value
+                self.assertGreater(wait, 0)
+                self.assertLessEqual(wait, disp.FAILURE_BACKOFF_MAX_SECONDS)
+        # Valid escalation semantics (incl. the cap boundary) are preserved.
+        for raw, expected_wait in ((1, 120.0), (2, 240.0), (5, 1920.0),
+                                   (6, 3600.0), (10 ** 9, 3600.0)):
+            with self.subTest(raw=raw):
+                state = {"task_failures": {tid: {"count": raw}}}
+                self.dispatcher._record_failure(state, tid, self.now_value)
+                wait = sup.ts_from_iso(
+                    state["task_failures"][tid]["next_retry_at"]) - self.now_value
+                self.assertEqual(wait, expected_wait)
+        # A non-dict failures map is normalized instead of crashing.
+        state = {"task_failures": [1, 2]}
+        self.dispatcher._record_failure(state, tid, self.now_value)
+        self.assertEqual(state["task_failures"][tid]["count"], 1)
+
+    def test_step_recovers_backoff_from_poisoned_state_file(self):
+        item = self.create_task("interrupted", interrupted_stage="plan",
+                                recovery_paths=[], recovery_hashes={})
+        self._write_dispatcher_state({
+            "schema_version": 1, "intervention_notified": {}, "paused_notified": {},
+            "task_failures": {item["id"]: {"count": "x",
+                                           "next_retry_at": "garbage"}}})
+        self.runner.codes = [2]
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "ran")
+        state = disp._load_dispatcher_state(self.root)
+        entry = state["task_failures"][item["id"]]
+        self.assertGreaterEqual(entry["count"], 1)
+        wait = sup.ts_from_iso(entry["next_retry_at"]) - self.now_value
+        self.assertGreater(wait, 0)
+        self.assertLessEqual(wait, disp.FAILURE_BACKOFF_MAX_SECONDS)
+        # The rewritten valid entry re-enables backoff immediately.
+        self.assertEqual(self.dispatcher.step()["action"], "idle")
+        self.assertEqual(len(self.runner.calls), 1)
+
+    def test_corrupt_state_file_is_quarantined_not_erased(self):
+        path = disp.dispatcher_state_path(self.root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{broken json", encoding="utf-8")
+        self.assertEqual(disp._load_dispatcher_state(self.root),
+                         disp.default_dispatcher_state())
+        quarantined = self._quarantine_files()
+        self.assertEqual(len(quarantined), 1)
+        self.assertEqual(quarantined[0].read_text(encoding="utf-8"), "{broken json")
+        self.assertFalse(path.exists())
+        # A second load must not create another quarantine copy.
+        disp._load_dispatcher_state(self.root)
+        self.assertEqual(len(self._quarantine_files()), 1)
+        # Wrong schema: otherwise-valid data is preserved in quarantine.
+        self._write_dispatcher_state({
+            "schema_version": 99,
+            "task_failures": {"abcdef0123": {"count": 7}}})
+        self.assertEqual(disp._load_dispatcher_state(self.root),
+                         disp.default_dispatcher_state())
+        self.assertEqual(len(self._quarantine_files()), 2)
+        preserved = "".join(p.read_text(encoding="utf-8")
+                            for p in self._quarantine_files())
+        self.assertIn("abcdef0123", preserved)
+        # A valid file loads untouched and creates no quarantine.
+        self._write_dispatcher_state({
+            "schema_version": 1, "intervention_notified": {}, "paused_notified": {},
+            "task_failures": {"abcdef0123": {"count": 2}}})
+        loaded = disp._load_dispatcher_state(self.root)
+        self.assertEqual(loaded["task_failures"]["abcdef0123"]["count"], 2)
+        self.assertEqual(len(self._quarantine_files()), 2)
+
+    def test_absurd_future_retry_does_not_wedge_task(self):
+        tid = "abcdef0123"
+        state = {"task_failures": {tid: {
+            "count": 1, "next_retry_at": "9999-01-01T00:00:00+00:00"}}}
+        self.assertIsNone(self.dispatcher._failure_backoff(
+            state, tid, self.now_value))
+        # A legitimate horizon still waits.
+        state = {"task_failures": {tid: {
+            "count": 1,
+            "next_retry_at": sup.iso_from_ts(self.now_value + 120)}}}
+        self.assertEqual(self.dispatcher._failure_backoff(
+            state, tid, self.now_value), 120.0)
+        # Step level: the wedged task actually runs again.
+        item = self.create_task("interrupted", interrupted_stage="plan",
+                                recovery_paths=[], recovery_hashes={})
+        self._write_dispatcher_state({
+            "schema_version": 1, "intervention_notified": {}, "paused_notified": {},
+            "task_failures": {item["id"]: {
+                "count": 1, "next_retry_at": "9999-01-01T00:00:00+00:00"}}})
+        result = self.dispatcher.step()
+        self.assertEqual(result["action"], "ran")
+        self.assertEqual(self.runner.calls, [["resume", item["id"]]])
+
+    def test_cooldown_check_failure_pauses_instead_of_resuming(self):
+        self.write_policy({"coder": [dict(self.FREE_ROUTE)]})
+        item = self.create_task("router_paused", pause_stage="execute",
+                                error="HTTP 429")
+        with patch("ai_team.router_cooldowns.route_retry_at",
+                   side_effect=RuntimeError("cooldown store exploded")):
+            decision = self.dispatcher.decide(item, self.now_value)
+        self.assertFalse(decision.run)
+        self.assertGreater(decision.wait, 0)
+        with patch("ai_team.router_cooldowns.route_retry_at",
+                   side_effect=RuntimeError("cooldown store exploded")):
+            result = self.dispatcher.step()
+        self.assertEqual(result["action"], "idle")
+        self.assertEqual(self.runner.calls, [])
+
+    def test_one_broken_running_task_does_not_starve_scan(self):
+        orphan = self.create_task("executing", active_stage="execute")
+        good = self.create_task("interrupted", interrupted_stage="plan",
+                                recovery_paths=[], recovery_hashes={})
+        with patch.object(disp, "_orchestrator",
+                          side_effect=RuntimeError("orchestrator boom")):
+            result = self.dispatcher.step()
+        self.assertEqual(result["action"], "ran")
+        self.assertEqual(result["task"], good["id"])
+        self.assertEqual(self.runner.calls, [["resume", good["id"]]])
+        self.assertEqual(self.store.load(orphan["id"])["status"], "executing")
+
+    def test_raising_quota_probe_is_isolated_by_step(self):
+        def boom(now):
+            raise RuntimeError("probe boom")
+
+        dispatcher = self.make_dispatcher(quota_probe=boom)
+        self.create_task("quota_paused", pause_stage="plan")
+        result = dispatcher.step()
+        self.assertEqual(result["action"], "idle")
+        self.assertEqual(self.runner.calls, [])
+
+    def test_quota_cache_expires_when_clock_moves_backwards(self):
+        dispatcher = self.make_dispatcher()
+        dispatcher._quota_cache = (self.now_value + 1000.0, (True, "cached", 0.0))
+        with patch("ai_team.codex_usage.read_codex_usage",
+                   side_effect=RuntimeError("codex unavailable")):
+            allowed, _, _ = dispatcher._probe_quota(self.now_value)
+        self.assertFalse(allowed,
+                         "stale cached allow must be ignored after a backwards jump")
+        dispatcher._quota_cache = (self.now_value, (True, "cached", 0.0))
+        with patch("ai_team.codex_usage.read_codex_usage",
+                   side_effect=RuntimeError("must not be called")):
+            allowed, reason, _ = dispatcher._probe_quota(self.now_value + 30)
+        self.assertTrue(allowed)
+        self.assertEqual(reason, "cached")
+
+    def test_pause_notification_survives_dispatcher_restart(self):
+        item = self.create_task("interrupted", interrupted_stage="plan",
+                                recovery_paths=[], recovery_hashes={})
+
+        def handler(args):
+            current = self.store.load(item["id"])
+            current["status"] = "quota_paused"
+            current["pause_stage"] = "plan"
+            self.store.save(current)
+            return 0
+
+        self.runner.handler = handler
+        self.dispatcher.quota_probe = lambda now: (True, "ок", 0.0)
+        self.assertEqual(self.dispatcher.step()["action"], "ran")
+        self.assertEqual(len(self.sender.events("task_paused")), 1)
+        restarted = self.make_dispatcher()
+        restarted.quota_probe = lambda now: (True, "ок", 0.0)
+        restarted.step()
+        self.assertEqual(len(self.sender.events("task_paused")), 1,
+                         "pause alert must not repeat after process recreation")
+
+    def test_utc_day_wait_boundaries(self):
+        import datetime
+
+        midnight = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc).timestamp()
+        self.assertGreaterEqual(disp._utc_day_wait(midnight), 86400.0)
+        self.assertLessEqual(disp._utc_day_wait(midnight), 86410.0)
+        before_midnight = midnight - 1
+        self.assertEqual(disp._utc_day_wait(before_midnight), 30.0)
+
+
 if __name__ == "__main__":
     unittest.main()
