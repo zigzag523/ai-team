@@ -574,7 +574,6 @@ def fetch_refs(root: Path) -> None:
         "--no-tags",
         "origin",
         "+refs/heads/*:refs/remotes/origin/*",
-        "+refs/pull/*/head:refs/ai-team-validation/pr/*",
         timeout=300,
     )
     require_success(proc, "fetch remote branches and pull-request refs")
@@ -678,8 +677,16 @@ def main() -> int:
                     print(f"\n[BLOCKED] {label}: целевая ветка {base_name} отсутствует")
                     overall_ok = False
                     continue
-                if git(ROOT, "show-ref", "--verify", "--quiet", head_ref).returncode != 0:
-                    entry.update(status="blocked", error="PR head ref was not fetched")
+                fetch_head = git(
+                    ROOT,
+                    "fetch",
+                    "--no-tags",
+                    "origin",
+                    f"+refs/pull/{number}/head:{head_ref}",
+                    timeout=180,
+                )
+                if fetch_head.returncode != 0 or git(ROOT, "show-ref", "--verify", "--quiet", head_ref).returncode != 0:
+                    entry.update(status="blocked", error="GitHub PR head ref could not be fetched")
                     print(f"\n[BLOCKED] {label}: GitHub PR ref не получен")
                     overall_ok = False
                     continue
