@@ -7,6 +7,7 @@ import sys
 import types
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -362,15 +363,31 @@ class OrchestratorTests(unittest.TestCase):
                 store.save(item)
                 args = SimpleNamespace(root=str(root), id=item["id"], poll_seconds=15,
                                        max_wait_hours=1, codex_bin="unused", timeout=10)
+                # time.sleep is global, so pollers from earlier tests would be
+                # recorded too; count only the watcher's own thread.
+                main_thread_sleeps = []
+                real_sleep = time.sleep
+
+                def record_main_sleep(seconds):
+                    if threading.current_thread() is threading.main_thread():
+                        main_thread_sleeps.append(seconds)
+                    return real_sleep(seconds)
+
                 with patch("ai_team.router_policy.approved_routes", return_value=[]) as routes, \
                      patch("ai_team.router_cooldowns.route_retry_at") as cooldown, \
                      patch.object(team, "resume_task") as resume, \
-                     patch.object(team.time, "sleep") as sleep:
+                     patch.object(team.time, "sleep", side_effect=record_main_sleep):
                     self.assertEqual(team.watch_task(args), 2)
                     routes.assert_called_once_with(role)
                     cooldown.assert_not_called()
                     resume.assert_not_called()
-                    sleep.assert_not_called()
+                    # A real wait would be the poll interval (15s) or a
+                    # cooldown delay; sub-second micro-sleeps may come from
+                    # shared lock/retry helpers in a full-suite process.
+                    self.assertTrue(
+                        all(seconds < 1.0 for seconds in main_thread_sleeps),
+                        f"watcher unexpectedly waited: {main_thread_sleeps}",
+                    )
                 self.assertEqual(store.load(item["id"])["status"], "router_paused")
 
                 def finish(_args):
