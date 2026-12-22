@@ -184,7 +184,7 @@ if (report.get("verdict") == "errors"
           ;;
       esac
     else
-      printf '%s\\n' "$STATUS_OUTPUT"
+      printf '%s\n' "$STATUS_OUTPUT"
     fi
     ATTEMPT=$((ATTEMPT + 1))
     if [ "$ATTEMPT" -lt 20 ]; then sleep 1; fi
