@@ -576,7 +576,7 @@ def fetch_refs(root: Path) -> None:
         "+refs/heads/*:refs/remotes/origin/*",
         timeout=300,
     )
-    require_success(proc, "fetch remote branches and pull-request refs")
+    require_success(proc, "fetch remote branches")
 
 
 def save_report(report: dict[str, Any]) -> Path:
