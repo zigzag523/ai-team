@@ -89,7 +89,7 @@ def require_success(proc: subprocess.CompletedProcess[str], what: str) -> str:
 
 def parse_git_version(output: str) -> tuple[int, int, int]:
     """Extract a Git semantic version from 'git --version' output."""
-    match = re.search(r"\\b(\\d+)\\.(\\d+)(?:\\.(\\d+))?", output)
+    match = re.search(r"\b(\d+)\.(\d+)(?:\.(\d+))?", output)
     if not match:
         raise RuntimeError("could not parse Git version")
     return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
