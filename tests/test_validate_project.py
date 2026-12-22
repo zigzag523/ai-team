@@ -1,0 +1,70 @@
+from scripts.validate_project import select_affected_tests
+
+
+def test_changed_test_file_is_run_directly():
+    selected, needs_full = select_affected_tests(
+        ["tests/test_skills.py"],
+        ["tests/test_skills.py", "tests/test_router.py"],
+    )
+
+    assert selected == ["tests/test_skills.py"]
+    assert not needs_full
+
+
+def test_source_module_selects_related_tests():
+    selected, needs_full = select_affected_tests(
+        ["ai_team/agent_result.py"],
+        ["tests/test_agent_result.py", "tests/test_skills.py"],
+    )
+
+    assert selected == ["tests/test_agent_result.py"]
+    assert not needs_full
+
+
+def test_cross_cutting_aliases_include_router_regressions():
+    selected, needs_full = select_affected_tests(
+        ["llm_router.py"],
+        [
+            "tests/test_llm_router_usage.py",
+            "tests/test_universal_router.py",
+            "tests/test_router_reliability.py",
+            "tests/test_skills.py",
+        ],
+    )
+
+    assert selected == [
+        "tests/test_llm_router_usage.py",
+        "tests/test_router_reliability.py",
+        "tests/test_universal_router.py",
+    ]
+    assert not needs_full
+
+
+def test_unknown_production_module_falls_back_to_full_suite():
+    selected, needs_full = select_affected_tests(
+        ["ai_team/new_security_boundary.py"],
+        ["tests/test_skills.py"],
+    )
+
+    assert selected == []
+    assert needs_full
+
+
+def test_docs_only_change_does_not_run_unrelated_tests():
+    selected, needs_full = select_affected_tests(
+        ["docs/architecture.md", "README.md"],
+        ["tests/test_skills.py"],
+    )
+
+    assert selected == []
+    assert not needs_full
+
+
+def test_project_test_configuration_change_requires_full_suite():
+    selected, needs_full = select_affected_tests(
+        ["pyproject.toml"],
+        ["tests/test_skills.py"],
+    )
+
+    assert selected == []
+    assert needs_full
