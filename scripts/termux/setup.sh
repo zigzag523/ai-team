@@ -152,17 +152,43 @@ PYTHON="$PYTHON_BIN" "$PYTHON_BIN" "$AI_TEAM_ROOT/scripts/health_check.py"
 
 if [ "$IS_TERMUX" -eq 1 ] && [ "$DO_AUTOSTART" -eq 1 ]; then
   echo "== Installing Termux:Boot autostart =="
-  PYTHON="$PYTHON_BIN" sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$PROJECT_ROOT" install-autostart || true
+  PYTHON="$PYTHON_BIN" sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$PROJECT_ROOT" install-autostart
 fi
 
-echo "== Doctor check (informational) =="
-PYTHON="$PYTHON_BIN" sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$PROJECT_ROOT" doctor || true
-
 if [ "$DO_START" -eq 1 ]; then
+  echo "== Validating required AI Team configuration =="
+  PYTHONPATH="$AI_TEAM_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" -c '
+import sys
+from ai_team.config_health import format_preflight, preflight_report
+report = preflight_report()
+for line in format_preflight(report):
+    print(line)
+if report.get("verdict") == "errors":
+    print("[FAIL] Required configuration is missing or invalid; startup refused.", file=sys.stderr)
+    raise SystemExit(1)
+'
   echo "== Starting AI TEAM Supervisor =="
   PYTHON="$PYTHON_BIN" sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$PROJECT_ROOT" start
-  PYTHON="$PYTHON_BIN" sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$PROJECT_ROOT" status || true
+
+  echo "== Waiting up to 20 seconds for Supervisor and components =="
+  READY=0
+  ATTEMPT=0
+  while [ "$ATTEMPT" -lt 20 ]; do
+    if PYTHON="$PYTHON_BIN" sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$PROJECT_ROOT" status; then
+      READY=1
+      break
+    fi
+    ATTEMPT=$((ATTEMPT + 1))
+    if [ "$ATTEMPT" -lt 20 ]; then sleep 1; fi
+  done
+  if [ "$READY" -ne 1 ]; then
+    echo "[FAIL] AI TEAM did not become healthy within 20 seconds." >&2
+    PYTHON="$PYTHON_BIN" sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$PROJECT_ROOT" logs || true
+    exit 1
+  fi
 else
+  echo "[OK] Setup completed (--no-start); runtime readiness was not requested."
+
   echo "[OK] Setup completed (--no-start). Start later with:"
   echo "  sh \"$AI_TEAM_ROOT/scripts/ai-team-service\" --project-root \"$PROJECT_ROOT\" start"
 fi
