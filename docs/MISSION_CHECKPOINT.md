@@ -89,6 +89,25 @@ Base: `main` @ `5d5cf06`
   pre-existing/infra; job logs are unavailable (BlobNotFound). A new push
   should trigger a fresh run to confirm.
 
+## Third cycle (2026-12-22)
+
+- Clean clone on Python 3.12 reproduced a second flake:
+  `test_watch_waits_for_cooldown_before_resuming` saw extra background
+  `time.sleep(0.05)` calls because the patch targets the global `time` module.
+  Fixed by recording main-thread sleeps only and requiring exactly `[62.0]`.
+- After the fix: audit 3/3 green, clean clone 3.12 2/2 green, local 3.11/3.12/3.13
+  all 1020 passed / 196 subtests (each ~101s under load).
+- Dispatcher/supervision/supervisor/worker-recovery/sync suite:
+  141 passed, 18 subtests.
+- All `*.sh` in the repo pass `sh -n` (including Termux/service scripts).
+- Entry points: `ai-team`, `ai-team-router`, `ai-team-telegram` respond to `--help`;
+  `ai-sync` has no `--help` (prints usage, non-zero).
+- CI on the PR is still red at job level (6–8s per job, all three versions).
+  Local matrix is green; job steps/logs are not exposed via API (`steps=0`,
+  BlobNotFound); `main` was already red since 04:17, before this branch.
+  Treated as pre-existing runner/infra, not as a diff regression — needs owner
+  or platform to expose logs.
+
 ## Next cycles
 
 1. Confirm CI on a fresh run (new push) and on 3.12/3.13 locally; if main CI
