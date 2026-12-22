@@ -398,8 +398,7 @@ def validate_ref(
 
     try:
         create_worktree(root, worktree, ref)
-        env = os.environ.copy()
-        env["PYTHONPATH"] = str(worktree)
+        env = validation_env(worktree)
 
         base_sha = require_success(git(root, "merge-base", base_ref, ref), "git merge-base")
         head_sha = require_success(git(root, "rev-parse", f"{ref}^{{commit}}"), "git rev-parse")
