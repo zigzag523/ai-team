@@ -397,13 +397,46 @@ def validate_ref(
     ok = True
 
     try:
-        create_worktree(root, worktree, ref)
-        env = validation_env(worktree)
-
         base_sha = require_success(git(root, "merge-base", base_ref, ref), "git merge-base")
         head_sha = require_success(git(root, "rev-parse", f"{ref}^{{commit}}"), "git rev-parse")
         report_entry["base_sha"] = base_sha
         report_entry["head_sha"] = head_sha
+
+        # Build a local, unreferenced synthetic merge commit so tests run on
+        # the exact target-branch + PR combination, not only on the stale PR tip.
+        merge_proc = git(root, "merge-tree", "--write-tree", base_ref, ref, timeout=180)
+        merge_ok = merge_proc.returncode == 0
+        test_ref = ref
+        if merge_ok:
+            tree_sha = (merge_proc.stdout or "").splitlines()[0].strip()
+            if not re.fullmatch(r"[0-9a-f]{40,64}", tree_sha):
+                raise RuntimeError("merge-tree did not return a valid tree object")
+            merge_commit_proc = git(
+                root,
+                "-c", "user.name=AI Team Validation",
+                "-c", "user.email=validation@local.invalid",
+                "commit-tree", tree_sha,
+                "-p", base_ref,
+                "-p", ref,
+                "-m", f"Local validation merge: {label}",
+                timeout=120,
+            )
+            merge_sha = require_success(merge_commit_proc, "create local validation merge")
+            test_ref = merge_sha
+            report_entry["synthetic_merge_sha"] = merge_sha
+        report_entry["checks"] = report_entry.get("checks", [])
+        report_entry["checks"].append({
+            "name": "mergeability against target",
+            "status": "passed" if merge_ok else "failed",
+            "exit_code": merge_proc.returncode,
+        })
+        print(f"    [{'OK' if merge_ok else 'CONFLICT'}] mergeability against target")
+        if not merge_ok:
+            print("    [INFO] конфликт: остальные проверки выполняются на PR head")
+        ok = merge_ok and ok
+
+        create_worktree(root, worktree, test_ref)
+        env = validation_env(worktree)
 
         changed_proc = git(root, "diff", "--name-only", "-z", f"{base_sha}..{head_sha}")
         require_success(changed_proc, "git diff --name-only")
@@ -420,16 +453,6 @@ def validate_ref(
             env=env,
             verbose=args.verbose,
         ) and ok
-
-        merge_proc = git(root, "merge-tree", "--write-tree", base_ref, ref, timeout=180)
-        merge_ok = merge_proc.returncode == 0
-        report_entry["checks"].append({
-            "name": "mergeability against target",
-            "status": "passed" if merge_ok else "failed",
-            "exit_code": merge_proc.returncode,
-        })
-        print(f"    [{'OK' if merge_ok else 'CONFLICT'}] mergeability against target")
-        ok = merge_ok and ok
 
         ok = run_common_checks(
             report_entry,
