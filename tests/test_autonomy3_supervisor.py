@@ -698,6 +698,17 @@ class SupervisorTelegramOptionalTests(SupervisorFixture):
         self.assertTrue(sup.process_matches(
             state["telegram"]["pid"], state["telegram"]["identity"]))
 
+    def test_telegram_valid_config_starts_both_from_fresh_state(self):
+        events = self.supervisor.tick()
+        started = [e["component"] for e in events if e["event"] == "started"]
+        self.assertIn("dispatcher", started)
+        self.assertIn("telegram", started)
+        state = self.components()
+        self.assertEqual(state["dispatcher"]["status"], "running")
+        self.assertEqual(state["telegram"]["status"], "running")
+        self.assertTrue(sup.process_matches(
+            state["telegram"]["pid"], state["telegram"]["identity"]))
+
     def test_telegram_invalid_config_is_explicit_and_not_retried(self):
         self.remove_telegram_config()
         self.supervisor.tick()
