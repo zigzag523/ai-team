@@ -623,6 +623,7 @@ def parse_args() -> argparse.Namespace:
         description="Проверить main и все открытые PR AI Team в отдельных временных worktree."
     )
     parser.add_argument("--full", action="store_true", help="запустить полный pytest на каждой открытой PR-ветке")
+    parser.add_argument("--skip-main", action="store_true", help="пропустить базовую проверку main и сразу перейти к открытым PR")
     parser.add_argument("--pr", type=int, help="проверить только указанный открытый PR (main baseline остаётся)")
     parser.add_argument("--include-unlinked-branches", action="store_true", help="дополнительно проверить remote-ветки без открытого PR")
     parser.add_argument("--limit", type=int, default=PR_LIMIT, help=f"максимум открытых PR (по умолчанию {PR_LIMIT})")
@@ -662,7 +663,12 @@ def main() -> int:
 
         with tempfile.TemporaryDirectory(prefix="ai-team-validation-") as temp_dir:
             temp_root = Path(temp_dir)
-            overall_ok = validate_main(ROOT, temp_root, report, args)
+            if args.skip_main:
+                report["main"] = {"status": "skipped", "reason": "explicit --skip-main"}
+                print("\\n=== MAIN: пропущен по --skip-main ===")
+                overall_ok = True
+            else:
+                overall_ok = validate_main(ROOT, temp_root, report, args)
 
             pr_head_names: set[str] = set()
             for pr in prs:
