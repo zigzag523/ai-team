@@ -70,11 +70,34 @@ Base: `main` @ `5d5cf06`
 - No GitHub Actions run yet; CI must confirm on runners (3.11–3.13).
 - No Termux/Android device.
 
+## Second cycle (2026-12-22)
+
+- Unshallowed: 215 commits, 199 scanned by gitleaks 8.30.1 (full history, `--redact`).
+  **12 findings, all `generic-api-key` in test fixtures, 0 outside `tests/`**.
+  Production source and history: no secrets detected.
+- `sh scripts/termux/validate.sh` (PYTHON=.venv/bin/python) — exit 0:
+  1020 passed, 196 subtests, `sh -n` on all Termux/service scripts, CLI smoke OK.
+  (`scripts/ai-team-service` is a POSIX shell script, not Python — earlier
+  SyntaxError was misuse, not a repo bug.)
+- BudgetLedger concurrency stress: 16 threads × 50 reservations/settles,
+  0 errors, `used+reserved == 80000`, no oversell, booked cost 0.08 USD.
+- Targeted suites for Agent Result Contract / Quality Engine / Project Memory:
+  42 passed, 27 subtests.
+- CI: PR checks fail at ~5–7s on 3.11/3.12/3.13. Not reproducible locally:
+  full suite green on 3.11 with and without `PYTHONPATH` (1020 passed).
+  `main` was already failing since 04:17 (before this branch), so this is
+  pre-existing/infra; job logs are unavailable (BlobNotFound). A new push
+  should trigger a fresh run to confirm.
+
 ## Next cycles
 
-1. Unshallow and run full-history secret scan (gitleaks/detect-secrets baseline).
-2. Stress-test BudgetLedger reservations under concurrency; add regression test.
-3. Add an explicit Coordination Hub spec before implementation (or confirm it
-   belongs to another component).
-4. Run `scripts/termux/validate.sh` and fix any shell/test gaps.
-5. Only with owner approval + credentials: real Gemini/OpenRouter and quota recovery.
+1. Confirm CI on a fresh run (new push) and on 3.12/3.13 locally; if main CI
+   still fails at ~6s, reproduce in a clean checkout and capture logs.
+2. Add an explicit Coordination Hub spec before implementation (or confirm it
+   belongs to another component) — currently absent.
+3. Stress-test reservations under mixed settle/release paths (done: 16×50
+   success-only); extend to release/unknown-usage concurrency.
+4. Safe refactor of large modules (`llm_router.py` 2837 lines) in small steps
+   with tests, one PR per module.
+5. Only with owner approval + credentials: real Gemini/OpenRouter calls and
+   live quota/recovery; Termux/Android on-device validation.
