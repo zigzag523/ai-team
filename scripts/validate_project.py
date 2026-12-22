@@ -87,6 +87,14 @@ def require_success(proc: subprocess.CompletedProcess[str], what: str) -> str:
     return proc.stdout.strip()
 
 
+def parse_git_version(output: str) -> tuple[int, int, int]:
+    """Extract a Git semantic version from 'git --version' output."""
+    match = re.search(r"\\b(\\d+)\\.(\\d+)(?:\\.(\\d+))?", output)
+    if not match:
+        raise RuntimeError("could not parse Git version")
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+
+
 def sanitize(text: str) -> str:
     text = re.sub(
         r"(?i)(api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|authorization|bearer)(\s*[:=]\s*|\s+)[^\s,;]+",
@@ -533,8 +541,20 @@ def preflight(root: Path) -> None:
     if dirty.stdout.strip():
         raise RuntimeError("working tree is not clean; commit/stash your changes before validation")
 
+    if sys.version_info < (3, 11):
+        raise RuntimeError("Python 3.11+ is required; install/update it with pkg install python")
+
+    git_version = require_success(run(["git", "--version"], root, timeout=15), "git --version")
+    if parse_git_version(git_version) < (2, 38, 0):
+        raise RuntimeError("Git 2.38+ is required for safe synthetic PR merges; run pkg upgrade")
+
+    require_success(
+        run([sys.executable, "-m", "pytest", "--version"], root, timeout=30),
+        "pytest availability (activate the validator venv and install requirements-dev.txt)",
+    )
+
     if shutil.which("gh") is None:
-        raise RuntimeError("GitHub CLI 'gh' is missing; install it with pkg install gh or apt install gh")
+        raise RuntimeError("GitHub CLI 'gh' is missing; install it in Termux with pkg install gh")
     require_success(run(["gh", "auth", "status", "--hostname", "github.com"], root, timeout=30), "gh auth status")
     repo_info = require_success(
         run(["gh", "repo", "view", REPOSITORY, "--json", "nameWithOwner"], root, timeout=30),
