@@ -83,6 +83,46 @@ def supervisor_log_path(root: Path) -> Path:
     return supervision_dir(root) / SUPERVISOR_LOG
 
 
+def telegram_configuration_state() -> tuple[str, str]:
+    """Classify the optional Telegram controller configuration.
+
+    Returns ``(state, detail)`` where state is one of:
+
+    ``configured``     — valid config; the controller may be started;
+    ``not_configured`` — no config file at all: intentionally disabled component;
+    ``misconfigured``  — a file exists but is unsafe/corrupt/invalid: an explicit
+                        problem that must never be reported as "not configured".
+
+    The check reuses the controller's own validator, so token format, owner ID,
+    permissions, symlink refusal and schema cannot drift apart.
+    """
+    try:
+        from ai_team.telegram_controller import config_path, load_config
+    except Exception as exc:  # noqa: BLE001 — supervision must not fail because of Telegram
+        return "misconfigured", (
+            "не удалось загрузить проверку настроек Telegram: "
+            f"{type(exc).__name__}"
+        )
+    path = config_path()
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return "not_configured", f"нет файла настроек Telegram: {path}"
+    except OSError as exc:
+        return "misconfigured", f"не удалось проверить {path}: {exc}"
+    if path.is_symlink() or path.parent.is_symlink():
+        return "misconfigured", f"путь к настройкам Telegram содержит symlink: {path}"
+    if not path.is_file():
+        return "misconfigured", f"{path} не является обычным файлом"
+    try:
+        load_config(path)
+    except RuntimeError as exc:
+        return "misconfigured", str(exc)
+    except Exception as exc:  # noqa: BLE001 — any failure is a config problem
+        return "misconfigured", f"{type(exc).__name__}: {exc}"
+    return "configured", ""
+
+
 class Launcher:
     """Process-control interface; tests inject their own implementation."""
 
@@ -265,6 +305,99 @@ class Supervisor:
 
     def _supervise(self, record: dict[str, Any], name: str, now: float,
                    events: list[dict[str, Any]]) -> None:
+        """Supervise one component, honouring optional-component config state."""
+        if name == "telegram":
+            self._supervise_telegram(record, name, now, events)
+            return
+        self._supervise_normal(record, name, now, events)
+
+    def _supervise_telegram(self, record: dict[str, Any], name: str, now: float,
+                            events: list[dict[str, Any]]) -> None:
+        """Keep Telegram out of the crash loop when it is optional.
+
+        Absent config  -> ``not_configured`` (expected, local use still works);
+        invalid config -> ``misconfigured`` (explicit problem, no restart);
+        valid config   -> normal supervision, including a hot-add after startup.
+        """
+        state, detail = telegram_configuration_state()
+        status = str(record.get("status", "never_started"))
+        alive = process_matches(record.get("pid"), record.get("identity"))
+
+        if state == "configured":
+            # Config appeared or was repaired while disabled/broken: start it
+            # without resetting the rest of the Supervisor state.
+            if status in {"not_configured", "misconfigured"}:
+                if alive:
+                    # A healthy process from an older config stays as is.
+                    record["status"] = "running"
+                    record["last_error"] = ""
+                    return
+                self._launch(record, name, now, events)
+                return
+            self._supervise_normal(record, name, now, events)
+            return
+
+        if state == "not_configured":
+            if alive:
+                # The config disappeared under a running controller: stop it
+                # rather than let an unverified process keep running.
+                pid, identity = record.get("pid"), record.get("identity")
+                outcome = self.launcher.terminate(pid, identity)
+                self.launcher.forget(name)
+                record.update({
+                    "status": "not_configured",
+                    "pid": None,
+                    "identity": None,
+                    "heartbeat_at": None,
+                    "last_error": f"Telegram не настроен; процесс остановлен ({outcome}).",
+                    "stopped_at": iso_from_ts(now),
+                    "next_retry_at": None,
+                })
+                events.append({"event": "telegram_not_configured", "component": name,
+                               "outcome": outcome})
+            elif status != "not_configured":
+                record["status"] = "not_configured"
+                record["last_error"] = f"Telegram не настроен: {detail}"
+                events.append({"event": "telegram_not_configured", "component": name})
+            return
+
+        # misconfigured: explicit problem, never retried in a loop.
+        if alive:
+            pid, identity = record.get("pid"), record.get("identity")
+            outcome = self.launcher.terminate(pid, identity)
+            self.launcher.forget(name)
+            record.update({
+                "status": "misconfigured",
+                "pid": None,
+                "identity": None,
+                "heartbeat_at": None,
+                "last_error": detail,
+                "stopped_at": iso_from_ts(now),
+                "next_retry_at": None,
+            })
+            events.append({"event": "telegram_misconfigured", "component": name,
+                           "reason": detail, "outcome": outcome})
+            self._notify(
+                "telegram_misconfigured",
+                f"AI Team: Telegram не запущен — конфигурация недействительна: {detail} "
+                f"Dispatcher продолжает работать. Исправьте конфиг; после исправления "
+                f"Supervisor запустит Telegram без переустройства.",
+            )
+        elif status != "misconfigured":
+            record["status"] = "misconfigured"
+            record["last_error"] = detail
+            events.append({"event": "telegram_misconfigured", "component": name,
+                           "reason": detail})
+            self._notify(
+                "telegram_misconfigured",
+                f"AI Team: Telegram не запущен — конфигурация недействительна: {detail} "
+                f"Dispatcher продолжает работать. Исправьте конфиг; после исправления "
+                f"Supervisor запустит Telegram без переустройства.",
+            )
+        # No restart: a bad config must not be retried forever.
+
+    def _supervise_normal(self, record: dict[str, Any], name: str, now: float,
+                          events: list[dict[str, Any]]) -> None:
         status = str(record.get("status", "never_started"))
 
         # 1) A live child process that exited on its own (crash vs stop).
@@ -565,8 +698,21 @@ def format_autonomy_report(status: dict[str, Any]) -> str:
         lines.append("Компоненты: данные ещё не записаны")
     for name, record in components.items():
         label = "Диспетчер" if name == "dispatcher" else "Telegram" if name == "telegram" else name
+        component_status = str(record.get("status", "?"))
+        if name == "telegram" and component_status == "not_configured":
+            lines.append("Telegram: ⚪ NOT_CONFIGURED — не настроен; "
+                         "Dispatcher и локальное использование доступны")
+            continue
+        if name == "telegram" and component_status == "misconfigured":
+            lines.append("Telegram: 🔴 MISCONFIGURED — конфигурация недействительна, "
+                         "Telegram не запущен и не перезапускается")
+            if record.get("last_error"):
+                lines.append(f"  причина: {str(record['last_error'])[:300]}")
+            lines.append("  Dispatcher продолжает работать; исправьте конфиг, "
+                         "после этого Supervisor запустит Telegram без переустройства")
+            continue
         mark = "🟢" if record.get("alive") else "⚪"
-        detail = record.get("status", "?")
+        detail = component_status
         if record.get("alive"):
             age = record.get("heartbeat_age_seconds")
             detail += ", heartbeat " + ("нет данных" if age is None else f"{age:g} с назад")
@@ -725,9 +871,19 @@ def cmd_status(args: argparse.Namespace) -> int:
     if status.get("desired") == "running":
         supervisor_alive = status.get("supervisor", {}).get("alive")
         components = status.get("components", {})
+        # An intentionally absent Telegram is a valid local setup, not an
+        # outage; a broken one is "misconfigured" and must fail the check.
+        not_configured = {
+            name for name, record in components.items()
+            if name == "telegram" and record.get("status") == "not_configured"
+        }
         unhealthy = (not supervisor_alive) or any(
-            not record.get("alive") for record in components.values()
+            not record.get("alive") and name not in not_configured
+            for name, record in components.items()
         ) or status.get("intervention_required", False)
+        if not unhealthy and components.get("telegram", {}).get("status") == "not_configured":
+            print("Telegram: NOT_CONFIGURED — локальное использование доступно "
+                  "(Dispatcher и задачи работают без пульта).")
     if unhealthy and status.get("desired") == "running":
         print("Статус: НЕЗДОРОВЬЕ — часть системы не работает.")
         return 1
@@ -824,24 +980,42 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             detail += f", падение: {record['last_exit_reason']}"
         if record.get("next_retry_at"):
             detail += f", следующая попытка: {record['next_retry_at']}"
-        ok = alive if state.get("desired") == "running" else not alive
-        if status == "never_started" and state.get("desired") != "running":
-            ok = True
-        checks.append((f"Компонент {name}", ok, detail))
+        if name == "telegram" and status == "not_configured":
+            # Expected for local-only use: not a failure, but explicit.
+            checks.append((f"Компонент {name}", True,
+                           "status=not_configured, alive=False — Telegram не настроен; "
+                           "Dispatcher и локальное использование работают; "
+                           "конфиг появится, Supervisor запустит его без переустройства"))
+        elif name == "telegram" and status == "misconfigured":
+            checks.append((f"Компонент {name}", False,
+                           "status=misconfigured, alive=False — конфигурация Telegram "
+                           "недействительна; компонент не запускается и не "
+                           "перезапускается; исправьте конфиг, затем Supervisor "
+                           "запустит его без переустройства"))
+        else:
+            ok = alive if state.get("desired") == "running" else not alive
+            if status == "never_started" and state.get("desired") != "running":
+                ok = True
+            checks.append((f"Компонент {name}", ok, detail))
+
+    try:
+        state_name, detail = telegram_configuration_state()
+        if state_name == "not_configured":
+            checks.append(("Настройки Telegram", True,
+                           f"не настроен ({detail}); локальное использование доступно — "
+                           f"scripts/configure_telegram.py"))
+        elif state_name == "misconfigured":
+            checks.append(("Настройки Telegram", False, f"недействительна: {detail}"))
+        else:
+            checks.append(("Настройки Telegram", True,
+                           "валидна (токен не выводится); сеть не проверялась"))
+    except Exception as exc:  # noqa: BLE001
+        checks.append(("Настройки Telegram", False, type(exc).__name__))
 
     module_names = ("supervision.py", "supervisor.py", "dispatcher.py", "notify.py")
     for module_name in module_names:
         path = _TEAM_ROOT / "ai_team" / module_name
         checks.append((f"Модуль ai_team/{module_name}", path.is_file(), str(path)))
-
-    try:
-        from ai_team.telegram_controller import config_path as telegram_config_path
-        config = telegram_config_path()
-        config_ok = config.is_file() and not config.is_symlink()
-        checks.append(("Настройки Telegram", config_ok,
-                       "найдены" if config_ok else f"нет {config} (scripts/configure_telegram.py)"))
-    except Exception as exc:  # noqa: BLE001
-        checks.append(("Настройки Telegram", False, type(exc).__name__))
 
     # Termux checks are informational: absence is only an issue on Termux.
     info_lines: list[str] = []

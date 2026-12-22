@@ -72,7 +72,12 @@ TARGET="$HOME/my-project"
 
 `doctor` проверяет Python, каталоги состояния, блокировку single-instance,
 файлы Supervisor, TaskStore, Telegram-конфигурацию, Termux и Router policy.
-Отсутствие Telegram-конфига будет отмечено как проблема, пока пульт не настроен.
+Telegram необязателен: отсутствие конфига — это `NOT_CONFIGURED` (не поломка),
+`doctor`/`status` проходят, а Dispatcher и локальное использование работают.
+Повреждённый конфиг (битый JSON, небезопасные права, неверный token/owner ID)
+отдельно помечается как `MISCONFIGURED`/ISSUE; Supervisor не перезапускает
+Telegram, пока конфиг не исправлен. Как только конфиг появляется или исправляется,
+Supervisor запускает пульт без переустройства состояния.
 `status` показывает PID, heartbeat, рестарты и состояние компонентов.
 Команда `logs` принимает параметры `--component dispatcher|telegram` и
 `--lines N`.

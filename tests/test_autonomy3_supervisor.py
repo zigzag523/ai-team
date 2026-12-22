@@ -6,6 +6,9 @@ crash/hang/duplicate paths.
 """
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
 import signal
 import subprocess
@@ -132,6 +135,17 @@ class SupervisorFixture(unittest.TestCase):
             else:
                 os.environ["XDG_STATE_HOME"] = self.old_state
         self.addCleanup(restore_state)
+        self.old_config = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.temp.name) / "config")
+        def restore_config():
+            if self.old_config is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = self.old_config
+        self.addCleanup(restore_config)
+        # A valid Telegram config keeps the existing crash/restart scenarios
+        # meaningful; the optional-component tests remove it explicitly.
+        self.write_telegram_config()
         self.root = Path(self.temp.name) / "project"
         self.root.mkdir()
         self.launcher = SleepingLauncher()
@@ -158,6 +172,39 @@ class SupervisorFixture(unittest.TestCase):
         with self.store.update() as state:
             record = state["components"][name]
             record["next_retry_at"] = sup.iso_from_ts(time.time() - 1)
+
+    def telegram_config_path(self) -> Path:
+        from ai_team.telegram_controller import config_path
+        return Path(config_path())
+
+    def write_telegram_config(self, token: str = "123456789:" + "A" * 32,
+                              owner: int = 123456789) -> Path:
+        path = self.telegram_config_path()
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "bot_token": token,
+                "owner_telegram_id": owner,
+            }),
+            encoding="utf-8",
+        )
+        os.chmod(path, 0o600)
+        return path
+
+    def remove_telegram_config(self) -> None:
+        path = self.telegram_config_path()
+        if path.is_symlink() or path.exists():
+            path.unlink()
+
+    def components(self) -> dict:
+        return self.store.load()["components"]
+
+    def mark_supervisor_alive(self):
+        """Simulate a running Supervisor without spawning a real process."""
+        with self.store.update() as state:
+            state["supervisor"]["pid"] = os.getpid()
+            state["supervisor"]["identity"] = sup.pid_identity(os.getpid())
 
     def set_heartbeat_age(self, name, age_seconds):
         path = sup.heartbeat_path(self.root, name)
@@ -604,6 +651,155 @@ class SupervisorStartFailureTests(SupervisorFixture):
         self.assertGreaterEqual(record["restart_count"], 3)
         events = [e for e, _ in self.sender.records]
         self.assertIn("retry_budget_exhausted", events)
+
+
+class SupervisorTelegramOptionalTests(SupervisorFixture):
+    """Telegram is optional: absence must not crash-loop, invalidity must be loud."""
+
+    def test_telegram_not_configured_dispatcher_runs_without_restarts(self):
+        self.remove_telegram_config()
+        events: list[dict] = []
+        for _ in range(5):
+            events.extend(self.supervisor.tick())
+        state = self.components()
+        self.assertEqual(state["dispatcher"]["status"], "running")
+        self.assertEqual(state["telegram"]["status"], "not_configured")
+        self.assertEqual(state["telegram"]["restart_count"], 0)
+        self.assertEqual(self.launcher.start_calls, 1,
+                         "без конфига Telegram не должен запускаться")
+        telegram_events = [e for e in events if e["component"] == "telegram"]
+        self.assertFalse([e for e in telegram_events
+                          if e["event"] in {"crashed", "started"}],
+                         "отсутствие конфига не должно выглядеть как падение")
+        self.assertTrue(all(e["event"] == "telegram_not_configured"
+                            for e in telegram_events))
+        # Stable after more ticks: no hidden restart loop.
+        self.supervisor.tick()
+        state = self.components()
+        self.assertEqual(state["telegram"]["status"], "not_configured")
+        self.assertEqual(state["telegram"]["restart_count"], 0)
+        self.assertEqual(self.launcher.start_calls, 1)
+
+    def test_telegram_configured_starts_both_components(self):
+        self.remove_telegram_config()
+        self.supervisor.tick()
+        dispatcher_pid = self.components()["dispatcher"]["pid"]
+        self.assertEqual(self.components()["telegram"]["status"], "not_configured")
+        self.write_telegram_config()
+        events = self.supervisor.tick()
+        self.assertIn("started", [e["event"] for e in events
+                                 if e["component"] == "telegram"])
+        state = self.components()
+        self.assertEqual(state["telegram"]["status"], "running")
+        self.assertEqual(state["dispatcher"]["status"], "running")
+        self.assertEqual(state["dispatcher"]["pid"], dispatcher_pid,
+                         "добавление конфига не должно пересоздавать Dispatcher")
+        self.assertEqual(state["telegram"]["restart_count"], 0)
+        self.assertTrue(sup.process_matches(
+            state["telegram"]["pid"], state["telegram"]["identity"]))
+
+    def test_telegram_invalid_config_is_explicit_and_not_retried(self):
+        self.remove_telegram_config()
+        self.supervisor.tick()
+        self.write_telegram_config(token="not-a-token")
+        events = self.supervisor.tick()
+        telegram = self.components()["telegram"]
+        self.assertEqual(telegram["status"], "misconfigured")
+        self.assertEqual(telegram["restart_count"], 0)
+        self.assertEqual(self.launcher.start_calls, 1)
+        self.assertFalse([e for e in events if e["component"] == "telegram"
+                          and e["event"] in {"crashed", "started"}])
+        for _ in range(5):
+            self.supervisor.tick()
+        telegram = self.components()["telegram"]
+        self.assertEqual(telegram["status"], "misconfigured")
+        self.assertEqual(telegram["restart_count"], 0)
+        self.assertEqual(self.launcher.start_calls, 1)
+        self.assertIn("некорректный", telegram["last_error"].lower())
+        self.assertEqual(self.components()["dispatcher"]["status"], "running",
+                         "Dispatcher не должен останавливаться из-за Telegram")
+
+    def test_telegram_unsafe_permissions_are_misconfigured_not_absent(self):
+        self.remove_telegram_config()
+        self.supervisor.tick()
+        self.write_telegram_config()
+        os.chmod(self.telegram_config_path(), 0o644)
+        events = self.supervisor.tick()
+        telegram = self.components()["telegram"]
+        self.assertEqual(telegram["status"], "misconfigured")
+        self.assertEqual(telegram["restart_count"], 0)
+        self.assertEqual(self.launcher.start_calls, 1)
+        self.assertIn("права", telegram["last_error"].lower())
+        self.assertFalse([e for e in events if e["component"] == "telegram"
+                          and e["event"] in {"crashed", "started"}])
+
+    def test_telegram_recovers_after_fix_without_reset(self):
+        self.remove_telegram_config()
+        self.supervisor.tick()
+        self.write_telegram_config(token="bad")
+        self.supervisor.tick()
+        self.assertEqual(self.components()["telegram"]["status"], "misconfigured")
+        self.write_telegram_config()
+        events = self.supervisor.tick()
+        self.assertEqual(self.components()["telegram"]["status"], "running")
+        self.assertIn("started", [e["event"] for e in events
+                                 if e["component"] == "telegram"])
+        self.assertEqual(self.components()["dispatcher"]["status"], "running")
+
+    def test_telegram_config_removed_while_running_is_stopped_not_restarted(self):
+        self.supervisor.tick()
+        self.assertEqual(self.components()["telegram"]["status"], "running")
+        self.remove_telegram_config()
+        self.supervisor.tick()
+        telegram = self.components()["telegram"]
+        self.assertEqual(telegram["status"], "not_configured")
+        self.assertEqual(telegram["restart_count"], 0)
+        self.assertEqual(self.launcher.start_calls, 2)  # dispatcher + one telegram
+        self.assertEqual(self.components()["dispatcher"]["status"], "running")
+
+    def test_status_and_doctor_report_telegram_absence_as_ok(self):
+        self.remove_telegram_config()
+        self.supervisor.tick()
+        self.mark_supervisor_alive()
+        parser = sup_mod.build_parser()
+        args = parser.parse_args(["--root", str(self.root), "status"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = sup_mod.cmd_status(args)
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertIn("Telegram: ⚪ NOT_CONFIGURED", text)
+        self.assertIn("локальное использование доступно", text)
+        doctor = parser.parse_args(["--root", str(self.root), "doctor"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = sup_mod.cmd_doctor(doctor)
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertIn("not_configured", text)
+        self.assertIn("локальное использование доступно", text)
+
+    def test_status_and_doctor_fail_loudly_for_invalid_telegram_config(self):
+        self.remove_telegram_config()
+        self.supervisor.tick()
+        self.write_telegram_config(token="bad-token")
+        self.supervisor.tick()
+        self.mark_supervisor_alive()
+        parser = sup_mod.build_parser()
+        args = parser.parse_args(["--root", str(self.root), "status"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = sup_mod.cmd_status(args)
+        self.assertEqual(code, 1)
+        self.assertIn("MISCONFIGURED", out.getvalue())
+        doctor = parser.parse_args(["--root", str(self.root), "doctor"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = sup_mod.cmd_doctor(doctor)
+        self.assertEqual(code, 1)
+        text = out.getvalue()
+        self.assertIn("misconfigured", text)
+        self.assertIn("недействительна", text)
 
 
 if __name__ == "__main__":

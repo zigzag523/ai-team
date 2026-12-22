@@ -587,6 +587,10 @@ def collect_autonomy_status(root: Path, now: float | None = None) -> dict[str, A
         needs_attention = status in {"intervention_required", "waiting_budget"} or (
             desired == "running" and status == "running" and not alive
         )
+        # An optional Telegram that was never configured is a valid local
+        # setup, not an intervention. A misconfigured one is still flagged.
+        if name == "telegram" and status == "not_configured":
+            needs_attention = False
         intervention = intervention or needs_attention
         if alive:
             active_processes += 1

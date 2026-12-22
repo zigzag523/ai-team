@@ -81,7 +81,7 @@ pkg install git -y && git clone https://github.com/zigzag523/ai-team.git ~/ai-te
 sh ~/ai-team/scripts/termux/setup.sh
 ```
 
-Скрипт `scripts/termux/setup.sh` идемпотентен: проверяет/ставит пакеты Termux (`python`, `git`, `gh`), создаёт приватные каталоги `~/.config/ai-team` и `~/.local/state/ai-team` (`0700`), при отсутствии создаёт шаблон `.env` (`0600`) без перезаписи существующих секретов, выполняет офлайн `health_check`, при наличии Termux ставит автозапуск Termux:Boot и запускает Supervisor (Telegram + Dispatcher). Флаги: `--project-root DIR`, `--branch NAME`, `--with-tests`, `--no-pkg`, `--no-autostart`, `--no-start`.
+Скрипт `scripts/termux/setup.sh` идемпотентен: проверяет/ставит пакеты Termux (`python`, `git`, `gh`), создаёт приватные каталоги `~/.config/ai-team` и `~/.local/state/ai-team` (`0700`), при отсутствии создаёт шаблон `.env` (`0600`) без перезаписи существующих секретов, выполняет офлайн `health_check`, при наличии Termux ставит автозапуск Termux:Boot и запускает Supervisor (Dispatcher и Telegram-контроллер, если настроен). Флаги: `--project-root DIR`, `--branch NAME`, `--with-tests`, `--no-pkg`, `--no-autostart`, `--no-start`.
 
 Обычная установка берёт стабильную ветку репозитория по умолчанию (`main`). Репозиторий может быть приватным: перед `git clone` авторизуйся в GitHub или скачай исходники способом, доступным для твоего аккаунта.
 
