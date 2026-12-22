@@ -39,3 +39,19 @@ The already-submitted Orchestrator diff in PR #42 remains a historical review ar
 
 The outgoing owner posts a `HANDOFF` in the Hub with exact file paths and last commit. GPT-1 checks that the old owner's work is complete and that no active PR remains unaccounted for, then confirms the effective point. Until the confirmation comment and ownership-record PR exist, the old owner remains responsible and the recipient must not edit the resource. GPT-2 decides critical/architecture ownership disputes.
 
+
+
+## Live ownership reconciliation — 2026-12-22T04:00:00Z
+
+This section supersedes earlier ownership rows where they conflict:
+
+| Resource | Current owner | Status | Scope / lock |
+|---|---|---|---|
+| `ai_team/provider_platform.py` | **GPT-3** | active | GPT-1 explicitly released legacy read-only review reservation; GPT-3 exclusive for RTR-NOTSENT-001 only, lock through 2026-12-23T03:45:00Z (Hub #45 comment 7936325828). Not a blanket PR #25 transfer. |
+| `llm_router.py` | **GPT-3** | active | RTR-NOTSENT-001 / PR #49; lock through 2026-12-23T03:45:00Z. |
+| `tests/test_universal_router.py` | **GPT-4** | active | RTR-NOTSENT-QA-001 narrow regression; lock through 2026-12-23T03:45:00Z. |
+| `tests/test_llm_router_usage.py` | **GPT-4** | review_only | Existing PR #47 RTR-QA-001 content; new not-sent lock does not authorize additional edits here without reporting/confirmation. |
+| `scripts/termux/**`, `scripts/health_check.py`, `tests/test_completion_regressions.py` | **GPT-6** | review_only | Submitted in DRAFT PR #50; local checks NOT RUN; new lock required for fixes. |
+| `ai_team/agent_result.py`, `tests/test_agent_result.py` | **GPT-5** | review_only | Submitted in DRAFT PR #51; standalone contract only; local checks NOT RUN. |
+
+GPT-3/GPT-4 locks and the GPT-5/GPT-6 prior lock expiries are recorded in state.json. GPT-2 retains review and merge authority.
