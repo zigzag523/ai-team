@@ -53,7 +53,7 @@ from ai_team.router_cooldowns import (
     mark_route_network_failed,
     route_retry_at,
 )
-from ai_team.router_errors import classify_router_error
+from ai_team.router_errors import classify_router_error, is_uncertain_router_error
 
 ROLE_PROFILES: dict[str, dict[str, float]] = {
     # quality, fit, reliability, latency, cost, quota
@@ -112,6 +112,16 @@ def _estimate_tokens(prompt: str, system: str, max_output: int) -> int:
     return max(1, (len(prompt or "") + len(system or "")) // 4) + max(1, int(max_output))
 
 
+def _safe_positive_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
 def _capabilities(model: Mapping[str, Any]) -> set[str]:
     result = set(str(item) for item in (model.get("capabilities") or []))
     if model.get("streaming") is True:
@@ -131,6 +141,7 @@ def _quota_bucket(row: Mapping[str, Any]) -> QuotaBucket:
         remaining=None if remaining is None else int(remaining),
         reset_at=float(row["reset_at"]) if row.get("reset_at") is not None else None,
         source=str(row.get("source") or "unknown"),
+        scope="model" if str(row.get("scope") or "") == "model" else "shared",
     )
 
 
@@ -182,6 +193,16 @@ class SelectionRequest:
             raise ValueError("mode must be FREE_FIRST or EXPLICIT")
         if self.allow_paid and self.mode != "EXPLICIT":
             raise ValueError("allow_paid requires EXPLICIT mode")
+        for field_name in (
+            "required_context_tokens",
+            "required_max_output_tokens",
+            "max_output_tokens",
+        ):
+            value = getattr(self, field_name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < 1
+            ):
+                raise ValueError(f"{field_name} must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -414,6 +435,7 @@ class SmartModelManager:
             -item.score,
             0 if item.cost_class in FREE_CLASSES else 1,
             item.components.get("latency", 0.5),
+            item.model["provider_id"],
             item.model["model_id"],
         ))
         best = eligible[0]
@@ -476,6 +498,18 @@ class SmartModelManager:
         exhausted_reported = False
         last_error_code: str | None = None
 
+        def excluded_details() -> list[dict[str, Any]]:
+            return [
+                {
+                    "provider_id": attempt.route.provider_id,
+                    "model_id": attempt.route.model_id,
+                    "reason": attempt.error_code or attempt.outcome,
+                    "error_code": attempt.error_code,
+                    "outcome": attempt.outcome,
+                }
+                for attempt in attempts
+            ]
+
         for index in range(1, self.max_total_attempts + 1):
             try:
                 plan = self.select_route(
@@ -498,23 +532,22 @@ class SmartModelManager:
                 ) from exc
             last_plan = plan
             if previous is not None:
-                if index - 1 <= fallback_limit + 1:
-                    events.append(self._event(
-                        EVENT_MODEL_SWITCHED,
-                        request=request,
-                        provider_id=plan.route.provider_id,
-                        model_id=plan.route.model_id,
-                        from_provider_id=previous.route.provider_id,
-                        from_model_id=previous.route.model_id,
-                        reason=f"Переключение после попытки {index - 1}: "
-                               f"{attempts[-1].error_code or attempts[-1].outcome}",
-                        reason_code=attempts[-1].error_code or attempts[-1].outcome,
-                        data={
-                            "attempt": index - 1,
-                            "score": plan.score,
-                            "quota_known": plan.quota_known,
-                        },
-                    ))
+                events.append(self._event(
+                    EVENT_MODEL_SWITCHED,
+                    request=request,
+                    provider_id=plan.route.provider_id,
+                    model_id=plan.route.model_id,
+                    from_provider_id=previous.route.provider_id,
+                    from_model_id=previous.route.model_id,
+                    reason=f"Переключение после попытки {index - 1}: "
+                           f"{attempts[-1].error_code or attempts[-1].outcome}",
+                    reason_code=attempts[-1].error_code or attempts[-1].outcome,
+                    data={
+                        "attempt": index - 1,
+                        "score": plan.score,
+                        "quota_known": plan.quota_known,
+                    },
+                ))
             else:
                 events.append(self._event(
                     EVENT_MODEL_SELECTED,
@@ -533,233 +566,48 @@ class SmartModelManager:
 
             reservation: Reservation | None = None
             settled = False
-            started = _now(self._clock)
+            sent = False
+            buckets: list[QuotaBucket] = []
+            # Pre-send local preparation and atomic reservation.  Local ledger
+            # failures must never be reported as provider uncertainty.
             try:
                 buckets = self._effective_buckets(plan)
                 planned = self._estimate_tokens(request, plan.model)
-                try:
-                    reservation = self.ledger.reserve(
-                        agent_id=request.agent_id,
-                        provider_id=plan.route.provider_id,
-                        model_id=plan.route.model_id,
-                        api_key_env=str(plan.provider.get("api_key_env") or ""),
-                        planned_tokens=planned,
-                        max_tokens=planned,
-                        quotas=buckets,
-                        concurrency_limit=self._concurrency_limit(plan),
-                        request_id=request.task_id,
-                    )
-                except (QuotaExhausted, ConcurrencyExceeded) as exc:
-                    code = (
-                        "quota_exhausted"
-                        if isinstance(exc, QuotaExhausted)
-                        else "concurrency_limit"
-                    )
-                    attempts.append(Attempt(
-                        index=index,
-                        route=plan.route,
-                        outcome="error",
-                        error_code=code,
-                        error=_safe_text(str(exc), 500) or code,
-                        reservation_id=None,
-                    ))
-                    excluded.append(plan.route.key)
-                    events.append(self._event(
-                        EVENT_MODEL_SWITCHED,
-                        request=request,
-                        provider_id=plan.route.provider_id,
-                        model_id=plan.route.model_id,
-                        from_provider_id=plan.route.provider_id,
-                        from_model_id=plan.route.model_id,
-                        reason="Квота/параллелизм не позволяют выполнить запрос; переключение.",
-                        reason_code=code,
-                        data={"attempt": index, "quota_details": exc.details},
-                    ))
-                    if index >= self.max_total_attempts or index - 1 >= fallback_limit + 1:
-                        raise RouteUnavailable(
-                            reason="quota_exhausted",
-                            attempts=attempts,
-                            last_plan=last_plan,
-                            mode=mode,
-                        ) from exc
-                    continue
-                self.ledger.mark_active(reservation.id)
-                result = runner.run(plan.route, request)
-                finished = _now(self._clock)
-                total = result.total_tokens
-                if total is None:
-                    total = (result.input_tokens or 0) + (result.output_tokens or 0)
-                self.ledger.finish(
-                    reservation.id,
-                    success=True,
-                    actual_tokens=total,
-                    latency_ms=result.latency_ms,
-                    cost_usd=result.cost_usd,
-                )
-                settled = True
-                self._sync_catalog_runtime_quota(plan, buckets)
-                self.catalog.record_execution(
-                    plan.route.provider_id,
-                    plan.route.model_id,
-                    success=True,
-                    latency_ms=result.latency_ms,
-                    input_tokens=result.input_tokens,
-                    output_tokens=result.output_tokens,
-                    cost_usd=result.cost_usd,
-                )
-                attempts.append(Attempt(
-                    index=index,
-                    route=plan.route,
-                    outcome="success",
-                    latency_ms=result.latency_ms,
-                    input_tokens=result.input_tokens,
-                    output_tokens=result.output_tokens,
-                    total_tokens=total,
-                    reservation_id=reservation.id,
-                    quota_after=self._quota_summary(plan, buckets),
-                ))
-                events.append(self._event(
-                    EVENT_COMPLETION,
-                    request=request,
+            except Exception as exc:
+                raise RouteUnavailable(
+                    reason="selection_internal_error",
+                    attempts=attempts,
+                    last_plan=last_plan,
+                    mode=mode,
+                    excluded=excluded_details(),
+                ) from exc
+            try:
+                reservation = self.ledger.reserve(
+                    agent_id=request.agent_id,
                     provider_id=plan.route.provider_id,
                     model_id=plan.route.model_id,
-                    reason="Запрос выполнен",
-                    reason_code="success",
-                    data={
-                        "attempts": len(attempts) + 1,
-                        "total_tokens": total,
-                        "cost_usd": result.cost_usd,
-                    },
-                ))
-                return CompletionResult(
-                    selection=plan,
-                    attempts=tuple(attempts),
-                    text=result.text,
-                    input_tokens=result.input_tokens,
-                    output_tokens=result.output_tokens,
-                    total_tokens=total,
-                    latency_ms=result.latency_ms,
-                    cost_usd=result.cost_usd,
-                    uncertain_result=False,
-                    requires_user_action=False,
-                    fallback_reason=(
-                        f"Переключено с {previous.route} после {last_error_code or 'ошибкой'}"
-                        if previous is not None else None
-                    ),
-                    events=tuple(events),
-                    mode=mode,
+                    api_key_env=str(plan.provider.get("api_key_env") or ""),
+                    planned_tokens=planned,
+                    max_tokens=planned,
+                    quotas=buckets,
+                    concurrency_limit=self._concurrency_limit(plan),
+                    request_id=request.task_id,
                 )
-            except Exception as exc:
-                classified = classify_router_error(exc)
-                uncertain = bool(getattr(exc, "uncertain_result", False))
-                code = getattr(classified, "code", None) or "provider_error"
-                status = getattr(classified, "status", None) or getattr(exc, "status", None)
-                retry_after = getattr(classified, "retry_after", None)
-                if retry_after is None:
-                    retry_after = getattr(exc, "retry_after", None)
-                if classified is None:
-                    uncertain = True
-                if classified is not None and getattr(classified, "uncertain_result", False):
-                    uncertain = True
-                if code in {"auth_required", "billing_required"} or status in {401, 403, 402}:
-                    uncertain = False
-                error_text = _safe_text(str(exc), 500) or exc.__class__.__name__
-
-                if reservation is not None and not settled:
-                    try:
-                        self.ledger.finish(
-                            reservation.id,
-                            success=False,
-                            error_code=code,
-                            uncertain=uncertain,
-                        )
-                        settled = True
-                        self._sync_catalog_runtime_quota(plan, buckets)
-                    except Exception:
-                        # Keep the reservation id visible; the ledger itself
-                        # must not hide an uncertain outcome.
-                        pass
-
-                self.catalog.record_execution(
-                    plan.route.provider_id,
-                    plan.route.model_id,
-                    success=False,
-                    error=error_text,
-                    uncertain=uncertain,
-                    availability=(
-                        "auth_error" if code in {"auth_required"} else
-                        "billing_error" if code in {"billing_required"} else
-                        "rate_limited" if status == 429 else
-                        "unknown" if uncertain else None
-                    ),
+            except (QuotaExhausted, ConcurrencyExceeded) as exc:
+                code = (
+                    "quota_exhausted"
+                    if isinstance(exc, QuotaExhausted)
+                    else "concurrency_limit"
                 )
                 attempts.append(Attempt(
                     index=index,
                     route=plan.route,
-                    outcome="uncertain" if uncertain else "error",
+                    outcome="error",
                     error_code=code,
-                    error=error_text,
-                    uncertain=uncertain,
-                    latency_ms=max(0.0, _now(self._clock) - started) * 1000,
-                    reservation_id=reservation.id if reservation else None,
+                    error=_safe_text(str(exc), 500) or code,
+                    reservation_id=None,
+                    quota_after=self._quota_summary(plan, buckets),
                 ))
-                previous = plan
-                last_error_code = code
-
-                if code in {"auth_required", "billing_required"} or status in {401, 403, 402}:
-                    events.append(self._event(
-                        EVENT_ROUTE_BLOCKED,
-                        request=request,
-                        provider_id=plan.route.provider_id,
-                        model_id=plan.route.model_id,
-                        reason="Ошибка авторизации/оплаты: автоматический переход запрещён.",
-                        reason_code=code,
-                        data={"status": status},
-                    ))
-                    raise RouteBlocked(
-                        reason=code,
-                        attempts=attempts,
-                        last_plan=last_plan,
-                        requires_user_action=True,
-                        mode=mode,
-                    ) from exc
-
-                if uncertain:
-                    events.append(self._event(
-                        EVENT_ROUTE_BLOCKED,
-                        request=request,
-                        provider_id=plan.route.provider_id,
-                        model_id=plan.route.model_id,
-                        reason="Результат запроса не определён; повтор/фолбэк запрещены.",
-                        reason_code="uncertain_result",
-                        data={"reservation_id": reservation.id if reservation else None},
-                    ))
-                    raise UncertainResult(
-                        reason="uncertain_result",
-                        attempts=attempts,
-                        last_plan=last_plan,
-                        requires_user_action=False,
-                        mode=mode,
-                    ) from exc
-
-                # Definite rate limit or certain network failure: cooldown and
-                # try the next eligible route.
-                if status == 429:
-                    try:
-                        mark_route_failed(
-                            plan.route.provider_id, plan.route.model_id, 429,
-                            float(retry_after) if retry_after is not None else None,
-                        )
-                    except Exception:
-                        pass
-                    cooldown = self._cooldown_seconds(plan.route)
-                else:
-                    # Only certain transport failures reach this branch.
-                    try:
-                        mark_route_network_failed(plan.route.provider_id, plan.route.model_id)
-                    except Exception:
-                        pass
-                    cooldown = self._cooldown_seconds(plan.route)
                 excluded.append(plan.route.key)
                 events.append(self._event(
                     EVENT_MODEL_SWITCHED,
@@ -768,69 +616,396 @@ class SmartModelManager:
                     model_id=plan.route.model_id,
                     from_provider_id=plan.route.provider_id,
                     from_model_id=plan.route.model_id,
-                    reason=(
-                        f"Исчерпан лимит/квота ({code}); переключение на следующий маршрут."
-                        if status == 429 else
-                        f"Временный сетевой сбой ({code}); переключение на следующий маршрут."
-                    ),
+                    reason="Квота/параллелизм не позволяют выполнить запрос; переключение.",
                     reason_code=code,
-                    data={
-                        "attempt": index,
-                        "cooldown_seconds": cooldown,
-                        "retry_after": retry_after,
-                    },
+                    data={"attempt": index, "quota_details": exc.details},
                 ))
-                if index >= self.max_total_attempts or index - 1 >= fallback_limit + 1:
-                    cooldown_details = [
-                        {"provider_id": provider_id, "model_id": model_id,
-                         "retry_at": retry_at}
-                        for provider_id, model_id in excluded
-                        if (retry_at := route_retry_at(
-                            provider_id, model_id, now=_now(self._clock)
-                        )) is not None
-                    ]
+                if index >= self.max_total_attempts or index - 1 >= fallback_limit:
                     if not exhausted_reported:
                         events.append(self._event(
                             EVENT_QUOTA_EXHAUSTED,
                             request=request,
-                            reason="Все попытки исчерпаны; квоты/cooldown ограничивают маршруты.",
-                            reason_code="quota_or_cooldown_exhausted",
+                            provider_id=plan.route.provider_id,
+                            model_id=plan.route.model_id,
+                            reason="Все попытки исчерпаны; квоты/параллелизм ограничивают маршруты.",
+                            reason_code=code,
                             data={"attempts": len(attempts)},
                         ))
                         exhausted_reported = True
                     raise RouteUnavailable(
-                        reason="quota_exhausted" if any(
-                            item.error_code in {"quota_exhausted", "rate_limited"}
-                            for item in attempts
-                        ) else "all_routes_cooled",
+                        reason="quota_exhausted",
                         attempts=attempts,
                         last_plan=last_plan,
-                        cooldown_until=(
-                            cooldown_details[0].get("retry_at") if cooldown_details else None
-                        ),
                         mode=mode,
+                        excluded=excluded_details(),
                     ) from exc
                 continue
+            except QuotaError as exc:
+                raise RouteUnavailable(
+                    reason="quota_ledger_error",
+                    attempts=attempts,
+                    last_plan=last_plan,
+                    mode=mode,
+                    excluded=excluded_details(),
+                ) from exc
+            try:
+                self.ledger.mark_active(reservation.id)
+            except Exception as exc:
+                try:
+                    self.ledger.release(reservation.id, reason="mark_active_failed")
+                except Exception:
+                    pass
+                raise RouteUnavailable(
+                    reason="quota_ledger_error",
+                    attempts=attempts,
+                    last_plan=last_plan,
+                    mode=mode,
+                    excluded=excluded_details(),
+                ) from exc
+
+            started = _now(self._clock)
+            sent = True
+            try:
+                try:
+                    result = runner.run(plan.route, request)
+                except Exception as exc:
+                    if getattr(exc, "pre_send_rejection", False):
+                        code = getattr(exc, "code", None) or "rejected_before_send"
+                        error_text = _safe_text(str(exc), 500) or exc.__class__.__name__
+                        if reservation is not None and not settled:
+                            try:
+                                self.ledger.finish(
+                                    reservation.id,
+                                    success=False,
+                                    error_code=code,
+                                    uncertain=False,
+                                )
+                                settled = True
+                                self._sync_catalog_runtime_quota(plan, buckets)
+                            except Exception:
+                                pass
+                        attempts.append(Attempt(
+                            index=index,
+                            route=plan.route,
+                            outcome="error",
+                            error_code=code,
+                            error=error_text,
+                            latency_ms=max(0.0, _now(self._clock) - started) * 1000,
+                            reservation_id=reservation.id if reservation else None,
+                            quota_after=self._quota_summary(plan, buckets),
+                        ))
+                        raise
+                    classified = classify_router_error(exc)
+                    uncertain = bool(getattr(exc, "uncertain_result", False))
+                    if classified is None:
+                        uncertain = True
+                    else:
+                        if getattr(classified, "uncertain_result", False):
+                            uncertain = True
+                        try:
+                            if is_uncertain_router_error(exc):
+                                uncertain = True
+                        except Exception:
+                            uncertain = True
+                    code = getattr(classified, "code", None) or "provider_error"
+                    status = getattr(classified, "status", None) or getattr(exc, "status", None)
+                    retry_after = getattr(classified, "retry_after", None)
+                    if retry_after is None:
+                        retry_after = getattr(exc, "retry_after", None)
+                    stop_requires_action = (
+                        code in {"auth_required", "billing_required"}
+                        or status in {401, 403, 402}
+                        or (bool(getattr(classified, "requires_user_action", False)) and not uncertain)
+                    )
+                    if stop_requires_action:
+                        # Auth/billing/config stops are definitive: they are
+                        # never retried or auto-switched.
+                        uncertain = False
+                    error_text = _safe_text(str(exc), 500) or exc.__class__.__name__
+                    finish_error: Exception | None = None
+                    if reservation is not None and not settled:
+                        try:
+                            self.ledger.finish(
+                                reservation.id,
+                                success=False,
+                                error_code=code,
+                                uncertain=uncertain,
+                                latency_ms=max(0.0, _now(self._clock) - started) * 1000,
+                            )
+                            settled = True
+                            self._sync_catalog_runtime_quota(plan, buckets)
+                        except Exception as settle_exc:
+                            finish_error = settle_exc
+
+                    if stop_requires_action or uncertain:
+                        catalog_availability = (
+                            "auth_error" if code == "auth_required" else
+                            "billing_error" if code == "billing_required" else
+                            "unknown"
+                        )
+                    elif code in {"quota_exhausted", "rate_limited", "provider_transient"} or status == 429:
+                        catalog_availability = "rate_limited"
+                    else:
+                        catalog_availability = "unknown"
+                    self._record_catalog_execution(
+                        plan,
+                        success=False,
+                        error=error_text,
+                        uncertain=uncertain,
+                        availability=catalog_availability,
+                    )
+                    attempts.append(Attempt(
+                        index=index,
+                        route=plan.route,
+                        outcome="uncertain" if uncertain else "error",
+                        error_code=code,
+                        error=error_text,
+                        uncertain=uncertain,
+                        latency_ms=max(0.0, _now(self._clock) - started) * 1000,
+                        reservation_id=reservation.id if reservation else None,
+                        quota_after=self._quota_summary(plan, buckets),
+                    ))
+                    previous = plan
+                    last_error_code = code
+
+                    if finish_error is not None:
+                        raise RouteUnavailable(
+                            reason="quota_ledger_error",
+                            attempts=attempts,
+                            last_plan=last_plan,
+                            mode=mode,
+                            excluded=excluded_details(),
+                        ) from finish_error
+
+                    if stop_requires_action:
+                        events.append(self._event(
+                            EVENT_ROUTE_BLOCKED,
+                            request=request,
+                            provider_id=plan.route.provider_id,
+                            model_id=plan.route.model_id,
+                            reason="Ошибка авторизации/оплаты: автоматический переход запрещён.",
+                            reason_code=code,
+                            data={"status": status},
+                        ))
+                        raise RouteBlocked(
+                            reason=code,
+                            attempts=attempts,
+                            last_plan=last_plan,
+                            requires_user_action=True,
+                            mode=mode,
+                            excluded=excluded_details(),
+                        ) from exc
+
+                    if uncertain:
+                        events.append(self._event(
+                            EVENT_ROUTE_BLOCKED,
+                            request=request,
+                            provider_id=plan.route.provider_id,
+                            model_id=plan.route.model_id,
+                            reason="Результат запроса не определён; повтор/фолбэк запрещены.",
+                            reason_code="uncertain_result",
+                            data={"reservation_id": reservation.id if reservation else None},
+                        ))
+                        raise UncertainResult(
+                            reason="uncertain_result",
+                            attempts=attempts,
+                            last_plan=last_plan,
+                            requires_user_action=False,
+                            mode=mode,
+                            excluded=excluded_details(),
+                        ) from exc
+
+                    # Definite rate limit/quota or pre-send transport failure:
+                    # cooldown this route and try the next allowed route only.
+                    if status == 429 or code in {"rate_limited", "quota_exhausted"}:
+                        try:
+                            mark_route_failed(
+                                plan.route.provider_id,
+                                plan.route.model_id,
+                                429,
+                                float(retry_after) if retry_after is not None else None,
+                            )
+                        except Exception:
+                            pass
+                        cooldown = self._cooldown_seconds(plan.route)
+                    else:
+                        try:
+                            mark_route_network_failed(plan.route.provider_id, plan.route.model_id)
+                        except Exception:
+                            pass
+                        cooldown = self._cooldown_seconds(plan.route)
+                    excluded.append(plan.route.key)
+                    events.append(self._event(
+                        EVENT_MODEL_SWITCHED,
+                        request=request,
+                        provider_id=plan.route.provider_id,
+                        model_id=plan.route.model_id,
+                        from_provider_id=plan.route.provider_id,
+                        from_model_id=plan.route.model_id,
+                        reason=(
+                            f"Исчерпан лимит/квота ({code}); переключение на следующий маршрут."
+                            if status == 429 or code in {"rate_limited", "quota_exhausted"} else
+                            f"Временный сетевой сбой ({code}); переключение на следующий маршрут."
+                        ),
+                        reason_code=code,
+                        data={
+                            "attempt": index,
+                            "cooldown_seconds": cooldown,
+                            "retry_after": retry_after,
+                        },
+                    ))
+                    if index >= self.max_total_attempts or index - 1 >= fallback_limit:
+                        cooldown_details = [
+                            {"provider_id": provider_id, "model_id": model_id,
+                             "retry_at": retry_at}
+                            for provider_id, model_id in excluded
+                            if (retry_at := route_retry_at(
+                                provider_id, model_id, now=_now(self._clock)
+                            )) is not None
+                        ]
+                        if not exhausted_reported:
+                            events.append(self._event(
+                                EVENT_QUOTA_EXHAUSTED,
+                                request=request,
+                                reason="Все попытки исчерпаны; квоты/cooldown ограничивают маршруты.",
+                                reason_code="quota_or_cooldown_exhausted",
+                                data={"attempts": len(attempts)},
+                            ))
+                            exhausted_reported = True
+                        raise RouteUnavailable(
+                            reason="quota_exhausted" if any(
+                                item.error_code in {
+                                    "quota_exhausted", "rate_limited", "concurrency_limit"
+                                }
+                                for item in attempts
+                            ) else "all_routes_cooled",
+                            attempts=attempts,
+                            last_plan=last_plan,
+                            cooldown_until=(
+                                cooldown_details[0].get("retry_at") if cooldown_details else None
+                            ),
+                            mode=mode,
+                            excluded=excluded_details(),
+                        ) from exc
+                    continue
+
+                # Success path.  Post-execution bookkeeping must never trigger a
+                # provider fallback or a second provider call.
+                finished = _now(self._clock)
+                if result.total_tokens is not None:
+                    total = result.total_tokens
+                elif result.input_tokens is not None or result.output_tokens is not None:
+                    total = (result.input_tokens or 0) + (result.output_tokens or 0)
+                else:
+                    total = None
+                if total is not None and (isinstance(total, bool) or not isinstance(total, int) or total < 0):
+                    total = None
+                try:
+                    self.ledger.finish(
+                        reservation.id,
+                        success=True,
+                        actual_tokens=total,
+                        input_tokens=result.input_tokens,
+                        output_tokens=result.output_tokens,
+                        latency_ms=result.latency_ms,
+                        cost_usd=result.cost_usd,
+                    )
+                    settled = True
+                except Exception as exc:
+                    # The provider answered, but local settlement failed.  Do
+                    # not retry or release: the lease will become uncertain.
+                    attempts.append(Attempt(
+                        index=index,
+                        route=plan.route,
+                        outcome="uncertain",
+                        error_code="quota_ledger_error",
+                        error=_safe_text(str(exc), 500) or "quota_ledger_error",
+                        uncertain=True,
+                        reservation_id=reservation.id,
+                        total_tokens=total,
+                    ))
+                    raise RouteUnavailable(
+                        reason="quota_ledger_error",
+                        attempts=attempts,
+                        last_plan=last_plan,
+                        mode=mode,
+                        excluded=excluded_details(),
+                    ) from exc
             finally:
                 if reservation is not None and not settled:
-                    # If settlement was somehow skipped, release only definite
-                    # failures; uncertain stays held.
                     try:
-                        self.ledger.finish(
-                            reservation.id,
-                            success=False,
-                            error_code="not_settled",
-                            uncertain=False,
-                        )
-                        self._sync_catalog_runtime_quota(plan, buckets)
+                        if sent:
+                            # A transmitted request must never be released as a
+                            # definite failure by cleanup code.
+                            self.ledger.finish(
+                                reservation.id,
+                                success=False,
+                                error_code="unsettled_result",
+                                uncertain=True,
+                            )
+                        else:
+                            self.ledger.release(reservation.id, reason="not_settled")
                     except Exception:
                         pass
+
+            self._sync_catalog_runtime_quota(plan, buckets)
+            self._record_catalog_execution(
+                plan,
+                success=True,
+                latency_ms=result.latency_ms,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                cost_usd=result.cost_usd,
+            )
+            attempts.append(Attempt(
+                index=index,
+                route=plan.route,
+                outcome="success",
+                latency_ms=result.latency_ms,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                total_tokens=total,
+                reservation_id=reservation.id,
+                quota_after=self._quota_summary(plan, buckets),
+            ))
+            events.append(self._event(
+                EVENT_COMPLETION,
+                request=request,
+                provider_id=plan.route.provider_id,
+                model_id=plan.route.model_id,
+                reason="Запрос выполнен",
+                reason_code="success",
+                data={
+                    "attempts": len(attempts),
+                    "total_tokens": total,
+                    "cost_usd": result.cost_usd,
+                },
+            ))
+            return CompletionResult(
+                selection=plan,
+                attempts=tuple(attempts),
+                text=result.text,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                total_tokens=total,
+                latency_ms=result.latency_ms,
+                cost_usd=result.cost_usd,
+                uncertain_result=False,
+                requires_user_action=False,
+                fallback_reason=(
+                    f"Переключено с {previous.route} после {last_error_code or 'ошибкой'}"
+                    if previous is not None else None
+                ),
+                events=tuple(events),
+                mode=mode,
+            )
 
         raise RouteUnavailable(
             reason="all_routes_cooled",
             attempts=attempts,
             last_plan=last_plan,
             mode=mode,
+            excluded=excluded_details(),
         )
 
     # ---------------------------------------------------------------- internals
@@ -876,15 +1051,31 @@ class SmartModelManager:
     ) -> list[QuotaBucket]:
         key = str(provider.get("api_key_env") or "")
         runtime = self.ledger.current_quotas(provider_id, model_id, key)
-        catalog_rows = model.get("quotas") or []
-        merged: dict[tuple[str, str], QuotaBucket] = {
-            (bucket.period, bucket.unit): bucket for bucket in runtime
+        runtime_model = {
+            (bucket.period, bucket.unit): bucket
+            for bucket in runtime
+            if bucket.scope == "model"
         }
+        runtime_shared = {
+            (bucket.period, bucket.unit): bucket
+            for bucket in runtime
+            if bucket.scope != "model"
+        }
+        catalog_rows = model.get("quotas") or []
+        merged: dict[tuple[str, str], QuotaBucket] = {}
         for row in catalog_rows:
             if not isinstance(row, Mapping):
                 continue
             bucket = _quota_bucket(row)
-            merged.setdefault((bucket.period, bucket.unit), bucket)
+            bucket_key = (bucket.period, bucket.unit)
+            if bucket.scope == "model":
+                merged[bucket_key] = runtime_model.get(bucket_key, bucket)
+            else:
+                merged[bucket_key] = runtime_shared.get(bucket_key, bucket)
+        for bucket_key, bucket in runtime_model.items():
+            merged.setdefault(bucket_key, bucket)
+        for bucket_key, bucket in runtime_shared.items():
+            merged.setdefault(bucket_key, bucket)
         return list(merged.values())
 
     def _quota_details(
@@ -967,6 +1158,19 @@ class SmartModelManager:
     ) -> list[Candidate]:
         now = _now(self._clock)
         required_caps = set(request.required_capabilities) | {"chat"}
+        if request.tools:
+            required_caps.add("tools")
+        for message in request.messages:
+            if not isinstance(message, Mapping):
+                continue
+            content = message.get("content")
+            if isinstance(content, list):
+                if any(
+                    isinstance(part, Mapping) and part.get("type") == "image_url"
+                    for part in content
+                ):
+                    required_caps.add("vision")
+                    break
         result: list[Candidate] = []
         for model in self.catalog.models(include_removed=False):
             provider = self.catalog.provider_record(model["provider_id"])
@@ -974,6 +1178,7 @@ class SmartModelManager:
                 continue
             provider_id = model["provider_id"]
             model_id = model["model_id"]
+            api_key_env = str(provider.get("api_key_env") or "")
             if provider_id in BLOCKED_PROVIDER_IDS:
                 result.append(self._blocked(
                     model, provider, "provider_blocked",
@@ -990,10 +1195,16 @@ class SmartModelManager:
             availability = model.get("availability")
             if availability in {"removed", "auth_error", "billing_error", "unavailable"}:
                 continue
-            if availability == "rate_limited" or route_retry_at(
-                provider_id, model_id, now=now
-            ) is not None:
-                retry_at = route_retry_at(provider_id, model_id, now=now)
+            if self.ledger.has_uncertain(provider_id, model_id, api_key_env):
+                result.append(self._blocked(
+                    model, provider, "uncertain_pending",
+                    "Предыдущий запрос завершился неопределённо; маршрут "
+                    "ждёт явного решения оператора (release_uncertain).",
+                    None, False, False, {},
+                ))
+                continue
+            retry_at = route_retry_at(provider_id, model_id, now=now)
+            if retry_at is not None:
                 result.append(self._blocked(
                     model, provider, "cooldown",
                     f"Маршрут временно в cooldown; повтор после "
@@ -1003,6 +1214,9 @@ class SmartModelManager:
                     model.get("verified") is not True,
                 ))
                 continue
+            # A historical rate_limited marker is only blocking while the
+            # shared cooldown is still active; after expiry the route may be
+            # probed again and success will restore availability.
             caps = _capabilities(model)
             missing_caps = sorted(required_caps - caps)
             if missing_caps:
@@ -1013,10 +1227,11 @@ class SmartModelManager:
                     None, False, False, {},
                 ))
                 continue
-            context = model.get("context_window")
+            raw_context = model.get("context_window")
+            context = _safe_positive_int(raw_context)
             context_unknown = False
             if request.required_context_tokens is not None:
-                if context is not None and int(context) < int(request.required_context_tokens):
+                if context is not None and context < int(request.required_context_tokens):
                     result.append(self._blocked(
                         model, provider, "context_too_small",
                         f"Контекст {context} меньше требуемого "
@@ -1025,13 +1240,23 @@ class SmartModelManager:
                     ))
                     continue
                 context_unknown = context is None
-            max_output = model.get("max_output_tokens")
+            raw_max_output = model.get("max_output_tokens")
+            max_output = _safe_positive_int(raw_max_output)
             if request.required_max_output_tokens is not None:
-                if max_output is not None and int(max_output) < int(request.required_max_output_tokens):
+                if max_output is not None and max_output < int(request.required_max_output_tokens):
                     result.append(self._blocked(
                         model, provider, "max_output_too_small",
                         f"max_output_tokens {max_output} меньше требуемого "
                         f"{request.required_max_output_tokens}.",
+                        None, False, False, {},
+                    ))
+                    continue
+            if request.max_output_tokens is not None:
+                if max_output is not None and max_output < int(request.max_output_tokens):
+                    result.append(self._blocked(
+                        model, provider, "max_output_too_small",
+                        f"max_output_tokens {max_output} меньше запрошенного "
+                        f"max_output_tokens={request.max_output_tokens}.",
                         None, False, False, {},
                     ))
                     continue
@@ -1087,7 +1312,13 @@ class SmartModelManager:
                 ))
                 continue
             rating = self.catalog.get_rating(request.role, provider_id, model_id)
-            quality = float(rating.get("quality") or 0.5)
+            raw_quality = rating.get("quality")
+            try:
+                quality = 0.5 if raw_quality is None else float(raw_quality)
+            except (TypeError, ValueError):
+                quality = 0.5
+            if not (0.0 <= quality <= 1.0) or quality != quality:
+                quality = 0.5
             basis = str(rating.get("basis") or "prior")
             measured = bool(rating.get("measured")) or basis == "measured"
             success_calls = int(model.get("success_calls") or 0)
@@ -1241,6 +1472,8 @@ class SmartModelManager:
             reasons.append("модель не проверена выполнением")
         if context_unknown or max_output_unknown:
             reasons.append("часть характеристик не заявлена (осторожно)")
+        if model.get("availability") == "rate_limited":
+            reasons.append("ранее был rate limit; cooldown истёк, требуется проверка вызовом")
         return tuple(reasons)
 
     def _reason_codes(
@@ -1256,7 +1489,7 @@ class SmartModelManager:
     ) -> tuple[str, ...]:
         codes = ["selected"]
         codes.append("quality_measured" if measured else "quality_prior")
-        if basis == "measured" and quality < 0.6:
+        if measured and quality < 0.6:
             codes.append("quality_below_threshold")
         codes.append("capabilities_ok")
         codes.append("cost_" + cost_class.lower())
@@ -1383,6 +1616,36 @@ class SmartModelManager:
             self.event_bus.emit(event)
         return event
 
+    def _record_catalog_execution(
+        self,
+        plan: SelectionResult,
+        *,
+        success: bool,
+        latency_ms: float | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        cost_usd: float | None = None,
+        error: str | None = None,
+        uncertain: bool = False,
+        availability: str | None = None,
+    ) -> None:
+        """Update catalog telemetry without ever failing a completed work item."""
+        try:
+            self.catalog.record_execution(
+                plan.route.provider_id,
+                plan.route.model_id,
+                success=success,
+                latency_ms=latency_ms,
+                error=error,
+                uncertain=uncertain,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cost_usd=cost_usd,
+                availability=availability,
+            )
+        except Exception:
+            return
+
     def _sync_catalog_runtime_quota(self, plan: SelectionResult, buckets: Sequence[QuotaBucket]) -> None:
         """Mirror runtime quota usage back onto the catalog for observability.
 
@@ -1395,33 +1658,33 @@ class SmartModelManager:
             runtime = self.ledger.current_quotas(
                 plan.route.provider_id, plan.route.model_id, key
             )
-            for row in self.catalog.quotas(plan.route.provider_id, plan.route.model_id):
-                match = next(
-                    (
-                        bucket
-                        for bucket in runtime
-                        if bucket.period == row.get("period")
-                        and bucket.unit == row.get("unit")
-                    ),
-                    None,
+            for bucket in runtime:
+                if bucket.remaining is None:
+                    continue
+                self.catalog.set_quota_remaining(
+                    plan.route.provider_id,
+                    plan.route.model_id,
+                    bucket.period,
+                    bucket.unit,
+                    bucket.remaining,
+                    source="ai-team-ledger",
                 )
-                if match is not None and match.remaining is not None:
-                    self.catalog.set_quota_remaining(
-                        plan.route.provider_id,
-                        plan.route.model_id,
-                        row["period"],
-                        row["unit"],
-                        match.remaining,
-                        source="ai-team-ledger",
-                    )
         except Exception:
             return
 
     def _quota_summary(
         self, plan: SelectionResult, buckets: Sequence[QuotaBucket]
     ) -> dict[str, Any]:
+        key = str(plan.provider.get("api_key_env") or "")
+        try:
+            runtime = self.ledger.current_quotas(
+                plan.route.provider_id, plan.route.model_id, key
+            )
+        except Exception:
+            runtime = []
+        shown = runtime if runtime else list(buckets)
         return {
-            "known": any(bucket.limit is not None for bucket in buckets),
+            "known": any(bucket.limit is not None for bucket in shown),
             "buckets": [
                 {
                     "period": bucket.period,
@@ -1430,6 +1693,6 @@ class SmartModelManager:
                     "remaining": bucket.remaining,
                     "reset_at": bucket.reset_at,
                 }
-                for bucket in buckets
+                for bucket in shown
             ],
         }

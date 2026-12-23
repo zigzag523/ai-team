@@ -19,6 +19,9 @@ import sqlite3
 import tempfile
 import threading
 import time
+
+_BUSY_RETRIES = 6
+_BUSY_SLEEP = 0.05
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -130,6 +133,16 @@ def _epoch(value: Any) -> float | None:
     if number != number or number in (float("inf"), float("-inf")):
         return None
     return number
+
+
+def _load_row_data(raw: Any) -> dict[str, Any]:
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise CatalogError("Каталог повреждён: некорректные JSON-данные.") from exc
+    if not isinstance(data, dict):
+        raise CatalogError("Каталог повреждён: запись не является объектом.")
+    return data
 
 
 def _safe_text(value: Any, limit: int = 200) -> str | None:
@@ -268,6 +281,7 @@ def _quota_from_mapping(value: Mapping[str, Any] | Any) -> dict[str, Any] | None
     limitations = value.get("limitations")
     known_limits = value.get("known_limits")
     terms = value.get("terms")
+    scope = value.get("scope") if value.get("scope") in {"provider", "model"} else None
     return {
         "period": period,
         "unit": unit,
@@ -278,6 +292,7 @@ def _quota_from_mapping(value: Mapping[str, Any] | Any) -> dict[str, Any] | None
         "trial": bool(trial),
         "kind": kind,
         "source": source,
+        "scope": scope,
         "updated_at": updated_at,
         "limitations": [str(item) for item in limitations] if isinstance(limitations, list) else [],
         "known_limits": known_limits if isinstance(known_limits, dict) else {},
@@ -390,30 +405,45 @@ def classify_cost(
         limitations.append("positive price without pricing source")
         return "PAID", evidence("positive price but no pricing source", basis="price")
 
-    # 2. Trial credits always win over "free provider" and are never permanent.
-    if trial or (quota_row and quota_row.get("kind") == "trial"):
+    quota_kind = str(quota_row.get("kind") or "unknown") if quota_row else "unknown"
+    confirmed_quota_source = bool(quota_source) and quota_source not in {"unknown", ""}
+
+    # 2. Trial credits / temporary expiring quotas always win over "free
+    # provider" and are never permanent free.
+    if trial or quota_kind == "trial" or (quota_row is not None and expires_at is not None):
         limitations.append("temporary trial credits/expires_at are not permanent free")
         return "TRIAL_CREDITS", evidence("temporary trial credits", basis="trial")
 
-    # 3. A free provider with an explicit free quota.
+    # Conflicting explicit evidence (a paid quota on a free provider) is not free.
+    if quota_row is not None and quota_kind == "paid":
+        if billing == "paid" or billing == "unknown":
+            limitations.append("quota kind is paid")
+            return "PAID", evidence("quota kind is paid", basis="quota_paid")
+        limitations.append("free provider but quota kind is paid (conflicting evidence)")
+        return "UNKNOWN", evidence("conflicting free/paid quota evidence", basis="quota_conflict")
+
+    # 3. A free provider with an explicit free quota and a confirmed source.
     if billing == "free" or provider_confirmed_free:
         if quota_row is None:
             limitations.append("free provider but no quota period/limits evidence")
             return "UNKNOWN", evidence(
                 "free provider but quota terms were not confirmed", basis="free_unverified"
             )
+        if not confirmed_quota_source:
+            limitations.append("quota has no confirmed evidence source")
+            return "UNKNOWN", evidence(
+                "quota without a confirmed source", basis="unverified"
+            )
+        if quota_kind not in {"free", "trial"}:
+            limitations.append("quota kind is not confirmed free")
+            return "UNKNOWN", evidence("quota kind unknown", basis="quota_unknown")
         if period == "day" and quota_limit is not None:
             return "DAILY_FREE", evidence("daily free quota", basis="quota")
         if period == "month" and quota_limit is not None:
             return "MONTHLY_FREE", evidence("monthly free quota", basis="quota")
         if period == "none" and quota_limit is None and expires_at is None:
-            if quota_source not in {"unknown", ""}:
-                return "PERMANENT_FREE", evidence(
-                    "free quota without an expiry period", basis="permanent_quota"
-                )
-            limitations.append("permanent quota without a confirmed source")
-            return "UNKNOWN", evidence(
-                "permanent-looking quota without a confirmed source", basis="unverified"
+            return "PERMANENT_FREE", evidence(
+                "free quota without an expiry period", basis="permanent_quota"
             )
         if period == "unknown" and quota_limit is None and expires_at is None:
             limitations.append("quota period is unknown")
@@ -425,7 +455,13 @@ def classify_cost(
     # 4. Unknown provider billing.
     if billing == "paid":
         # A paid provider can expose a zero-price model with its own quota.
-        if zero_price and source and quota_row is not None:
+        if (
+            zero_price
+            and source
+            and quota_row is not None
+            and quota_kind == "free"
+            and confirmed_quota_source
+        ):
             if period == "day" and quota_limit is not None:
                 return "DAILY_FREE", evidence("free daily quota on a paid provider", basis="quota")
             if period == "month" and quota_limit is not None:
@@ -440,7 +476,7 @@ def classify_cost(
     # billing == "unknown"
     if known_price and not source:
         limitations.append("price without a pricing source")
-    if quota_row is not None and kind == "free":
+    if quota_row is not None and quota_kind == "free" and confirmed_quota_source:
         if period == "day" and quota_limit is not None:
             return "DAILY_FREE", evidence("explicit daily free quota", basis="quota")
         if period == "month" and quota_limit is not None:
@@ -540,6 +576,7 @@ class ModelCatalog:
         self.stale_after = float(stale_after)
         self.missing_checks_limit = int(missing_checks_limit)
         self._lock = threading.RLock()
+        self._in_tx = False
         self._conn = self._open_db()
         self._create_schema()
         try:
@@ -559,8 +596,10 @@ class ModelCatalog:
             raise CatalogError("Не удалось открыть каталог: база недоступна.") from exc
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA busy_timeout = 10000")
             conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = FULL")
         except sqlite3.Error:
             conn.close()
             raise CatalogError("Не удалось инициализировать каталог.") from None
@@ -627,26 +666,70 @@ class ModelCatalog:
         try:
             self._conn.executescript(schema)
             with self._write_transaction() as conn:
-                conn.execute(
-                    "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
-                    (str(SCHEMA_VERSION),),
-                )
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key='schema_version'"
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES ('schema_version', ?)",
+                        (str(SCHEMA_VERSION),),
+                    )
+                else:
+                    try:
+                        version = int(str(row["value"]).strip())
+                    except (TypeError, ValueError):
+                        raise CatalogError(
+                            "Каталог повреждён: неизвестная версия схемы."
+                        ) from None
+                    if version > SCHEMA_VERSION:
+                        raise CatalogError(
+                            f"Версия схемы каталога {version} новее поддерживаемой "
+                            f"{SCHEMA_VERSION}; обновление остановлено."
+                        )
+                    if version < 1:
+                        raise CatalogError("Каталог повреждён: некорректная версия схемы.")
+                    if version < SCHEMA_VERSION:
+                        conn.execute(
+                            "UPDATE meta SET value=? WHERE key='schema_version'",
+                            (str(SCHEMA_VERSION),),
+                        )
+        except CatalogError:
+            raise
         except sqlite3.DatabaseError as exc:
             raise CatalogError("Каталог повреждён; схема не создана.") from exc
 
     @contextmanager
     def _write_transaction(self):
         with self._lock:
+            if self._in_tx:
+                raise CatalogError("Nested catalog transaction.")
+            last_error: sqlite3.Error | None = None
+            for attempt in range(_BUSY_RETRIES):
+                try:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    break
+                except sqlite3.OperationalError as exc:
+                    last_error = exc
+                    if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                        raise CatalogError("Не удалось начать транзакцию каталога.") from exc
+                    time.sleep(_BUSY_SLEEP * (attempt + 1))
+            else:
+                raise CatalogError("Каталог занят другим процессом.") from last_error
+            self._in_tx = True
             try:
-                self._conn.execute("BEGIN IMMEDIATE")
                 yield self._conn
-                self._conn.execute("COMMIT")
+                try:
+                    self._conn.execute("COMMIT")
+                except sqlite3.Error as exc:
+                    raise CatalogError("Не удалось зафиксировать транзакцию каталога.") from exc
             except Exception:
                 try:
                     self._conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
                 raise
+            finally:
+                self._in_tx = False
 
     def close(self) -> None:
         with self._lock:
@@ -711,7 +794,7 @@ class ModelCatalog:
             row = conn.execute(
                 "SELECT data FROM providers WHERE id = ?", (provider_id,)
             ).fetchone()
-            data = json.loads(row["data"]) if row else {}
+            data = _load_row_data(row["data"]) if row else {}
             data.update(
                 {
                     "id": provider_id,
@@ -743,6 +826,7 @@ class ModelCatalog:
                     "UPDATE providers SET data=?, last_seen_at=? WHERE id=?",
                     (json.dumps(data, ensure_ascii=False, sort_keys=True), now, provider_id),
                 )
+            self._recompute_provider_costs_locked(conn, provider_id, data, now)
             return self._provider_from_row(provider_id, data, now)
 
     def configure_provider(
@@ -770,7 +854,7 @@ class ModelCatalog:
             raise ValueError("concurrency_limit must be a positive integer")
         with self._write_transaction() as conn:
             row = conn.execute("SELECT data FROM providers WHERE id=?", (provider_id,)).fetchone()
-            data = json.loads(row["data"]) if row else {}
+            data = _load_row_data(row["data"]) if row else {}
             if label is not None:
                 data["label"] = _safe_text(label, 120) or provider_id
             if billing_type is not None:
@@ -797,22 +881,31 @@ class ModelCatalog:
                 "UPDATE providers SET data=? WHERE id=?",
                 (json.dumps(data, ensure_ascii=False, sort_keys=True), provider_id),
             )
-            return self._provider_from_row(provider_id, data, _now(self._clock))
+            now = _now(self._clock)
+            self._recompute_provider_costs_locked(conn, provider_id, data, now)
+            return self._provider_from_row(provider_id, data, now)
 
     def providers(self, *, include_removed: bool = False) -> list[dict[str, Any]]:
-        rows = self._conn.execute("SELECT * FROM providers ORDER BY id").fetchall()
-        result = [self._provider_from_row(row["id"], json.loads(row["data"]), row["last_seen_at"]) for row in rows]
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM providers ORDER BY id").fetchall()
+            result = [
+                self._provider_from_row(row["id"], _load_row_data(row["data"]), row["last_seen_at"], row)
+                for row in rows
+            ]
         if not include_removed:
             result = [item for item in result if item.get("removed_at") is None]
         return result
 
     def provider_record(self, provider_id: str) -> dict[str, Any] | None:
-        row = self._conn.execute(
-            "SELECT * FROM providers WHERE id=?", (provider_id,)
-        ).fetchone()
-        if row is None:
-            return None
-        return self._provider_from_row(provider_id, json.loads(row["data"]), row["last_seen_at"])
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM providers WHERE id=?", (provider_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            return self._provider_from_row(
+                provider_id, _load_row_data(row["data"]), row["last_seen_at"], row
+            )
 
     def _provider_from_row(
         self, provider_id: str, data: dict[str, Any], last_seen_at: float,
@@ -830,7 +923,7 @@ class ModelCatalog:
         result["id"] = provider_id
         result["quotas"] = quotas
         result["last_seen_at"] = last_seen_at
-        result["removed"] = data.get("removed_at") is not None
+        result["removed"] = row["removed_at"] is not None
         result["last_status"] = row["last_status"]
         result["last_checked_at"] = row["last_checked_at"]
         result["last_error"] = row["last_error"]
@@ -852,25 +945,27 @@ class ModelCatalog:
             sql += " WHERE provider_id = ?"
             args = (provider_id,)
         sql += " ORDER BY provider_id, model_id"
-        rows = self._conn.execute(sql, args).fetchall()
-        result = []
-        for row in rows:
-            if not include_removed and row["removed_at"] is not None:
-                continue
-            result.append(self._model_from_row(row))
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+            result = []
+            for row in rows:
+                if not include_removed and row["removed_at"] is not None:
+                    continue
+                result.append(self._model_from_row(row))
         return result
 
     def model(self, provider_id: str, model_id: str) -> dict[str, Any] | None:
-        row = self._conn.execute(
-            "SELECT * FROM models WHERE provider_id=? AND model_id=?",
-            (provider_id, model_id),
-        ).fetchone()
-        if row is None:
-            return None
-        return self._model_from_row(row)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM models WHERE provider_id=? AND model_id=?",
+                (provider_id, model_id),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._model_from_row(row)
 
     def _model_from_row(self, row: sqlite3.Row) -> dict[str, Any]:
-        data = json.loads(row["data"])
+        data = _load_row_data(row["data"])
         data["provider_id"] = row["provider_id"]
         data["model_id"] = row["model_id"]
         data["first_seen_at"] = row["first_seen_at"]
@@ -887,7 +982,8 @@ class ModelCatalog:
         return data
 
     def _is_stale(self, last_checked: Any, last_seen: Any) -> bool:
-        reference = _epoch(last_checked) or _epoch(last_seen)
+        checked = _epoch(last_checked)
+        reference = checked if checked is not None else _epoch(last_seen)
         if reference is None:
             return True
         return (_now(self._clock) - reference) > self.stale_after
@@ -940,7 +1036,7 @@ class ModelCatalog:
                 "SELECT data FROM models WHERE provider_id=? AND model_id=?",
                 (provider_id, model_id),
             ).fetchone()
-            data = json.loads(row["data"])
+            data = _load_row_data(row["data"])
             if display_name is not None:
                 data["display_name"] = _safe_text(display_name, 200) or model_id
             if capabilities is not None:
@@ -952,9 +1048,15 @@ class ModelCatalog:
             if capabilities_verified is not None:
                 data["capabilities_verified"] = bool(capabilities_verified)
             if context_window is not None:
-                data["context_window"] = int(context_window)
+                value = _positive_int(context_window)
+                if value is None:
+                    raise ValueError("context_window must be a positive integer")
+                data["context_window"] = value
             if max_output_tokens is not None:
-                data["max_output_tokens"] = int(max_output_tokens)
+                value = _positive_int(max_output_tokens)
+                if value is None:
+                    raise ValueError("max_output_tokens must be a positive integer")
+                data["max_output_tokens"] = value
             if streaming is not None:
                 data["streaming"] = bool(streaming)
             if structured_output is not None:
@@ -1000,8 +1102,17 @@ class ModelCatalog:
                     provider_confirmed_free=False,
                 )
             if billing is not None:
-                data["billing"] = dict(billing)
-                data["billing"].setdefault("class", "UNKNOWN")
+                billing_copy = dict(billing)
+                requested_class = billing_copy.get("class", billing_copy.get("cost_class"))
+                if requested_class is not None:
+                    requested_class = str(requested_class)
+                    if requested_class not in COST_CLASSES:
+                        raise CatalogError(f"Unknown cost class: {requested_class}")
+                    billing_copy["class"] = requested_class
+                    data["cost_class"] = requested_class
+                else:
+                    billing_copy.setdefault("class", "UNKNOWN")
+                data["billing"] = billing_copy
             if terms is not None:
                 data["terms"] = _safe_text(terms, 2000)
             if limitations is not None:
@@ -1030,7 +1141,7 @@ class ModelCatalog:
     ) -> list[dict[str, Any]]:
         rows = conn.execute(
             "SELECT period, unit, quota_limit, remaining, reset_at, expires_at, trial, kind, "
-            "source, updated_at FROM quotas WHERE scope=? AND provider_id=? AND model_id=? "
+            "source, updated_at, scope FROM quotas WHERE scope=? AND provider_id=? AND model_id=? "
             "ORDER BY period, unit",
             (scope, provider_id, model_id),
         ).fetchall()
@@ -1047,6 +1158,7 @@ class ModelCatalog:
                     "trial": bool(row["trial"]),
                     "kind": row["kind"],
                     "source": row["source"],
+                    "scope": row["scope"],
                     "updated_at": row["updated_at"],
                 }
             )
@@ -1098,35 +1210,65 @@ class ModelCatalog:
             ),
         )
 
-    def _recompute_model_cost(
-        self, provider_id: str, model_id: str
-    ) -> dict[str, Any] | None:
-        model = self.model(provider_id, model_id)
-        if model is None:
-            return None
-        provider = self.provider_record(provider_id) or {}
-        primary = _primary_quota(model.get("quotas"))
+    def _recompute_model_cost_locked(
+        self,
+        conn: sqlite3.Connection,
+        provider_id: str,
+        model_id: str,
+        provider_data: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> None:
+        row = conn.execute(
+            "SELECT data FROM models WHERE provider_id=? AND model_id=?",
+            (provider_id, model_id),
+        ).fetchone()
+        if row is None:
+            return
+        data = _load_row_data(row["data"])
+        if provider_data is None:
+            prow = conn.execute(
+                "SELECT data FROM providers WHERE id=?", (provider_id,)
+            ).fetchone()
+            provider_data = _load_row_data(prow["data"]) if prow else {}
+        model_rows = self._quota_dicts(conn, "model", provider_id, model_id)
+        provider_rows = self._quota_dicts(conn, "provider", provider_id, "")
+        primary = _primary_quota(_merge_quota_rows(model_rows, provider_rows))
         cost, billing = classify_cost(
-            str(provider.get("billing_type") or "unknown"),
-            input_price_per_million=model.get("input_price_per_million"),
-            output_price_per_million=model.get("output_price_per_million"),
-            pricing_source=model.get("pricing_source"),
+            str(provider_data.get("billing_type") or "unknown"),
+            input_price_per_million=data.get("input_price_per_million"),
+            output_price_per_million=data.get("output_price_per_million"),
+            pricing_source=data.get("pricing_source"),
             quota=primary,
             provider_confirmed_free=False,
         )
+        data["cost_class"] = cost
+        data["billing"] = billing
+        conn.execute(
+            "UPDATE models SET data=? WHERE provider_id=? AND model_id=?",
+            (json.dumps(data, ensure_ascii=False, sort_keys=True), provider_id, model_id),
+        )
+
+    def _recompute_provider_costs_locked(
+        self,
+        conn: sqlite3.Connection,
+        provider_id: str,
+        provider_data: Mapping[str, Any],
+        now: float,
+    ) -> None:
+        rows = conn.execute(
+            "SELECT model_id FROM models WHERE provider_id=?", (provider_id,)
+        ).fetchall()
+        for row in rows:
+            self._recompute_model_cost_locked(
+                conn, provider_id, row["model_id"], provider_data, now
+            )
+
+    def _recompute_model_cost(
+        self, provider_id: str, model_id: str
+    ) -> dict[str, Any] | None:
         with self._write_transaction() as conn:
-            row = conn.execute(
-                "SELECT data FROM models WHERE provider_id=? AND model_id=?",
-                (provider_id, model_id),
-            ).fetchone()
-            if row is None:
-                return None
-            data = json.loads(row["data"])
-            data["cost_class"] = cost
-            data["billing"] = billing
-            conn.execute(
-                "UPDATE models SET data=? WHERE provider_id=? AND model_id=?",
-                (json.dumps(data, ensure_ascii=False, sort_keys=True), provider_id, model_id),
+            self._recompute_model_cost_locked(
+                conn, provider_id, model_id, None, _now(self._clock)
             )
         return self.model(provider_id, model_id)
 
@@ -1169,12 +1311,21 @@ class ModelCatalog:
             self._upsert_quota_row(
                 conn, scope, provider_id, model_id or "", normalized, now
             )
+            if scope == "model":
+                self._recompute_model_cost_locked(
+                    conn, provider_id, model_id or "", None, now
+                )
+            else:
+                prow = conn.execute(
+                    "SELECT data FROM providers WHERE id=?", (provider_id,)
+                ).fetchone()
+                if prow is not None:
+                    self._recompute_provider_costs_locked(
+                        conn, provider_id, _load_row_data(prow["data"]), now
+                    )
         if scope == "model":
-            self._recompute_model_cost(provider_id, model_id or "")
-        else:
-            for model in self.models(provider_id):
-                self._recompute_model_cost(provider_id, model["model_id"])
-        return self.model(provider_id, model_id or "")
+            return self.model(provider_id, model_id or "")
+        return self.provider_record(provider_id)
 
     def quotas(self, provider_id: str, model_id: str | None = None) -> list[dict[str, Any]]:
         if model_id is None:
@@ -1190,32 +1341,42 @@ class ModelCatalog:
         remaining: int | None,
         *,
         source: str = "ai-team-ledger",
+        scope: str = "auto",
     ) -> bool:
         """Update one runtime quota bucket's remaining value (observability)."""
+        if scope not in {"auto", "model", "provider"}:
+            raise ValueError("scope must be auto, model or provider")
         now = _now(self._clock)
         with self._write_transaction() as conn:
-            cursor = conn.execute(
-                "UPDATE quotas SET remaining=?, source=?, updated_at=? "
-                "WHERE scope='model' AND provider_id=? AND model_id=? "
-                "AND period=? AND unit=?",
-                (
-                    remaining,
-                    source,
-                    now,
-                    provider_id,
-                    model_id,
-                    period,
-                    unit,
-                ),
-            )
-            return cursor.rowcount > 0
+            scopes = [scope] if scope != "auto" else ["model", "provider"]
+            for current in scopes:
+                target_model = "" if current == "provider" else model_id
+                cursor = conn.execute(
+                    "UPDATE quotas SET remaining=?, source=?, updated_at=? "
+                    "WHERE scope=? AND provider_id=? AND model_id=? "
+                    "AND period=? AND unit=?",
+                    (
+                        remaining,
+                        source,
+                        now,
+                        current,
+                        provider_id,
+                        target_model,
+                        period,
+                        unit,
+                    ),
+                )
+                if cursor.rowcount > 0:
+                    return True
+            return False
 
     def _quota_rows(self, scope: str, provider_id: str, model_id: str) -> list[dict[str, Any]]:
-        rows = self._conn.execute(
-            "SELECT * FROM quotas WHERE scope=? AND provider_id=? AND model_id=? "
-            "ORDER BY period, unit",
-            (scope, provider_id, model_id),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM quotas WHERE scope=? AND provider_id=? AND model_id=? "
+                "ORDER BY period, unit",
+                (scope, provider_id, model_id),
+            ).fetchall()
         result = []
         for row in rows:
             result.append(
@@ -1229,6 +1390,7 @@ class ModelCatalog:
                     "trial": bool(row["trial"]),
                     "kind": row["kind"],
                     "source": row["source"],
+                    "scope": row["scope"],
                     "updated_at": row["updated_at"],
                 }
             )
@@ -1254,6 +1416,18 @@ class ModelCatalog:
         if not self._has_credentials(provider):
             self._touch_provider_status(provider_id, "no_credentials", "missing API key")
             return DiscoveryResult(provider_id, False, error="missing_credentials")
+        if not refresh:
+            cached_ids = tuple(
+                item["model_id"] for item in self.models(provider_id, include_removed=False)
+            )
+            return DiscoveryResult(
+                provider_id,
+                bool(provider.get("last_checked_at") is not None),
+                model_ids=cached_ids,
+                error=None if provider.get("last_checked_at") is not None else "not_checked",
+                checked_at=float(provider.get("last_checked_at") or 0.0),
+                duration_ms=0,
+            )
         started = _now(self._clock)
         try:
             model_ids, metadata = self._discover(provider_id, timeout)
@@ -1306,7 +1480,7 @@ class ModelCatalog:
             result = discover(provider_id, timeout=timeout)
         else:
             raise CatalogError("No model discovery source configured.")
-        if not isinstance(result, list):
+        if not isinstance(result, (list, tuple)):
             raise CatalogError("Discovery source returned a non-list result.")
         ids: list[str] = []
         metadata: dict[str, dict[str, Any]] = {}
@@ -1341,16 +1515,22 @@ class ModelCatalog:
         metadata: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> tuple[list[str], list[str]]:
         now = _now(self._clock)
-        existing_rows = self._conn.execute(
-            "SELECT model_id, data FROM models WHERE provider_id=?",
-            (provider_id,),
-        ).fetchall()
-        existing = {row["model_id"]: json.loads(row["data"]) for row in existing_rows}
-        provider = self.provider_record(provider_id) or {}
+        model_ids = list(model_ids)
         metadata = metadata or {}
         new_models: list[str] = []
         removed_models: list[str] = []
         with self._write_transaction() as conn:
+            existing_rows = conn.execute(
+                "SELECT model_id, data FROM models WHERE provider_id=?",
+                (provider_id,),
+            ).fetchall()
+            existing = {
+                row["model_id"]: _load_row_data(row["data"]) for row in existing_rows
+            }
+            prow = conn.execute(
+                "SELECT data FROM providers WHERE id=?", (provider_id,)
+            ).fetchone()
+            provider = _load_row_data(prow["data"]) if prow else {}
             for model_id in model_ids:
                 if model_id not in existing:
                     record = self._new_model_record(
@@ -1492,6 +1672,7 @@ class ModelCatalog:
                 normalized = _quota_from_mapping(row)
                 if normalized is None:
                     continue
+                normalized["scope"] = scope
                 self._upsert_quota_row(
                     conn,
                     scope,
@@ -1625,19 +1806,21 @@ class ModelCatalog:
         availability: str | None = None,
     ) -> dict[str, Any] | None:
         """Update counters/availability after one execution (success or failure)."""
-        record = self.model(provider_id, model_id)
-        if record is None:
-            return None
-        now = _now(self._clock)
-        latency = _as_positive_float(latency_ms)
+        if availability is not None and availability not in AVAILABILITY:
+            raise CatalogError(f"Unknown availability: {availability}")
         with self._write_transaction() as conn:
             row = conn.execute(
-                "SELECT data FROM models WHERE provider_id=? AND model_id=?",
+                "SELECT data, missing_checks FROM models WHERE provider_id=? AND model_id=?",
                 (provider_id, model_id),
             ).fetchone()
-            data = json.loads(row["data"])
+            if row is None:
+                return None
+            now = _now(self._clock)
+            latency = _as_positive_float(latency_ms)
+            data = _load_row_data(row["data"])
             data["last_seen_at"] = now
             data["last_checked_at"] = now
+            cleared_missing = False
             if success:
                 data["success_calls"] = int(data.get("success_calls", 0)) + 1
                 data["last_success_at"] = now
@@ -1646,6 +1829,7 @@ class ModelCatalog:
                 data["last_error"] = None
                 data["last_error_at"] = None
                 data["missing_checks"] = 0
+                cleared_missing = True
             else:
                 data["error_calls"] = int(data.get("error_calls", 0)) + 1
                 data["uncertain_results"] = int(data.get("uncertain_results", 0)) + (1 if uncertain else 0)
@@ -1661,12 +1845,9 @@ class ModelCatalog:
                 else:
                     data["availability"] = "unavailable"
             if availability is not None:
-                if availability not in AVAILABILITY:
-                    raise CatalogError(f"Unknown availability: {availability}")
                 data["availability"] = availability
             if latency is not None:
                 data["latency_total_ms"] = float(data.get("latency_total_ms", 0)) + latency
-                calls = max(1, int(data.get("success_calls", 0)) + (0 if success else 0))
                 # Use a simple average over all calls that reported latency.
                 reported = int(data.get("latency_samples", 0)) + 1
                 data["latency_samples"] = reported
@@ -1676,11 +1857,20 @@ class ModelCatalog:
             if input_tokens is not None or output_tokens is not None:
                 data["last_input_tokens"] = input_tokens
                 data["last_output_tokens"] = output_tokens
-            if cost_usd is not None:
-                data["last_cost_usd"] = float(cost_usd)
+            safe_cost = _non_negative_number(cost_usd)
+            if safe_cost is not None:
+                data["last_cost_usd"] = safe_cost
             conn.execute(
-                "UPDATE models SET data=? WHERE provider_id=? AND model_id=?",
-                (json.dumps(data, ensure_ascii=False, sort_keys=True), provider_id, model_id),
+                "UPDATE models SET data=?, last_seen_at=?, last_checked_at=?, "
+                "missing_checks=? WHERE provider_id=? AND model_id=?",
+                (
+                    json.dumps(data, ensure_ascii=False, sort_keys=True),
+                    now,
+                    now,
+                    0 if cleared_missing else int(row["missing_checks"] or 0),
+                    provider_id,
+                    model_id,
+                ),
             )
         return self.model(provider_id, model_id)
 
@@ -1695,6 +1885,7 @@ class ModelCatalog:
             success=False,
             error=reason,
             uncertain=False,
+            availability=availability,
         )
 
     def clear_block(self, provider_id: str, model_id: str) -> dict[str, Any] | None:
@@ -1712,10 +1903,11 @@ class ModelCatalog:
     # -------------------------------------------------------------- ratings
 
     def get_rating(self, role: str, provider_id: str, model_id: str) -> dict[str, Any]:
-        row = self._conn.execute(
-            "SELECT data FROM ratings WHERE role=? AND provider_id=? AND model_id=?",
-            (role, provider_id, model_id),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data FROM ratings WHERE role=? AND provider_id=? AND model_id=?",
+                (role, provider_id, model_id),
+            ).fetchone()
         if row is None:
             return {
                 "role": role,
@@ -1728,7 +1920,7 @@ class ModelCatalog:
                 "measured_at": None,
                 "notes": "",
             }
-        data = json.loads(row["data"])
+        data = _load_row_data(row["data"])
         data.setdefault("measured", data.get("basis") == "measured")
         data.setdefault("sample_size", 0)
         return data
@@ -1784,8 +1976,9 @@ class ModelCatalog:
             sql += " WHERE role=?"
             args = (role,)
         sql += " ORDER BY role, provider_id, model_id"
-        rows = self._conn.execute(sql, args).fetchall()
-        return [json.loads(row["data"]) for row in rows]
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        return [_load_row_data(row["data"]) for row in rows]
 
     # --------------------------------------------------------------- export
 

@@ -31,6 +31,11 @@ from ai_team.smart_model_manager import (
 class RouteNotApproved(RuntimeError):
     """The selected route is not allowed by the existing Router Policy."""
 
+    code = "route_not_approved"
+    not_sent = True
+    pre_send_rejection = True
+    requires_user_action = True
+
 
 class SmartModelRouterAdapter:
     def __init__(
@@ -124,11 +129,26 @@ class SmartModelRouterAdapter:
         *,
         allow_paid: bool | None,
     ) -> None:
+        self._assert_route_approvable(
+            plan.route.provider_id,
+            plan.route.model_id,
+            plan.model.get("cost_class"),
+            request,
+            allow_paid=allow_paid,
+        )
+
+    def _assert_route_approvable(
+        self,
+        provider: str,
+        model: str,
+        cost_class: Any,
+        request: SelectionRequest,
+        *,
+        allow_paid: bool | None,
+    ) -> None:
         from ai_team.router_policy import approved_paid_routes, confirmed_free_route
 
-        provider = plan.route.provider_id
-        model = plan.route.model_id
-        if plan.model.get("cost_class") in FREE_CLASSES:
+        if cost_class in FREE_CLASSES:
             if not confirmed_free_route(provider, model):
                 raise RouteNotApproved(
                     f"Маршрут {provider}/{model} не подтверждён бесплатной policy. "
@@ -138,7 +158,7 @@ class SmartModelRouterAdapter:
             return
         paid = request.allow_paid if allow_paid is None else bool(allow_paid)
         trial = request.allow_trial
-        if plan.model.get("cost_class") == "TRIAL_CREDITS":
+        if cost_class == "TRIAL_CREDITS":
             if not trial:
                 raise RouteNotApproved(
                     f"Пробные кредиты {provider}/{model} требуют отдельного разрешения "
@@ -154,9 +174,11 @@ class SmartModelRouterAdapter:
             approved = approved_paid_routes(request.role)
         except Exception:
             approved = []
-        if {"provider": provider, "model": model} not in [
-            {"provider": item["provider"], "model": item["model"]} for item in approved
-        ]:
+        approved_pairs: set[tuple[Any, Any]] = set()
+        for item in approved:
+            if isinstance(item, Mapping):
+                approved_pairs.add((item.get("provider"), item.get("model")))
+        if (provider, model) not in approved_pairs:
             raise RouteNotApproved(
                 f"Платный маршрут {provider}/{model} не имеет явного разрешения роли "
                 f"{request.role!r} в Router Policy."
@@ -165,7 +187,7 @@ class SmartModelRouterAdapter:
     def _narrow_config(
         self, route: RouteRef, request: SelectionRequest
     ) -> dict[str, Any]:
-        base = self._base_config or self._load_base_config()
+        base = self._base_config_or_load()
         config = copy.deepcopy(base)
         config.setdefault("roles", {})
         config["roles"][request.role] = [
@@ -208,6 +230,22 @@ class _ModelRouterRunner:
         # selection; the manager passes its own (possibly trimmed) request to
         # the runner, so use the augmented copy for the actual ModelRouter call.
         request = self.request
+        model_record = self.adapter.manager.catalog.model(
+            route.provider_id, route.model_id
+        )
+        if model_record is None:
+            raise RouteNotApproved(
+                f"Маршрут {route.provider_id}/{route.model_id} отсутствует в каталоге."
+            )
+        # Every fallback route must satisfy the same Router Policy/paid approval
+        # checks as the initially selected route.
+        self.adapter._assert_route_approvable(
+            route.provider_id,
+            route.model_id,
+            model_record.get("cost_class"),
+            request,
+            allow_paid=self.allow_paid,
+        )
         config = self.adapter._narrow_config(route, request)
         router = self.adapter._router_factory(config)
         result = router.generate(
@@ -224,11 +262,12 @@ class _ModelRouterRunner:
         )
         return RunnerResult(
             text=result.text,
-            input_tokens=result.input_tokens,
-            output_tokens=result.output_tokens,
-            total_tokens=result.total_tokens,
-            latency_ms=None,
-            cost_usd=None,
-            request_id=None,
-            finish_reason=None,
+            input_tokens=getattr(result, "input_tokens", None),
+            output_tokens=getattr(result, "output_tokens", None),
+            total_tokens=getattr(result, "total_tokens", None),
+            latency_ms=getattr(result, "latency_ms", None),
+            cost_usd=getattr(result, "cost_usd", None),
+            headers=getattr(result, "headers", None) or {},
+            request_id=getattr(result, "request_id", None),
+            finish_reason=getattr(result, "finish_reason", None),
         )

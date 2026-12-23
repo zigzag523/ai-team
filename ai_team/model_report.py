@@ -107,23 +107,33 @@ def _agent_line(agent_id: str, result: Any) -> str:
     return text
 
 
-def _switch_line(event: ModelEvent) -> str:
-    if event.type == "model.switched":
+def _event_field(event: Any, name: str, default: Any = None) -> Any:
+    if isinstance(event, Mapping):
+        return event.get(name, default)
+    return getattr(event, name, default)
+
+
+def _switch_line(event: ModelEvent | Mapping[str, Any]) -> str:
+    event_type = _event_field(event, "type")
+    agent_id = _event_field(event, "agent_id") or "agent"
+    reason = _event_field(event, "reason") or _event_field(event, "reason_code")
+    if event_type == "model.switched":
         return (
-            f"• {event.agent_id or 'agent'}: {event.from_provider_id}/{event.from_model_id} "
-            f"→ {event.to_provider_id}/{event.to_model_id} — {event.reason or event.reason_code}"
+            f"• {agent_id}: {_event_field(event, 'from_provider_id')}/"
+            f"{_event_field(event, 'from_model_id')} "
+            f"→ {_event_field(event, 'to_provider_id')}/{_event_field(event, 'to_model_id')} — {reason}"
         )
-    if event.type == "quota.exhausted":
+    if event_type == "quota.exhausted":
         return (
-            f"• {event.agent_id or 'agent'}: квота исчерпана "
-            f"({event.provider_id}/{event.model_id}) — {event.reason}"
+            f"• {agent_id}: квота исчерпана "
+            f"({_event_field(event, 'provider_id')}/{_event_field(event, 'model_id')}) — {reason}"
         )
-    if event.type == "route.blocked":
+    if event_type == "route.blocked":
         return (
-            f"• {event.agent_id or 'agent'}: маршрут {event.provider_id}/{event.model_id} "
-            f"заблокирован — {event.reason}"
+            f"• {agent_id}: маршрут {_event_field(event, 'provider_id')}/"
+            f"{_event_field(event, 'model_id')} заблокирован — {reason}"
         )
-    return f"• {event.agent_id or 'agent'}: {event.type} — {event.reason or ''}"
+    return f"• {agent_id}: {event_type} — {reason or ''}"
 
 
 def render_status(
@@ -187,7 +197,10 @@ def render_status(
     else:
         lines.append("  агенты не назначены")
 
-    switch_list = [event for event in switches if getattr(event, "type", None) in MODEL_EVENT_TYPES]
+    switch_list = [
+        event for event in switches
+        if _event_field(event, "type") in MODEL_EVENT_TYPES
+    ]
     if switch_list:
         lines.append("Последние переключения:")
         lines.extend(f"  {_switch_line(event)}" for event in list(switch_list)[-6:])
@@ -195,8 +208,12 @@ def render_status(
         lines.append("⚠ Подтверждённых бесплатных маршрутов нет; платные маршруты не выбираются автоматически.")
 
     text = "\n".join(lines)
+    limit = max(0, int(limit))
     if len(text) > limit:
-        text = text[: max(0, limit - 40)] + "\n… (обрезано)"
+        if limit <= 12:
+            text = text[:limit]
+        else:
+            text = text[: limit - len("\n… (обрезано)")] + "\n… (обрезано)"
     return text
 
 
@@ -214,4 +231,9 @@ def render_catalog_summary(catalog: ModelCatalog, *, limit: int = 4096) -> str:
         f"Квоты: известны у {counts.quotas_known} моделей, отсутствуют у {counts.quotas_unknown}",
     ]
     text = "\n".join(lines)
-    return text if len(text) <= limit else text[: limit - 20] + "\n…"
+    limit = max(0, int(limit))
+    if len(text) <= limit:
+        return text
+    if limit <= 2:
+        return text[:limit]
+    return text[: limit - 2] + "\n…"

@@ -7,8 +7,9 @@ import pytest
 
 from ai_team.model_catalog import ModelCatalog
 from ai_team.quota_ledger import QuotaLedger
-from ai_team.router_errors import RouterAuthError, RouterSafetyError
+from ai_team.router_errors import RouterAuthError, RouterBillingError, RouterSafetyError
 from ai_team.router_errors import RouterRateLimitError
+from ai_team.quota_ledger import QuotaError
 from ai_team.smart_model_manager import (
     NoEligibleRoute,
     RunnerResult,
@@ -477,3 +478,315 @@ def test_telegram_status_card_includes_counts_and_reasons(tmp_path: Path) -> Non
     assert "free-a/m-a1" in text
     assert "почему" in text
     assert "SECRET" not in text
+
+
+def test_fallback_limit_is_respected(tmp_path: Path) -> None:
+    catalog, ledger, manager, runner = build_env(tmp_path)
+    runner.behaviors = {
+        ("free-a", "m-a1"): "429",
+        ("free-a", "m-a2"): "429",
+        ("free-b", "m-b1"): "429",
+    }
+    with pytest.raises(RouteUnavailable):
+        manager.complete(request(), runner, max_fallbacks=1)
+    assert runner.calls == [("free-a", "m-a1"), ("free-a", "m-a2")]
+
+
+def test_quota_exhaustion_fallback_never_uses_paid_in_free_first(tmp_path: Path) -> None:
+    catalog, ledger, manager, runner = build_env(
+        tmp_path, models={"free-a": ["m-a1", "m-a2"], "paid-p": ["m-p1"]}
+    )
+    catalog.set_quota(
+        "free-a",
+        {"period": "day", "unit": "token", "limit": 100, "remaining": 0, "source": "test"},
+        model_id="m-a2",
+    )
+    runner.behaviors = {("free-a", "m-a1"): "429", ("paid-p", "m-p1"): "ok"}
+    with pytest.raises(RouteUnavailable):
+        manager.complete(request(), runner)
+    assert runner.calls == [("free-a", "m-a1")]
+    assert ("paid-p", "m-p1") not in runner.calls
+
+
+def test_billing_error_stops_and_refunds_without_fallback(tmp_path: Path) -> None:
+    catalog, ledger, manager, runner = build_env(tmp_path)
+    calls: list[tuple[str, str]] = []
+
+    class BillingRunner:
+        def run(self, route, request: SelectionRequest) -> RunnerResult:
+            calls.append((route.provider_id, route.model_id))
+            raise RouterBillingError("payment required", status=402)
+
+    with pytest.raises(RouteBlocked) as excinfo:
+        manager.complete(request(), BillingRunner())
+    assert excinfo.value.requires_user_action is True
+    assert excinfo.value.attempts[0].error_code == "billing_required"
+    assert calls == [("free-a", "m-a1")]
+    assert ledger.current_quotas("free-a", "m-a1", "FREE-A")[0].remaining == 100_000
+
+
+def test_unknown_timeout_is_uncertain_and_blocks_route_until_release(tmp_path: Path) -> None:
+    catalog, ledger, manager, runner = build_env(
+        tmp_path, models={"free-a": ["m-a1", "m-a2"]}
+    )
+    calls: list[tuple[str, str]] = []
+
+    class TimeoutRunner:
+        def run(self, route, request: SelectionRequest) -> RunnerResult:
+            calls.append((route.provider_id, route.model_id))
+            raise TimeoutError("connection timed out after send")
+
+    with pytest.raises(UncertainResult) as excinfo:
+        manager.complete(request(), TimeoutRunner())
+    assert calls == [("free-a", "m-a1")]
+    reservation_id = excinfo.value.attempts[0].reservation_id
+    assert reservation_id
+    assert ledger.current_quotas("free-a", "m-a1", "FREE-A")[0].remaining < 100_000
+    snapshot = ledger.snapshot()
+    states = {row["id"]: row["state"] for row in snapshot["reservations"]}
+    assert states[reservation_id] == "uncertain"
+    plan = manager.select_route(request())
+    assert plan.route.key == ("free-a", "m-a2")
+    assert any(
+        item["model_id"] == "m-a1" and item["reason"] == "uncertain_pending"
+        for item in plan.excluded
+    )
+    ledger.release_uncertain(reservation_id)
+    assert manager.select_route(request()).route.key == ("free-a", "m-a1")
+
+
+def test_post_success_bookkeeping_failure_does_not_fallback(tmp_path: Path, monkeypatch) -> None:
+    catalog, ledger, manager, runner = build_env(tmp_path)
+    runner.behaviors = {("free-a", "m-a1"): "ok"}
+
+    def broken_record(*args, **kwargs):
+        raise RuntimeError("catalog telemetry write failed")
+
+    def broken_sync(*args, **kwargs):
+        raise RuntimeError("catalog quota sync failed")
+
+    monkeypatch.setattr(catalog, "record_execution", broken_record)
+    monkeypatch.setattr(catalog, "set_quota_remaining", broken_sync)
+    result = manager.complete(request(), runner)
+    assert result.route.key == ("free-a", "m-a1")
+    assert runner.calls == [("free-a", "m-a1")]
+    assert len(result.attempts) == 1
+    assert result.attempts[0].outcome == "success"
+
+
+def test_unknown_usage_keeps_full_reservation_and_partial_refunds(tmp_path: Path) -> None:
+    catalog, ledger, manager, _ = build_env(
+        tmp_path, models={"free-a": ["m-a1"]}
+    )
+    catalog.set_quota(
+        "free-a",
+        {"period": "day", "unit": "token", "limit": 1000, "remaining": 1000, "source": "test"},
+        model_id="m-a1",
+    )
+    req = SelectionRequest(
+        role="coder", prompt="x" * 2000, agent_id="a1", max_output_tokens=100
+    )
+
+    class UnknownUsageRunner:
+        def run(self, route, request: SelectionRequest) -> RunnerResult:
+            return RunnerResult(text="ok", latency_ms=5)
+
+    result = manager.complete(req, UnknownUsageRunner())
+    assert result.total_tokens is None
+    assert ledger.current_quotas("free-a", "m-a1", "FREE-A")[0].remaining == 400
+    usage = ledger.snapshot()["usage"][0]
+    assert usage["status"] == "success"
+    assert usage["total_tokens"] is None
+
+    class PartialRunner:
+        def run(self, route, request: SelectionRequest) -> RunnerResult:
+            return RunnerResult(
+                text="ok", input_tokens=30, output_tokens=20, total_tokens=50,
+                latency_ms=5,
+            )
+
+    catalog.set_quota(
+        "free-a",
+        {"period": "day", "unit": "token", "limit": 1000, "remaining": 1000, "source": "test"},
+        model_id="m-a1",
+    )
+    # A fresh ledger entry starts from the catalog quota again after limit
+    # reset; use a new ledger/model path to keep the assertion isolated.
+    ledger2 = QuotaLedger(state_home=tmp_path / "ledger2")
+    manager2 = SmartModelManager(catalog, ledger=ledger2, default_concurrency=2)
+    result2 = manager2.complete(req, PartialRunner())
+    assert result2.total_tokens == 50
+    assert ledger2.current_quotas("free-a", "m-a1", "FREE-A")[0].remaining == 950
+    row = ledger2.snapshot()["usage"][0]
+    assert row["input_tokens"] == 30 and row["output_tokens"] == 20
+
+
+def test_pre_send_ledger_and_prep_failures_are_not_uncertain(tmp_path: Path, monkeypatch) -> None:
+    catalog, ledger, manager, runner = build_env(tmp_path)
+
+    def reserve_boom(**kwargs):
+        raise QuotaError("ledger database locked")
+
+    monkeypatch.setattr(ledger, "reserve", reserve_boom)
+    with pytest.raises(RouteUnavailable) as excinfo:
+        manager.complete(request(), runner)
+    assert excinfo.value.reason == "quota_ledger_error"
+    assert runner.calls == []
+
+    catalog2, ledger2, manager2, runner2 = build_env(tmp_path / "second")
+    def prep_boom(plan):
+        raise RuntimeError("catalog read failed")
+
+    monkeypatch.setattr(manager2, "_effective_buckets", prep_boom)
+    with pytest.raises(RouteUnavailable) as excinfo2:
+        manager2.complete(request(), runner2)
+    assert excinfo2.value.reason == "selection_internal_error"
+    assert runner2.calls == []
+
+
+def test_zero_measured_quality_is_not_treated_as_prior(tmp_path: Path) -> None:
+    catalog, ledger, manager, runner = build_env(
+        tmp_path, models={"free-a": ["m-a1", "m-a2"]}
+    )
+    catalog.set_rating("coder", "free-a", "m-a1", 0.0, basis="measured", sample_size=5)
+    catalog.set_rating("coder", "free-a", "m-a2", 0.5, basis="measured", sample_size=5)
+    plan = manager.select_route(request())
+    assert plan.route.key == ("free-a", "m-a2")
+    assert plan.rating["quality"] == 0.5
+    assert plan.alternatives[0].rating["quality"] == 0.0
+
+
+def test_capabilities_vision_and_output_limits_are_enforced(tmp_path: Path) -> None:
+    catalog, ledger, manager, runner = build_env(
+        tmp_path, models={"free-a": ["m-a1", "m-a2"]}
+    )
+    catalog.configure_model(
+        "free-a", "m-a1", capabilities=["chat"], max_output_tokens=100,
+        context_window=100,
+    )
+    catalog.configure_model(
+        "free-a", "m-a2", capabilities=["chat", "tools", "vision"],
+        max_output_tokens=500, context_window=1000,
+    )
+    plan = manager.select_route(SelectionRequest(
+        role="coder", prompt="x", agent_id="a1", max_output_tokens=200
+    ))
+    assert plan.route.key == ("free-a", "m-a2")
+    plan_tools = manager.select_route(SelectionRequest(
+        role="coder", prompt="x", agent_id="a1",
+        tools=({"type": "function"},),
+    ))
+    assert plan_tools.route.key == ("free-a", "m-a2")
+    image_message = {
+        "role": "user",
+        "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}],
+    }
+    plan_vision = manager.select_route(SelectionRequest(
+        role="coder", prompt="", agent_id="a1", messages=(image_message,),
+    ))
+    assert plan_vision.route.key == ("free-a", "m-a2")
+
+
+def test_rate_limited_route_recovers_after_cooldown(tmp_path: Path, monkeypatch) -> None:
+    catalog, ledger, manager, runner = build_env(
+        tmp_path, models={"free-a": ["m-a1", "m-a2"]}
+    )
+    runner.behaviors = {("free-a", "m-a1"): "429", ("free-a", "m-a2"): "ok"}
+    result = manager.complete(request(), runner)
+    assert result.route.key == ("free-a", "m-a2")
+    assert catalog.model("free-a", "m-a1")["availability"] == "rate_limited"
+    monkeypatch.setattr(
+        "ai_team.smart_model_manager.route_retry_at", lambda *args, **kwargs: None
+    )
+    plan = manager.select_route(request(excluded_routes=(("free-a", "m-a2"),)))
+    assert plan.route.key == ("free-a", "m-a1")
+
+
+def test_completion_event_bridge_redaction_idempotency_and_bounds(tmp_path: Path) -> None:
+    from ai_team.model_events import (
+        EVENT_COMPLETION,
+        EVENT_MODEL_SELECTED,
+        ModelEventBus,
+        make_event,
+        progress_event,
+    )
+    from ai_team.model_report import render_status
+    from ai_team.telegram_model_bridge import (
+        TelegramModelEventBridge,
+        format_model_event,
+    )
+
+    completion = make_event(
+        EVENT_COMPLETION, ts=1.0, agent_id="a1", provider_id="free-a",
+        model_id="m-a1", reason="Запрос выполнен", reason_code="success",
+        data={"total_tokens": 15, "cost_usd": 0.01},
+    )
+    payload = progress_event(completion)
+    assert payload["event"] == "completion_completed"
+    text = format_model_event(completion)
+    assert "Задача завершена" in text
+    assert "free-a/m-a1" in text
+
+    log_path = tmp_path / "events.jsonl"
+    bus = ModelEventBus(log_path)
+    secret_event = make_event(
+        EVENT_MODEL_SELECTED, ts=1.0, agent_id="a1", provider_id="p", model_id="m",
+        reason="Bearer " + "sk-" + "A" * 24,
+        data={
+            "api_key": "SECRET_VALUE",
+            "prompt": "private prompt",
+            "score": 80,
+            "nested": {"password": "hunter2", "ok": 1},
+            "total_tokens": 10,
+            "blob": "x" * 2000,
+        },
+    )
+    bus.emit(secret_event)
+    raw = log_path.read_text(encoding="utf-8")
+    assert "SECRET_VALUE" not in raw
+    assert "private prompt" not in raw
+    assert "hunter2" not in raw
+    assert "A" * 50 not in raw
+    assert '"score": 80' in raw
+    assert "total_tokens" in raw
+    sanitized_payload = progress_event(secret_event)
+    assert sanitized_payload["reason"] == "[redacted]"
+    assert "api_key" not in sanitized_payload["data"]
+    assert sanitized_payload["data"]["nested"] == {"ok": 1}
+    assert len(sanitized_payload["data"]["blob"]) == 500
+
+    sent: list[str] = []
+    errors: list[Exception] = []
+
+    def failing_sender(message: str) -> None:
+        sent.append(message)
+        raise RuntimeError("telegram down")
+
+    bridge = TelegramModelEventBridge(failing_sender, on_error=errors.append)
+    bridge.start(bus).start(bus)  # start twice must not duplicate delivery
+    event = make_event(
+        EVENT_MODEL_SELECTED, ts=1.0, agent_id="a1", provider_id="p", model_id="m",
+        reason="ok",
+    )
+    bus.emit(event)
+    bus.emit(event)  # duplicate event_id is ignored
+    assert len(sent) == 1
+    assert bridge.errors == 1
+    assert len(errors) == 1
+    bridge.stop()
+    bridge.stop()  # idempotent
+
+    catalog, ledger, manager, runner = build_env(tmp_path / "status")
+    status_bridge = TelegramModelEventBridge(sent.append)
+    status_bridge.send_status(catalog, {"<b>": None})
+    assert "&lt;b&gt;" in sent[-1]
+    callbacks_before = len(sent)
+    status_bridge._sender = failing_sender
+    status_bridge.send_status(catalog, {})
+    assert status_bridge.errors == 1
+    assert len(sent) == callbacks_before + 1
+
+    bounded_status = render_status(catalog, {}, limit=10)
+    assert len(bounded_status) <= 10
+    from ai_team.model_report import render_catalog_summary
+    assert len(render_catalog_summary(catalog, limit=5)) <= 5

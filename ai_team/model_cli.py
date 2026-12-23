@@ -51,20 +51,32 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    catalog = ModelCatalog(state_home=args.state_home)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.limit < 1:
+        parser.error("--limit must be >= 1")
+    try:
+        catalog = ModelCatalog(state_home=args.state_home)
+    except Exception as exc:
+        print(f"model_cli: {exc.__class__.__name__}: {exc}", file=sys.stderr)
+        return 2
     try:
         if args.json is not None:
             catalog.export_json(args.json)
         if args.diagnostics:
             text = catalog.render_diagnostics()
             if len(text) > args.limit:
-                text = text[: max(0, args.limit - 20)] + "\n…"
+                clipped = max(0, args.limit - 20)
+                text = text[:clipped] + "\n…"
+                text = text[: args.limit]
             print(text)
         else:
             print(render_catalog_summary(catalog, limit=max(1, args.limit)))
         if args.json is not None:
             print(f"JSON export: {args.json}")
+    except Exception as exc:
+        print(f"model_cli: {exc.__class__.__name__}: {exc}", file=sys.stderr)
+        return 1
     finally:
         catalog.close()
     return 0

@@ -11,6 +11,11 @@ from ai_team.router_adapter import RouteNotApproved, SmartModelRouterAdapter
 from ai_team.smart_model_manager import SelectionRequest, SmartModelManager
 
 
+@pytest.fixture(autouse=True)
+def _isolated_xdg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+
+
 class FakeSource:
     def __init__(self, mapping: dict[str, list[str]]) -> None:
         self.mapping = mapping
@@ -161,3 +166,100 @@ def test_adapter_executes_approved_paid_route_in_explicit_mode(
     assert result.route.key == ("paid-p", "m-p1")
     assert result.model["cost_class"] == "PAID"
     assert created[0].calls[0]["kwargs"]["allow_paid"] is True
+
+
+def test_adapter_rejects_unapproved_fallback_before_calling_router(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import ai_team.router_policy as policy
+    from ai_team.quota_ledger import QuotaLedger
+    from ai_team.router_errors import RouterRateLimitError
+
+    monkeypatch.setattr(
+        policy, "confirmed_free_route", lambda provider, model: provider == "free-a"
+    )
+    catalog, manager = make_env(
+        tmp_path, {"free-a": ["m-a1"], "free-b": ["m-b1"]}
+    )
+    created: list[object] = []
+
+    class RateLimitedRouter:
+        def __init__(self, config: dict) -> None:
+            self.config = config
+            self.calls: list[dict] = []
+
+        def generate(self, *args, **kwargs):
+            self.calls.append({"args": args, "kwargs": kwargs})
+            raise RouterRateLimitError(
+                provider="free-a", model="m-a1", retry_after=60
+            )
+
+    def factory(config: dict):
+        router = RateLimitedRouter(config)
+        created.append(router)
+        return router
+
+    adapter = SmartModelRouterAdapter(
+        manager, router_factory=factory,
+        base_config={"roles": {"coder": []}, "limits": {}},
+    )
+    with pytest.raises(RouteNotApproved):
+        adapter.complete(SelectionRequest(role="coder", prompt="x", agent_id="a1"))
+    # Only the initially approved route ever reached a router instance; the
+    # unapproved fallback was rejected before model execution.
+    assert len(created) == 1
+    assert len(created[0].calls) == 1
+    assert manager.ledger.current_quotas("free-b", "m-b1", "FREE-B_KEY")[0].remaining == 100_000
+
+
+def test_adapter_extracts_usage_metadata_and_keeps_base_config_unchanged(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import ai_team.router_policy as policy
+
+    monkeypatch.setattr(policy, "confirmed_free_route", lambda provider, model: True)
+    catalog, manager = make_env(tmp_path)
+
+    class MetadataRouter:
+        def __init__(self, config: dict) -> None:
+            self.config = config
+            self.calls: list[dict] = []
+
+        def generate(self, *args, **kwargs):
+            self.calls.append({"args": args, "kwargs": kwargs})
+            return SimpleNamespace(
+                text="ok", input_tokens=3, output_tokens=4, total_tokens=7,
+                latency_ms=12.5, cost_usd=0.02, request_id="req-1",
+                finish_reason="stop", headers={"x-request-id": "req-1"},
+            )
+
+    created: list[MetadataRouter] = []
+
+    def factory(config: dict):
+        router = MetadataRouter(config)
+        created.append(router)
+        return router
+
+    base_config = {
+        "roles": {"coder": []},
+        "limits": {"max_fallbacks": 3, "retry_attempts": 2},
+    }
+    adapter = SmartModelRouterAdapter(
+        manager, router_factory=factory, base_config=base_config
+    )
+    result = adapter.complete(
+        SelectionRequest(role="coder", prompt="do it", agent_id="a1")
+    )
+    assert result.route.key == ("free-a", "m-a1")
+    assert result.cost_usd == 0.02
+    assert result.latency_ms == 12.5
+    assert base_config["roles"]["coder"] == []
+    assert base_config["limits"]["max_fallbacks"] == 3
+    assert created[0].config["limits"]["max_fallbacks"] == 0
+    assert created[0].config["limits"]["retry_attempts"] == 0
+    usage = manager.ledger.snapshot()["usage"][0]
+    assert usage["cost_usd"] == 0.02
+    assert usage["latency_ms"] == 12.5
+    assert usage["input_tokens"] == 3
+    assert usage["output_tokens"] == 4
+    assert catalog.model("free-a", "m-a1")["last_cost_usd"] == 0.02

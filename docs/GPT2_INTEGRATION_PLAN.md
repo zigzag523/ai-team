@@ -135,6 +135,32 @@ Integrated in GPT-5 branch:
 - catalog, quota ledger, smart manager, router adapter, event bridge, report,
   CLI, tests and docs.
 
+Exact contract for GPT-2/GPT-3 wiring (no protected file edits required):
+- Construct one `ModelCatalog(state_home=..., registry=...)`, one
+  `QuotaLedger(state_home=...)` (same persistent state home as AI TEAM) and one
+  `SmartModelManager(catalog, ledger=...)` per process; share them across
+  agents/threads.  Both stores use SQLite WAL and are safe across processes.
+- Wrap the existing `ModelRouter` in `SmartModelRouterAdapter(manager,
+  router_factory=existing_factory, base_config=existing_config)`.  The adapter
+  re-checks Router Policy/paid approval for every fallback route before creating
+  a router; keep `base_config` unmodified (the adapter deep-copies and narrows
+  `max_fallbacks=0`, `retry_attempts=0`).
+- Catch `UncertainResult`: do **not** retry or fall back; keep the task
+  blocked/quarantined.  Only an explicit operator action may call
+  `ledger.release_uncertain(reservation_id)` (the manager blocks that route
+  with `uncertain_pending` while the ledger reservation is uncertain).
+- Catch `RouteBlocked`/`RouteNotApproved`: stop and notify the owner; do not
+  switch to paid/TokenClub or relax policy.
+- Catch `RouteUnavailable` (`quota_exhausted`, `all_routes_cooled`,
+  `quota_ledger_error`): surface the reason/attempts/cooldown; never bypass
+  budgets or silently use a paid route.
+- Attach `TelegramModelEventBridge(sender=existing_sender)` to the manager's
+  `ModelEventBus`; it filters secrets/prompts, escapes HTML, de-duplicates
+  event IDs and contains sender failures.  `catalog.updated`/`completion.completed`
+  events can be forwarded through `progress_event`.
+- On shutdown call `catalog.close()` and `ledger.close()` if this process owns
+  them; do not mutate policy/config files from the library.
+
 Prepared interface, requires GPT-2 wiring:
 - replacing the dispatcher's model-choice point with `SmartModelRouterAdapter`
   (or the minimal route/metadata injection if the dispatcher cannot accept it);

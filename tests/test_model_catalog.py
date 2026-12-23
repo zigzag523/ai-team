@@ -388,3 +388,163 @@ def test_discovery_removal_and_stale_flag(tmp_path: Path) -> None:
         assert catalog.model("p", "m1")["stale"] is True
         catalog.discover_provider("p")
         assert catalog.model("p", "m1")["stale"] is False
+
+
+def test_only_confirmed_evidence_marks_model_free() -> None:
+    # An expiring quota (even without the explicit trial flag) is trial, not free.
+    assert classify_cost(
+        "free",
+        quota={"period": "day", "limit": 100, "remaining": 100,
+               "expires_at": 1_900_000_000, "source": "docs"},
+    )[0] == "TRIAL_CREDITS"
+    # A quota without a confirmed evidence source is not free.
+    assert classify_cost(
+        "free", quota={"period": "day", "limit": 100, "remaining": 100}
+    )[0] == "UNKNOWN"
+    # A paid-kind quota cannot make a free provider look free.
+    assert classify_cost(
+        "free",
+        quota={"period": "day", "limit": 100, "kind": "paid", "source": "docs"},
+    )[0] == "UNKNOWN"
+    assert classify_cost(
+        "unknown",
+        quota={"period": "day", "limit": 100, "kind": "paid", "source": "docs"},
+    )[0] == "PAID"
+    # Unknown billing needs both an explicit free quota and a confirmed source.
+    assert classify_cost(
+        "unknown",
+        quota={"period": "day", "limit": 100, "kind": "free", "source": "docs"},
+    )[0] == "DAILY_FREE"
+    assert classify_cost(
+        "unknown",
+        quota={"period": "day", "limit": 100, "kind": "free"},
+    )[0] == "UNKNOWN"
+
+
+def test_provider_billing_and_quota_changes_recompute_model_cost(tmp_path: Path) -> None:
+    source = FakeSource({"p": ["m1"]})
+    with make_catalog(tmp_path, source) as catalog:
+        add_free_provider(catalog, provider_id="p")
+        catalog.discover_provider("p")
+        assert catalog.model("p", "m1")["cost_class"] == "DAILY_FREE"
+        catalog.configure_provider("p", billing_type="paid")
+        assert catalog.model("p", "m1")["cost_class"] == "PAID"
+        catalog.configure_provider(
+            "p",
+            quotas=[{"period": "day", "limit": 100, "source": "docs", "trial": True}],
+        )
+        assert catalog.model("p", "m1")["cost_class"] == "TRIAL_CREDITS"
+        result = catalog.set_quota(
+            "p",
+            {"period": "day", "limit": 50, "remaining": 50, "source": "docs"},
+            scope="provider",
+        )
+        assert result is not None and result["id"] == "p"
+        # A paid provider cannot become free from a paid-kind quota.
+        assert catalog.model("p", "m1")["cost_class"] == "PAID"
+
+
+def test_configure_model_validates_limits_and_applies_explicit_billing(tmp_path: Path) -> None:
+    source = FakeSource({"p": ["m1"]})
+    with make_catalog(tmp_path, source) as catalog:
+        add_free_provider(catalog, provider_id="p")
+        catalog.discover_provider("p")
+        with pytest.raises(ValueError):
+            catalog.configure_model("p", "m1", context_window=0)
+        with pytest.raises(ValueError):
+            catalog.configure_model("p", "m1", max_output_tokens=-1)
+        updated = catalog.configure_model("p", "m1", billing={"class": "PAID"})
+        assert updated is not None
+        assert updated["cost_class"] == "PAID"
+        assert updated["billing"]["class"] == "PAID"
+        with pytest.raises(CatalogError):
+            catalog.configure_model("p", "m1", billing={"class": "BOGUS"})
+
+
+def test_mark_unavailable_applies_requested_block(tmp_path: Path) -> None:
+    source = FakeSource({"p": ["m1"]})
+    with make_catalog(tmp_path, source) as catalog:
+        add_free_provider(catalog, provider_id="p")
+        catalog.discover_provider("p")
+        updated = catalog.mark_unavailable(
+            "p", "m1", reason="bad key", availability="auth_error"
+        )
+        assert updated is not None
+        assert updated["availability"] == "auth_error"
+        assert updated["verified"] is not True
+
+
+def test_corrupt_model_json_and_schema_version_fail_closed(tmp_path: Path) -> None:
+    source = FakeSource({"p": ["m1"]})
+    catalog = ModelCatalog(state_home=tmp_path / "state", source=source)
+    catalog.upsert_provider("p", billing_type="free", api_key_env="K",
+                            protocol="openai-compatible", base_url="https://x")
+    catalog.discover_provider("p")
+    db_path = catalog.db_path
+    catalog.close()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE models SET data='not-json' WHERE model_id='m1'")
+        conn.commit()
+    reopened = ModelCatalog(state_home=tmp_path / "state", source=source)
+    with pytest.raises(CatalogError):
+        reopened.model("p", "m1")
+    reopened.close()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE meta SET value='999' WHERE key='schema_version'")
+        conn.commit()
+    with pytest.raises(CatalogError):
+        ModelCatalog(state_home=tmp_path / "state", source=source)
+
+
+def test_discovery_refresh_false_and_invalid_result(tmp_path: Path) -> None:
+    source = FakeSource({"p": ["m1"]})
+    with make_catalog(tmp_path, source) as catalog:
+        add_free_provider(catalog, provider_id="p")
+        first = catalog.discover_provider("p")
+        assert first.ok is True
+        calls = len(source.calls)
+        cached = catalog.discover_provider("p", refresh=False)
+        assert cached.ok is True
+        assert cached.model_ids == ("m1",)
+        assert len(source.calls) == calls
+
+    class BadSource:
+        def discover_models(self, provider_id: str, timeout: int = 15):
+            return {"not": "a list"}
+
+    with ModelCatalog(state_home=tmp_path / "state2", source=BadSource()) as catalog:
+        add_free_provider(catalog, provider_id="p")
+        result = catalog.discover_provider("p")
+        assert result.ok is False
+        assert "non-list" in (result.error or "")
+
+
+def test_record_execution_refreshes_freshness_and_missing_grace(tmp_path: Path) -> None:
+    clock = Clock(1_700_000_000.0)
+    source = MetadataSource({"p": ["m1", "m2"]})
+    with ModelCatalog(
+        state_home=tmp_path / "state", source=source, clock=clock,
+        stale_after=1000, missing_checks_limit=2,
+    ) as catalog:
+        add_free_provider(catalog, provider_id="p")
+        catalog.discover_provider("p")
+        source.mapping["p"] = ["m1"]
+        catalog.discover_provider("p")
+        assert catalog.model("p", "m2")["missing_checks"] == 1
+        clock.now += 2000
+        assert catalog.model("p", "m1")["stale"] is True
+        updated = catalog.record_execution("p", "m1", success=True, latency_ms=10)
+        assert updated is not None
+        assert updated["stale"] is False
+        # A successful execution clears the grace-period counter too.
+        source.mapping["p"] = ["m1", "m2"]
+        catalog.discover_provider("p")
+        assert catalog.model("p", "m2")["missing_checks"] == 0
+
+
+def test_catalog_uses_wal_mode(tmp_path: Path) -> None:
+    with make_catalog(tmp_path) as catalog:
+        mode = sqlite3.connect(catalog.db_path).execute(
+            "PRAGMA journal_mode"
+        ).fetchone()[0]
+        assert str(mode).lower() == "wal"

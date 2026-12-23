@@ -2,9 +2,12 @@
 
 The ledger is intentionally separate from provider billing: it is a local,
 fail-closed admission control.  A reservation decrements every applicable quota
-bucket and holds a concurrency slot in one SQLite transaction.  Expired
-reservations (for example after a crash) are reclaimed and their quota returned,
-so a killed process cannot permanently consume a free quota.
+bucket and holds a concurrency slot in one SQLite transaction.  Reservations
+that never started (crash before ``mark_active``) are reclaimed and refunded.
+Reservations whose request may already have been transmitted are converted to
+``uncertain`` on lease expiry and keep their quota (and concurrency slot) until
+an operator explicitly resolves them, because releasing them would allow a
+retry to double-spend the provider quota.
 
 Usage is recorded separately from reservations.  The ledger never guesses a
 provider's billing policy; it only enforces quota rows supplied by the catalog.
@@ -12,6 +15,7 @@ provider's billing policy; it only enforces quota rows supplied by the catalog.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -19,9 +23,18 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 SCHEMA_VERSION = 1
+_BUSY_RETRIES = 6
+_BUSY_SLEEP = 0.05
+
+_PERIOD_SECONDS = {
+    "minute": 60.0,
+    "hour": 3600.0,
+    "day": 86400.0,
+    "month": 30.0 * 86400.0,
+}
 
 
 class QuotaError(RuntimeError):
@@ -50,6 +63,9 @@ class QuotaBucket:
     remaining: int | None
     reset_at: float | None = None
     source: str = "unknown"
+    # "shared" quotas are keyed by provider/API key (shared across agents and
+    # models using that key); "model" quotas are specific to one model row.
+    scope: str = "shared"
 
 
 @dataclass(frozen=True)
@@ -89,7 +105,7 @@ def _epoch(value: Any) -> float | None:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if number != number or number in (float("inf"), float("-inf")):
+    if not math.isfinite(number):
         return None
     return number
 
@@ -104,6 +120,29 @@ def _positive_int(value: Any, default: int = 0) -> int:
     return max(0, number)
 
 
+def _next_reset(period: str, now: float) -> float | None:
+    delay = _PERIOD_SECONDS.get(period)
+    if delay is None:
+        return None
+    return now + delay
+
+
+def _safe_error_code(value: Any, limit: int = 120) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or any(ord(char) < 32 for char in text):
+        return None
+    try:
+        from ai_team.secret_scan import contains_secret_like_text
+
+        if contains_secret_like_text(text):
+            return "redacted"
+    except Exception:
+        pass
+    return text[:limit]
+
+
 class QuotaLedger:
     def __init__(
         self,
@@ -114,9 +153,7 @@ class QuotaLedger:
     ) -> None:
         self.state_home = Path(
             state_home
-            or __import__("os").environ.get(
-                "XDG_STATE_HOME", str(Path.home() / ".local/state")
-            )
+            or os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))
         ).expanduser() / "ai-team" / "model-manager"
         self.state_home.mkdir(parents=True, exist_ok=True, mode=0o700)
         if self.state_home.is_symlink():
@@ -127,8 +164,12 @@ class QuotaLedger:
             pass
         self.db_path = self.state_home / "quota.sqlite3"
         self._clock = clock
+        lease = _epoch(lease_seconds)
+        if lease is None or lease <= 0:
+            raise ValueError("lease_seconds must be positive and finite")
         self.lease_seconds = float(lease_seconds)
         self._lock = threading.RLock()
+        self._in_tx = False
         self._conn = self._open()
         self._create_schema()
         try:
@@ -139,15 +180,17 @@ class QuotaLedger:
     def _open(self) -> sqlite3.Connection:
         try:
             conn = sqlite3.connect(
-            str(self.db_path), timeout=10, isolation_level=None,
-            check_same_thread=False,
-        )
+                str(self.db_path), timeout=10, isolation_level=None,
+                check_same_thread=False,
+            )
         except sqlite3.Error as exc:
             raise QuotaError("Не удалось открыть квотный учёт.") from exc
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA busy_timeout = 10000")
             conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = FULL")
         except sqlite3.Error:
             conn.close()
             raise QuotaError("Не удалось инициализировать квотный учёт.") from None
@@ -155,9 +198,12 @@ class QuotaLedger:
 
     def _now(self) -> float:
         try:
-            return float(self._clock())
+            value = float(self._clock())
         except Exception:
             return time.time()
+        if not math.isfinite(value):
+            return time.time()
+        return value
 
     def _create_schema(self) -> None:
         schema = """
@@ -187,7 +233,7 @@ class QuotaLedger:
             planned_tokens INTEGER NOT NULL,
             max_tokens INTEGER NOT NULL,
             deltas TEXT NOT NULL,           -- JSON: [{period, unit, amount}]
-            state TEXT NOT NULL,            -- reserved | active | finished | released | expired
+            state TEXT NOT NULL,            -- reserved | active | uncertain | finished | released | expired
             created_at REAL NOT NULL,
             expires_at REAL NOT NULL,
             started_at REAL,
@@ -220,26 +266,71 @@ class QuotaLedger:
         try:
             self._conn.executescript(schema)
             with self._write_transaction() as conn:
-                conn.execute(
-                    "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
-                    (str(SCHEMA_VERSION),),
-                )
-        except sqlite3.DatabaseError as exc:
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key = 'schema_version'"
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES ('schema_version', ?)",
+                        (str(SCHEMA_VERSION),),
+                    )
+                else:
+                    try:
+                        version = int(str(row["value"]).strip())
+                    except (TypeError, ValueError):
+                        raise QuotaError(
+                            "Квотный учёт повреждён: неизвестная версия схемы."
+                        ) from None
+                    if version > SCHEMA_VERSION:
+                        raise QuotaError(
+                            f"Версия схемы квотного учёта {version} новее поддерживаемой "
+                            f"{SCHEMA_VERSION}; обновление остановлено."
+                        )
+                    if version < 1:
+                        raise QuotaError("Квотный учёт повреждён: некорректная версия схемы.")
+                    if version < SCHEMA_VERSION:
+                        conn.execute(
+                            "UPDATE meta SET value=? WHERE key='schema_version'",
+                            (str(SCHEMA_VERSION),),
+                        )
+        except QuotaError:
+            raise
+        except (sqlite3.DatabaseError, ValueError) as exc:
             raise QuotaError("Квотный учёт повреждён.") from exc
 
     @contextmanager
     def _write_transaction(self):
         with self._lock:
+            if self._in_tx:
+                # Re-entrant use on the same connection cannot nest BEGIN.
+                raise QuotaError("Nested quota ledger transaction.")
+            last_error: sqlite3.Error | None = None
+            for attempt in range(_BUSY_RETRIES):
+                try:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    break
+                except sqlite3.OperationalError as exc:
+                    last_error = exc
+                    if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                        raise QuotaError("Не удалось начать транзакцию квотного учёта.") from exc
+                    time.sleep(_BUSY_SLEEP * (attempt + 1))
+            else:
+                raise QuotaError("Квотный учёт занят другим процессом.") from last_error
+            self._in_tx = True
             try:
-                self._conn.execute("BEGIN IMMEDIATE")
                 yield self._conn
-                self._conn.execute("COMMIT")
+                try:
+                    self._conn.execute("COMMIT")
+                except sqlite3.Error as exc:
+                    raise QuotaError("Не удалось зафиксировать транзакцию квот.") from exc
             except Exception:
                 try:
                     self._conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
                 raise
+            finally:
+                self._in_tx = False
 
     def close(self) -> None:
         with self._lock:
@@ -256,29 +347,80 @@ class QuotaLedger:
 
     # ------------------------------------------------------------ internals
 
+    def _load_deltas(self, raw: Any) -> list[dict[str, Any]]:
+        try:
+            deltas = json.loads(raw or "[]")
+        except (TypeError, ValueError) as exc:
+            raise QuotaError("Квотный учёт повреждён: reservations.deltas.") from exc
+        if not isinstance(deltas, list):
+            raise QuotaError("Квотный учёт повреждён: reservations.deltas.")
+        result: list[dict[str, Any]] = []
+        for delta in deltas:
+            if not isinstance(delta, Mapping):
+                raise QuotaError("Квотный учёт повреждён: reservations.deltas.")
+            amount = _positive_int(delta.get("amount"))
+            item = {
+                "period": str(delta.get("period") or "unknown"),
+                "unit": str(delta.get("unit") or "token"),
+                "amount": amount,
+            }
+            if "quota_model" in delta:
+                item["quota_model"] = str(delta.get("quota_model") or "")
+            result.append(item)
+        return result
+
     def _reclaim_expired_locked(self, conn: sqlite3.Connection, now: float) -> int:
         rows = conn.execute(
-            "SELECT id, deltas, max_tokens FROM reservations "
+            "SELECT * FROM reservations "
             "WHERE state IN ('reserved','active') AND expires_at <= ?",
             (now,),
         ).fetchall()
         count = 0
         for row in rows:
-            deltas = json.loads(row["deltas"] or "[]")
-            for delta in deltas:
-                self._adjust_quota(
-                    conn,
-                    row["provider_id"],
-                    row["model_id"],
-                    row["api_key_env"],
-                    delta,
-                    amount=int(delta.get("amount", 0)),
+            deltas = self._load_deltas(row["deltas"])
+            if row["state"] == "active":
+                # The request may have been transmitted before the crash.
+                # Hold the quota and mark the outcome uncertain so no automatic
+                # retry or fallback can double-spend the provider quota.
+                conn.execute(
+                    "UPDATE reservations SET state='uncertain', finished_at=?, "
+                    "released_at=NULL, release_reason='lease_expired_uncertain' "
+                    "WHERE id=?",
+                    (now, row["id"]),
                 )
-            conn.execute(
-                "UPDATE reservations SET state='expired', finished_at=?, "
-                "released_at=?, release_reason='lease_expired' WHERE id=?",
-                (now, now, row["id"]),
-            )
+                usage_id = _new_id()
+                conn.execute(
+                    "INSERT INTO usage(id, reservation_id, agent_id, provider_id, model_id, "
+                    "status, input_tokens, output_tokens, total_tokens, latency_ms, error_code, "
+                    "uncertain, cost_usd, created_at, finished_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'uncertain', NULL, NULL, NULL, NULL, ?, 1, NULL, ?, ?)",
+                    (
+                        usage_id,
+                        row["id"],
+                        row["agent_id"],
+                        row["provider_id"],
+                        row["model_id"],
+                        "lease_expired_uncertain",
+                        float(row["created_at"]),
+                        now,
+                    ),
+                )
+            else:
+                # Reserved but never marked active: the request was never sent.
+                for delta in deltas:
+                    self._adjust_quota(
+                        conn,
+                        row["provider_id"],
+                        row["model_id"],
+                        row["api_key_env"],
+                        delta,
+                        amount=int(delta["amount"]),
+                    )
+                conn.execute(
+                    "UPDATE reservations SET state='expired', finished_at=?, "
+                    "released_at=?, release_reason='lease_expired' WHERE id=?",
+                    (now, now, row["id"]),
+                )
             count += 1
         return count
 
@@ -294,20 +436,26 @@ class QuotaLedger:
     ) -> None:
         period = str(delta.get("period") or "unknown")
         unit = str(delta.get("unit") or "token")
+        target_model = (
+            str(delta.get("quota_model") or "")
+            if "quota_model" in delta
+            else model_id
+        )
         row = conn.execute(
             "SELECT quota_limit, remaining FROM quota_state "
             "WHERE provider_id=? AND model_id=? AND api_key_env=? AND period=? AND unit=?",
-            (provider_id, model_id, api_key_env, period, unit),
+            (provider_id, target_model, api_key_env, period, unit),
         ).fetchone()
         if row is None:
             return
-        new_remaining = int(row["remaining"]) + amount
-        # Never resurrect quota above the published limit on adjustment.
-        new_remaining = min(new_remaining, int(row["quota_limit"]))
+        limit = max(0, int(row["quota_limit"]))
+        new_remaining = int(row["remaining"]) + int(amount)
+        # Never resurrect quota above the published limit and never go negative.
+        new_remaining = max(0, min(new_remaining, limit))
         conn.execute(
             "UPDATE quota_state SET remaining=?, updated_at=? "
             "WHERE provider_id=? AND model_id=? AND api_key_env=? AND period=? AND unit=?",
-            (new_remaining, self._now(), provider_id, model_id, api_key_env, period, unit),
+            (new_remaining, self._now(), provider_id, target_model, api_key_env, period, unit),
         )
 
     def _seed_quota(
@@ -319,21 +467,52 @@ class QuotaLedger:
         api_key_env: str,
         quota: QuotaBucket,
         now: float,
+        quota_model: str | None = None,
     ) -> int:
         """Return remaining for a bucket, seeding from catalog metadata once."""
+        quota_key = model_id if quota_model is None else quota_model
         row = conn.execute(
-            "SELECT quota_limit, remaining, reset_at FROM quota_state "
+            "SELECT quota_limit, remaining, reset_at, source FROM quota_state "
             "WHERE provider_id=? AND model_id=? AND api_key_env=? AND period=? AND unit=?",
-            (provider_id, model_id, api_key_env, quota.period, quota.unit),
+            (provider_id, quota_key, api_key_env, quota.period, quota.unit),
         ).fetchone()
         if row is not None:
+            stored_limit = max(0, int(row["quota_limit"]))
+            remaining = max(0, min(int(row["remaining"]), stored_limit))
+            limit = stored_limit
             reset_at = _epoch(row["reset_at"])
+            new_limit = int(quota.limit) if quota.limit is not None else stored_limit
+            if new_limit != stored_limit:
+                # Owner changed the published limit in the catalog: apply the
+                # delta while keeping the ledger's runtime consumption.
+                if new_limit > stored_limit:
+                    remaining = min(new_limit, remaining + (new_limit - stored_limit))
+                else:
+                    remaining = min(new_limit, remaining)
+                limit = new_limit
             if reset_at is not None and reset_at <= now:
-                # Refill to the limit after the reset window.
-                remaining = int(row["quota_limit"])
-            else:
-                remaining = int(row["remaining"])
-            return remaining
+                remaining = limit
+                next_reset = quota.reset_at if quota.reset_at is not None and quota.reset_at > now else _next_reset(quota.period, now)
+                conn.execute(
+                    "UPDATE quota_state SET quota_limit=?, remaining=?, reset_at=?, "
+                    "source=?, updated_at=? "
+                    "WHERE provider_id=? AND model_id=? AND api_key_env=? AND period=? AND unit=?",
+                    (
+                        limit, remaining, next_reset, quota.source or row["source"], now,
+                        provider_id, quota_key, api_key_env, quota.period, quota.unit,
+                    ),
+                )
+            elif new_limit != stored_limit:
+                conn.execute(
+                    "UPDATE quota_state SET quota_limit=?, remaining=?, source=?, updated_at=? "
+                    "WHERE provider_id=? AND model_id=? AND api_key_env=? AND period=? AND unit=?",
+                    (
+                        limit, remaining, quota.source or row["source"], now,
+                        provider_id, quota_key, api_key_env, quota.period, quota.unit,
+                    ),
+                )
+            return int(remaining)
+
         remaining = quota.remaining if quota.remaining is not None else quota.limit
         if remaining is None or quota.limit is None:
             raise QuotaUnavailable(
@@ -341,6 +520,8 @@ class QuotaLedger:
                 details={"provider_id": provider_id, "model_id": model_id,
                          "period": quota.period, "unit": quota.unit},
             )
+        limit = max(0, int(quota.limit))
+        remaining = max(0, min(int(remaining), limit))
         conn.execute(
             "INSERT INTO quota_state(provider_id, model_id, api_key_env, period, unit, "
             "quota_limit, remaining, reset_at, source, updated_at) "
@@ -350,8 +531,8 @@ class QuotaLedger:
             "reset_at=COALESCE(excluded.reset_at, quota_state.reset_at), "
             "source=excluded.source, updated_at=excluded.updated_at",
             (
-                provider_id, model_id, api_key_env, quota.period, quota.unit,
-                int(quota.limit), int(remaining),
+                provider_id, quota_key, api_key_env, quota.period, quota.unit,
+                limit, remaining,
                 quota.reset_at, quota.source, now,
             ),
         )
@@ -385,20 +566,25 @@ class QuotaLedger:
         ceiling = _positive_int(max_tokens if max_tokens is not None else planned)
         if ceiling < planned:
             ceiling = planned
-        lease = self.lease_seconds if lease_seconds is None else float(lease_seconds)
-        if lease != lease or lease <= 0:
+        lease = self.lease_seconds if lease_seconds is None else _epoch(lease_seconds)
+        if lease is None or lease <= 0:
             raise ValueError("lease_seconds must be positive and finite")
+        if concurrency_limit is not None:
+            if isinstance(concurrency_limit, bool) or int(concurrency_limit) < 1:
+                raise ValueError("concurrency_limit must be >= 1")
+            limit = int(concurrency_limit)
+        else:
+            limit = 1
         now = self._now()
         bucket_rows = [self._normalize_bucket(q) for q in quotas]
         with self._write_transaction() as conn:
             self._reclaim_expired_locked(conn, now)
             active = conn.execute(
                 "SELECT COUNT(*) AS n FROM reservations "
-                "WHERE state IN ('reserved','active') AND expires_at > ? "
-                "AND provider_id=? AND api_key_env=?",
-                (now, provider_id, api_key_env),
+                "WHERE provider_id=? AND api_key_env=? AND ("
+                "state='uncertain' OR (state IN ('reserved','active') AND expires_at > ?))",
+                (provider_id, api_key_env, now),
             ).fetchone()["n"]
-            limit = int(concurrency_limit or 1)
             if int(active) >= limit:
                 raise ConcurrencyExceeded(
                     "concurrency limit reached",
@@ -410,6 +596,7 @@ class QuotaLedger:
                 if quota.limit is None:
                     # Unknown/unbounded quota: concurrency is the only guard.
                     continue
+                quota_key = model_id if quota.scope == "model" else ""
                 remaining = self._seed_quota(
                     conn,
                     provider_id=provider_id,
@@ -417,6 +604,7 @@ class QuotaLedger:
                     api_key_env=api_key_env,
                     quota=quota,
                     now=now,
+                    quota_model=quota_key,
                 )
                 need = planned if quota.unit == "token" else 1
                 if remaining < need:
@@ -435,10 +623,15 @@ class QuotaLedger:
                 conn.execute(
                     "UPDATE quota_state SET remaining=remaining-?, updated_at=? "
                     "WHERE provider_id=? AND model_id=? AND api_key_env=? AND period=? AND unit=?",
-                    (need, now, provider_id, model_id, api_key_env, quota.period, quota.unit),
+                    (need, now, provider_id, quota_key, api_key_env, quota.period, quota.unit),
                 )
                 deltas.append(
-                    {"period": quota.period, "unit": quota.unit, "amount": need}
+                    {
+                        "period": quota.period,
+                        "unit": quota.unit,
+                        "amount": need,
+                        "quota_model": quota_key,
+                    }
                 )
             reservation_id = _new_id()
             conn.execute(
@@ -465,14 +658,38 @@ class QuotaLedger:
 
     def mark_active(self, reservation_id: str) -> None:
         now = self._now()
+        expired = False
         with self._write_transaction() as conn:
-            cur = conn.execute(
-                "UPDATE reservations SET state='active', started_at=? "
-                "WHERE id=? AND state='reserved'",
-                (now, reservation_id),
-            )
-            if cur.rowcount != 1:
-                raise QuotaError("Reservation is not active/reserved or no longer exists.")
+            row = conn.execute(
+                "SELECT * FROM reservations WHERE id=?", (reservation_id,)
+            ).fetchone()
+            if row is None:
+                raise QuotaError("Unknown reservation.")
+            if row["state"] != "reserved":
+                raise QuotaError("Reservation is not reserved or no longer exists.")
+            if float(row["expires_at"]) <= now:
+                # The lease expired before transmission: release it fail-closed
+                # and refuse to mark it active.  Commit the refund before
+                # raising so the caller does not leak the reservation.
+                for delta in self._load_deltas(row["deltas"]):
+                    self._adjust_quota(
+                        conn, row["provider_id"], row["model_id"], row["api_key_env"],
+                        delta, amount=int(delta["amount"]),
+                    )
+                conn.execute(
+                    "UPDATE reservations SET state='expired', finished_at=?, "
+                    "released_at=?, release_reason='lease_expired' WHERE id=?",
+                    (now, now, reservation_id),
+                )
+                expired = True
+            else:
+                conn.execute(
+                    "UPDATE reservations SET state='active', started_at=? "
+                    "WHERE id=? AND state='reserved'",
+                    (now, reservation_id),
+                )
+        if expired:
+            raise QuotaError("Reservation lease expired before start.")
 
     def finish(
         self,
@@ -480,6 +697,8 @@ class QuotaLedger:
         *,
         success: bool,
         actual_tokens: int | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
         latency_ms: float | None = None,
         error_code: str | None = None,
         uncertain: bool = False,
@@ -491,8 +710,9 @@ class QuotaLedger:
         """Settle a reservation and append an immutable usage row.
 
         Definite failures release the full reservation.  Uncertain outcomes keep
-        the reservation (fail closed) until the lease expires or an operator
-        resolves it; the caller must not retry the same request.
+        the reservation and its quota (fail closed) until ``release_uncertain``
+        is called; the caller must not retry the same request.  Duplicate
+        settlement is rejected without touching quota or usage.
         """
         now = self._now()
         with self._write_transaction() as conn:
@@ -503,6 +723,12 @@ class QuotaLedger:
                 raise QuotaError("Unknown reservation.")
             if row["state"] in {"finished", "released", "expired"}:
                 raise QuotaError("Reservation already settled.")
+            if row["state"] == "uncertain":
+                raise QuotaError(
+                    "Reservation is held as uncertain; use release_uncertain()."
+                )
+            deltas = self._load_deltas(row["deltas"])
+            uncertain = bool(uncertain) and not success
             if success:
                 state = "finished"
                 release_reason = None
@@ -513,31 +739,40 @@ class QuotaLedger:
                 release_reason = "uncertain_result"
             else:
                 state = "released"
-                release_reason = error_code or "failed"
-            deltas = json.loads(row["deltas"] or "[]")
+                release_reason = _safe_error_code(error_code) or "failed"
             if success:
-                actual = _positive_int(actual_tokens)
-                if actual > 0:
-                    # Refund unused headroom from the max reservation.
+                if actual_tokens is not None:
+                    actual = _positive_int(actual_tokens)
                     for delta in deltas:
-                        if delta["unit"] == "token":
-                            refund = max(0, int(delta["amount"]) - actual)
-                            if refund:
-                                self._adjust_quota(
-                                    conn, row["provider_id"], row["model_id"],
-                                    row["api_key_env"], delta, amount=refund,
-                                )
+                        if delta["unit"] != "token":
+                            continue
+                        reserved = int(delta["amount"])
+                        if actual < reserved:
+                            self._adjust_quota(
+                                conn, row["provider_id"], row["model_id"],
+                                row["api_key_env"], delta, amount=reserved - actual,
+                            )
+                        elif actual > reserved:
+                            # Actual usage exceeded the conservative reservation:
+                            # consume the extra headroom fail-closed.
+                            self._adjust_quota(
+                                conn, row["provider_id"], row["model_id"],
+                                row["api_key_env"], delta, amount=-(actual - reserved),
+                            )
+                # When actual_tokens is None usage is unknown: keep the full
+                # planned token reservation consumed rather than refunding it.
                 # For request units the single reservation is consumed.
             else:
                 if not uncertain:
-                    # Uncertain outcomes keep the reservation and the quota:
-                    # releasing them would allow a retry/fallback to double-spend.
+                    # Definite pre-/post-send failure with a known outcome:
+                    # refund the full reservation.
                     for delta in deltas:
                         self._adjust_quota(
                             conn, row["provider_id"], row["model_id"],
                             row["api_key_env"], delta, amount=int(delta["amount"]),
                         )
             usage_id = _new_id()
+            total_for_usage = actual_tokens if success else None
             conn.execute(
                 "INSERT INTO usage(id, reservation_id, agent_id, provider_id, model_id, "
                 "status, input_tokens, output_tokens, total_tokens, latency_ms, error_code, "
@@ -550,11 +785,11 @@ class QuotaLedger:
                     row["provider_id"],
                     row["model_id"],
                     "uncertain" if uncertain else ("success" if success else "error"),
-                    None,
-                    None,
-                    actual_tokens if success else None,
+                    input_tokens if success else None,
+                    output_tokens if success else None,
+                    total_for_usage,
                     latency_ms,
-                    error_code,
+                    _safe_error_code(error_code),
                     1 if uncertain else 0,
                     cost_usd,
                     float(row["created_at"]),
@@ -564,7 +799,13 @@ class QuotaLedger:
             conn.execute(
                 "UPDATE reservations SET state=?, finished_at=?, released_at=?, "
                 "release_reason=? WHERE id=?",
-                (state, now, now if state != "active" else None, release_reason, reservation_id),
+                (
+                    state,
+                    now,
+                    None if state == "uncertain" else now,
+                    release_reason,
+                    reservation_id,
+                ),
             )
             return {
                 "reservation_id": reservation_id,
@@ -581,10 +822,11 @@ class QuotaLedger:
             ).fetchone()
             if row is None or row["state"] in {"finished", "released", "expired"}:
                 return
-            if row["state"] == "active" and row["finished_at"] is None:
-                # Explicitly released before completion; refund all deltas.
-                pass
-            for delta in json.loads(row["deltas"] or "[]"):
+            if row["state"] == "uncertain":
+                raise QuotaError(
+                    "Uncertain reservation must be resolved with release_uncertain()."
+                )
+            for delta in self._load_deltas(row["deltas"]):
                 self._adjust_quota(
                     conn, row["provider_id"], row["model_id"], row["api_key_env"],
                     delta, amount=int(delta["amount"]),
@@ -592,80 +834,157 @@ class QuotaLedger:
             conn.execute(
                 "UPDATE reservations SET state='released', finished_at=?, released_at=?, "
                 "release_reason=? WHERE id=?",
-                (now, now, reason[:200], reservation_id),
+                (now, now, (_safe_error_code(reason) or "released")[:200], reservation_id),
             )
+
+    def release_uncertain(
+        self, reservation_id: str, *, reason: str = "operator_resolved"
+    ) -> None:
+        """Explicitly resolve/release a reservation held as uncertain."""
+        now = self._now()
+        with self._write_transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM reservations WHERE id=?", (reservation_id,)
+            ).fetchone()
+            if row is None or row["state"] in {"finished", "released", "expired"}:
+                return
+            if row["state"] != "uncertain":
+                raise QuotaError("Reservation is not held as uncertain.")
+            for delta in self._load_deltas(row["deltas"]):
+                self._adjust_quota(
+                    conn, row["provider_id"], row["model_id"], row["api_key_env"],
+                    delta, amount=int(delta["amount"]),
+                )
+            conn.execute(
+                "UPDATE reservations SET state='released', finished_at=?, released_at=?, "
+                "release_reason=? WHERE id=?",
+                (now, now, (_safe_error_code(reason) or "operator_resolved")[:200], reservation_id),
+            )
+
+    def reclaim_expired(self) -> int:
+        """Reclaim expired reservations (safe to call after a crash)."""
+        now = self._now()
+        with self._write_transaction() as conn:
+            return self._reclaim_expired_locked(conn, now)
 
     def current_quotas(
         self, provider_id: str, model_id: str, api_key_env: str
     ) -> list[QuotaBucket]:
         now = self._now()
-        rows = self._conn.execute(
-            "SELECT period, unit, quota_limit, remaining, reset_at, source FROM quota_state "
-            "WHERE provider_id=? AND model_id=? AND api_key_env=? "
-            "ORDER BY period, unit",
-            (provider_id, model_id, api_key_env),
-        ).fetchall()
-        result = []
-        for row in rows:
-            remaining = int(row["remaining"])
-            reset_at = _epoch(row["reset_at"])
-            if reset_at is not None and reset_at <= now:
-                remaining = int(row["quota_limit"])
-            result.append(
-                QuotaBucket(
-                    period=row["period"],
-                    unit=row["unit"],
-                    limit=int(row["quota_limit"]),
-                    remaining=remaining,
-                    reset_at=reset_at,
-                    source=row["source"],
-                )
-            )
-        return result
-
-    def release_uncertain(self, reservation_id: str, *, reason: str = "operator_resolved") -> None:
-        """Explicitly release a reservation held by an uncertain outcome."""
-        self.release(reservation_id, reason=reason)
+        with self._lock:
+            with self._write_transaction() as conn:
+                rows = conn.execute(
+                    "SELECT period, unit, quota_limit, remaining, reset_at, source, model_id "
+                    "FROM quota_state "
+                    "WHERE provider_id=? AND api_key_env=? AND model_id IN (?, '') "
+                    "ORDER BY CASE WHEN model_id=? THEN 0 ELSE 1 END, period, unit",
+                    (provider_id, api_key_env, model_id, model_id),
+                ).fetchall()
+                result: list[QuotaBucket] = []
+                seen_scopes: set[tuple[str, str]] = set()
+                updated: list[dict[str, Any]] = []
+                for row in rows:
+                    scope_key = (row["period"], row["unit"])
+                    if scope_key in seen_scopes:
+                        # A model-specific row overrides the shared provider
+                        # row for the same period/unit.
+                        continue
+                    seen_scopes.add(scope_key)
+                    limit = max(0, int(row["quota_limit"]))
+                    remaining = max(0, min(int(row["remaining"]), limit))
+                    reset_at = _epoch(row["reset_at"])
+                    if reset_at is not None and reset_at <= now:
+                        remaining = limit
+                        next_reset = _next_reset(str(row["period"]), now)
+                        conn.execute(
+                            "UPDATE quota_state SET remaining=?, reset_at=?, updated_at=? "
+                            "WHERE provider_id=? AND model_id=? AND api_key_env=? "
+                            "AND period=? AND unit=?",
+                            (
+                                remaining, next_reset, now,
+                                provider_id, row["model_id"], api_key_env,
+                                row["period"], row["unit"],
+                            ),
+                        )
+                        reset_at = next_reset
+                    updated.append(
+                        {
+                            "period": row["period"],
+                            "unit": row["unit"],
+                            "limit": limit,
+                            "remaining": remaining,
+                            "reset_at": reset_at,
+                            "source": row["source"],
+                            "scope": "shared" if row["model_id"] == "" else "model",
+                        }
+                    )
+            for item in updated:
+                result.append(QuotaBucket(**item))
+            return result
 
     def active_count(
         self, provider_id: str, api_key_env: str, *, model_id: str | None = None
     ) -> int:
         now = self._now()
-        if model_id is None:
-            row = self._conn.execute(
+        with self._lock:
+            sql = (
                 "SELECT COUNT(*) AS n FROM reservations "
-                "WHERE state IN ('reserved','active') AND expires_at > ? "
-                "AND provider_id=? AND api_key_env=?",
-                (now, provider_id, api_key_env),
-            ).fetchone()
-        else:
+                "WHERE provider_id=? AND api_key_env=? AND ("
+                "state='uncertain' OR (state IN ('reserved','active') AND expires_at > ?))"
+            )
+            args: list[Any] = [provider_id, api_key_env, now]
+            if model_id is not None:
+                sql += " AND model_id=?"
+                args.append(model_id)
+            row = self._conn.execute(sql, tuple(args)).fetchone()
+            return int(row["n"])
+
+    def has_uncertain(
+        self, provider_id: str, model_id: str, api_key_env: str
+    ) -> bool:
+        with self._lock:
             row = self._conn.execute(
-                "SELECT COUNT(*) AS n FROM reservations "
-                "WHERE state IN ('reserved','active') AND expires_at > ? "
-                "AND provider_id=? AND api_key_env=? AND model_id=?",
-                (now, provider_id, api_key_env, model_id),
+                "SELECT 1 FROM reservations WHERE provider_id=? AND model_id=? "
+                "AND api_key_env=? AND state='uncertain' LIMIT 1",
+                (provider_id, model_id, api_key_env),
             ).fetchone()
-        return int(row["n"])
+            return row is not None
 
     def snapshot(self) -> dict[str, Any]:
         now = self._now()
-        reservations = self._conn.execute(
-            "SELECT * FROM reservations ORDER BY created_at DESC LIMIT 200"
-        ).fetchall()
-        usage = self._conn.execute(
-            "SELECT * FROM usage ORDER BY finished_at DESC LIMIT 200"
-        ).fetchall()
-        quotas = self._conn.execute(
-            "SELECT * FROM quota_state ORDER BY provider_id, model_id, period, unit"
-        ).fetchall()
+        with self._lock:
+            reservations = self._conn.execute(
+                "SELECT * FROM reservations ORDER BY created_at DESC LIMIT 200"
+            ).fetchall()
+            usage = self._conn.execute(
+                "SELECT * FROM usage ORDER BY finished_at DESC LIMIT 200"
+            ).fetchall()
+            quotas = self._conn.execute(
+                "SELECT * FROM quota_state ORDER BY provider_id, model_id, period, unit"
+            ).fetchall()
+            try:
+                meta = self._conn.execute(
+                    "SELECT value FROM meta WHERE key='schema_version'"
+                ).fetchone()
+                schema_version = int(meta["value"]) if meta is not None else SCHEMA_VERSION
+            except (sqlite3.Error, TypeError, ValueError):
+                schema_version = SCHEMA_VERSION
+        reservations_out = []
+        for r in reservations:
+            item = dict(r)
+            item["deltas"] = self._load_deltas(r["deltas"])
+            reservations_out.append(item)
         return {
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": schema_version,
             "generated_at": _utc_iso(now),
             "active_reservations": sum(
                 1 for r in reservations if r["state"] in {"reserved", "active"}
                 and float(r["expires_at"]) > now
             ),
-            "reservations": [dict(r) | {"deltas": json.loads(r["deltas"] or "[]")} for r in reservations],
+            "uncertain_reservations": sum(
+                1 for r in reservations if r["state"] == "uncertain"
+            ),
+            "reservations": reservations_out,
             "usage": [dict(r) for r in usage],
             "quota_state": [dict(r) for r in quotas],
         }
@@ -675,21 +994,39 @@ class QuotaLedger:
     @staticmethod
     def _normalize_bucket(value: QuotaBucket | Mapping[str, Any]) -> QuotaBucket:
         if isinstance(value, QuotaBucket):
-            return value
-        if not isinstance(value, Mapping):
+            bucket = value
+        elif isinstance(value, Mapping):
+            period = str(value.get("period") or "unknown")
+            unit = str(value.get("unit") or "token")
+            limit = value.get("limit")
+            remaining = value.get("remaining")
+            try:
+                limit = None if limit is None else int(limit)
+                remaining = None if remaining is None else int(remaining)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Quota limit/remaining must be integers") from exc
+            bucket = QuotaBucket(
+                period=period,
+                unit=unit,
+                limit=limit,
+                remaining=remaining,
+                reset_at=_epoch(value.get("reset_at")),
+                source=str(value.get("source") or "unknown"),
+                scope="model" if value.get("scope") == "model" else "shared",
+            )
+        else:
             raise ValueError("Quota must be a QuotaBucket or mapping")
-        period = str(value.get("period") or "unknown")
-        unit = str(value.get("unit") or "token")
-        limit = value.get("limit")
-        remaining = value.get("remaining")
-        return QuotaBucket(
-            period=period,
-            unit=unit,
-            limit=None if limit is None else int(limit),
-            remaining=None if remaining is None else int(remaining),
-            reset_at=_epoch(value.get("reset_at")),
-            source=str(value.get("source") or "unknown"),
-        )
+        if bucket.scope not in {"shared", "model"}:
+            raise ValueError("Quota scope must be shared or model")
+        if bucket.limit is not None and (isinstance(bucket.limit, bool) or bucket.limit < 0):
+            raise ValueError("Quota limit must be >= 0")
+        if bucket.remaining is not None and (
+            isinstance(bucket.remaining, bool) or bucket.remaining < 0
+        ):
+            raise ValueError("Quota remaining must be >= 0")
+        if not bucket.period or not bucket.unit:
+            raise ValueError("Quota period/unit must be non-empty")
+        return bucket
 
 
 def _now() -> float:

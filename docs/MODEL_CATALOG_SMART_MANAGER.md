@@ -73,11 +73,15 @@ input/output price per million tokens, pricing source, the primary quota and a
 
 Every stored tariff carries `source`, `checked_at`/updated time,
 `limitations`, `known_limits`, quota period/reset and terms/notes where known.
-`ModelCatalog.set_quota` recomputes the affected model's cost class after a
-quota change; `configure_model` recomputes after metadata/terms changes.  A
-model is never marked free merely because it appears in the catalog.  Trial
-credits are excluded from FREE_FIRST unless a separate explicit permission is
-configured (tested).
+Only confirmed evidence produces `PERMANENT_FREE`/`DAILY_FREE`/`MONTHLY_FREE`:
+an expiring quota (even without a trial flag), a trial flag, a paid-kind
+quota, or a quota without a confirmed source stays `TRIAL_CREDITS`/`PAID`/
+`UNKNOWN`.  `ModelCatalog.set_quota` and provider billing/quota changes
+recompute affected model cost classes; `configure_model` recomputes after
+metadata/terms changes and validates positive override limits.  A model is
+never marked free merely because it appears in the catalog or `/models`.
+Trial credits are excluded from FREE_FIRST unless a separate explicit
+permission is configured (tested).
 
 ## 4. FREE_FIRST and paid separation
 
@@ -102,8 +106,8 @@ permission.
 - agent role/task profile (planner/coding/review/testing/general);
 - complexity and required context/tools/vision/reasoning;
 - role-specific ratings (Planner/Coder/Reviewer/Tester) with a cautious
-  fallback rating when no measurement exists (`basis="fallback"`, not reported
-  as measured);
+  fallback rating when no measurement exists (`basis="prior"`, not reported
+  as measured; a measured `0.0` is never conflated with the `0.5` prior);
 - actual availability/cooldown/removed/auth/billing state;
 - remaining quota and concurrency/parallelism limits;
 - latency/cost when known;
@@ -113,6 +117,8 @@ Selection is not "largest/best model"; it is the best *allowed and available*
 candidate for the task.  `auto/planner`, `auto/coding`, `auto/review`,
 `auto/testing`, `auto/general` and plain `auto` map to role profiles; an
 explicit model/provider still goes through the same policy/quota checks.
+Capabilities derived from `tools`/image messages and positive context/output
+limits are enforced directly by the manager, not only by the adapter.
 
 Fallback (OmniRoute-style):
 
@@ -121,28 +127,46 @@ Fallback (OmniRoute-style):
 3. Execute once.
 4. On quota exhaustion/429/rate limit, exclude the route for the cooldown
    period (or until the reported reset) and select the next suitable model.
-5. Record the reason, attempts and the replacement route.
-6. On uncertainty (timeout/connection after send, ambiguous provider error),
-   keep the reservation/quota held, do not blindly retry, and require an
-   operator release or a confirmed recovery before reuse.
+   `max_fallbacks` counts fallback attempts (1 initial + N fallbacks total),
+   and a fallback can only select another route allowed by the current mode.
+5. Record the reason, attempts and the replacement route.  Post-success
+   telemetry/quota-mirroring failures never trigger a second model call.
+6. On uncertainty (timeout/connection after send, ambiguous 5xx/provider
+   error, or an untyped runner exception), keep the reservation/quota held,
+   do not blindly retry, block that route with `uncertain_pending` until an
+   operator calls `QuotaLedger.release_uncertain`, and never fall back.
 7. On 401/403/billing/payment errors, do **not** auto-switch; fail/notify for
-   the operator decision.
-8. Return a route to candidates only after a confirmed recovery (quota reset,
-   successful probe/call, or explicit cooldown expiry with fresh evidence).
+   the operator decision.  Pre-send policy rejections from the adapter are
+   refunded as definite failures and re-raised as `RouteNotApproved`.
+8. Return a route to candidates only after a confirmed recovery (successful
+   probe/call or explicit cooldown expiry with fresh evidence).  Historical
+   `rate_limited` availability does not block forever after cooldown expiry.
 
 Shared quotas are enforced by the `QuotaLedger` per provider/API key with atomic
-reservations; concurrent agents cannot overdraw a token/REQUEST quota.  The
-ledger uses SQLite transactions and a process lock; it persists reservations,
-usage and costs, so a restart does not lose them.  The manager also tracks
-per-model/provider telemetry and latest cost/latency.
+reservations; provider-scoped quota buckets are shared across agents **and
+models** using the same API key, while catalog model-scoped overrides remain
+model-specific.  The ledger uses SQLite WAL transactions and a process lock; it
+persists reservations, usage and costs, so a restart does not lose them.  The
+manager also tracks per-model/provider telemetry and latest cost/latency.
 
 `QuotaLedger` rules:
 
-- reserve/finish are transactional; failures are fail-closed.
-- `uncertain=True` holds the reservation until `release_uncertain`; it is not
-  refunded automatically.
-- a restart reopens the same SQLite state and sees remaining quota/usage.
+- reserve/finish/release are transactional; failures are fail-closed.  Schema
+  version newer than supported and corrupt DB/deltas raise `QuotaError`.
+- `uncertain=True` holds the reservation and quota (and concurrency slot) until
+  `release_uncertain`; `finish`/`release` cannot accidentally release it.
+- Lease expiry of a `reserved` (never-sent) reservation refunds it; lease
+  expiry of an `active` (possibly-sent) reservation converts it to `uncertain`,
+  appends an uncertain usage row and keeps the quota (and slot) held.
+- `finish` records exact input/output tokens, refuses duplicate settlement
+  without double accounting, refunds unused token headroom, consumes extra
+  usage fail-closed, and keeps the full planned reservation when usage is
+  unknown (`actual_tokens=None`).
+- quota reset windows are persisted once (refill does not repeat endlessly),
+  and a restart reopens the same SQLite state and sees remaining quota/usage.
 - concurrency is per provider/API key (shared across models on that key).
+- a reservation whose lease expires before `mark_active` is refunded; an
+  already-active one is never refunded by lease cleanup.
 
 ## 6. Events, Telegram and status
 
@@ -155,12 +179,19 @@ Dashboard contract (`model_selected`, `model_switched`, `quota_exhausted`,
 
 `TelegramModelEventBridge` subscribes to the bus and calls an injected
 `sender(str)` with a bounded, secret-free HTML-escaped text card (no Telegram
-bot token or network code in the library).  It includes the chosen model, the
-reason, quota/cooldown/attempt data, and switch details.  `model_report.render_status`
-builds the full dashboard: connected providers, discovered/available/free/
-removed counts, quota lines, per-agent chosen model and reason, and recent
-switches.  The bridge is ready to be attached to the existing Telegram
-controller; the actual bot-token/send call remains in the existing component.
+bot token or network code in the library).  Event data/reasons are redacted
+and bounded before JSONL persistence and progress projection (sensitive keys,
+prompts/messages and secret-like text are removed/redacted); callbacks are
+isolated, `start`/`stop` are idempotent, duplicate `event_id` delivery is
+suppressed, and `send_status` errors are contained.  `format_model_event`
+maps `completion.completed` to the `completion_completed` card.  It includes
+the chosen model, the reason, quota/cooldown/attempt data, and switch details.
+`model_report.render_status` builds the full dashboard: connected providers,
+discovered/available/free/removed counts, quota lines, per-agent chosen model
+and reason, and recent switches (Mapping/ModelEvent switches both accepted;
+output is bounded to the exact requested limit).  The bridge is ready to be
+attached to the existing Telegram controller; the actual bot-token/send call
+remains in the existing component.
 
 ## 7. Export and diagnostics
 
@@ -185,14 +216,18 @@ python -m pytest tests/test_model_catalog.py \
   tests/test_model_cli.py -q
 ```
 
-Coverage includes provider discovery (registry/source), metadata merging,
-removed/grace behavior, discovery failure, cost classification (including
-trial credits and unknown tariffs), FREE_FIRST without paid routes, quota
-exhaustion/429 fallback, uncertain outcomes, cooldown recovery, shared token
-quotas across agents, concurrent quota reservations, restart recovery, adapter
-narrowing/tools/vision, paid approval in EXPLICIT mode, unconfirmed-route
-rejection, Telegram event forwarding/escaping, status cards, CLI export and
-diagnostics.
+Coverage includes provider discovery (registry/source/custom), metadata
+merging, removed/grace behavior, discovery failure/refresh/credentials,
+cost classification (including expiring/trial/unknown/paid-kind evidence and
+quota missing source), FREE_FIRST without paid routes, quota
+exhaustion/429 fallback, uncertain outcomes/quarantine/release, billing/auth
+stop, cooldown recovery, shared token quotas across agents and models,
+concurrent quota reservations and process-level races, lease/crash recovery,
+duplicate settlement, truncated/unknown usage, WAL/schema-version/corrupt
+state, adapter narrowing/tools/vision/policy-checked fallbacks/usage metadata,
+paid approval in EXPLICIT mode, unconfirmed-route rejection, Telegram event
+forwarding/escaping/redaction/idempotency/failure containment, status cards,
+CLI export/diagnostics/corrupt state.
 
 ## 9. Known limitations
 

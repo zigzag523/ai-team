@@ -50,3 +50,15 @@ def test_cli_diagnostics(tmp_path: Path, capsys) -> None:
     out = capsys.readouterr().out
     assert "Providers: 1" in out
     assert "m1" in out and "m2" in out
+
+
+def test_cli_reports_corrupt_state_without_traceback(tmp_path: Path, capsys) -> None:
+    state = tmp_path / "state"
+    db_dir = state / "ai-team" / "model-catalog"
+    db_dir.mkdir(parents=True, exist_ok=True)
+    (db_dir / "catalog.sqlite3").write_bytes(b"corrupt sqlite bytes")
+    code = main(["--state-home", str(state)])
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "CatalogError" in err
+    assert "Traceback" not in err

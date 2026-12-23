@@ -143,3 +143,40 @@ def test_source_metadata_is_merged_into_catalog(tmp_path: Path) -> None:
     assert "tools" in model["capabilities"]
     assert model["context_window"] == 128000
     assert model["pricing_source"] == "catalog"
+
+
+def test_discovered_model_with_unknown_tariff_is_not_free(tmp_path: Path) -> None:
+    catalog = ModelCatalog(
+        state_home=tmp_path / "state",
+        source=FakeRegistry({"p": ["free-model-name"]}),
+    )
+    catalog.upsert_provider(
+        "p", label="Mock P", billing_type="unknown", api_key_env="P_KEY",
+        protocol="openai-compatible", base_url="https://p.invalid/v1", enabled=True,
+    )
+    result = catalog.discover_provider("p")
+    assert result.ok is True
+    model = catalog.model("p", "free-model-name")
+    assert model is not None
+    assert model["cost_class"] == "UNKNOWN"
+    assert model["availability"] == "discovered"
+    assert model["verified"] is False
+
+
+def test_disabled_provider_and_missing_credentials_do_not_discover(tmp_path: Path) -> None:
+    class NoSecretResolver:
+        def resolve(self, name: str):
+            return ""
+
+    class Registry(FakeRegistry):
+        secret_resolver = NoSecretResolver()
+
+    registry = Registry({"p": ["m1"]})
+    catalog = make_catalog(tmp_path, registry)
+    missing = catalog.discover_provider("p")
+    assert missing.ok is False
+    assert missing.error == "missing_credentials"
+    catalog.configure_provider("p", enabled=False)
+    disabled = catalog.discover_provider("p")
+    assert disabled.ok is False
+    assert disabled.error == "provider_disabled"

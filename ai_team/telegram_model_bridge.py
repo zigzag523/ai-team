@@ -8,6 +8,8 @@ neutral Progress Dashboard contract instead of reimplementing it.
 from __future__ import annotations
 
 import html
+import threading
+from collections import deque
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ai_team.model_events import ModelEvent, progress_event
@@ -95,6 +97,10 @@ def format_model_event(event: ModelEvent) -> str:
         lines.append(f"Причина: {_escape(payload.get('reason') or '—')}")
     elif kind == "completion_completed":
         lines.append(f"✅ Задача завершена ({_escape(agent)})")
+        provider = payload.get("provider")
+        model = payload.get("model")
+        if provider or model:
+            lines.append(f"Модель: `{_escape(provider)}/{_escape(model)}`")
     else:
         lines.append(
             f"• {_escape(agent)}: {_escape(kind)} — "
@@ -115,31 +121,61 @@ class TelegramModelEventBridge:
         sender: Callable[[str], None],
         *,
         on_error: Callable[[Exception], None] | None = None,
+        max_seen_events: int = 512,
     ) -> None:
         self._sender = sender
         self._on_error = on_error
         self._unsubscribe = None
+        self._lock = threading.RLock()
+        self._seen: deque[str] = deque()
+        self._seen_set: set[str] = set()
+        self._max_seen = max(1, int(max_seen_events))
         self.errors = 0
 
-    def start(self, bus: Any) -> "TelegramModelEventBridge":
-        def callback(event: ModelEvent) -> None:
-            try:
-                self._sender(format_model_event(event))
-            except Exception as exc:  # noqa: BLE001 — observer must not break runs
+    def _already_seen(self, event: ModelEvent) -> bool:
+        event_id = str(getattr(event, "event_id", "") or "")
+        if not event_id:
+            return False
+        with self._lock:
+            if event_id in self._seen_set:
+                return True
+            self._seen.append(event_id)
+            self._seen_set.add(event_id)
+            while len(self._seen) > self._max_seen:
+                old = self._seen.popleft()
+                self._seen_set.discard(old)
+            return False
+
+    def _dispatch(self, text: str) -> None:
+        try:
+            self._sender(text)
+        except Exception as exc:  # noqa: BLE001 — observer must not break runs
+            with self._lock:
                 self.errors += 1
-                if self._on_error is not None:
-                    try:
-                        self._on_error(exc)
-                    except Exception:
-                        pass
+            if self._on_error is not None:
+                try:
+                    self._on_error(exc)
+                except Exception:
+                    pass
+
+    def start(self, bus: Any) -> "TelegramModelEventBridge":
+        if self._unsubscribe is not None:
+            self.stop()
+
+        def callback(event: ModelEvent) -> None:
+            if self._already_seen(event):
+                return
+            self._dispatch(format_model_event(event))
 
         self._unsubscribe = bus.subscribe(callback)
         return self
 
     def stop(self) -> None:
-        if self._unsubscribe is not None:
-            self._unsubscribe()
+        with self._lock:
+            unsubscribe = self._unsubscribe
             self._unsubscribe = None
+        if unsubscribe is not None:
+            unsubscribe()
 
     def send_status(
         self,
@@ -147,7 +183,8 @@ class TelegramModelEventBridge:
         assignments: Mapping[str, Any] | Sequence[Any] = (),
         switches: Iterable[ModelEvent] = (),
     ) -> None:
-        self._sender(render_status(catalog, assignments, switches))
+        text = render_status(catalog, assignments, switches)
+        self._dispatch(html.escape(text, quote=True))
 
 
 __all__ = ["format_model_event", "TelegramModelEventBridge"]
