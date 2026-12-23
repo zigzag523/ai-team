@@ -47,6 +47,8 @@ class UniversalRouterDiagnosticsTests(unittest.TestCase):
             (FakeProviderError(status=404), "model_not_found"),
             (FakeProviderError(status=402), "billing_required"),
             (FakeProviderError(status=429), "rate_limit"),
+            (FakeProviderError(status=429, category="billing"), "billing_required"),
+            (FakeProviderError(status=429, category="quota"), "quota_exhausted"),
             (FakeProviderError(status=429, provider_code="insufficient_quota"), "quota_exhausted"),
             (FakeProviderError(status=503), "provider_5xx"),
             (FakeProviderError(category="network"), "network_error"),

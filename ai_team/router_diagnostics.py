@@ -259,7 +259,14 @@ def _category(error: BaseException, status: int | None, finish_reason: str | Non
             return "unsupported_format"
         return "model_not_found"
     if status == 429:
-        return "quota_exhausted" if key in {"quota", "quota_exhausted", "quota_or_billing"} else "rate_limit"
+        if key in {"billing", "billing_error", "billing_required", "payment_required"}:
+            return "billing_required"
+        if (
+            key in {"quota", "quota_exhausted", "quota_or_billing"}
+            or any(token in code for token in ("quota", "credits", "spend_limit"))
+        ):
+            return "quota_exhausted"
+        return "rate_limit"
     if status is not None and status >= 500:
         return "provider_5xx"
 
