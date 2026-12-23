@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 import unicodedata
@@ -156,6 +157,7 @@ class ProjectMemoryStore:
         _secure_directory(self.directory)
         self.path = self.directory / "memory.json"
         self.lock_path = self.directory / ".memory.lock"
+        self.index_path = self.directory / "memory_fts.sqlite"
 
     @contextmanager
     def _lock(self) -> Iterator[None]:
@@ -355,6 +357,7 @@ class ProjectMemoryStore:
             }
             data["entries"].append(record)
             self._commit(data)
+            self._index_unlocked(data)
             return dict(record), True
 
     def _transition(self, entry_id: str, target_status: str) -> dict[str, Any]:
@@ -378,6 +381,7 @@ class ProjectMemoryStore:
             target["status"] = target_status
             target["updated_at"] = _now()
             self._commit(data)
+            self._index_unlocked(data)
             return dict(target)
 
     def approve(self, entry_id: str) -> dict[str, Any]:
@@ -388,6 +392,89 @@ class ProjectMemoryStore:
 
     def archive(self, entry_id: str) -> dict[str, Any]:
         return self._transition(entry_id, "archived")
+
+    def _fts_query(self, query_tokens: set[str]) -> str | None:
+        if not query_tokens:
+            return None
+        terms = []
+        for token in sorted(query_tokens):
+            clean = token.replace('"', '""')
+            terms.append(f'"{clean}"')
+        return " OR ".join(terms)
+
+    def _ensure_index(self, connection: sqlite3.Connection, data: dict[str, Any]) -> None:
+        connection.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        connection.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts "
+            "USING fts5(id UNINDEXED, content, category, tokenize='unicode61')"
+        )
+        row = connection.execute("SELECT value FROM meta WHERE key='revision'").fetchone()
+        revision = str(data["revision"])
+        if row is None or row[0] != revision:
+            connection.execute("DELETE FROM memory_fts")
+            connection.executemany(
+                "INSERT INTO memory_fts(id, content, category) VALUES (?, ?, ?)",
+                [(item["id"], item["content"], item["category"]) for item in data["entries"]],
+            )
+            connection.execute(
+                "INSERT INTO meta(key, value) VALUES ('revision', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (revision,),
+            )
+
+    def _index_unlocked(self, data: dict[str, Any]) -> None:
+        """Best-effort FTS5 index; memory.json remains the source of truth."""
+        try:
+            connection = sqlite3.connect(self.index_path, timeout=5)
+        except sqlite3.Error:
+            return
+        try:
+            self._ensure_index(connection, data)
+            connection.commit()
+        except sqlite3.Error:
+            # Corrupt/incompatible index: remove it and rebuild once. If FTS5
+            # is unavailable, search falls back to the lexical implementation.
+            try:
+                connection.close()
+            except Exception:
+                pass
+            try:
+                self.index_path.unlink()
+            except OSError:
+                pass
+            try:
+                connection = sqlite3.connect(self.index_path, timeout=5)
+                self._ensure_index(connection, data)
+                connection.commit()
+            except sqlite3.Error:
+                pass
+            finally:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+
+    def _fts_ids(
+        self, query_tokens: set[str], *, revision: int, limit: int,
+    ) -> set[str] | None:
+        query = self._fts_query(query_tokens)
+        if query is None:
+            return None
+        try:
+            connection = sqlite3.connect(self.index_path, timeout=5)
+            try:
+                row = connection.execute("SELECT value FROM meta WHERE key='revision'").fetchone()
+                if row is None or row[0] != str(revision):
+                    return None
+                rows = connection.execute(
+                    "SELECT id FROM memory_fts WHERE memory_fts MATCH ? LIMIT ?",
+                    (query, max(1, limit * 10)),
+                ).fetchall()
+                return {str(row[0]) for row in rows}
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            return None
 
     def _snapshot(self) -> list[dict[str, Any]]:
         with self._lock():
@@ -447,8 +534,13 @@ class ProjectMemoryStore:
         query_tokens = self._tokens(query)
         phrase = _normalize_for_fingerprint(query)
         now = datetime.now(timezone.utc)
+        with self._lock():
+            data = self._read_unlocked()
+            snapshot = [dict(item) for item in data["entries"]]
+            revision = data["revision"]
+        fts_ids = self._fts_ids(query_tokens, revision=revision, limit=limit) if query_tokens else None
         scored: list[tuple[float, dict[str, Any]]] = []
-        for item in self._snapshot():
+        for item in snapshot:
             if item["status"] not in allowed_statuses:
                 continue
             if category is not None and item["category"] != category:
@@ -458,13 +550,19 @@ class ProjectMemoryStore:
                 continue
             content = _normalize_for_fingerprint(item["content"])
             content_tokens = self._tokens(item["content"])
+            in_fts = fts_ids is not None and item["id"] in fts_ids
             if query_tokens:
                 overlap = len(query_tokens & content_tokens)
                 if overlap == 0 and phrase not in content:
-                    continue
-                score = overlap / max(1, len(query_tokens))
-                if phrase and phrase in content:
-                    score += 1.0
+                    if not in_fts:
+                        continue
+                    score = 0.35
+                else:
+                    score = overlap / max(1, len(query_tokens))
+                    if phrase and phrase in content:
+                        score += 1.0
+                    if in_fts:
+                        score += 0.1
             else:
                 score = 0.25
             score += float(item["confidence"]) * 0.15
@@ -539,6 +637,7 @@ class ProjectMemoryStore:
                     archived.append(item["id"])
             if archived:
                 self._commit(data)
+                self._index_unlocked(data)
         return archived
 
 
