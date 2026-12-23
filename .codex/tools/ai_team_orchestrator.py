@@ -39,7 +39,8 @@ from ai_team.codex_usage import (
 from ai_team.router_patch import (
     RouterPatchError, apply_router_patch, target_hashes, validate_and_stage_patch,
 )
-from ai_team.task_store import TaskStore
+from ai_team.task_store import TaskStore, TaskStoreError
+from ai_team.admission import AdmissionGate
 from ai_team.worktree_result import (
     WorktreeResultError, apply_result, cleanup_task, result_status,
     validate_apply_result,
@@ -3977,6 +3978,8 @@ def watch_all_task(args: argparse.Namespace) -> int:
     started_at = utc_now()
     warned_legacy: set[str] = set()
     warned_scope_waits: dict[str, str] = {}
+    warned_admission: set[str] = set()
+    admission = AdmissionGate(max_workers=control["workers"])
     last_candidates: list[dict] = []
     last_error = ""
     lease = InstanceLease(store.directory / "watch-all.instance.lock")
@@ -4009,6 +4012,7 @@ def watch_all_task(args: argparse.Namespace) -> int:
                             if not future.done():
                                 continue
                             task_id = futures.pop(future)
+                            admission.release(task_id)
                             try:
                                 outcome, detail = future.result()
                             except Exception as exc:  # noqa: BLE001
@@ -4061,6 +4065,19 @@ def watch_all_task(args: argparse.Namespace) -> int:
                                         print(
                                             f"{task_id}: оставлена в очереди без изменений — "
                                             "для автоматической обработки нужен --isolate."
+                                        )
+                                    continue
+                                scope: list[str] = []
+                                try:
+                                    scope = allowed_plan_paths(str(listed.get("plan") or ""))
+                                except RuntimeError:
+                                    scope = []
+                                if not admission.try_acquire(task_id, scope):
+                                    if task_id not in warned_admission:
+                                        warned_admission.add(task_id)
+                                        print(
+                                            f"{task_id}: ожидает освобождения слота/scope "
+                                            f"({', '.join(scope) or 'read-only'})."
                                         )
                                     continue
                                 futures[pool.submit(
