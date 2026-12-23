@@ -40,6 +40,10 @@ from ai_team.router_patch import (
     RouterPatchError, apply_router_patch, target_hashes, validate_and_stage_patch,
 )
 from ai_team.task_store import TaskStore
+from ai_team.worktree_result import (
+    WorktreeResultError, apply_result, cleanup_task, result_status,
+    validate_apply_result,
+)
 from contextlib import contextmanager
 
 from ai_team.runtime_monitor import (
@@ -2445,6 +2449,17 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
             item["error"] = "Нет единственного явного вердикта APPROVE; нужна ручная проверка."
             store.save(item)
             return 1
+        if item.get("result_state") not in {"ready_to_apply", "applied", "cleaned"} and (
+            item.get("worktree") or item.get("isolate") is True
+        ):
+            ok, saved, error = _record_review_result(root, store, item, root)
+            if not ok:
+                saved["status"] = "review_incomplete"
+                saved["error"] = f"Результат не сохранён: {error}"
+                store.save(saved)
+                print(f"Задача {item_id}: {error}")
+                return 1
+            item = saved
         item["auto_pipeline_complete"] = True
         item["error"] = ""
         store.save(item)
@@ -2850,6 +2865,29 @@ def perform_review_with_tester(
     return report, source, stage_checkpoint
 
 
+def _record_review_result(
+    root: Path, store: TaskStore, item: dict, workspace_root: Path,
+) -> tuple[bool, dict, str]:
+    """Persist the reviewed patch; a failed export must not become a completion."""
+    from ai_team.worktree_result import WorktreeResultError, record_task_result
+
+    latest = dict(item)
+    ws_root = Path(workspace_root) if workspace_root else root
+    try:
+        if not (ws_root / ".git").exists():
+            ws_root = root
+    except OSError:
+        ws_root = root
+    try:
+        saved = record_task_result(root, latest, ws_root)
+        return True, saved, ""
+    except (WorktreeResultError, OSError, ValueError) as exc:
+        latest["result_state"] = "blocked"
+        latest["result_error"] = f"{type(exc).__name__}: {str(exc)[:1000]}"
+        store.save(latest)
+        return False, latest, latest["result_error"]
+
+
 def _review_task_unlocked(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
@@ -2889,6 +2927,15 @@ def _review_task_unlocked(args: argparse.Namespace) -> int:
         item["status"] = "reviewed"
         item["active_stage"] = ""
         store.save_checkpoint(item, checkpoint=stage_checkpoint)
+        ok, saved, error = _record_review_result(root, store, item, Path(workspace_root))
+        if not ok:
+            saved["status"] = "review_incomplete"
+            saved["active_stage"] = ""
+            store.save(saved)
+            print(f"Ревью выполнено, но результат не удалось сохранить: {error}")
+            return 1
+        item = saved
+        print(f"Результат сохранён для применения: {item.get('result_patch')}")
         print(f"Ревью завершено. ID задачи: {item['id']} (источник: {item.get('review_source', 'unknown')})\n\n{report}")
         return 0
     except Exception as exc:
@@ -2963,6 +3010,57 @@ def show_task(args: argparse.Namespace) -> int:
         print("\n========== ОТЧЁТ ИСПОЛНИТЕЛЯ ==========\n" + item["execution_report"])
     if item.get("review_report"):
         print("\n========== РЕВЬЮ ==========\n" + item["review_report"])
+    return 0
+
+
+def worktree_status_cmd(args: argparse.Namespace) -> int:
+    root = project_root(Path(args.root) if args.root else None)
+    print(json.dumps(result_status(root, args.id), ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def worktree_promote_cmd(args: argparse.Namespace) -> int:
+    root = project_root(Path(args.root) if args.root else None)
+    from ai_team.worktree_result import WorktreeResultError, validate_apply_result
+
+    try:
+        result = validate_apply_result(root, args.id, Path(args.target))
+    except WorktreeResultError as exc:
+        print(f"Promotion dry-run отклонён: {exc}")
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    print("Promotion dry-run: патч применим; применение не выполнено.")
+    return 0
+
+
+def worktree_apply_cmd(args: argparse.Namespace) -> int:
+    root = project_root(Path(args.root) if args.root else None)
+    from ai_team.worktree_result import WorktreeResultError, apply_result
+
+    if not args.yes:
+        print("Применение требует явного подтверждения: --yes (patch без commit/merge).")
+        return 2
+    try:
+        item = apply_result(root, args.id, Path(args.target), confirmed=True)
+    except WorktreeResultError as exc:
+        print(f"Применение отклонено: {exc}")
+        return 1
+    print(f"Результат применён (без commit/merge): {item.get('result_state')}")
+    print(f"Пути: {', '.join(item.get('result_applied_paths') or [])[:1000]}")
+    return 0
+
+
+def worktree_cleanup_cmd(args: argparse.Namespace) -> int:
+    root = project_root(Path(args.root) if args.root else None)
+    from ai_team.worktree_result import WorktreeResultError, cleanup_task
+
+    try:
+        item = cleanup_task(root, args.id)
+    except WorktreeResultError as exc:
+        print(f"Очистка отклонена: {exc}")
+        return 1
+    print(f"Worktree очищен/проверен: {item.get('result_state')}")
+    print(f"Патч сохранён: {item.get('result_patch')}")
     return 0
 
 
@@ -4258,6 +4356,25 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--timeout", type=int, default=1800)
     review.add_argument("--reviewer", choices=("auto", "codex", "router"), help="переопределить источник ревью")
     review.set_defaults(func=review_task)
+
+    wt_status = sub.add_parser("worktree-status", help="показать сохранённый результат/патч задачи")
+    wt_status.add_argument("id")
+    wt_status.set_defaults(func=worktree_status_cmd)
+
+    wt_promote = sub.add_parser("worktree-promote", help="dry-run проверки применения сохранённого результата к target (без изменений)")
+    wt_promote.add_argument("id")
+    wt_promote.add_argument("--target", required=True, help="целевой Git-репозиторий на том же baseline")
+    wt_promote.set_defaults(func=worktree_promote_cmd)
+
+    wt_apply = sub.add_parser("worktree-apply", help="явно применить сохранённый патч к чистому target (без commit/merge)")
+    wt_apply.add_argument("id")
+    wt_apply.add_argument("--target", required=True, help="целевой Git-репозиторий на том же baseline")
+    wt_apply.add_argument("--yes", action="store_true", help="подтвердить применение")
+    wt_apply.set_defaults(func=worktree_apply_cmd)
+
+    wt_cleanup = sub.add_parser("worktree-cleanup", help="безопасно очистить clean/pinned worktree, сохранив патч")
+    wt_cleanup.add_argument("id")
+    wt_cleanup.set_defaults(func=worktree_cleanup_cmd)
 
     quota = sub.add_parser("quota", help="прочитать лимиты Codex без запуска модельной генерации")
     quota.add_argument("--codex-bin", default="codex")

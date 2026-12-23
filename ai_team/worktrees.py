@@ -351,3 +351,30 @@ class WorktreeManager:
             if metadata.is_symlink() or not metadata.is_file():
                 raise WorktreeError("Worktree удалён, но metadata изменились; проверьте состояние вручную.")
             metadata.unlink()
+
+    def remove_forced_verified(
+        self, task_id: str, expected_commit: str, *, patch_sha256: str,
+    ) -> None:
+        """Force-remove only after the caller proved the saved patch equals the
+        worktree diff. Used by explicit cleanup after durable export; branches
+        and refs are never deleted.
+        """
+        if not isinstance(patch_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", patch_sha256):
+            raise WorktreeError("Нужен SHA256 сохранённого патча для подтверждённой очистки.")
+        with self._lock():
+            value = self._read_metadata(task_id)
+            if value["base_commit"] != expected_commit.lower():
+                raise WorktreeHeadMismatchError("Metadata не совпадает с baseline; принудительная очистка запрещена.")
+            tree = Path(value["path"])
+            if not tree.is_dir() or _project_root(tree) != tree.resolve():
+                raise WorktreeError("Нельзя подтвердить идентичность worktree; очистка запрещена.")
+            if _run_git(tree, "branch", "--show-current") != value["branch"]:
+                raise WorktreeError("Ветка worktree изменилась; очистка запрещена.")
+            actual_head = _run_git(tree, "rev-parse", "--verify", "HEAD^{commit}").lower()
+            if actual_head != value["base_commit"]:
+                raise WorktreeHeadMismatchError("HEAD изменился; принудительная очистка запрещена.")
+            _run_git(self.root, "worktree", "remove", "--force", "--", str(tree))
+            metadata = self._metadata_path(task_id)
+            if metadata.is_symlink() or not metadata.is_file():
+                raise WorktreeError("Worktree удалён, но metadata изменились; проверьте вручную.")
+            metadata.unlink()

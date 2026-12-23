@@ -159,6 +159,7 @@ class OrchestratorTests(unittest.TestCase):
         item = store.create("Test gate", "Exercise the test gate", [])
         item["status"] = "reviewed"
         item["auto_pipeline"] = True
+        item["isolate"] = False
         item["plan"] = plan
         item["new_or_changed_paths"] = changed
         item["tester_status"] = tester_status
@@ -876,6 +877,10 @@ class OrchestratorTests(unittest.TestCase):
             root.mkdir()
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             (root / "AGENTS.md").write_text("Do not access secrets. Local-only test.", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(root), "add", "AGENTS.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
             store = team.TaskStore(root)
             baseline_paths = team.git_status_paths(root)
             baseline_hashes = team.hash_dirty_paths(root, baseline_paths)
