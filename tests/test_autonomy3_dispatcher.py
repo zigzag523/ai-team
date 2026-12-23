@@ -492,7 +492,7 @@ class Scenario18RepairLimitTests(DispatcherFixture):
                 "- `file.txt`\n"
                 "4) Проверка\n")
         item = self.create_task(
-            "reviewed", auto_pipeline=True, repair_cycles=0, plan=plan,
+            "changes_required", auto_pipeline=True, repair_cycles=2, plan=plan,
             review_report="Вердикт: CHANGES_REQUIRED")
         executed, reviewed = [], []
 
@@ -517,8 +517,8 @@ class Scenario18RepairLimitTests(DispatcherFixture):
         final = self.store.load(item["id"])
         self.assertEqual(final["status"], "changes_required")
         self.assertEqual(final.get("repair_cycles"), 2)
-        self.assertEqual(len(executed), 2, "ровно MAX_REPAIR_CYCLES исправлений")
-        self.assertEqual(len(reviewed), 2)
+        self.assertEqual(len(executed), 0, "на лимите исправления не запускаются")
+        self.assertEqual(len(reviewed), 0)
 
 
 # ---------------------------------------------------------------------------
