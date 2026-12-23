@@ -300,6 +300,36 @@ def allowed_plan_paths(plan: str) -> list[str]:
     return sorted(set(collected))
 
 
+def analysis_only_enabled(item: dict) -> bool:
+    """Read trusted mode metadata strictly; malformed persisted values fail closed."""
+    value = item.get("analysis_only", False)
+    if type(value) is not bool:
+        raise RuntimeError("Повреждён флаг analysis_only; безопасное продолжение запрещено.")
+    return value
+
+
+def validate_analysis_only_plan(plan: str) -> list[str]:
+    """Validate a report that is explicitly non-executable."""
+    try:
+        paths = allowed_plan_paths(plan)
+    except RuntimeError as exc:
+        if str(exc) == "В плане нет отдельного раздела с разрешёнными к изменению файлами.":
+            return []
+        raise
+    if paths:
+        raise RuntimeError("Analysis-only задача не может содержать разрешённые к изменению файлы.")
+    return []
+
+
+def ensure_implementation_action_allowed(item: dict, action: str) -> None:
+    """Enforce trusted analysis-only metadata at every implementation entrypoint."""
+    if analysis_only_enabled(item):
+        raise RuntimeError(
+            f"Задача помечена analysis-only; этап «{action}» запрещён. "
+            "Исследование завершено без изменений проекта."
+        )
+
+
 def validate_plan_baseline(item: dict, root: Path) -> None:
     """Refuse execution when the workspace has drifted since the plan was created."""
     baseline_commit = item.get("baseline_commit")
@@ -1167,6 +1197,28 @@ def router_plan(root: Path, item: dict, *, research: str = "auto",
     if agents_path.is_file() and not agents_path.is_symlink() and not is_protected_path("AGENTS.md"):
         try: agents_doc = agents_path.read_text(encoding="utf-8")[:12000]
         except (OSError, UnicodeDecodeError): agents_doc = "[AGENTS.md недоступен]"
+    if analysis_only_enabled(item):
+        output_contract = (
+            "Верни аналитический отчёт:\n"
+            "1. Понимание задачи и критерии анализа.\n"
+            "2. Архитектура с подтверждёнными путями/символами и доказательствами.\n"
+            "3. Проблемы, пробелы и риски.\n"
+            "4. Рекомендации (не разрешение на изменения).\n"
+            "5. Тесты/проверки и их реальные результаты.\n"
+            "6. Что осталось непроверенным.\n"
+            "Не добавляй раздел разрешённых к изменению файлов: режим навсегда read-only.\n"
+        )
+    else:
+        output_contract = (
+            "Верни строго:\n"
+            "1. Критерии готовности.\n"
+            "2. Архитектура с подтверждёнными путями/символами.\n"
+            "3. Разрешённые к изменению файлы\n"
+            "- Каждый разрешённый файл укажи отдельным пунктом вида - `relative/path.py`; только точные относительные пути, не каталоги и не шаблоны.\n"
+            "Если изменение не требуется, выведи ровно одну строку: - Нет файлов для изменения (read-only исследование).\n"
+            "4. Шаги реализации.\n5. Локальные тесты.\n"
+            "6. Риски и критерии остановки.\n7. Ограничения проверки.\n"
+        )
     prompt = f"""Составь read-only план для задачи:
 {item['request']}
 
@@ -1184,14 +1236,7 @@ def router_plan(root: Path, item: dict, *, research: str = "auto",
 Исходные пользовательские изменения — их нельзя трогать:
 {chr(10).join('- '+x for x in item.get('baseline_paths', [])[:300]) or '- нет'}
 
-Верни строго:
-1. Критерии готовности.
-2. Архитектура с подтверждёнными путями/символами.
-3. Разрешённые к изменению файлы — точный список относительных файлов; каждый путь отдельным пунктом вида - `путь/к/файлу.py`, без каталогов и шаблонов. Для read-only исследования выведи ровно одну строку - Нет файлов для изменения (read-only исследование).
-4. Шаги реализации.
-5. Локальные тесты.
-6. Риски и критерии остановки.
-7. Ограничения проверки.
+{output_contract}
 
 Не изменяй файлы и не запускай сеть, production, внешние интеграции, commit, push или deploy.
 """
@@ -1334,6 +1379,7 @@ def draft_router_patch(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
     item = store.load(args.id)
+    ensure_implementation_action_allowed(item, "router-patch")
     if item.get("status") != "planned" or not item.get("plan"):
         raise RuntimeError("Router patch можно подготовить только для задачи со статусом planned.")
     allowed = validate_execution_scope(item, root)
@@ -1418,6 +1464,7 @@ def apply_saved_router_patch(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
     item = store.load(args.id)
+    ensure_implementation_action_allowed(item, "apply-router-patch")
     if item.get("status") != "patch_ready" or not item.get("router_patch"):
         raise RuntimeError("Применять можно только предварительно проверенный патч со статусом patch_ready.")
     allowed = validate_execution_scope(item, root)
@@ -1808,6 +1855,30 @@ def build_plan_prompt(item: dict) -> str:
     project_profile = item.get("project_intelligence") or "Профиль проекта ещё не сформирован; изучи репозиторий read-only."
     project_memory = item.get("project_memory_context") or "Подтверждённая Project Memory пока пуста."
     skill_context = _skill_context(item, "planner")
+    if analysis_only_enabled(item):
+        output_contract = (
+            "ВЕРНИ АНАЛИТИЧЕСКИЙ ОТЧЁТ:\n"
+            "1. Понимание задачи и критерии анализа.\n"
+            "2. Найденная архитектура: конкретные файлы/символы/тесты и доказательства.\n"
+            "3. Проблемы, пробелы и риски с приоритетами.\n"
+            "4. Рекомендации и возможные дальнейшие задачи (только рекомендации, не разрешение на изменения).\n"
+            "5. Точные локальные тесты/проверки и результаты, если они действительно запускались.\n"
+            "6. Что осталось непроверенным.\n"
+            "Не добавляй раздел «Разрешённые к изменению файлы»: задача навсегда read-only. "
+            "Упоминание пути в отчёте не даёт разрешения его менять.\n"
+        )
+    else:
+        output_contract = (
+            "ВЕРНИ ПЛАН В СЛЕДУЮЩЕМ ФОРМАТЕ:\n"
+            "1. Понимание задачи и критерии готовности.\n"
+            "2. Найденная архитектура: конкретные файлы/символы/тесты и доказательства.\n"
+            "3. Разрешённые к изменению файлы (точный список; не включай уже изменённые на старте файлы без необходимости). Для read-only выведи ровно строку: - Нет файлов для изменения (read-only исследование). Не подставляй фиктивные пути.\n"
+            "4. Этапы реализации.\n"
+            "5. Точные локальные тесты/проверки.\n"
+            "6. Риски и условия остановки.\n"
+            "7. Что останется непроверенным.\n"
+            "Заголовки разделов сохраняй дословно: раздел 3 — «Разрешённые к изменению файлы», раздел 4 — «Этапы реализации». Каждый путь раздела 3 — отдельный пункт.\n"
+        )
     return f"""Ты главный аналитик проекта {item.get("project_name") or "репозитория"}. Выполни ТОЛЬКО исследование и составь план. НЕ изменяй файлы.
 
 ЗАДАЧА ВЛАДЕЛЬЦА:
@@ -1837,21 +1908,9 @@ def build_plan_prompt(item: dict) -> str:
 - Не считай имена файлов и API подтверждёнными, пока не проверишь код и тесты.
 - Отдели существующие незакоммиченные изменения от будущей работы.
 
-ВЕРНИ ПЛАН В СЛЕДУЮЩЕМ ФОРМАТЕ:
-1. Понимание задачи и критерии готовности.
-2. Найденная архитектура: конкретные файлы/символы/тесты и доказательства.
-3. Разрешённые к изменению файлы (точный список; не включай уже изменённые на старте файлы без необходимости). Для настоящего read-only исследования выведи ровно одну строку `- Нет файлов для изменения (read-only исследование)`; не подставляй фиктивные пути.
-4. Этапы реализации.
-5. Точные локальные тесты/проверки.
-6. Риски и условия остановки.
-7. Что останется непроверенным.
-
-Заголовки разделов сохраняй дословно из шаблона: раздел 3 обязан называться «Разрешённые к изменению файлы», раздел 4 — «Этапы реализации». Каждый путь раздела 3 — отдельный пункт вида `- относительный/путь`.
-
+{output_contract}
 Если безопасный список файлов определить нельзя, не придумывай его: объясни блокер и запроси только одно необходимое уточнение.
 """
-
-
 def _with_project_memory(item: dict, root: Path) -> dict:
     """Эфемерный контекст Project Memory для промпта (не сохраняется в TaskStore).
 
@@ -2021,6 +2080,15 @@ def _plan_regeneration_note(error: str) -> str:
     )
 
 
+def _analysis_only_regeneration_note(error: str) -> str:
+    return (
+        "\n\nПОВТОРНАЯ ПОПЫТКА: предыдущий аналитический отчёт не прошёл локальную проверку.\n"
+        f"Причина: {str(error)[:600]}\n"
+        "Составь отчёт заново в analysis-only режиме. Не добавляй раздел разрешённых к изменению файлов, "
+        "не предлагай патч, не заявляй о выполнении тестов, если они не запускались. Упоминания файлов — только факты/рекомендации.\n"
+    )
+
+
 def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
                            codex_bin: str, timeout: int,
                            research: str = "auto") -> tuple[str, str]:
@@ -2069,12 +2137,19 @@ def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
             research_meta = None
             source = "codex-explicit"
         try:
-            validate_execution_scope({**planner_item, "plan": plan}, root)
+            if analysis_only_enabled(item):
+                validate_analysis_only_plan(plan)
+            else:
+                validate_execution_scope({**planner_item, "plan": plan}, root)
             if contains_secret_like_text(plan):
                 raise RuntimeError("В плане обнаружен текст, похожий на секрет; план не сохранён.")
         except RuntimeError as exc:
             last_validation_error = exc
-            correction = _plan_regeneration_note(str(exc))
+            correction = (
+                _analysis_only_regeneration_note(str(exc))
+                if analysis_only_enabled(item)
+                else _plan_regeneration_note(str(exc))
+            )
             print(
                 f"План не прошёл локальную валидацию: {exc}. "
                 "Повторная генерация плана с корректирующим требованием…",
@@ -2139,6 +2214,14 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
     store = TaskStore(root)
     while True:
         item = store.load(item_id)
+        if analysis_only_enabled(item):
+            if item.get("status") == "planned":
+                item["auto_pipeline_complete"] = True
+                item["error"] = "Analysis-only задача завершена после исследования; implementation stages отключены."
+                store.save(item)
+                print(f"Задача {item_id}: анализ завершён; реализация и ревью не запускались.")
+                return 0
+            ensure_implementation_action_allowed(item, "auto-pipeline")
         if item.get("auto_pipeline_complete") is True:
             return 0
         if item.get("pause_requested") is True:
@@ -2345,6 +2428,9 @@ def create_plan(args: argparse.Namespace) -> int:
         reviewer_mode=args.reviewer,
         isolate=bool(getattr(args, "isolate", True)),
     )
+    item["analysis_only"] = bool(getattr(args, "analysis_only", False))
+    if item["analysis_only"]:
+        store.save(item)
     try:
         with task_lock(root, item["id"]), worker_slot(root, item["id"], "plan"):
             item["status"] = "planning"
@@ -2362,7 +2448,9 @@ def create_plan(args: argparse.Namespace) -> int:
             print(f"План готов. ID задачи: {item['id']} (источник: {source})")
             print("Репозиторий не изменялся на этапе планирования.")
             print("\n" + plan)
-            if allowed_plan_paths(plan):
+            if analysis_only_enabled(item):
+                print("\nAnalysis-only задача: выполнение, патчи и implementation review отключены.")
+            elif allowed_plan_paths(plan):
                 isolate_arg = " --isolate" if item.get("isolate") else ""
                 print(
                     "\nПосле проверки плана: python3 .codex/tools/ai_team_orchestrator.py "
@@ -2462,6 +2550,7 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
     item = store.load(args.id)
+    ensure_implementation_action_allowed(item, "execute")
     if item.get("status") != "planned" or not item.get("plan"):
         raise RuntimeError("Выполнять можно только задачу со статусом planned и сохранённым планом.")
     validate_plan_baseline(item, root)
@@ -2607,6 +2696,7 @@ def _review_task_unlocked(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
     item = store.load(args.id)
+    ensure_implementation_action_allowed(item, "review")
     if item.get("status") != "executed":
         raise RuntimeError("Ревью доступно только после успешного завершения execute.")
     # Direct review starts from status=executed with no active_stage. Do not
@@ -2924,6 +3014,8 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
         # ограниченный цикл исправлений, контекст ревью и отчёты сохраняются.
         stage = "execute"
         item["repair_cycles"] = 0
+    if stage in {"execute", "review"}:
+        ensure_implementation_action_allowed(item, stage)
     if stage not in {"plan", "execute", "review"}:
         raise RuntimeError("Не удалось определить этап для продолжения.")
 
@@ -3090,6 +3182,8 @@ def retry_task(args: argparse.Namespace) -> int:
     store = TaskStore(root)
     with task_lock(root, args.id), worker_slot(root, args.id, "retry"):
         item = store.load(args.id)
+        if item.get("status") in {"execution_failed", "review_failed"}:
+            ensure_implementation_action_allowed(item, "retry")
         stage = retry_stage_for_status(str(item.get("status", "")))
         if stage is None:
             raise RuntimeError(
@@ -3973,6 +4067,10 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--planner", choices=("auto", "codex", "router"), default="auto", help="auto/router: только подтверждённый бесплатный allow-list; codex: явный выбор Codex")
     plan.add_argument("--reviewer", choices=("auto", "codex", "router"), default="auto", help="auto/router: только бесплатный allow-list; codex: явный выбор Codex")
     plan.add_argument("--isolate", action="store_true", help="пометить задачу для изолированного выполнения (по умолчанию включено)")
+    plan.add_argument(
+        "--analysis-only", action="store_true",
+        help="явно создать read-only аналитическую задачу без требований к списку изменяемых файлов; execute/patch/review запрещены",
+    )
     plan.set_defaults(isolate=True)
     plan.add_argument("--allow-router", action="store_true", help=argparse.SUPPRESS)  # backward-compatible alias
     plan.add_argument("--codex-bin", default="codex")
