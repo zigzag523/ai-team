@@ -238,6 +238,37 @@ class RuntimeMonitorTests(unittest.TestCase):
         self.assertEqual(0, detail["failures"])
         self.assertEqual(2.0, detail["average_latency_seconds"])
 
+    def test_event_metrics_ignores_invalid_cached_tokens_and_sums_per_model(self):
+        events = [
+            {"id": 1, "type": "task.created", "task_id": "0123456789",
+             "at": "2026-12-19T10:00:00+00:00", "payload": {}},
+            {"id": 2, "type": "router.requested", "task_id": "0123456789",
+             "at": "2026-12-19T10:00:01+00:00", "payload": {"agent": "coder"}},
+            {"id": 3, "type": "router.completed", "task_id": "0123456789",
+             "at": "2026-12-19T10:00:02+00:00",
+             "payload": {"agent": "coder", "provider": "test", "model": "model-a",
+                         "total_tokens": 100, "cached_tokens": 40}},
+            {"id": 4, "type": "router.requested", "task_id": "0123456789",
+             "at": "2026-12-19T10:00:03+00:00", "payload": {"agent": "coder"}},
+            {"id": 5, "type": "router.completed", "task_id": "0123456789",
+             "at": "2026-12-19T10:00:04+00:00",
+             "payload": {"agent": "coder", "provider": "test", "model": "model-b",
+                         "total_tokens": 50, "cached_tokens": True}},
+            {"id": 6, "type": "router.requested", "task_id": "0123456789",
+             "at": "2026-12-19T10:00:05+00:00", "payload": {"agent": "coder"}},
+            {"id": 7, "type": "router.completed", "task_id": "0123456789",
+             "at": "2026-12-19T10:00:06+00:00",
+             "payload": {"agent": "coder", "provider": "test", "model": "model-b",
+                         "total_tokens": 25, "cached_tokens": "30"}},
+            {"id": 8, "type": "task.completed", "task_id": "0123456789",
+             "at": "2026-12-19T10:00:10+00:00", "payload": {}},
+        ]
+        metrics = event_metrics(events)
+        self.assertEqual(175, metrics["measured_router_tokens"])
+        self.assertEqual(40, metrics["measured_router_cached_tokens"])
+        self.assertEqual(40, metrics["router_models"]["test/model-a"]["cached_tokens"])
+        self.assertEqual(0, metrics["router_models"]["test/model-b"]["cached_tokens"])
+
     def test_task_store_publishes_stage_transitions_to_shared_journal(self) -> None:
         old_state = os.environ.get("XDG_STATE_HOME")
         os.environ["XDG_STATE_HOME"] = str(self.directory / "xdg")

@@ -146,6 +146,16 @@ class ProjectMemoryTests(unittest.TestCase):
         self.assertEqual(len(category_results), 1)
         self.assertEqual(category_results[0]["category"], "decisions")
 
+    def test_search_uses_fts_candidate_ids(self):
+        first, _ = self.store.add("architecture", "The billing service owns invoice calculation.")
+        second, _ = self.store.add("known_issues", "The dashboard has an unrelated analytics issue.")
+        self.store.approve(first["id"])
+        self.store.approve(second["id"])
+        with patch.object(self.store, "_fts_ids", return_value={first["id"]}) as fts:
+            results = self.store.search("billing unrelated analytics", limit=10)
+        self.assertEqual([first["id"]], [item["id"] for item in results])
+        fts.assert_called_once()
+
     def test_search_defaults_to_approved_status_only(self):
         self.store.add("architecture", "A pending memory note about scheduling.")
         self.assertEqual(self.store.search("scheduling"), [])

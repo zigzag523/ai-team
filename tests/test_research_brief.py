@@ -111,6 +111,26 @@ class ResearchBriefTests(unittest.TestCase):
             self.assertTrue(brief_is_current(brief, root, PLAN, ["src/app.py"]))
             self.assertEqual("router", brief.get("plan_source"))
 
+    def test_staged_only_change_invalidates_brief(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            (root / "src").mkdir()
+            (root / "src" / "app.py").write_text("print('base')\n", encoding="utf-8")
+            git(root, "init", "-q")
+            git(root, "config", "user.name", "AI Team Tests")
+            git(root, "config", "user.email", "ai-team-tests@example.invalid")
+            git(root, "add", ".")
+            git(root, "commit", "-qm", "initial")
+            brief = build_research_brief(
+                root, {"id": "0123456789"}, PLAN, ["src/app.py"], plan_source="test",
+            )
+            self.assertTrue(brief_is_current(brief, root, PLAN, ["src/app.py"]))
+
+            (root / "src" / "app.py").write_text("print('staged')\n", encoding="utf-8")
+            git(root, "add", "src/app.py")
+            self.assertFalse(brief_is_current(brief, root, PLAN, ["src/app.py"]))
+
     def test_stale_brief_runs_preflight(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "repo"

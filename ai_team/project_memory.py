@@ -540,7 +540,11 @@ class ProjectMemoryStore:
             revision = data["revision"]
         fts_ids = self._fts_ids(query_tokens, revision=revision, limit=limit) if query_tokens else None
         scored: list[tuple[float, dict[str, Any]]] = []
+        # Use FTS as the candidate set, not just a scoring hint.  When the
+        # index is unavailable, fall back to the full lexical scan.
         for item in snapshot:
+            if fts_ids is not None and item["id"] not in fts_ids:
+                continue
             if item["status"] not in allowed_statuses:
                 continue
             if category is not None and item["category"] != category:

@@ -48,7 +48,9 @@ def repo_fingerprint(root: Path) -> str:
     head = _git(root, "rev-parse", "HEAD").strip()
     if not head:
         return "not-a-git-repository"
-    diff = _git(root, "diff", "--binary")
+    # `git diff` alone omits staged-only changes.  Compare against HEAD so the
+    # fingerprint covers index + working tree, not just unstaged edits.
+    diff = _git(root, "diff", "HEAD", "--binary")
     untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
     pieces: list[str] = [head, diff]
     if untracked:

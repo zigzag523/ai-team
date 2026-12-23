@@ -695,7 +695,9 @@ def event_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
     task_failures = task_completions = 0
     measured_router_tokens = 0
     measured_router_calls = 0
-    model_usage: dict[str, dict[str, int]] = defaultdict(lambda: {"calls": 0, "tokens": 0})
+    model_usage: dict[str, dict[str, int]] = defaultdict(
+        lambda: {"calls": 0, "tokens": 0, "cached_tokens": 0}
+    )
     stage_completed_by_agent: dict[str, int] = defaultdict(int)
     task_stage_started: dict[tuple[str, str], list[float]] = defaultdict(list)
     task_stage_seconds: dict[tuple[str, str], list[float]] = defaultdict(list)
@@ -793,6 +795,7 @@ def event_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
                     if model != "unknown":
                         model_usage[model]["calls"] += 1
                         model_usage[model]["tokens"] += tokens
+                        model_usage[model]["cached_tokens"] += cached
                 if cached:
                     stats["cached_tokens"] += cached
                     measured_router_cached_tokens += cached
