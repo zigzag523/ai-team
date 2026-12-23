@@ -14,6 +14,8 @@ cd "$TEAM_ROOT"
 
 echo "== Offline health check =="
 "$PYTHON_BIN" scripts/health_check.py
+"$PYTHON_BIN" -m py_compile scripts/termux/health.py
+"$PYTHON_BIN" scripts/termux/health.py --root "$TEAM_ROOT" --disk-limit 100 --json >/dev/null
 
 echo "== Full test suite =="
 PYTHONPATH="$TEAM_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" -m pytest -q
