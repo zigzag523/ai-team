@@ -309,6 +309,19 @@ class StaticLayoutTests(HealthTestBase):
 # ---------------------------------------------------------------------------
 
 class ConfigTests(HealthTestBase):
+    def test_missing_config_or_state_is_not_ready(self):
+        empty_config = self.base / "empty-config"
+        empty_config.mkdir(parents=True, exist_ok=True)
+        absent_state = self.base / "absent-state"
+        before = snapshot(self.state)
+        report = health.collect(
+            self.root, config_dir=empty_config, state_dir=absent_state,
+            project_root=self.project, now=time.time(),
+        )
+        self.assertNotEqual(report["state"], health.READY)
+        self.assertIn(report["state"], (health.CONFIGURED, health.BLOCKED, health.UNAVAILABLE))
+        self.assertEqual(snapshot(self.state), before)
+
     def test_corrupt_policy_is_blocked(self):
         _write(self.config / "ai-team-policy.json", "{not json", 0o600)
         report = self.collect()
