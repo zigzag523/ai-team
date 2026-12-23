@@ -174,6 +174,17 @@ class BudgetLedgerRegressionTests(_EnvCase):
     def _ledger(self):
         return llm_router.BudgetLedger(self.root / "usage.json")
 
+    def test_state_directory_symlink_fails_closed(self):
+        state_dir = self.root / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        real = self.root / "elsewhere"
+        real.mkdir()
+        (state_dir / "ai-team").symlink_to(real, target_is_directory=True)
+        ledger = llm_router.BudgetLedger(state_dir / "ai-team" / "usage.json")
+        with self.assertRaises(RuntimeError):
+            ledger.reserve(10, llm_router.default_config()["limits"])
+        self.assertEqual(list(real.iterdir()), [])
+
     def test_settle_rejects_negative_oversized_and_nonfinite_cost(self):
         ledger = self._ledger()
         limits = llm_router.default_config()["limits"]

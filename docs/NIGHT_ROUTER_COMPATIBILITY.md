@@ -254,6 +254,7 @@ pass after the fix.
 | 20 | `prompt`/`system` non-str crashed later with `TypeError` | explicit `ValueError` validation |
 | 21 | `BudgetLedger` kept every UTC day forever → append-only `usage.json` grows until the 2 MiB limit makes the Router fail closed | keep newest 7 day records on reservation; old days were never read |
 | 22 | `ModelRouter(config={})` used `config or load_config()` → an explicitly supplied empty mapping silently loaded the on-disk `router.json` | `config if config is not None else load_config()` |
+| 23 | `BudgetLedger` (`_LedgerLock`) did not reject a symlinked state directory (`${XDG_STATE_HOME}/ai-team`) unlike `router_budget`/`router_cooldowns`; ledger/lock files were written through the symlink | parent-directory symlink check before/after mkdir; fail-closed `RuntimeError` |
 
 Out of scope / not changed: `ai_team/dispatcher.py`, `ai_team/router_adapter.py`,
 `ai_team/smart_model_manager.py`, `ai_team/quota_ledger.py`, provider configs,
@@ -388,7 +389,7 @@ Actions is UNAVAILABLE (billing/spending limit) and was not invoked.
 Commands / results after the fix:
 
 * `python -m pytest -q tests/test_router_night_gpt3_regressions.py`
-  — **33 passed, 51 subtests passed**
+  — **34 passed, 51 subtests passed**
 * Router-focused subset
   (`test_router_budget`, `test_router_policy`, `test_router_cooldowns`,
   `test_router_audit`, `test_router_reliability`, `test_router_selection`,
@@ -397,11 +398,11 @@ Commands / results after the fix:
   `test_free_router_guardrails`, `test_provider_diagnostics`,
   `test_task_router_diagnostics`, `test_release_security_regressions`,
   `test_tool_runtime`, `test_vision_router`, plus the new file)
-  — **310 passed, 119 subtests passed**
+  — **311 passed, 119 subtests passed**
 * `python -m compileall -q llm_router.py ai_team/router_budget.py
   ai_team/router_cooldowns.py ai_team/router_errors.py ai_team/router_policy.py`
   — exit 0
-* Full suite `python -m pytest -q` — **1086 passed, 283 subtests passed** with
+* Full suite `python -m pytest -q` — **1087 passed, 283 subtests passed** with
   3 deselected GPT-4 orchestrator tests (see below). The full unfiltered run
   aborts early with `KeyboardInterrupt` inside
   `tests/test_ai_team_orchestrator.py`: those tests globally patch
@@ -413,12 +414,12 @@ Commands / results after the fix:
   pre-existing timing flakes in GPT-4-owned test files, not modified here; no
   Router production change is involved.
 * Python 3.11.18 (CI-relevant): same full command with the same 3 deselections
-  — **1086 passed, 283 subtests passed**.
+  — **1087 passed, 283 subtests passed**.
 * Python 3.12.16: regression file + router-focused subset
   (`test_router_night_gpt3_regressions`, `test_router_budget`,
   `test_router_policy`, `test_router_cooldowns`, `test_llm_router_usage`,
   `test_universal_router`, `test_release_security_regressions`)
-  — **141 passed, 81 subtests passed**.
+  — **142 passed, 81 subtests passed**.
 
 Baseline proof that the regression tests target real defects: with the four
 production files reverted to `origin/main`, the then-30-test regression file

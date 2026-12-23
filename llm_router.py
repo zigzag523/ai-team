@@ -666,7 +666,11 @@ class _LedgerLock:
     def __init__(self, path: Path, lock_path: Path):
         self.path, self.lock_path, self.data, self.stream = path, lock_path, {}, None
     def __enter__(self):
+        if self.path.parent.is_symlink():
+            raise RuntimeError("Каталог статистики не должен быть символьной ссылкой")
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.parent.is_symlink():
+            raise RuntimeError("Каталог статистики не должен быть символьной ссылкой")
         self.path.parent.chmod(0o700)
         if self.path.is_symlink() or self.lock_path.is_symlink():
             raise RuntimeError("Файл статистики не должен быть символьной ссылкой")
