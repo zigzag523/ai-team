@@ -201,6 +201,39 @@ class RuntimeMonitorTests(unittest.TestCase):
         self.assertEqual(10, metrics["measured_router_tokens"])
         self.assertEqual(1, metrics["worker_performance"]["coder"]["completed_stages"])
 
+    def test_event_metrics_by_task_includes_tokens_cached_and_stages(self) -> None:
+        events = [
+            {"id": 1, "type": "task.created", "task_id": "0123456789",
+             "at": "2026-12-19T10:00:00+00:00", "payload": {}},
+            {"id": 2, "type": "task.started", "task_id": "0123456789",
+             "at": "2026-12-19T10:00:05+00:00", "payload": {}},
+            {"id": 3, "type": "task.stage_started", "task_id": "0123456789",
+             "at": "2026-12-19T10:00:10+00:00", "payload": {"stage": "execute", "agent": "coder"}},
+            {"id": 4, "type": "task.stage_completed", "task_id": "0123456789",
+             "at": "2026-12-19T10:00:40+00:00", "payload": {"stage": "execute", "agent": "coder"}},
+            {"id": 5, "type": "router.requested", "task_id": "0123456789",
+             "at": "2026-12-19T10:00:41+00:00", "payload": {"agent": "coder"}},
+            {"id": 6, "type": "router.completed", "task_id": "0123456789",
+             "at": "2026-12-19T10:00:43+00:00",
+             "payload": {"agent": "coder", "provider": "test", "model": "model",
+                         "total_tokens": 100, "cached_tokens": 40}},
+            {"id": 7, "type": "task.retrying", "task_id": "0123456789",
+             "at": "2026-12-19T10:00:44+00:00", "payload": {}},
+            {"id": 8, "type": "task.completed", "task_id": "0123456789",
+             "at": "2026-12-19T10:01:00+00:00", "payload": {}},
+        ]
+        metrics = event_metrics(events)
+        task = metrics["by_task"]["0123456789"]
+        self.assertEqual("completed", task["status"])
+        self.assertEqual(1, task["retries"])
+        self.assertEqual(1, task["router_requests"])
+        self.assertEqual(100, task["router_tokens"])
+        self.assertEqual(40, task["router_cached_tokens"])
+        self.assertEqual(1, task["stages"]["execute"]["count"])
+        self.assertEqual(30.0, task["stages"]["execute"]["total_seconds"])
+        self.assertEqual(100, metrics["measured_router_tokens"])
+        self.assertEqual(40, metrics["measured_router_cached_tokens"])
+
     def test_task_store_publishes_stage_transitions_to_shared_journal(self) -> None:
         old_state = os.environ.get("XDG_STATE_HOME")
         os.environ["XDG_STATE_HOME"] = str(self.directory / "xdg")
