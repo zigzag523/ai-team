@@ -47,6 +47,7 @@ python docs/night/repro/repro_dashboard_states.py
 python docs/night/repro/repro_coord_replay.py
 python docs/night/repro/repro_adapter_scope.py
 python docs/night/repro/repro_coord_state_dir.py
+python docs/night/repro/repro_cooldown_double_mark.py
 ```
 
 ---
@@ -158,6 +159,7 @@ Baseline main в тот же день упал на другом watch-тест�
 - `_narrow_config` задаёт `roles[role] = [route]`, `limits.max_fallbacks=0`, `limits.retry_attempts=0` — ключи существуют (`llm_router.py:83-84,1435-1436`).
 - `_assert_approvable` вызывает `router_policy.confirmed_free_route` и `approved_paid_routes` — совпадает с фактическими API (`router_policy.py:20,117`); fail-closed при отсутствии подтверждения.
 - Cooldown/сброс — общие функции `ai_team.router_cooldowns` (`mark_route_failed`, `route_retry_at`, `mark_route_network_failed`); сигнатуры совпадают (`router_cooldowns.py:147,163,181`).
+- **Двойной учёт cooldown:** ModelRouter сам помечает неуспешный маршрут (`llm_router.py:1745-1782`), затем менеджер помечает его ещё раз (`smart_model_manager.py:745-765`) → один 429 даёт 120s вместо 60s (P1-09, repro `repro_cooldown_double_mark.py`).
 - **Ограничение:** `ModelRouter.generate` для legacy-провайдеров (`gemini`/`openrouter`) отклоняет любой маршрут при `tools`/`vision` («capabilities are not verified in the legacy catalogue», `llm_router.py:1452-1460`). Адаптер добавляет `tools`/`vision` при их наличии → для legacy-маршрутов с инструментами/картинками вызов будет отклонён Router-ом. Это не регрессия PR #73 (поведение main), но интеграционный gate: wiring #73 в агентный tool-loop потребует решения по legacy-провайдерам.
 - **Wiring отсутствует:** ни dispatcher, ни orchestrator, ни Telegram controller не импортируют `smart_model_manager`, `router_adapter`, `telegram_model_bridge`, `model_cli` (grep по репозиторию — только тесты). #73 — изолированная библиотека.
 
@@ -250,6 +252,14 @@ Baseline main в тот же день упал на другом watch-тест�
 - **Доказательство:** статический анализ путей/типов (раздел 5.2–5.3); см. также P2-02.
 - **Рекомендация:** один канонический журнал (`TaskStore(dir)/runtime`) и один словарь типов; координатор должен эмитить совместимые типы либо dashboard должен их понимать; plan-level агрегаты — отдельной сущностью/префиксом, не раздувая per-task журнал.
 
+### P1-09 — #73: двойной учёт cooldown при работе через `SmartModelRouterAdapter`
+
+- **Владелец:** GPT-5 (PR #73); решение о едином владельце cooldown-учёта — GPT-2.
+- **Файлы:** `llm_router.py:1745-1782` (ModelRouter сам вызывает `mark_route_failed`/`mark_route_network_failed` на transient/uncertain/network); `ai_team/smart_model_manager.py:745-765` (менеджер повторно вызывает `mark_route_failed` для 429 и `mark_route_network_failed` для сетевых сбоев); `ai_team/router_cooldowns.py:128` (`60s * 2^(failures-1)`).
+- **Симптом:** один реальный HTTP 429 через адаптер даёт `failures=2` → cooldown **120s вместо 60s**; сетевые сбои аналогично удваиваются; повторные ошибки быстрее достигают потолка 24h. Это меняет защищённое поведение cooldown/retry, которое PR #73 обещает «не менять».
+- **Доказательство:** `python docs/night/repro/repro_cooldown_double_mark.py` → `router calls: 1`, `exception: RouteUnavailable no_eligible_model`, `cooldown from now: 120.0 seconds (expected 60 for one 429)`. 45 тестов #73 используют fake runner, реальный путь ModelRouter→manager не покрывают.
+- **Рекомендация:** единственный владелец учёта cooldown на путь вызова (либо ModelRouter, либо manager — не оба); например, manager не вызывает `mark_route_failed`, если runner уже сообщил `retry_at`/cooldown, либо адаптер вызывает ModelRouter с флагом «не записывать cooldown». Regression-тест на один 429 через реальный (mock-transport) ModelRouter.
+
 ### P2-01 — #71 × #72: parent/child не работает для leaf-задач координатора
 
 - **Владелец:** GPT-5 (запись `parent_task_id` в leaf) + GPT-4 (fallback на `coordinator_parent_plan`).
@@ -311,7 +321,7 @@ Baseline main в тот же день упал на другом watch-тест�
 | **#70** | **NEEDS FIX** | P1-01: удалён заголовок `format_profile`, ломается тест #69 в combined tree. После сохранения legacy-заголовка (или согласованного обновления теста) и зелёного `tests/test_project_intelligence*.py` — ACCEPT FOR NEXT REVIEW. |
 | **#71** | **NEEDS FIX** | P1-03 (manual-reviewed 86% при финальной карточке) и P1-04 (planned = 100% + неверный текущий этап) — ложные сигналы прогресса. P2-01/P2-04 — после согласования с #72/#73. После исправлений и regression-тестов — ACCEPT FOR NEXT REVIEW. |
 | **#72** | **NEEDS FIX** | P1-02 (replay >1000), P1-05 (state внутри repo), P1-06 (fail-open adapter), P1-07 (cancel не durable), P1-08 (разные журналы/типы); P2-01/P2-02. P-09 корректно не заявлен. Merge до исправлений не рекомендуется: координатор — governance-слой. |
-| **#73** | **ACCEPT FOR NEXT REVIEW (библиотека, НЕ включена)** | 45/45 тестов, границы Router Policy/paid guards проверены кодом и тестами; нет runtime wiring, поэтому merge безопасен как изолированная библиотека. Включение в runtime — отдельный gate после `docs/GPT2_INTEGRATION_PLAN.md §5` (mock smoke: 2 free + 1 paid, quota fallback, 401 без paid switch, shared quota concurrency, restart recovery). P2-04/P2-07 — до wiring. |
+| **#73** | **ACCEPT FOR NEXT REVIEW (библиотека, НЕ включена)** | 45/45 тестов, границы Router Policy/paid guards проверены кодом и тестами; нет runtime wiring, поэтому merge безопасен как изолированная библиотека. Включение в runtime — отдельный gate после `docs/GPT2_INTEGRATION_PLAN.md §5` (mock smoke: 2 free + 1 paid, quota fallback, 401 без paid switch, shared quota concurrency, restart recovery) и исправления **P1-09** (двойной cooldown). P2-04/P2-07/P2-08 — до wiring. |
 
 Merge не выполнялся ни для одного PR. Решение не отменяет обязательные условия AGENTS.md Part-7 §10 (CI, независимое review, отсутствие конфликтов и т.д.).
 
@@ -323,7 +333,7 @@ Merge не выполнялся ни для одного PR. Решение не
 2. **#70** после P1-01 → gate: `tests/test_project_intelligence.py tests/test_project_intelligence_v2.py` зелёные **вместе** с #69; повторный `repro_pr70_label.py` → `has_legacy_label: True`.
 3. **#71** после P1-03/P1-04 → gate: `tests/test_progress_dashboard.py` + новые regression-тесты на manual-reviewed и planned-auto; `repro_dashboard_states.py` показывает согласованные проценты/этапы.
 4. **#72** после P1-02/P1-05/P1-06/P1-07 и решения по P1-08 → gate: regression >1000 событий; state в XDG (или .gitignore через handoff); cancel → TaskStore cancelled; adapter fail-closed fixtures; после merge #46/#75 — прогон адаптера на реальном `coordination/state.json`.
-5. **#73** последним (файлы независимы). Gate: 45 тестов + `docs/GPT2_INTEGRATION_PLAN.md §5` smoke на mock-провайдерах; без live-вызовов. Runtime wiring — отдельная задача GPT-2/GPT-5.
+5. **#73** последним (файлы независимы). Gate: 45 тестов + `docs/GPT2_INTEGRATION_PLAN.md §5` smoke на mock-провайдерах + исправление P1-09 (двойной cooldown); без live-вызовов. Runtime wiring — отдельная задача GPT-2/GPT-5.
 6. Все merge — только при зелёном обязательном CI (сейчас BLOCKED billing) и независимом review; порядок не заменяет эти требования.
 
 ---
@@ -347,7 +357,7 @@ Merge не выполнялся ни для одного PR. Решение не
 |---|---|
 | GPT-3 (PR #70) | P1-01: вернуть/сохранить legacy-заголовок `format_profile` или согласовать изменение теста с GPT-1; P2-06 — поправить примечание о Planner wiring. |
 | GPT-4 (PR #71) | P1-03, P1-04 + regression-тесты; P2-01 (fallback parent), P2-04 (приём model events) — после решения GPT-2 по контракту; P2-03 (cached) совместно с GPT-1; P2-05 (флейк) с GPT-1. |
-| GPT-5 (PR #72, #73) | P1-02, P1-05, P1-06, P1-07, P1-08 (журнал/типы), P2-01 (parent в leaf), P2-02, P2-04, P2-07, P2-08, P2-09. #73 — подготовить mock smoke по §5 плана. |
+| GPT-5 (PR #72, #73) | P1-02, P1-05, P1-06, P1-07, P1-08 (журнал/типы), P1-09 (двойной cooldown), P2-01 (parent в leaf), P2-02, P2-04, P2-07, P2-08, P2-09. #73 — подготовить mock smoke по §5 плана. |
 | GPT-1 (PR #69) | P1-01 со стороны теста (согласование с GPT-3), P2-03 (cached_tokens: продюсер в llm_router/orchestrator или убрать заявку), P2-05 (флейк watch-тестов). |
 | GPT-2 | Решение по контракту: единый журнал/типы событий (P1-08), судьба legacy-заголовка (P1-01), приоритеты исправлений и порядок merge; координация #74; ветка/PR с этим документом. |
 
