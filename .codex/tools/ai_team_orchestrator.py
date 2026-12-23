@@ -56,6 +56,11 @@ MAX_TASK_CHARS = 50_000
 MAX_OUTPUT_CHARS = 80_000
 MAX_ROUTER_CONTEXT_CHARS = 55_000
 MAX_ROUTER_DIFF_CHARS = 35_000
+# Conservative default context for tool-loop governor when the selected route
+# does not expose a verified context window. Models may have larger windows;
+# compaction is safe and avoids oversized requests.
+TOOL_LOOP_DEFAULT_CONTEXT_TOKENS = 128_000
+TOOL_LOOP_SAFETY_MARGIN_TOKENS = 8_192
 READ_ONLY_FILES_SENTINEL = "Нет файлов для изменения (read-only исследование)"
 SAFE_REVIEW_SUFFIXES = {".py", ".md", ".toml", ".txt", ".json", ".yaml", ".yml", ".js", ".html", ".css", ".sql"}
 SECRET_PATTERNS = (
@@ -1041,6 +1046,7 @@ def run_stage_tool_loop(
     token_budget: int = 150_000,
     policy: "PermissionPolicy | None" = None,
     cancel: Callable[[], bool] | None = None,
+    context_window_tokens: int = TOOL_LOOP_DEFAULT_CONTEXT_TOKENS,
 ) -> dict:
     """Run the shared instrumental context for PLAN/RUN (O3, A3).
 
@@ -1063,8 +1069,10 @@ def run_stage_tool_loop(
     from ai_team.route_readiness import VERDICT_READY, capability_readiness
     from ai_team.router_errors import classify_router_error
     from ai_team.task_store import TaskStore
+    from ai_team.tool_checkpoint import ToolCheckpointStore
     from ai_team.tool_runtime import (
-        ToolAudit, ToolCallingUnsupported, ToolContext, Turn, run_tool_loop,
+        ContextPolicy, ToolAudit, ToolCallingUnsupported, ToolContext, Turn,
+        run_tool_loop,
     )
     from ai_team.tool_sets import build_default_registry, policy_for_role
 
@@ -1097,6 +1105,21 @@ def run_stage_tool_loop(
     registry = build_default_registry()
     audit = ToolAudit(runtime_dir / "tool-audit.jsonl")
     task_id = str(item.get("id") or "") or None
+    snapshot_source = item.get("after_hashes") or item.get("baseline_hashes") or {}
+    snapshot_id = hashlib.sha256(
+        json.dumps(snapshot_source, ensure_ascii=False, sort_keys=True, default=str)
+        .encode("utf-8")
+    ).hexdigest()
+    checkpoint_store = ToolCheckpointStore(
+        runtime_dir,
+        task_id=task_id or "unknown",
+        snapshot_id=snapshot_id,
+        role=role,
+        stage=stage,
+    )
+    resume_checkpoint = str(item.get("status") or "") in {
+        "interrupted", "quota_paused", "router_paused", "executing",
+    }
     identity_box = {"identity": ""}
     captured: dict = {"exc": None}
     tools_used: list[str] = []
@@ -1143,6 +1166,14 @@ def run_stage_tool_loop(
             policy=policy, context=context, audit=audit, history_sink=sink,
             max_iterations=max_iterations, max_tool_calls=max_tool_calls,
             deadline_seconds=deadline_seconds, token_budget=token_budget,
+            context_policy=ContextPolicy(
+                context_window_tokens=context_window_tokens,
+                safety_margin_tokens=TOOL_LOOP_SAFETY_MARGIN_TOKENS,
+                keep_recent_messages=8,
+            ),
+            max_output_tokens=min(1_600, max(1, token_budget)),
+            checkpoint_store=checkpoint_store,
+            resume_checkpoint=resume_checkpoint,
         )
     except ToolCallingUnsupported as exc:
         result_base.update(status="unavailable", reason=str(exc))
@@ -3801,7 +3832,7 @@ def tools_command(args: argparse.Namespace) -> int:
     """Role tool loop (Phase D): Router requests, Tool Runtime executes."""
     import time as _time
     from ai_team.tool_runtime import (
-        ToolAudit, ToolContext, Turn, run_tool_loop,
+        ContextPolicy, ToolAudit, ToolContext, Turn, run_tool_loop,
     )
     from ai_team.tool_sets import build_default_registry, policy_for_role
 
@@ -3854,6 +3885,12 @@ def tools_command(args: argparse.Namespace) -> int:
         audit=audit, history_sink=_append_history,
         max_iterations=max_iterations, max_tool_calls=max_tool_calls,
         deadline_seconds=deadline_seconds,
+        context_policy=ContextPolicy(
+            context_window_tokens=TOOL_LOOP_DEFAULT_CONTEXT_TOKENS,
+            safety_margin_tokens=TOOL_LOOP_SAFETY_MARGIN_TOKENS,
+            keep_recent_messages=8,
+        ),
+        max_output_tokens=1_200,
     )
     print(f"status={outcome.status} iterations={outcome.iterations} "
           f"tool_calls={outcome.tool_calls_made} "
