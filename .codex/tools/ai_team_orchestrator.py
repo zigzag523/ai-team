@@ -300,6 +300,14 @@ def allowed_plan_paths(plan: str) -> list[str]:
     return sorted(set(collected))
 
 
+def analysis_only_enabled(item: dict) -> bool:
+    """Read trusted mode metadata strictly; malformed persisted values fail closed."""
+    value = item.get("analysis_only", False)
+    if type(value) is not bool:
+        raise RuntimeError("Повреждён флаг analysis_only; безопасное продолжение запрещено.")
+    return value
+
+
 def validate_analysis_only_plan(plan: str) -> list[str]:
     """Validate a report that is explicitly non-executable."""
     try:
@@ -315,7 +323,7 @@ def validate_analysis_only_plan(plan: str) -> list[str]:
 
 def ensure_implementation_action_allowed(item: dict, action: str) -> None:
     """Enforce trusted analysis-only metadata at every implementation entrypoint."""
-    if item.get("analysis_only") is True:
+    if analysis_only_enabled(item):
         raise RuntimeError(
             f"Задача помечена analysis-only; этап «{action}» запрещён. "
             "Исследование завершено без изменений проекта."
@@ -1189,7 +1197,7 @@ def router_plan(root: Path, item: dict, *, research: str = "auto",
     if agents_path.is_file() and not agents_path.is_symlink() and not is_protected_path("AGENTS.md"):
         try: agents_doc = agents_path.read_text(encoding="utf-8")[:12000]
         except (OSError, UnicodeDecodeError): agents_doc = "[AGENTS.md недоступен]"
-    if item.get("analysis_only") is True:
+    if analysis_only_enabled(item):
         output_contract = (
             "Верни аналитический отчёт:\n"
             "1. Понимание задачи и критерии анализа.\n"
@@ -1847,7 +1855,7 @@ def build_plan_prompt(item: dict) -> str:
     project_profile = item.get("project_intelligence") or "Профиль проекта ещё не сформирован; изучи репозиторий read-only."
     project_memory = item.get("project_memory_context") or "Подтверждённая Project Memory пока пуста."
     skill_context = _skill_context(item, "planner")
-    if item.get("analysis_only") is True:
+    if analysis_only_enabled(item):
         output_contract = (
             "ВЕРНИ АНАЛИТИЧЕСКИЙ ОТЧЁТ:\n"
             "1. Понимание задачи и критерии анализа.\n"
@@ -2129,7 +2137,7 @@ def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
             research_meta = None
             source = "codex-explicit"
         try:
-            if item.get("analysis_only") is True:
+            if analysis_only_enabled(item):
                 validate_analysis_only_plan(plan)
             else:
                 validate_execution_scope({**planner_item, "plan": plan}, root)
@@ -2139,7 +2147,7 @@ def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
             last_validation_error = exc
             correction = (
                 _analysis_only_regeneration_note(str(exc))
-                if item.get("analysis_only") is True
+                if analysis_only_enabled(item)
                 else _plan_regeneration_note(str(exc))
             )
             print(
@@ -2206,7 +2214,7 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
     store = TaskStore(root)
     while True:
         item = store.load(item_id)
-        if item.get("analysis_only") is True:
+        if analysis_only_enabled(item):
             if item.get("status") == "planned":
                 item["auto_pipeline_complete"] = True
                 item["error"] = "Analysis-only задача завершена после исследования; implementation stages отключены."
@@ -2440,7 +2448,7 @@ def create_plan(args: argparse.Namespace) -> int:
             print(f"План готов. ID задачи: {item['id']} (источник: {source})")
             print("Репозиторий не изменялся на этапе планирования.")
             print("\n" + plan)
-            if item.get("analysis_only") is True:
+            if analysis_only_enabled(item):
                 print("\nAnalysis-only задача: выполнение, патчи и implementation review отключены.")
             elif allowed_plan_paths(plan):
                 isolate_arg = " --isolate" if item.get("isolate") else ""
