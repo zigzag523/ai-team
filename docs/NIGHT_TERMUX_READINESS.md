@@ -57,7 +57,7 @@ configurations are **NOT VERIFIED** (no device/reboot/live calls allowed by the 
     CLI smoke checks; uses `PYTHON` so a project venv can be selected.
 
 - `tests/test_termux_health.py`
-  - 75 fault-injection/regression tests (see matrix), all passing locally.
+  - 77 fault-injection/regression tests (see matrix), all passing locally.
 
 ## Verification commands and exact results
 
@@ -66,7 +66,7 @@ From the worktree `/workspace/opt/data/AI_TEAM/gpt6-night/termux-reliability`
 
 ```sh
 python -m pytest tests/test_termux_health.py -q
-# 75 passed in ~6s
+# 77 passed in ~12s
 
 python scripts/health_check.py
 # exit 0; Python 3.13; 23 required files; 112 Python files parsed;
@@ -101,6 +101,8 @@ suite and may report the pre-existing watch flakiness. The Termux-specific accep
 | Scenario | Expected | Test |
 |---|---|---|
 | Missing config/state directories | not READY (CONFIGURED/BLOCKED/UNAVAILABLE), no state writes | `test_missing_config_or_state_is_not_ready` |
+| Symlinked task store parent directory | BLOCKED | `test_task_store_parent_symlink_is_blocked` |
+| Setup `--with-tests` missing `requirements-dev.txt` | exit 1, `stage=deps` | `test_setup_with_tests_missing_requirements_exits_1` |
 | Missing `install-boot.sh` in a full checkout | BLOCKED | `test_install_boot_missing_is_blocked` |
 | Missing required file / non-executable / group-writable script (incl. install-boot) | BLOCKED | `test_missing_required_file_is_blocked`, `test_non_executable_script_is_blocked`, `test_group_writable_script_is_blocked`, `test_install_boot_must_be_executable` |
 | Symlinked executable (`setup.sh`), router, `.env`, supervisor state, task, lock, config/state directories | BLOCKED | symlink tests incl. `test_symlink_executable_is_blocked`, `test_router_symlink_is_blocked`, `test_env_symlink_is_blocked`, `test_supervisor_state_symlink_is_blocked`, `test_task_lock_symlink_is_blocked`, `test_config_and_state_directory_symlinks_are_blocked` |

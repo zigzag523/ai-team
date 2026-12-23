@@ -742,6 +742,19 @@ class TaskStoreTests(HealthTestBase):
         self.assertEqual(report["state"], health.BLOCKED)
         self.assertTrue(any("symlink" in e for e in report["errors"]))
 
+    def test_task_store_parent_symlink_is_blocked(self):
+        task_dir = task_directory(self.state, self.project)
+        if task_dir.exists():
+            shutil.rmtree(task_dir)
+        outside = self.base / "real-task-store"
+        outside.mkdir()
+        task_dir.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(outside, task_dir)
+        report = self.collect()
+        self.assertEqual(report["state"], health.BLOCKED)
+        self.assertTrue(any("task store path is a symlink" in e
+                            for e in report["errors"]))
+
     def test_lock_held_by_live_worker_is_not_stale(self):
         directory = task_directory(self.state, self.project)
         directory.mkdir(parents=True, exist_ok=True)
@@ -1128,6 +1141,13 @@ class SetupBootScriptTests(HealthTestBase):
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertIn("Setup completed (--no-start)", first.stdout)
         self.assertIn("Setup completed (--no-start)", second.stdout)
+
+    def test_setup_with_tests_missing_requirements_exits_1(self):
+        root = make_fake_setup_root(self.base)
+        result = self._run_setup(root, "--with-tests", prefix="/usr")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("stage=deps", result.stderr)
+        self.assertIn("requirements-dev.txt", result.stderr)
 
     def test_setup_root_and_project_root_options(self):
         root = make_fake_setup_root(self.base)
