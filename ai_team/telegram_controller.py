@@ -89,6 +89,7 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("queue", "Очередь операций"),
     ("routes", "Маршруты Router"),
     ("routercheck", "Локальная диагностика Router"),
+    ("routererrors", "Последние ошибки Router с фильтром по задаче"),
     ("quota", "Квота Codex"),
     ("doctor", "Диагностика установки"),
     ("new", "Создать задачу через Router"),
@@ -340,6 +341,21 @@ def confirm_keyboard(action: str, task_id: str) -> dict[str, Any]:
     ]}
 
 
+def _router_event_diagnostic_detail(payload: dict[str, Any]) -> str:
+    """Format the allow-listed structured diagnostic attached to a runtime event."""
+    record = payload.get("diagnostic")
+    if not isinstance(record, dict):
+        records = payload.get("diagnostics")
+        record = records[-1] if isinstance(records, list) and records else None
+    if not isinstance(record, dict):
+        return ""
+    try:
+        from ai_team.router_diagnostics import format_error
+        return format_error(record).splitlines()[0][:260]
+    except (TypeError, ValueError):
+        return ""
+
+
 def task_summary(item: dict[str, Any]) -> str:
     title = str(item.get("title") or "Без названия")[:180]
     lines = [f"📌 {title}", f"ID: {item.get('id')}", f"Статус: {item.get('status', '?')}"]
@@ -352,6 +368,20 @@ def task_summary(item: dict[str, Any]) -> str:
         lines.append("Файлы diff: " + ", ".join(str(x) for x in item["router_patch_paths"][:20]))
     if item.get("error"):
         lines.extend(["", "⚠️ Последняя ошибка:", str(item["error"])[:900]])
+    try:
+        from ai_team.router_diagnostics import format_error, read_errors
+        task_id = item.get("id")
+        diagnostics = (
+            read_errors(task_id=task_id, limit=3)
+            if isinstance(task_id, str) and task_id else []
+        )
+        if diagnostics:
+            lines.extend(["", "🧭 Диагностика Router (история задачи):"])
+            for record in reversed(diagnostics):
+                lines.append(format_error(record)[:900])
+    except Exception:
+        # Old task files and unavailable diagnostic history remain readable.
+        pass
     if item.get("plan"):
         lines.extend(["", "План:", str(item["plan"])[:1500]])
     if item.get("execution_report"):
@@ -1537,7 +1567,7 @@ class Controller:
         router_detail = ""
         if last_router:
             router_payload = last_router.get("payload") if isinstance(last_router.get("payload"), dict) else {}
-            router_detail = str(
+            router_detail = _router_event_diagnostic_detail(router_payload) or str(
                 router_payload.get("error")
                 or (str(router_payload.get("provider") or "") + "/" + str(router_payload.get("model") or "")).strip("/")
             )
@@ -1597,7 +1627,7 @@ class Controller:
             lines.append("Событий для этого фильтра нет.")
         for event in selected:
             payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
-            detail = (
+            detail = _router_event_diagnostic_detail(payload) or (
                 payload.get("error") or payload.get("title") or payload.get("stage")
                 or payload.get("agent") or payload.get("reason") or payload.get("state") or ""
             )
@@ -1698,7 +1728,9 @@ class Controller:
                         else "⏸"
                     )
                     title = str(payload.get("title") or event.get("task_id") or "Задача")
-                    detail = str(payload.get("error") or payload.get("reason") or payload.get("stage") or "")
+                    detail = _router_event_diagnostic_detail(payload) or str(
+                        payload.get("error") or payload.get("reason") or payload.get("stage") or ""
+                    )
                     lines.append(f"{icon} {title[:100]} · {kind}")
                     if detail:
                         lines.append(detail[:220])
@@ -2216,6 +2248,12 @@ class Controller:
                 self.show_routes(chat_id)
             elif command == "/routercheck":
                 self.show_router_diagnostics(chat_id)
+            elif command == "/routererrors":
+                requested_task = text.partition(" ")[2].strip()
+                if requested_task and not TASK_ID_RE.fullmatch(requested_task):
+                    self.api.send(chat_id, "ID задачи должен состоять из 10 шестнадцатеричных символов.")
+                else:
+                    self._show_router_errors(chat_id, requested_task or None)
             elif command == "/quota":
                 self._perform(chat_id, None, "Читаю квоту Codex", "quota", timeout=30)
             elif command == "/doctor":
@@ -2223,7 +2261,7 @@ class Controller:
             elif command == "/new":
                 self._new_task(chat_id)
             else:
-                self.api.send(chat_id, "Команды: /start, /help, /dashboard, /status, /events, /autonomy, /tasks, /list, /models, /agents, /github, /stats, /queue, /routes, /routercheck, /quota, /doctor, /new, /cancel")
+                self.api.send(chat_id, "Команды: /start, /help, /dashboard, /status, /events, /autonomy, /tasks, /list, /models, /agents, /github, /stats, /queue, /routes, /routercheck, /routererrors, /quota, /doctor, /new, /cancel")
             return
         if self.pending_repo_add:
             self.pending_repo_add = False
@@ -2294,6 +2332,38 @@ class Controller:
         output = _redact_secrets(output)
         title = "🧭 Диагностика Router (без API-запросов)\n\n" if code == 0 else "⚠️ Диагностика Router не завершена\n\n"
         self._reply(chat_id, message_id, title + (output or "Нет вывода."), main_keyboard())
+        return code
+
+    def _show_router_errors(
+        self, chat_id: int, task_id: str | None = None,
+    ) -> int:
+        """Display local, read-only provider error history; no provider probes."""
+        script = TEAM_ROOT / "llm_router.py"
+        command = [
+            sys.executable, str(script), "errors", "--limit", "5",
+        ]
+        if task_id is not None:
+            command.extend(["--task-id", task_id])
+        try:
+            proc = subprocess.run(
+                command, cwd=self.root, capture_output=True, text=True,
+                timeout=30, check=False,
+            )
+            code = proc.returncode
+            output = "\n".join(
+                part.strip() for part in (proc.stdout, proc.stderr) if part and part.strip()
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            code, output = 1, f"Диагностика недоступна ({type(exc).__name__})."
+        output = _redact_secrets(output)[:3400]
+        title = "🧭 Последние ошибки Router\n\n"
+        if task_id:
+            title = f"🧭 Ошибки задачи {task_id}\n\n"
+        self._reply(
+            chat_id, None,
+            title + (output or "Подходящих диагностических записей нет."),
+            main_keyboard(),
+        )
         return code
 
     # ------------------------------------------------------------------

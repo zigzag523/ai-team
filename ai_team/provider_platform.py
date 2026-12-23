@@ -216,6 +216,7 @@ class AdapterError(ProviderPlatformError):
         error_type: str | None = None,
         generation_id: str | None = None,
         rate_limits: dict[str, Any] | None = None,
+        finish_reason: str | None = None,
     ) -> None:
         # A custom adapter must never leak a credential-shaped message: replace
         # it wholesale instead of trying to redact parts of it.
@@ -233,6 +234,7 @@ class AdapterError(ProviderPlatformError):
         self.error_type = _safe_diag_text(error_type, 80)
         self.generation_id = _safe_diag_text(generation_id, 80)
         self.rate_limits = _safe_rate_limits(rate_limits)
+        self.finish_reason = _safe_diag_text(finish_reason, 80)
 
     @property
     def request_id(self) -> str | None:
@@ -617,15 +619,22 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             # and every other transport error are uncertain because the
             # request may already have reached the provider.
             category, uncertain = network_error_classification(exc, sent=sent)
+            transport_cause = getattr(exc, "reason", None) or exc
             raise AdapterError(
                 "Provider request timed out; remote completion may be unknown."
                 if category == "timeout_uncertain" else "Provider network request failed.",
                 category=category, transient=True, uncertain_result=uncertain,
+                error_type=type(transport_cause).__name__,
             ) from None
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except UnicodeDecodeError:
             raise AdapterError(
-                "Provider returned malformed JSON.", category="invalid_response",
-                uncertain_result=sent,
+                "Provider returned invalid text encoding.", category="encoding_error",
+                uncertain_result=sent, error_type="UnicodeDecodeError",
+            ) from None
+        except json.JSONDecodeError:
+            raise AdapterError(
+                "Provider returned malformed JSON.", category="malformed_json",
+                uncertain_result=sent, error_type="JSONDecodeError",
             ) from None
 
     def _headers(self, api_key: str) -> dict[str, str]:
@@ -715,13 +724,31 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise AdapterError(
                 "Provider response did not contain a completion choice.",
-                category="invalid_response", uncertain_result=True,
+                category="missing_choices", uncertain_result=True,
             )
         message = choices[0].get("message")
-        if not isinstance(message, dict) or "content" not in message:
+        if not isinstance(message, dict):
             raise AdapterError(
                 "Provider completion message had an invalid structure.",
-                category="invalid_response", uncertain_result=True,
+                category="unsupported_format", uncertain_result=True,
+            )
+        finish = choices[0].get("finish_reason")
+        finish_safe = _safe_diag_text(finish, 80)
+        refusal = message.get("refusal")
+        if (
+            finish_safe is not None
+            and finish_safe.lower() in {"content_filter", "safety", "blocked", "safety_block"}
+        ) or (isinstance(refusal, str) and bool(refusal.strip())):
+            raise AdapterError(
+                "Provider blocked the completion by its content safety policy.",
+                category="content_safety_block", uncertain_result=True,
+                finish_reason=finish_safe,
+            )
+        if "content" not in message:
+            raise AdapterError(
+                "Provider completion message had an invalid structure.",
+                category="unsupported_format", uncertain_result=True,
+                finish_reason=finish_safe,
             )
         content = message.get("content")
         if isinstance(content, list):
@@ -760,9 +787,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         request_id = response.get("id")
         if not isinstance(request_id, str) or len(request_id) > 160:
             request_id = None
-        finish = choices[0].get("finish_reason")
-        if not isinstance(finish, str):
-            finish = None
+        finish = finish_safe
         raw_message: Mapping[str, Any] | None = None
         if tool_calls and isinstance(message, dict):
             raw_message = {
@@ -1507,7 +1532,15 @@ class ProviderRegistry:
                     provider, key, request, opener, model, dispatch_guard=dispatch_guard,
                 )
             return adapter.complete(provider, key, request, opener, model)
-        except AdapterError:
+        except AdapterError as exc:
+            # ProviderRegistry is the common boundary for every protocol.
+            # Attach only bounded routing metadata; never copy request content.
+            if getattr(exc, "provider", None) is None:
+                exc.provider = provider_id
+            if getattr(exc, "model", None) is None:
+                exc.model = request.model
+            if getattr(exc, "phase", None) is None:
+                exc.phase = "adapter_complete"
             raise
         except Exception as exc:
             # The adapter was already invoked for a completion POST. Unless
@@ -1520,11 +1553,15 @@ class ProviderRegistry:
                 category, uncertain = network_error_classification(exc, sent=True)
             else:
                 category, uncertain = "adapter_error", True
-            raise AdapterError(
+            wrapped = AdapterError(
                 "Provider adapter failed without a safe diagnostic.",
                 category=category, transient=uncertain or category == "network",
-                uncertain_result=uncertain,
-            ) from None
+                uncertain_result=uncertain, error_type=type(exc).__name__,
+            )
+            wrapped.provider = provider_id
+            wrapped.model = request.model
+            wrapped.phase = "adapter_complete"
+            raise wrapped from None
 
     def cancel(self, provider_id: str, request_id: str) -> bool:
         provider = self.provider(provider_id)

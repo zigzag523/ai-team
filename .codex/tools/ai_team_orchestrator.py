@@ -727,8 +727,37 @@ def _router_generate_ex(
         RouterTransientError, classify_router_error, is_uncertain_router_error,
         router_error_record, safe_error_summary,
     )
+    from ai_team.router_diagnostics import normalize_error as normalize_router_diagnostic
     from ai_team.router_policy import approved_routes_for_role, restrict_router_config
     from llm_router import ModelRouter, load_config
+
+    failure_diagnostics: list[dict[str, Any]] = []
+
+    def capture_router_diagnostic(
+        error: BaseException, route: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        try:
+            has_metadata = route is not None or any(
+                getattr(error, name, None) is not None
+                for name in ("provider", "model", "status", "category",
+                             "provider_code", "error_type", "finish_reason")
+            )
+            if not has_metadata:
+                return None
+            record = normalize_router_diagnostic(
+                error,
+                provider=str(route.get("provider")) if route else None,
+                model=str(route.get("model")) if route else None,
+                role=role,
+                task_id=task_id,
+                phase="router_generation",
+            )
+            failure_diagnostics.append(record)
+            del failure_diagnostics[:-3]
+            return record
+        except (TypeError, ValueError):
+            # Diagnostics are observational only; they must never change routing.
+            return None
 
     def emit_router_event(kind: str, error: str = "", **details: Any) -> None:
         if not task_id:
@@ -737,10 +766,19 @@ def _router_generate_ex(
             EventStore(TaskStore(root).directory / "runtime").emit(
                 kind,
                 task_id=task_id,
-                payload={"agent": role, "error": error[:700], **details},
+                payload={"agent": role, "error": str(error or "")[:700], **details},
             )
         except (OSError, RuntimeError, ValueError):
             return
+
+    def emit_router_failure(message: str) -> None:
+        details: dict[str, Any] = {}
+        if failure_diagnostics:
+            details = {
+                "diagnostic": failure_diagnostics[-1],
+                "diagnostics": list(failure_diagnostics),
+            }
+        emit_router_event("router.failed", message, **details)
 
     emit_router_event("router.requested")
     root_text = str(_SCRIPT_ROOT)
@@ -796,12 +834,17 @@ def _router_generate_ex(
                     # Передаём только при явном запросе (например, живой пинг
                     # acceptance): привычная форма вызова для остальных не меняется.
                     generate_kwargs["timeout_seconds"] = timeout_seconds
+                if task_id:
+                    # The orchestrator already knows the durable task ID; keep the
+                    # Router journal correlated with this exact task/run.
+                    generate_kwargs["task_id"] = task_id
                 result = ModelRouter(config=one).generate(
                     role, prompt, system=system, max_output_tokens=max_output_tokens,
                     **generate_kwargs,
                 )
             except Exception as exc:
                 classified = classify_router_error(exc)
+                capture_router_diagnostic(classified or exc, route=route)
                 # An uncertain transmitted request is terminal at every
                 # layer: never repeat it on this route, never fall back to
                 # another route/provider (including OpenRouter -> direct
@@ -885,19 +928,21 @@ def _router_generate_ex(
                     out_tokens if isinstance(out_tokens, int) else None)
         raise RouterCooldownError("; ".join(failures) or "Все разрешённые бесплатные модели временно недоступны.")
     except RouterPausedError as exc:
-        emit_router_event("router.failed", str(exc))
+        emit_router_failure(str(exc))
         raise
     except RouterSafetyError as exc:
+        capture_router_diagnostic(exc)
         record = router_error_record(exc) or {}
         message = f"ROUTER_STOP:{record.get('code', 'router_safety_stop')}:{safe_error_summary(exc)}"
-        emit_router_event("router.failed", message)
+        emit_router_failure(message)
         raise RouterPausedError(message) from None
     except Exception as exc:
         if isinstance(exc, RouterCooldownError) or exc.__class__.__name__ in {"RouterBudgetError", "RouterPolicyError"}:
             message = str(exc)
         else:
             message = f"Router не выполнил запрос ({exc.__class__.__name__}); Codex fallback запрещён."
-        emit_router_event("router.failed", message)
+        capture_router_diagnostic(exc)
+        emit_router_failure(message)
         raise RouterPausedError(message) from None
     finally:
         if ticket is not None and not settled:

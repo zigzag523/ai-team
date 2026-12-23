@@ -41,6 +41,11 @@ from ai_team.provider_platform import (
     SecretResolver, configured_provider_ids, configured_key_names,
     extract_http_diagnostics, network_error_classification,
 )
+from ai_team.router_diagnostics import (
+    format_error as format_router_error,
+    read_errors as read_router_errors,
+    record_router_error,
+)
 
 # API credentials are deliberately environment-only in the standalone release.
 # No helper module is imported from the target project or another application.
@@ -987,6 +992,8 @@ class ModelRouter:
             # other transport failure after the POST was handed to the
             # opener may already have reached the provider.
             category, uncertain = network_error_classification(exc, sent=True)
+            transport_cause = getattr(exc, "reason", None) or exc
+            error_type = type(transport_cause).__name__
             if category == "timeout_uncertain":
                 message = "тайм-аут; результат запроса может быть неизвестен"
             elif uncertain:
@@ -998,9 +1005,11 @@ class ModelRouter:
             raise ProviderError(
                 provider, message, True,
                 category=category, uncertain_result=uncertain,
+                error_type=error_type,
             ) from None
         except (TimeoutError, OSError, http.client.HTTPException) as exc:
             category, uncertain = network_error_classification(exc, sent=True)
+            error_type = type(exc).__name__
             if category == "timeout_uncertain":
                 message = "тайм-аут; результат запроса может быть неизвестен"
             elif uncertain:
@@ -1010,18 +1019,29 @@ class ModelRouter:
             raise ProviderError(
                 provider, message, True,
                 category=category, uncertain_result=uncertain,
+                error_type=error_type,
             ) from None
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except UnicodeDecodeError:
             raise ProviderError(
-                provider, "провайдер вернул невалидный JSON",
-                category="invalid_response", uncertain_result=True,
+                provider, "провайдер вернул некорректную кодировку",
+                category="encoding_error", uncertain_result=True,
+                error_type="UnicodeDecodeError",
+            ) from None
+        except json.JSONDecodeError:
+            raise ProviderError(
+                provider, "провайдер вернул некорректный JSON",
+                category="malformed_json", uncertain_result=True,
+                error_type="JSONDecodeError",
             ) from None
 
     def _call_legacy(self, provider: str, model: str, prompt: str, system: str, max_output: int, timeout: int) -> tuple[str, int | None, int | None, int | None]:
         meta = PROVIDERS[provider]
         key = self.keys.get(meta["key"])
         if not key:
-            raise ProviderError(provider, "API-ключ не настроен")
+            raise ProviderError(
+                provider, "API-ключ не настроен", category="provider_configuration",
+                error_type="MissingCredentials",
+            )
         if meta["kind"] == "gemini":
             contents = [{"role": "user", "parts": [{"text": prompt}]}]
             body = {"contents": contents, "generationConfig": {"maxOutputTokens": max_output}}
@@ -1067,10 +1087,15 @@ class ModelRouter:
             if block_reason:
                 details.append(f"blockReason={block_reason}")
 
+            safety_blocked = bool(block_reason) or any(
+                reason and ("SAFETY" in reason.upper() or "BLOCK" in reason.upper())
+                for reason in reasons
+            )
             raise ProviderError(
                 meta["label"],
                 "модель не вернула текст (" + "; ".join(details) + ")",
-                category="invalid_response", uncertain_result=True,
+                category="content_safety_block" if safety_blocked else "empty_response",
+                uncertain_result=True,
                 input_tokens=inp,
                 output_tokens=out,
                 total_tokens=total,
@@ -1097,7 +1122,7 @@ class ModelRouter:
         if not isinstance(choices, list) or not choices:
             raise ProviderError(
                 meta["label"], "ответ не содержит choices",
-                category="invalid_response", uncertain_result=True,
+                category="missing_choices", uncertain_result=True,
                 input_tokens=inp, output_tokens=out, total_tokens=total,
             )
         choice = choices[0] if isinstance(choices[0], dict) else {}
@@ -1111,7 +1136,7 @@ class ModelRouter:
         if not text.strip():
             raise ProviderError(
                 meta["label"], "пустой ответ модели",
-                category="invalid_response", uncertain_result=True,
+                category="empty_response", uncertain_result=True,
                 input_tokens=inp, output_tokens=out, total_tokens=total,
                 finish_reason=finish_reason,
             )
@@ -1284,6 +1309,7 @@ class ModelRouter:
                     getattr(exc, "generation_id", None) or getattr(exc, "request_id", None)
                 ),
                 rate_limits=getattr(exc, "rate_limits", None) or {},
+                finish_reason=getattr(exc, "finish_reason", None),
                 model=model,
             ) from None
         except ProviderPlatformError as exc:
@@ -1546,6 +1572,17 @@ class ModelRouter:
                     # Pre-dispatch key availability check (secret resolution).
                     self.provider_registry._api_key(definition)
                 except ProviderPlatformError as exc:
+                    # Configuration/key resolution failure is recorded without
+                    # forwarding the exception text or any secret-shaped value.
+                    error = ProviderError(
+                        provider, "Provider credentials or configuration are unavailable.",
+                        category="provider_configuration", model=model,
+                        error_type="ProviderConfigurationError",
+                    )
+                    record_router_error(
+                        error, provider=provider, model=model, role=role,
+                        task_id=task_id, phase="credential_resolution",
+                    )
                     failures.append(f"{provider}: {str(exc)[:160]}")
                     continue
                 billing = definition.get("billing_type", "unknown")
@@ -1576,6 +1613,15 @@ class ModelRouter:
             else:
                 key_name = PROVIDERS[provider]["key"]
                 if not self.keys.get(key_name):
+                    error = ProviderError(
+                        provider, "API-ключ не настроен",
+                        category="provider_configuration", model=model,
+                        error_type="MissingCredentials",
+                    )
+                    record_router_error(
+                        error, provider=provider, model=model, role=role,
+                        task_id=task_id, phase="credential_resolution",
+                    )
                     failures.append(f"{provider}: ключ не настроен")
                     continue
                 billing = "free"
@@ -1639,6 +1685,15 @@ class ModelRouter:
                 except ProviderError as exc:
                     if getattr(exc, "model", None) is None:
                         exc.model = _safe_diag_value(model, 120)
+                    try:
+                        record_router_error(
+                            exc, provider=provider, model=model, role=role,
+                            task_id=task_id, phase="provider_completion",
+                        )
+                    except Exception:
+                        # Diagnostics must never alter routing, budget settlement,
+                        # paid authorization, or the uncertain-result barrier.
+                        pass
                     actual = _reported_usage_total(
                         exc.input_tokens, exc.output_tokens, exc.total_tokens
                     )
@@ -2329,24 +2384,45 @@ def show_usage() -> int:
     return 0
 
 
-def show_errors() -> int:
-    errors = BudgetLedger().summary().get("errors", [])
-    if not errors:
-        print("No recorded provider errors for the current UTC day.")
+def show_errors(args: argparse.Namespace | None = None) -> int:
+    """Show structured diagnostics plus backward-compatible budget-ledger errors."""
+    args = args or argparse.Namespace(
+        provider=None, model=None, role=None, task_id=None, limit=30,
+    )
+    limit = max(1, min(int(getattr(args, "limit", 30) or 30), 300))
+    filters = {
+        "provider": getattr(args, "provider", None),
+        "model": getattr(args, "model", None),
+        "role": getattr(args, "role", None),
+        "task_id": getattr(args, "task_id", None),
+    }
+    records = read_router_errors(limit=limit, **filters)
+    legacy = BudgetLedger().summary().get("errors", [])
+    for field, expected in filters.items():
+        if expected is not None:
+            legacy = [item for item in legacy if item.get(field) == expected]
+    if not records and not legacy:
+        print("No recorded provider errors match the requested filters.")
         return 0
-    for item in errors[-30:]:
-        scope = "/".join(
-            value for value in (item.get("role"), item.get("project_id"), item.get("task_id"))
-            if isinstance(value, str) and value
-        )
-        provider = item.get("provider") or "unknown-provider"
-        model = item.get("model") or "unknown-model"
-        status = f" HTTP {item['status']}" if item.get("status") else ""
-        print(
-            f"{item.get('at', '?')}  {provider}/{model}{status} "
-            f"[{item.get('category', 'provider_error')}] {scope}"
-        )
-    print("Only bounded metadata is shown; provider response bodies, prompts and API keys are never stored.")
+    print("Router diagnostics:")
+    for item in records:
+        print(format_router_error(item))
+    if legacy:
+        print("\nLegacy budget-ledger errors (compatible history):")
+        for item in legacy[-limit:]:
+            scope = "/".join(
+                value for value in (item.get("role"), item.get("project_id"), item.get("task_id"))
+                if isinstance(value, str) and value
+            )
+            provider = item.get("provider") or "unknown-provider"
+            model = item.get("model") or "unknown-model"
+            status = f" HTTP {item['status']}" if item.get("status") else " HTTP null"
+            print(
+                f"{item.get('at', '?')}  {provider}/{model}{status} "
+                f"[{item.get('category', 'provider_error')}] role/task={scope or 'null'}"
+            )
+    print("\nOnly bounded allow-listed metadata is shown; prompts, response bodies, "
+          "Authorization headers and API keys are never stored.")
     return 0
 
 
@@ -2389,7 +2465,12 @@ def main() -> int:
     limit.add_argument("--name", required=True, choices=("max_output_tokens", "timeout_seconds", "retry_attempts", "max_fallbacks", "daily_request_limit", "daily_token_limit"))
     limit.add_argument("--value", required=True, type=int)
     sub.add_parser("usage", help="показать счётчик запросов, токенов и расходов за UTC-сутки")
-    sub.add_parser("errors", help="показать безопасную историю ошибок провайдеров")
+    errors_cmd = sub.add_parser("errors", help="показать подробную безопасную историю ошибок провайдеров")
+    errors_cmd.add_argument("--provider", help="фильтр по ID провайдера")
+    errors_cmd.add_argument("--model", help="фильтр по model ID")
+    errors_cmd.add_argument("--role", choices=ROLES, help="фильтр по роли")
+    errors_cmd.add_argument("--task-id", help="фильтр по ID задачи")
+    errors_cmd.add_argument("--limit", type=int, default=30, help="число записей, максимум 300")
     ask = sub.add_parser("ask", help="выполнить один текстовый запрос по разрешённым бесплатным маршрутам с fallback")
     ask.add_argument("--role", choices=ROLES, default="general")
     src = ask.add_mutually_exclusive_group(required=True)
@@ -2751,7 +2832,7 @@ def main() -> int:
         set_limit(args.name, args.value)
         return 0
     if args.cmd == "usage": return show_usage()
-    if args.cmd == "errors": return show_errors()
+    if args.cmd == "errors": return show_errors(args)
     if args.cmd == "ask":
         from ai_team.router_policy import load_policy, RouterPolicyError
         if args.prompt_file:

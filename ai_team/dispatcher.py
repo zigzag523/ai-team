@@ -376,6 +376,17 @@ class Dispatcher:
             f"{marker}. Автоматическое продолжение остановлено.",
             min_interval=0.0)
 
+    def _router_diagnostic_summary(self, task_id: str) -> str:
+        """Read the newest safe Router record for a task; never probe providers."""
+        try:
+            from ai_team.router_diagnostics import format_error, read_errors
+            records = read_errors(task_id=task_id, limit=1)
+            if records:
+                return format_error(records[0]).replace("\n", " ")[:520]
+        except Exception:  # noqa: BLE001 — diagnostics must never block dispatch
+            pass
+        return ""
+
     def _notify_pause_once(self, item: dict[str, Any]) -> None:
         task_id = str(item.get("id", ""))
         status = str(item.get("status"))
@@ -385,11 +396,15 @@ class Dispatcher:
         state["paused_notified"][task_id] = status
         _save_dispatcher_state(self.root, state)
         title = str(item.get("title") or task_id)[:80]
-        self._notify(
-            "task_paused",
+        message = (
             f"AI Team: задача «{title}» ({task_id}) поставлена на паузу: {status}. "
-            "Она продолжится автоматически, когда появится разрешённый бесплатный маршрут.",
-            min_interval=0.0)
+            "Она продолжится автоматически, когда появится разрешённый бесплатный маршрут."
+        )
+        if status == "router_paused":
+            diagnostic = self._router_diagnostic_summary(task_id)
+            if diagnostic:
+                message += "\nДиагностика Router: " + diagnostic
+        self._notify("task_paused", message, min_interval=0.0)
 
     def _failure_backoff(self, state: dict[str, Any], task_id: str,
                          now: float) -> float | None:
