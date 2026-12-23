@@ -313,6 +313,15 @@ Baseline main в тот же день упал на другом watch-тест�
 
 ---
 
+### P2-10 — #72 × #69: два независимых диспетчера на одной очереди TaskStore
+
+- **Владелец:** GPT-5 (PR #72) + GPT-1 (watch-all фильтр/приём); решение — GPT-2.
+- **Файлы:** `ai_team/team_coordinator.py:764-817` (leaf: `auto_pipeline=True`, `status="planned"`), `ai_team/agent_dispatch.py:430-465` (спавн отдельного `watch`-процесса), `.codex/tools/ai_team_orchestrator.py:3865-3877` (`watch_all_candidates` берёт все `auto_pipeline=True`, `auto_pipeline_complete!=True`, включая leaf-задачи координатора).
+- **Влияние:** если в проекте запущен штатный `watch-all`, он видит те же leaf-задачи, что и координатор, и пытается их исполнять (гонка двух диспетчеров; per-task flock предотвращает одновременное выполнение, но один из них получает `LockBusyError`/`busy`). При этом admission/лимиты `watch-all` (P1-E, PR #69) не применяются к путям координатора — координатор запускает до `max_parallel` своих `watch`-процессов независимо. Двойная постановка в очередь и обход единого admission — архитектурная неоднозначность ownership очереди.
+- **Рекомендация:** явно развести очереди: либо leaf-задачи координатора помечаются (`coordinator_plan_id` уже есть) и `watch_all_candidates` их исключает, либо координатор использует admission/watch-all как единственный диспетчер; зафиксировать в `docs/COORDINATOR.md` и acceptance gate.
+
+---
+
 ## 7. Независимое решение по каждому PR
 
 | PR | Решение | Основание / обязательные условия |
@@ -320,7 +329,7 @@ Baseline main в тот же день упал на другом watch-тест�
 | **#69** | **ACCEPT FOR NEXT REVIEW** | Единственный PR, который применяется первым и не имеет собственных дефектов в проверенных срезах. На integrated tree его тесты проходят, кроме флейка P2-05 (pre-existing на main) и пересечения с #70 (P1-01 — ответственность #70). Обязателен merge первым; CI — BLOCKED (billing). |
 | **#70** | **NEEDS FIX** | P1-01: удалён заголовок `format_profile`, ломается тест #69 в combined tree. После сохранения legacy-заголовка (или согласованного обновления теста) и зелёного `tests/test_project_intelligence*.py` — ACCEPT FOR NEXT REVIEW. |
 | **#71** | **NEEDS FIX** | P1-03 (manual-reviewed 86% при финальной карточке) и P1-04 (planned = 100% + неверный текущий этап) — ложные сигналы прогресса. P2-01/P2-04 — после согласования с #72/#73. После исправлений и regression-тестов — ACCEPT FOR NEXT REVIEW. |
-| **#72** | **NEEDS FIX** | P1-02 (replay >1000), P1-05 (state внутри repo), P1-06 (fail-open adapter), P1-07 (cancel не durable), P1-08 (разные журналы/типы); P2-01/P2-02. P-09 корректно не заявлен. Merge до исправлений не рекомендуется: координатор — governance-слой. |
+| **#72** | **NEEDS FIX** | P1-02 (replay >1000), P1-05 (state внутри repo), P1-06 (fail-open adapter), P1-07 (cancel не durable), P1-08 (разные журналы/типы); P2-01/P2-02/P2-10. P-09 корректно не заявлен. Merge до исправлений не рекомендуется: координатор — governance-слой. |
 | **#73** | **ACCEPT FOR NEXT REVIEW (библиотека, НЕ включена)** | 45/45 тестов, границы Router Policy/paid guards проверены кодом и тестами; нет runtime wiring, поэтому merge безопасен как изолированная библиотека. Включение в runtime — отдельный gate после `docs/GPT2_INTEGRATION_PLAN.md §5` (mock smoke: 2 free + 1 paid, quota fallback, 401 без paid switch, shared quota concurrency, restart recovery) и исправления **P1-09** (двойной cooldown). P2-04/P2-07/P2-08 — до wiring. |
 
 Merge не выполнялся ни для одного PR. Решение не отменяет обязательные условия AGENTS.md Part-7 §10 (CI, независимое review, отсутствие конфликтов и т.д.).
@@ -357,8 +366,8 @@ Merge не выполнялся ни для одного PR. Решение не
 |---|---|
 | GPT-3 (PR #70) | P1-01: вернуть/сохранить legacy-заголовок `format_profile` или согласовать изменение теста с GPT-1; P2-06 — поправить примечание о Planner wiring. |
 | GPT-4 (PR #71) | P1-03, P1-04 + regression-тесты; P2-01 (fallback parent), P2-04 (приём model events) — после решения GPT-2 по контракту; P2-03 (cached) совместно с GPT-1; P2-05 (флейк) с GPT-1. |
-| GPT-5 (PR #72, #73) | P1-02, P1-05, P1-06, P1-07, P1-08 (журнал/типы), P1-09 (двойной cooldown), P2-01 (parent в leaf), P2-02, P2-04, P2-07, P2-08, P2-09. #73 — подготовить mock smoke по §5 плана. |
-| GPT-1 (PR #69) | P1-01 со стороны теста (согласование с GPT-3), P2-03 (cached_tokens: продюсер в llm_router/orchestrator или убрать заявку), P2-05 (флейк watch-тестов). |
+| GPT-5 (PR #72, #73) | P1-02, P1-05, P1-06, P1-07, P1-08 (журнал/типы), P1-09 (двойной cooldown), P2-01 (parent в leaf), P2-02, P2-04, P2-07, P2-08, P2-09, P2-10. #73 — подготовить mock smoke по §5 плана. |
+| GPT-1 (PR #69) | P1-01 со стороны теста (согласование с GPT-3), P2-03 (cached_tokens: продюсер в llm_router/orchestrator или убрать заявку), P2-05 (флейк watch-тестов), P2-10 (исключить leaf-задачи координатора из `watch_all_candidates` или согласовать единый admission). |
 | GPT-2 | Решение по контракту: единый журнал/типы событий (P1-08), судьба legacy-заголовка (P1-01), приоритеты исправлений и порядок merge; координация #74; ветка/PR с этим документом. |
 
 Связанные issue: #76 (этот отчёт), #74 (общая приёмка миссии), #75/#77/#78/#79/#80 — по владельцам.
