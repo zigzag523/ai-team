@@ -233,6 +233,10 @@ class RuntimeMonitorTests(unittest.TestCase):
         self.assertEqual(30.0, task["stages"]["execute"]["total_seconds"])
         self.assertEqual(100, metrics["measured_router_tokens"])
         self.assertEqual(40, metrics["measured_router_cached_tokens"])
+        detail = metrics["router_model_detail"]["test/model|coder"]
+        self.assertEqual(1, detail["calls"])
+        self.assertEqual(0, detail["failures"])
+        self.assertEqual(2.0, detail["average_latency_seconds"])
 
     def test_task_store_publishes_stage_transitions_to_shared_journal(self) -> None:
         old_state = os.environ.get("XDG_STATE_HOME")

@@ -707,6 +707,7 @@ def event_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
     task_ids: set[str] = set()
     task_outcomes: dict[str, str] = {}
     measured_router_cached_tokens = 0
+    model_agent_stats: dict[tuple[str, str], dict[str, Any]] = {}
 
     def timestamp(event: dict[str, Any]) -> float | None:
         try:
@@ -766,12 +767,21 @@ def event_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
                 if task_id:
                     task_router_failures[task_id] += 1
             key = (task_id, agent)
+            duration = None
             if router_started.get(key):
-                router_latencies.append(max(0.0, at_epoch - router_started[key].pop(0)))
+                duration = max(0.0, at_epoch - router_started[key].pop(0))
+                router_latencies.append(duration)
             if kind == "router.completed":
                 model = str(payload.get("provider") or "") + "/" + str(payload.get("model") or "")
-                if model != "/":
-                    model_usage[model]["calls"] += 1
+                if model == "/":
+                    model = "unknown"
+                stats = model_agent_stats.setdefault((model, agent), {
+                    "calls": 0, "failures": 0, "tokens": 0, "cached_tokens": 0,
+                    "latency_seconds": [],
+                })
+                stats["calls"] += 1
+                if duration is not None:
+                    stats["latency_seconds"].append(duration)
                 tokens = payload.get("total_tokens")
                 cached = payload.get("cached_tokens")
                 if not isinstance(cached, int) or isinstance(cached, bool) or cached < 0:
@@ -780,11 +790,19 @@ def event_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
                     measured_router_tokens += tokens
                     measured_router_calls += 1
                     task_router_tokens[task_id] += tokens
-                    if model != "/":
+                    if model != "unknown":
+                        model_usage[model]["calls"] += 1
                         model_usage[model]["tokens"] += tokens
                 if cached:
+                    stats["cached_tokens"] += cached
                     measured_router_cached_tokens += cached
                     task_router_cached[task_id] += cached
+            else:
+                stats = model_agent_stats.setdefault(("unknown", agent), {
+                    "calls": 0, "failures": 0, "tokens": 0, "cached_tokens": 0,
+                    "latency_seconds": [],
+                })
+                stats["failures"] += 1
         elif kind == "task.failed":
             task_failures += 1
             if task_id:
@@ -848,6 +866,19 @@ def event_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
         ),
         "router_models": dict(model_usage),
         "by_task": by_task,
+        "router_model_detail": {
+            f"{model}|{agent}": {
+                "calls": stats["calls"],
+                "failures": stats["failures"],
+                "tokens": stats["tokens"],
+                "cached_tokens": stats["cached_tokens"],
+                "average_latency_seconds": (
+                    sum(stats["latency_seconds"]) / len(stats["latency_seconds"])
+                    if stats["latency_seconds"] else None
+                ),
+            }
+            for (model, agent), stats in sorted(model_agent_stats.items())
+        },
     }
 
 
