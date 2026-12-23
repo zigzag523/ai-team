@@ -110,8 +110,8 @@ class AnalyticalTaskModeTests(unittest.TestCase):
                      "project_intelligence": "profile"},
                     research="off",
                 )
-            self.assertTrue(result[0].startswith("Планировщик: Router (router/free)\\n\\n"))
-            self.assertTrue(result[0].endswith("## Анализ\\nГотово."))
+            self.assertTrue(result[0].startswith("Планировщик: Router (router/free)\n\n"))
+            self.assertTrue(result[0].endswith("## Анализ\nГотово."))
             self.assertIn("Верни аналитический отчёт", seen["prompt"])
             self.assertNotIn("Разрешённые к изменению файлы — точный список", seen["prompt"])
 
