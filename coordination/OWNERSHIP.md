@@ -69,6 +69,140 @@ This section supersedes prior task-state wording above where it conflicts. GPT-2
 | Router QA tests | GPT-4 | PR #47 OPEN/frozen after GPT-2 static acceptance; offline focused runtime tests required; fresh lock before edits. |
 | AgentResult files | GPT-5 | PR #51 merged; task done; no active lock. |
 | Termux scripts/health/tests | GPT-6 | PR #50 OPEN DRAFT/frozen; checks and physical reboot NOT RUN; fresh lock before edits. |
-| `coordination/**`, `AGENTS.md`, `tests/test_coordination.py` | GPT-1 | COORD-001 remains review/incomplete; four repository-local checks NOT RUN because no Git checkout is mounted. |
+| `coordination/**`, `AGENTS.md`, `tests/test_coordination.py` | GPT-1 | COORD-001 remains review/incomplete; the 2026-12-23 worktree checks pass (see NIGHT SHIFT additions below). |
 
 GPT-2 retains all review and merge authority. No owner may interpret merged historical work or a previous expired lock as authorization for new changes.
+## NIGHT SHIFT — 2026-12-23 ownership additions
+
+These scopes are owned exclusively by the named executor for the stated task. Synchronous overlaps with another active owner are a blocker, not a license to edit.
+
+| Resource | Owner | Scope / task |
+|---|---|---|
+| `docs/night/**` | **GPT-2** | NIGHT-GPT2-ARCH-001 notes |
+| `docs/NIGHT_INTEGRATION_ACCEPTANCE_2026-12-23.md` | **GPT-2** | NIGHT-GPT2-ARCH-001 primary deliverable |
+| `ai_team/router_policy.py` | **GPT-3** | NIGHT-GPT3-ROUTER-001 |
+| `ai_team/router_budget.py` | **GPT-3** | NIGHT-GPT3-ROUTER-001 |
+| `ai_team/router_errors.py` | **GPT-3** | NIGHT-GPT3-ROUTER-001 |
+| `docs/NIGHT_ROUTER_COMPATIBILITY.md` | **GPT-3** | NIGHT-GPT3-ROUTER-001 |
+| `scripts/night/**` | **GPT-4** | NIGHT-GPT4-QA-001 |
+| `tests/night/**` | **GPT-4** | NIGHT-GPT4-QA-001 |
+| `docs/NIGHT_QA_MATRIX.md` | **GPT-4** | NIGHT-GPT4-QA-001 |
+| `.gitignore` | **GPT-4** | NIGHT-GPT4-QA-001 optional report-folder entry only |
+| `ai_team/project_intelligence.py` | **GPT-3** | TRACK-PR-070 |
+| `docs/ARCHITECTURE.md` | **GPT-3** | TRACK-PR-070 |
+| `tests/test_project_intelligence_v2.py` | **GPT-3** | TRACK-PR-070 |
+| `ai_team/progress_dashboard.py` | **GPT-4** | TRACK-PR-071 |
+| `ai_team/telegram_controller.py` | **GPT-4** | TRACK-PR-071; broader Telegram ownership needs handoff |
+| `tests/test_progress_dashboard.py` | **GPT-4** | TRACK-PR-071 |
+| `ai_team/agent_dispatch.py` | **GPT-5** | TRACK-PR-072 |
+| `ai_team/coordination_adapter.py` | **GPT-5** | TRACK-PR-072 |
+| `ai_team/coordination_contracts.py` | **GPT-5** | TRACK-PR-072 |
+| `ai_team/coordination_events.py` | **GPT-5** | TRACK-PR-072 |
+| `ai_team/task_graph.py` | **GPT-5** | TRACK-PR-072 |
+| `ai_team/team_coordinator.py` | **GPT-5** | TRACK-PR-072 |
+| `ai_team/team_supervisor.py` | **GPT-5** | TRACK-PR-072 |
+| `docs/COORDINATOR.md` | **GPT-5** | TRACK-PR-072 |
+| `tests/test_coordination_layer.py` | **GPT-5** | TRACK-PR-072 |
+| `tests/test_termux_health.py` | **GPT-6** | NIGHT-GPT6-TERMUX-001 |
+| `docs/NIGHT_TERMUX_READINESS.md` | **GPT-6** | NIGHT-GPT6-TERMUX-001 |
+| `ai_team/model_catalog.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `ai_team/quota_ledger.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `ai_team/smart_model_manager.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `ai_team/router_adapter.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `ai_team/model_events.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `ai_team/model_report.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `ai_team/model_cli.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `ai_team/telegram_model_bridge.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `tests/test_discovery_registry.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `tests/test_model_catalog.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `tests/test_model_cli.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `tests/test_quota_ledger.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `tests/test_router_adapter.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `tests/test_smart_model_manager.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `docs/GPT2_INTEGRATION_PLAN.md` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `docs/MODEL_CATALOG_SMART_MANAGER.md` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+
+## Machine-readable ownership mirror (all `state.json` entries)
+
+This mirror exists so the human-readable OWNERSHIP.md remains complete for validator checks. The authoritative record is `state.json`.
+
+| Resource | Owner | Exclusive | Status |
+|---|---|---|---|
+| `coordination/**` | GPT-1 | true | active |
+| `AGENTS.md` | GPT-1 | true | active |
+| `.codex/tools/ai_team_orchestrator.py` | ARENA-2 | true | active |
+| `ai_team/dispatcher.py` | ARENA-1 | true | active |
+| `tests/test_ai_team_orchestrator.py` | ARENA-1 | true | active |
+| `tests/test_autonomy3_dispatcher.py` | ARENA-1 | true | active |
+| `tests/test_free_router_guardrails.py` | ARENA-1 | true | active |
+| `ai_team/skills.py` | ARENA-2 | true | active |
+| `tests/test_skills.py` | ARENA-2 | true | active |
+| `skills/**` | ARENA-2 | true | active |
+| `llm_router.py` | GPT-3 | true | review_only |
+| `ai_team/router_cooldowns.py` | GPT-3 | true | reserved |
+| `tests/test_universal_router.py` | GPT-4 | true | review_only |
+| `tests/test_llm_router_usage.py` | GPT-4 | true | review_only |
+| `tests/test_router_reliability.py` | GPT-4 | true | reserved |
+| `scripts/termux/**` | GPT-6 | true | review_only |
+| `scripts/health_check.py` | GPT-6 | true | review_only |
+| `tests/test_completion_regressions.py` | GPT-6 | true | review_only |
+| `ai_team/agent_result.py` | GPT-5 | true | review_only |
+| `tests/test_agent_result.py` | GPT-5 | true | review_only |
+| `tests/test_provider_platform_dispatch_races.py` | GPT-1 | true | active |
+| `ai_team/provider_platform.py` | GPT-3 | true | review_only |
+| `tests/test_provider_platform_security.py` | GPT-1 | true | review_only |
+| `tests/test_coordination.py` | GPT-1 | true | active |
+| `docs/night/**` | GPT-2 | true | active |
+| `docs/NIGHT_INTEGRATION_ACCEPTANCE_2026-12-23.md` | GPT-2 | true | active |
+| `ai_team/router_policy.py` | GPT-3 | true | active |
+| `ai_team/router_budget.py` | GPT-3 | true | active |
+| `ai_team/router_errors.py` | GPT-3 | true | active |
+| `docs/NIGHT_ROUTER_COMPATIBILITY.md` | GPT-3 | true | active |
+| `scripts/night/**` | GPT-4 | true | active |
+| `tests/night/**` | GPT-4 | true | active |
+| `docs/NIGHT_QA_MATRIX.md` | GPT-4 | true | active |
+| `.gitignore` | GPT-4 | true | active |
+| `ai_team/project_intelligence.py` | GPT-3 | true | active |
+| `docs/ARCHITECTURE.md` | GPT-3 | true | active |
+| `tests/test_project_intelligence_v2.py` | GPT-3 | true | active |
+| `ai_team/progress_dashboard.py` | GPT-4 | true | active |
+| `ai_team/telegram_controller.py` | GPT-4 | true | active |
+| `tests/test_progress_dashboard.py` | GPT-4 | true | active |
+| `ai_team/agent_dispatch.py` | GPT-5 | true | active |
+| `ai_team/coordination_adapter.py` | GPT-5 | true | active |
+| `ai_team/coordination_contracts.py` | GPT-5 | true | active |
+| `ai_team/coordination_events.py` | GPT-5 | true | active |
+| `ai_team/task_graph.py` | GPT-5 | true | active |
+| `ai_team/team_coordinator.py` | GPT-5 | true | active |
+| `ai_team/team_supervisor.py` | GPT-5 | true | active |
+| `docs/COORDINATOR.md` | GPT-5 | true | active |
+| `tests/test_coordination_layer.py` | GPT-5 | true | active |
+| `ai_team/model_catalog.py` | GPT-5 | true | active |
+| `ai_team/quota_ledger.py` | GPT-5 | true | active |
+| `ai_team/smart_model_manager.py` | GPT-5 | true | active |
+| `ai_team/router_adapter.py` | GPT-5 | true | active |
+| `ai_team/model_events.py` | GPT-5 | true | active |
+| `ai_team/model_report.py` | GPT-5 | true | active |
+| `ai_team/model_cli.py` | GPT-5 | true | active |
+| `ai_team/telegram_model_bridge.py` | GPT-5 | true | active |
+| `tests/test_discovery_registry.py` | GPT-5 | true | active |
+| `tests/test_model_catalog.py` | GPT-5 | true | active |
+| `tests/test_model_cli.py` | GPT-5 | true | active |
+| `tests/test_quota_ledger.py` | GPT-5 | true | active |
+| `tests/test_router_adapter.py` | GPT-5 | true | active |
+| `tests/test_smart_model_manager.py` | GPT-5 | true | active |
+| `docs/GPT2_INTEGRATION_PLAN.md` | GPT-5 | true | active |
+| `docs/MODEL_CATALOG_SMART_MANAGER.md` | GPT-5 | true | active |
+| `tests/test_termux_health.py` | GPT-6 | true | active |
+| `docs/NIGHT_TERMUX_READINESS.md` | GPT-6 | true | active |
+
+## Duplicate ownership scan — 2026-12-23T16:50:00Z
+
+- **Only one in-progress task has an active lock:** `NIGHT-GPT1-COORD-001` (GPT-1, Hub #45 claim `8000478553`). No other task is `in_progress` or locked.
+- **Zero exclusive ownership overlaps with different owners.** The validator and the ownership mirror agree on this.
+- Overlapping non-done scopes are **parent/child or PR-umbrella records**, not simultaneous active ownership:
+  - `RTR-02`/`RTR-05`/`RTR-07` (review, frozen PR #49) + `RTR-NOTSENT-001` (review, canonical PR #49) + `NIGHT-GPT3-ROUTER-001` (ready night audit) all touch `llm_router.py`/Router policy files. They are parts of one frozen PR and one night audit; only one executor may work that scope at a time.
+  - `TERMUX-A-01`…`TERMUX-A-06` (review, frozen PR #50) + `NIGHT-GPT6-TERMUX-001` (ready night audit) all touch `scripts/termux/**` and the shared Termux health tests. They are umbrella/subtask and night-audit records; the night task is the active executor scope when claimed.
+  - `COORD-001` (review, umbrella) + `NIGHT-GPT1-COORD-001` (in_progress, canonical PR #46) is the umbrella/task relationship, not two concurrent owners.
+  - `TRACK-PR-070/071/072` are blocked/frozen and do not overlap the active night task scopes for their PRs.
+- **Rule:** when a lock is active on a resource, any other task touching it must be blocked or explicitly handed off. The registry has no duplicate active lock today; this scan should be re-run after every new lock.

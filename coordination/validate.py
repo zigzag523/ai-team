@@ -185,6 +185,31 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
             errors.append(f"{ident}: dependencies must be a list")
         if not isinstance(item.get("prs"), list):
             errors.append(f"{ident}: prs must be a list")
+        for scope_label, scopes in (
+            ("allowed_scope", item.get("allowed_scope")),
+            ("forbidden_scope", item.get("forbidden_scope")),
+        ):
+            if not isinstance(scopes, list):
+                continue
+            string_scopes = [scope for scope in scopes if isinstance(scope, str)]
+            if any(not isinstance(scope, str) or not scope.strip() for scope in scopes):
+                errors.append(f"{ident}: {scope_label} contains an empty or non-string path")
+            if len(string_scopes) != len(set(string_scopes)):
+                errors.append(f"{ident}: {scope_label} contains duplicate paths")
+        if isinstance(item.get("allowed_scope"), list) and isinstance(item.get("forbidden_scope"), list):
+            for allowed in item["allowed_scope"]:
+                if not isinstance(allowed, str):
+                    continue
+                for forbidden in item["forbidden_scope"]:
+                    if not isinstance(forbidden, str):
+                        continue
+                    if _scope_matches(allowed, forbidden) or _scope_matches(forbidden, allowed):
+                        errors.append(
+                            f"{ident}: allowed_scope {allowed} overlaps forbidden_scope {forbidden}"
+                        )
+        for dependency in item.get("dependencies", []) if isinstance(item.get("dependencies"), list) else []:
+            if not isinstance(dependency, str) or not dependency.strip():
+                errors.append(f"{ident}: dependencies contains an empty or non-string task ID")
         if _parse_datetime(item.get("updated_at")) is None:
             errors.append(f"{ident}: updated_at must be an ISO-8601 timestamp with timezone")
         commit = item.get("commit")
@@ -212,7 +237,7 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
                 if expires is None:
                     errors.append(f"{ident}: lock expires_at must be timezone-aware ISO-8601")
                 elif expires <= now:
-                    warnings.append(f"{ident}: task lock has expired; GPT-1 must revalidate before work resumes")
+                    errors.append(f"{ident}: task lock has expired; GPT-1 must revalidate before work resumes")
         elif lock is not None:
             errors.append(f"{ident}: only in_progress tasks may hold an active lock")
 
@@ -299,6 +324,13 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
             errors.append(f"PR #{number}: changed_files must describe the actual PR scope")
         if item.get("state") == "open" and item.get("ownership_checked") is not True:
             errors.append(f"PR #{number}: open PR must declare ownership_checked")
+        if item.get("state") == "open":
+            if _parse_datetime(item.get("head_sha_checked_at")) is None:
+                errors.append(f"PR #{number}: open PR must include head_sha_checked_at")
+            if item.get("head_sha_semantics") not in ("live_head", "last_verified_snapshot"):
+                errors.append(
+                    f"PR #{number}: head_sha_semantics must be 'live_head' or 'last_verified_snapshot'"
+                )
         if item.get("number") == 46:
             if _parse_datetime(item.get("head_sha_checked_at")) is None:
                 errors.append("PR #46: head_sha_checked_at must be a timezone-aware ISO-8601 timestamp")
@@ -309,6 +341,9 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
             if not isinstance(file_owners, dict) or set(file_owners) != set(changed):
                 errors.append(f"PR #{number}: file_owners must identify every changed file exactly once")
             else:
+                for path, owner in file_owners.items():
+                    if owner not in known_participants:
+                        errors.append(f"PR #{number}: file owner {owner!r} is not a known participant")
                 raw_exceptions = item.get("ownership_exceptions", [])
                 if not isinstance(raw_exceptions, list):
                     errors.append(f"PR #{number}: ownership_exceptions must be a list")
@@ -336,10 +371,19 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
                             f"registry={actual_owner}, PR record={declared_owner}"
                         )
 
+                    # Merged PRs are historical records. Their old task may be
+                    # done and their scope/forbidden rules no longer describe
+                    # an active edit; still require a unique file owner above.
+                    is_merged = item.get("state") == "merged"
                     exception = exceptions.get(path)
-                    exception_valid = _valid_pr_scope_exception(number, path, exception, linked_task)
-                    if exception is not None and not exception_valid:
-                        errors.append(f"PR #{number}: {path} has an invalid or out-of-date ownership exception")
+                    if is_merged:
+                        exception_valid = True
+                    else:
+                        exception_valid = _valid_pr_scope_exception(number, path, exception, linked_task)
+                        if exception is not None and not exception_valid:
+                            errors.append(
+                                f"PR #{number}: {path} has an invalid or out-of-date ownership exception"
+                            )
                     in_allowed_scope = (
                         isinstance(allowed_scope, list)
                         and any(_scope_matches(scope, path) for scope in allowed_scope)
@@ -348,22 +392,22 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
                         isinstance(forbidden_scope, list)
                         and any(_scope_matches(scope, path) for scope in forbidden_scope)
                     )
-                    if not in_allowed_scope and not exception_valid:
+                    if not is_merged and not in_allowed_scope and not exception_valid:
                         errors.append(
                             f"PR #{number}: changed file {path} is outside task "
                             f"{item.get('task_id')} allowed_scope"
                         )
-                    if in_forbidden_scope and not exception_valid:
+                    if not is_merged and in_forbidden_scope and not exception_valid:
                         errors.append(
                             f"PR #{number}: changed file {path} matches task "
                             f"{item.get('task_id')} forbidden_scope"
                         )
-                    if actual_owner and assignee and actual_owner != assignee and not exception_valid:
+                    if not is_merged and actual_owner and assignee and actual_owner != assignee and not exception_valid:
                         errors.append(
                             f"PR #{number}: {path} is owned by {actual_owner}, not task assignee "
                             f"{assignee}, and has no documented ownership exception"
                         )
-                    if exception_valid:
+                    if exception_valid and exception is not None:
                         warnings.append(
                             f"PR #{number}: {path} uses documented {exception.get('status')} exception "
                             f"({exception.get('reason')})"

@@ -25,7 +25,16 @@ def valid_state():
             "issue": 45,
             "url": "https://github.com/zigzag523/ai-team/issues/45",
         },
-        "participants": ["GPT-1", "GPT-2"],
+        "participants": [
+            "GPT-1",
+            "GPT-2",
+            "GPT-3",
+            "GPT-4",
+            "GPT-5",
+            "GPT-6",
+            "ARENA-1",
+            "ARENA-2",
+        ],
         "tasks": [{
             "id": "TEST-001",
             "title": "Test task",
@@ -79,6 +88,8 @@ def add_pr(state, number, path, owner, exceptions=None):
         "task_id": task["id"],
         "url": f"https://github.com/zigzag523/ai-team/pull/{number}",
         "ownership_checked": True,
+        "head_sha_checked_at": "2026-12-23T16:45:00Z",
+        "head_sha_semantics": "live_head",
         "file_owners": {path: owner},
         "ownership_exceptions": exceptions or [],
     })
@@ -210,7 +221,7 @@ class CoordinationValidationTests(unittest.TestCase):
         })
         self.assert_invalid(state, "PR #99")
 
-    def test_expired_lock_is_reported_as_warning(self):
+    def test_expired_lock_is_rejected_as_error(self):
         state = valid_state()
         state["tasks"][0]["status"] = "in_progress"
         state["tasks"][0]["lock"] = {
@@ -220,8 +231,21 @@ class CoordinationValidationTests(unittest.TestCase):
             "expires_at": "2026-12-21T16:00:00Z",
         }
         errors, warnings = validate_state(state, now=NOW)
+        self.assertTrue(any("lock has expired" in item for item in errors), errors)
+        self.assertNotIn("lock has expired", warnings)
+
+    def test_unexpired_lock_is_accepted(self):
+        state = valid_state()
+        state["tasks"][0]["status"] = "in_progress"
+        state["tasks"][0]["lock"] = {
+            "owner": "GPT-1",
+            "confirmed_by": "GPT-1",
+            "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
+            "expires_at": "2026-12-21T17:30:00Z",
+        }
+        errors, warnings = validate_state(state, now=NOW)
         self.assertEqual(errors, [])
-        self.assertTrue(any("lock has expired" in item for item in warnings), warnings)
+        self.assertEqual(warnings, [])
 
 
     def test_pr_scope_accepts_exact_allowed_file(self):
@@ -280,7 +304,6 @@ class CoordinationValidationTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
         legacy26 = valid_state()
-        legacy26["participants"].append("GPT-3")
         legacy26_task = legacy26["tasks"][0]
         legacy26_task["id"] = "ROUTER-26-PORT"
         legacy26_task["status"] = "blocked"
@@ -355,6 +378,127 @@ class CoordinationValidationTests(unittest.TestCase):
             "reason": "PR #42 contains an already-submitted historical diff.",
         }])
         errors, _warnings = validate_state(historical, now=NOW)
+        self.assertEqual(errors, [])
+
+
+    def test_duplicate_allowed_scope_entries_rejected(self):
+        state = valid_state()
+        state["tasks"][0]["allowed_scope"] = ["tests/test_example.py", "tests/test_example.py"]
+        self.assert_invalid(state, "allowed_scope contains duplicate paths")
+
+    def test_empty_allowed_scope_entry_rejected(self):
+        state = valid_state()
+        state["tasks"][0]["allowed_scope"] = [""]
+        self.assert_invalid(state, "allowed_scope contains an empty or non-string path")
+
+    def test_non_string_scope_entry_rejected(self):
+        state = valid_state()
+        state["tasks"][0]["allowed_scope"] = [["tests/**"]]
+        self.assert_invalid(state, "allowed_scope contains an empty or non-string path")
+
+    def test_allowed_forbidden_overlap_rejected(self):
+        state = valid_state()
+        state["tasks"][0]["allowed_scope"] = ["tests/**"]
+        state["tasks"][0]["forbidden_scope"] = ["tests/private/**"]
+        self.assert_invalid(state, "overlaps forbidden_scope")
+
+    def test_merged_pr_skips_active_scope_exception(self):
+        state = valid_state()
+        task = state["tasks"][0]
+        task["id"] = "RECOVERY-042"
+        task["assignee"] = "ARENA-1"
+        task["status"] = "done"
+        task["allowed_scope"] = ["coordination/**"]
+        task["forbidden_scope"] = [".codex/tools/ai_team_orchestrator.py"]
+        task["prs"] = [42]
+        state["ownership"].append({
+            "resource": ".codex/tools/ai_team_orchestrator.py",
+            "owner": "ARENA-2",
+            "exclusive": True,
+        })
+        state["pull_requests"].append({
+            "number": 42,
+            "title": "Historical merged recovery PR",
+            "state": "merged",
+            "merged": True,
+            "base": "main",
+            "base_sha": SHA,
+            "head": "arena/e92cdc42-ai-team",
+            "head_sha": SHA,
+            "changed_files": [".codex/tools/ai_team_orchestrator.py"],
+            "task_id": "RECOVERY-042",
+            "url": "https://github.com/zigzag523/ai-team/pull/42",
+            "ownership_checked": True,
+            "head_sha_checked_at": "2026-12-23T16:45:00Z",
+            "head_sha_semantics": "last_verified_snapshot",
+            "file_owners": {".codex/tools/ai_team_orchestrator.py": "ARENA-2"},
+            "ownership_exceptions": [{
+                "path": ".codex/tools/ai_team_orchestrator.py",
+                "status": "historical_handoff_review",
+                "reason": "Historical merged diff retained for review.",
+            }],
+        })
+        errors, _warnings = validate_state(state, now=NOW)
+        self.assertEqual(errors, [])
+
+    def test_open_pr_missing_head_metadata_rejected(self):
+        state = valid_state()
+        add_pr(state, 99, "tests/test_example.py", "GPT-1")
+        pr = state["pull_requests"][0]
+        pr.pop("head_sha_checked_at")
+        pr.pop("head_sha_semantics")
+        self.assert_invalid(state, "head_sha_checked_at")
+        self.assert_invalid(state, "head_sha_semantics")
+
+    def test_pr46_invalid_head_semantics_rejected(self):
+        state = valid_state()
+        add_pr(state, 46, "tests/test_example.py", "GPT-1")
+        state["pull_requests"][0]["head_sha_semantics"] = "bogus"
+        self.assert_invalid(state, "head_sha must be explicitly marked")
+
+    def test_overlapping_exclusive_ownership_patterns_rejected(self):
+        state = valid_state()
+        state["ownership"].append({"resource": "tests/**", "owner": "GPT-2", "exclusive": True})
+        state["ownership"].append({"resource": "tests/private/**", "owner": "GPT-1", "exclusive": True})
+        self.assert_invalid(state, "exclusive ownership collision")
+
+    def test_empty_allowed_scope_list_rejected(self):
+        state = valid_state()
+        state["tasks"][0]["allowed_scope"] = []
+        self.assert_invalid(state, "allowed_scope must be a non-empty list")
+
+    def test_non_string_dependency_rejected(self):
+        state = valid_state()
+        state["tasks"][0]["dependencies"] = [123]
+        self.assert_invalid(state, "dependencies contains an empty or non-string task ID")
+
+    def test_unknown_pr_file_owner_rejected(self):
+        state = valid_state()
+        add_pr(state, 99, "tests/test_example.py", "GPT-1")
+        state["pull_requests"][0]["file_owners"]["tests/test_example.py"] = "GPT-9"
+        self.assert_invalid(state, "not a known participant")
+
+    def test_merged_pr_without_file_owners_is_allowed_when_not_checked(self):
+        state = valid_state()
+        task = state["tasks"][0]
+        task["id"] = "HISTORY-037"
+        task["status"] = "done"
+        task["prs"] = [37]
+        state["pull_requests"].append({
+            "number": 37,
+            "title": "Historical merged integration",
+            "state": "merged",
+            "merged": True,
+            "base": "main",
+            "base_sha": SHA,
+            "head": "integration/termux-validation",
+            "head_sha": SHA,
+            "changed_files": ["ai_team/dispatcher.py"],
+            "task_id": "HISTORY-037",
+            "url": "https://github.com/zigzag523/ai-team/pull/37",
+            "ownership_checked": False,
+        })
+        errors, _warnings = validate_state(state, now=NOW)
         self.assertEqual(errors, [])
 
 
