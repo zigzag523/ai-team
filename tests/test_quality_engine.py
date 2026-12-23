@@ -255,6 +255,8 @@ class TesterReviewerPipelineTests(QualityEngineTestCase):
             self.assertEqual(team.review_task(self._pipeline_args(item["id"])), 0)
         final = self.store.load(item["id"])
         self.assertEqual(final["status"], "reviewed")
+        self.assertEqual(final.get("test_gate"), "pass")
+        self.assertEqual(final.get("test_gate_requirement"), "required")
         self.assertIn("инструменты: git_diff", final["review_report"])
         # review snapshot recorded (A4/B3)
         self.assertIsInstance(final.get("review_snapshot"), dict)

@@ -753,6 +753,44 @@ class OrchestratorTests(unittest.TestCase):
                     team.resume_task(args)
             self.assertEqual(store.load(item["id"])["status"], "router_paused")
 
+    def test_resume_review_accepts_english_approve_verdict(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "tests@example.invalid"], check=True)
+            (root / "src").mkdir()
+            (root / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "baseline"], check=True)
+            (root / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+            store = team.TaskStore(root)
+            item = store.create("English approve", "Resume review", [], {})
+            item.update(
+                status="quota_paused",
+                pause_stage="review",
+                plan="3. Разрешённые к изменению файлы\n- `src/app.py`\n4. Этапы\n- Implement",
+                allowed_paths=["src/app.py"],
+                new_or_changed_paths=["src/app.py"],
+                tester_status="pass",
+                tester_checks=[{"name": "test_coverage", "result": "pass"}],
+                after_paths=team.git_status_paths(root),
+                after_hashes=team.hash_dirty_paths(root, team.git_status_paths(root)),
+            )
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
+
+            def fake_review(root_, task_store, task_, current, mode, codex_bin, timeout,
+                            stage_checkpoint, lock_root=None):
+                return "Verdict: APPROVE\n", "router", store.load(task_["id"])
+
+            with patch.object(team, "perform_review_with_tester", side_effect=fake_review):
+                self.assertEqual(team._resume_task_unlocked(args), 0)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "reviewed")
+            self.assertEqual(saved["test_gate"], "pass")
+
     def test_repeated_execute_pause_snapshots_partial_work_and_resumes(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
             root = Path(td) / "repo"

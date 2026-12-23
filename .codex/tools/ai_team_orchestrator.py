@@ -3017,6 +3017,8 @@ def _review_task_unlocked(args: argparse.Namespace) -> int:
             print(f"APPROVE запрещён тестовым гейтом: {gate_message}")
             return 1
         item["status"] = "reviewed"
+        item["test_gate"] = gate_code or "pass"
+        item["test_gate_requirement"] = task_test_requirement(item)[0]
         item["active_stage"] = ""
         store.save_checkpoint(item, checkpoint=stage_checkpoint)
         ok, saved, error = _record_review_result(root, store, item, Path(workspace_root))
@@ -3458,13 +3460,26 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
                 raise RuntimeError("В ревью обнаружен текст, похожий на секрет; отчёт не сохранён.")
             item["review_report"] = report
             item["review_source"] = source
-            if "Вердикт: APPROVE" not in report:
-                item["status"] = "changes_required" if "CHANGES_REQUIRED" in report else "review_incomplete"
-                item["error"] = ("Ревью не дало APPROVE; требуется repair/ручная проверка."
-                                 if "CHANGES_REQUIRED" in report
-                                 else "Нет единственного явного вердикта APPROVE; нужна ручная проверка.")
+            verdict = parse_review_verdict(report)
+            if verdict != "APPROVE":
+                tester_label = {
+                    "fail": "Тестер: fail",
+                    "incomplete": "Тестер: incomplete",
+                    "error": "Тестер: error",
+                    "unavailable": "Тестер: unavailable",
+                }.get(item.get("tester_status"), "Тестер: не проверен")
+                _, gate_code, gate_message = approval_gate(item)
+                item["status"] = "changes_required" if verdict == "CHANGES_REQUIRED" else "review_incomplete"
+                item["error"] = (
+                    f"Ревью не дало APPROVE ({tester_label}); требуется repair/ручная проверка."
+                )
+                if gate_message:
+                    item["tester_note"] = gate_message
+                    item["error"] = f"{item['error']}\n\n{gate_message}"[:24_000]
+                item["test_gate"] = gate_code or "pass"
                 item["active_stage"] = ""
                 store.save_checkpoint(item, checkpoint=stage_checkpoint)
+                print(item["error"])
                 return 1
             gate_allowed, gate_code, gate_message = approval_gate(item)
             if not gate_allowed:
@@ -3479,6 +3494,8 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
                 print(f"APPROVE запрещён тестовым гейтом: {gate_message}")
                 return 1
             item["status"] = "reviewed"
+            item["test_gate"] = gate_code or "pass"
+            item["test_gate_requirement"] = task_test_requirement(item)[0]
             item["pause_stage"] = ""
         item["active_stage"] = ""
         store.save_checkpoint(item, checkpoint=stage_checkpoint)
