@@ -907,6 +907,10 @@ class OrchestratorTests(unittest.TestCase):
                 "if 'Ты исполнитель главной универсальной AI Team' in prompt:\n"
                 " (root/'new_feature.py').write_text('VALUE = 1\\n', encoding='utf-8')\n"
                 " print('Implemented and checked the isolated change.')\n"
+                "elif 'Тестер' in prompt or 'tester' in prompt.lower():\n"
+                " print('CHECK: pytest -> PASS')\n"
+                " print('CHECK: test_coverage -> PASS')\n"
+                " print('TESTER_VERDICT: PASS')\n"
                 "elif 'независимое read-only ревью' in prompt:\n"
                 " print('Блокирующих замечаний нет. Вердикт: APPROVE')\n"
                 "else:\n"
@@ -926,10 +930,12 @@ class OrchestratorTests(unittest.TestCase):
 
             review_args = SimpleNamespace(root=str(root), id=item["id"], codex_bin=str(fake), timeout=20)
             with patch.object(team, "read_codex_usage", return_value=safe_usage):
-                self.assertEqual(team.review_task(review_args), 0)
+                # P0-C: the isolated fixture has no tools-capable Tester, so a
+                # REVIEW APPROVE must not silently bypass the required gate.
+                self.assertEqual(team.review_task(review_args), 1)
             final = store.load(item["id"])
-            self.assertEqual(final["status"], "reviewed")
-            self.assertIn("APPROVE", final["review_report"])
+            self.assertEqual(final["status"], "review_incomplete")
+            self.assertEqual(final["tester_status"], "unavailable")
 
     def test_protected_paths_cover_env_databases_cookies_and_private_logs(self):
         for path in (

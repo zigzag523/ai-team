@@ -2392,8 +2392,62 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
                 return 0
             execute_task(args)
             continue
+        if item.get("status") == "reviewed":
+            # A stale/interrupted REVIEW must not be treated as a pass: only
+            # an explicit APPROVE advances; anything else re-enters repair.
+            if parse_review_verdict(item.get("review_report") or "") != "APPROVE":
+                cycles = int(item.get("repair_cycles", 0))
+                if cycles >= MAX_REPAIR_CYCLES:
+                    item["status"] = "changes_required"
+                    _, gate_code, _ = approval_gate(item)
+                    item["test_gate"] = gate_code or "pass"
+                    item["error"] = ("Ревью не APPROVE и достигнут лимит циклов исправления; "
+                                     "требуется ручная проверка.")
+                    store.save(item)
+                    print(f"Задача {item_id}: ревью не APPROVE и достигнут лимит исправлений.")
+                    return 1
+                verdict = parse_review_verdict(item.get("review_report") or "")
+                gate_allowed, gate_code, gate_message = approval_gate(item)
+                tester_status = str(item.get("tester_status") or "")
+                if verdict == "APPROVE" and not gate_allowed and tester_status in {"fail", "error", "incomplete"}:
+                    item["status"] = "changes_required"
+                    item["test_gate"] = gate_code or "blocked"
+                    item["tester_note"] = gate_message
+                    item["error"] = gate_message
+                    store.save(item)
+                    print(f"APPROVE запрещён тестовым гейтом: {gate_message}")
+                    continue
+                if verdict != "CHANGES_REQUIRED":
+                    item["status"] = "review_incomplete"
+                    item["error"] = "Ревью не дало ни APPROVE, ни CHANGES_REQUIRED; нужна ручная проверка."
+                    store.save(item)
+                    print(item["error"])
+                    return 1
+                item["status"] = "changes_required"
+                store.save(item)
+                continue
         if item.get("status") == "executed":
-            review_task(args)
+            review_code = review_task(args)
+            if review_code != 0:
+                current = store.load(item_id)
+                if current.get("status") in {"changes_required", "planned"}:
+                    continue
+                return review_code
+            continue
+        if item.get("status") == "changes_required":
+            cycles = int(item.get("repair_cycles", 0))
+            if cycles >= MAX_REPAIR_CYCLES:
+                print(f"Задача {item_id}: достигнут лимит исправлений; требуется ручная проверка.")
+                return 1
+            if not item.get("review_feedback"):
+                item["review_feedback"] = (
+                    (item.get("review_report") or "")[:20_000]
+                    + "\n\n" + (item.get("tester_note") or item.get("error") or "")
+                )[:24_000]
+            item["repair_cycles"] = cycles + 1
+            item["status"] = "planned"
+            item["error"] = "Запущен ограниченный цикл исправления по замечаниям ревью/тестера."
+            store.save(item)
             continue
         if item.get("status") != "reviewed":
             return 0
@@ -2465,6 +2519,8 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
         store.save(item)
         print(f"Задача {item_id}: автоматический цикл успешно завершён.")
         return 0
+    # Defensive: an exhausted or interrupted loop must surface as a failure.
+    return 1
 
 
 
@@ -2872,6 +2928,11 @@ def _record_review_result(
     from ai_team.worktree_result import WorktreeResultError, record_task_result
 
     latest = dict(item)
+    if not latest.get("new_or_changed_paths") and not latest.get("worktree"):
+        latest["result_state"] = "not_needed"
+        latest["result_error"] = ""
+        store.save(latest)
+        return True, latest, ""
     ws_root = Path(workspace_root) if workspace_root else root
     try:
         if not (ws_root / ".git").exists():
@@ -2924,6 +2985,37 @@ def _review_task_unlocked(args: argparse.Namespace) -> int:
         if contains_secret_like_text(report):
             raise RuntimeError("В ревью обнаружен текст, похожий на секрет; отчёт не сохранён.")
         item["review_report"] = report
+        verdict = parse_review_verdict(report)
+        if verdict != "APPROVE":
+            tester_label = {
+                "fail": "Тестер: fail",
+                "incomplete": "Тестер: incomplete",
+                "error": "Тестер: error",
+                "unavailable": "Тестер: unavailable",
+            }.get(item.get("tester_status"), "Тестер: не проверен")
+            item["status"] = "changes_required" if verdict == "CHANGES_REQUIRED" else "review_incomplete"
+            item["error"] = (
+                f"Ревью не дало APPROVE ({tester_label}); требуется repair/ручная проверка."
+            )
+            if item.get("tester_note"):
+                item["error"] = f"{item['error']}\n\n{item['tester_note']}"[:24_000]
+            item["active_stage"] = ""
+            store.save_checkpoint(item, checkpoint=stage_checkpoint)
+            print(item["error"])
+            return 1
+        gate_allowed, gate_code, gate_message = approval_gate(item)
+        if not gate_allowed:
+            if item.get("tester_status") in {"fail", "error", "incomplete"}:
+                item["status"] = "changes_required"
+            else:
+                item["status"] = "review_incomplete"
+            item["error"] = gate_message
+            item["tester_note"] = gate_message
+            item["test_gate"] = gate_code or "blocked"
+            item["active_stage"] = ""
+            store.save_checkpoint(item, checkpoint=stage_checkpoint)
+            print(f"APPROVE запрещён тестовым гейтом: {gate_message}")
+            return 1
         item["status"] = "reviewed"
         item["active_stage"] = ""
         store.save_checkpoint(item, checkpoint=stage_checkpoint)
@@ -3366,6 +3458,26 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
                 raise RuntimeError("В ревью обнаружен текст, похожий на секрет; отчёт не сохранён.")
             item["review_report"] = report
             item["review_source"] = source
+            if "Вердикт: APPROVE" not in report:
+                item["status"] = "changes_required" if "CHANGES_REQUIRED" in report else "review_incomplete"
+                item["error"] = ("Ревью не дало APPROVE; требуется repair/ручная проверка."
+                                 if "CHANGES_REQUIRED" in report
+                                 else "Нет единственного явного вердикта APPROVE; нужна ручная проверка.")
+                item["active_stage"] = ""
+                store.save_checkpoint(item, checkpoint=stage_checkpoint)
+                return 1
+            gate_allowed, gate_code, gate_message = approval_gate(item)
+            if not gate_allowed:
+                item["status"] = ("changes_required"
+                                  if item.get("tester_status") in {"fail", "error", "incomplete"}
+                                  else "review_incomplete")
+                item["error"] = gate_message
+                item["tester_note"] = gate_message
+                item["test_gate"] = gate_code or "blocked"
+                item["active_stage"] = ""
+                store.save_checkpoint(item, checkpoint=stage_checkpoint)
+                print(f"APPROVE запрещён тестовым гейтом: {gate_message}")
+                return 1
             item["status"] = "reviewed"
             item["pause_stage"] = ""
         item["active_stage"] = ""
