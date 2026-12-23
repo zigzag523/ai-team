@@ -52,6 +52,12 @@ from ai_team.runtime_monitor import (
 )
 from ai_team.project_intelligence import analyze_project, format_profile, save_profile
 from ai_team.project_memory import ProjectMemoryStore, ProjectMemoryError, extract_memory_proposals
+from ai_team.research_brief import (
+    build_research_brief,
+    brief_handoff,
+    brief_is_current,
+    mark_brief_status,
+)
 
 SCHEMA_VERSION = 1
 CODEX_MIN_REMAINING_PERCENT = 20.0
@@ -2337,6 +2343,16 @@ def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
             continue
         if research_meta is not None:
             item["plan_research"] = research_meta
+        analysis_only = analysis_only_enabled(item)
+        try:
+            allowed = [] if analysis_only else allowed_plan_paths(plan)
+        except RuntimeError:
+            allowed = []
+        brief = build_research_brief(
+            root, planner_item, plan, allowed, plan_source=source,
+        )
+        item["research_brief"] = brief
+        planner_item["research_brief"] = brief
         return plan, source
     raise last_validation_error if last_validation_error else RuntimeError(
         "План не удалось сгенерировать."
@@ -2747,8 +2763,25 @@ def _execution_preflight_research(root: Path, item: dict, workspace_root: Path) 
     """
     from ai_team.tool_runtime import PermissionPolicy
 
-    request = str(item.get("request") or "")
     plan = str(item.get("plan") or "")
+    try:
+        allowed_paths = allowed_plan_paths(plan)
+    except RuntimeError:
+        allowed_paths = []
+    brief = item.get("research_brief")
+    if brief_is_current(brief, root, plan, allowed_paths):
+        handoff = brief_handoff(brief)
+        print("Планировщик уже собрал исследование; повторный preflight пропущен.")
+        return {
+            "status": "skipped",
+            "reason": "planner_brief",
+            "text": handoff,
+            "iterations": 0,
+            "calls": 0,
+            "tools_used": [],
+        }
+
+    request = str(item.get("request") or "")
     task = (
         "Собери факты для реализации (только чтение, без изменений):\n"
         f"ЗАДАЧА: {request[:2000]}\n"
@@ -2781,7 +2814,13 @@ def _execution_preflight_research(root: Path, item: dict, workspace_root: Path) 
         if contains_secret_like_text(text):
             print("Предупреждение: предварительное исследование отброшено "
                   "(текст похож на секрет).", file=sys.stderr)
+            if isinstance(brief, dict):
+                item["research_brief"] = mark_brief_status(brief, "unverified")
             return {"status": "dropped", "reason": "secret_like"}
+        fresh = build_research_brief(
+            root, item, plan, allowed_paths, plan_source="preflight",
+        )
+        item["research_brief"] = fresh
         return {
             "status": "final",
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -2790,6 +2829,8 @@ def _execution_preflight_research(root: Path, item: dict, workspace_root: Path) 
             "identity": outcome["identity"],
         }
     reason = str(outcome.get("reason") or status)
+    if isinstance(brief, dict):
+        item["research_brief"] = mark_brief_status(brief, "unverified")
     if status == "unavailable":
         print("Предупреждение: инструменты исследования выполнения недоступны "
               f"({reason}); Codex получит только утверждённый план.",
@@ -3462,6 +3503,13 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             item["pause_stage"] = ""
         elif stage == "execute":
             allowed_paths = resume_allowed_paths or []
+            brief = item.get("research_brief")
+            if brief_is_current(brief, workspace_root, item["plan"], allowed_paths):
+                item["execution_research"] = {
+                    "status": "skipped",
+                    "reason": "planner_brief",
+                    "text": brief_handoff(brief),
+                }
             baseline = set(item.get("baseline_paths") or [])
             newly_changed = set(current_paths) - baseline
             if not newly_changed.issubset(set(allowed_paths)):
