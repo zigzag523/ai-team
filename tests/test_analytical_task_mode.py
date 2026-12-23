@@ -181,6 +181,12 @@ class AnalyticalTaskModeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "analysis-only"):
                 team.retry_task(args)
 
+    def test_malformed_analysis_only_metadata_fails_closed(self):
+        with self.assertRaisesRegex(RuntimeError, "Повреждён флаг analysis_only"):
+            team.ensure_implementation_action_allowed(
+                {"analysis_only": "true"}, "execute"
+            )
+
     def test_analysis_only_auto_pipeline_completes_without_implementation(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
