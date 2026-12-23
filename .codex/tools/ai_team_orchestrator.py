@@ -2986,6 +2986,7 @@ def _review_task_unlocked(args: argparse.Namespace) -> int:
             raise RuntimeError("В ревью обнаружен текст, похожий на секрет; отчёт не сохранён.")
         item["review_report"] = report
         verdict = parse_review_verdict(report)
+        gate_allowed, gate_code, gate_message = approval_gate(item)
         if verdict != "APPROVE":
             tester_label = {
                 "fail": "Тестер: fail",
@@ -2994,16 +2995,19 @@ def _review_task_unlocked(args: argparse.Namespace) -> int:
                 "unavailable": "Тестер: unavailable",
             }.get(item.get("tester_status"), "Тестер: не проверен")
             item["status"] = "changes_required" if verdict == "CHANGES_REQUIRED" else "review_incomplete"
+            item["test_gate"] = gate_code or "pass"
             item["error"] = (
                 f"Ревью не дало APPROVE ({tester_label}); требуется repair/ручная проверка."
             )
-            if item.get("tester_note"):
+            if gate_message:
+                item["tester_note"] = gate_message
+                item["error"] = f"{item['error']}\n\n{gate_message}"[:24_000]
+            elif item.get("tester_note"):
                 item["error"] = f"{item['error']}\n\n{item['tester_note']}"[:24_000]
             item["active_stage"] = ""
             store.save_checkpoint(item, checkpoint=stage_checkpoint)
             print(item["error"])
             return 1
-        gate_allowed, gate_code, gate_message = approval_gate(item)
         if not gate_allowed:
             if item.get("tester_status") in {"fail", "error", "incomplete"}:
                 item["status"] = "changes_required"

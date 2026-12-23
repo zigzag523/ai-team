@@ -426,6 +426,7 @@ class TesterReviewerPipelineTests(QualityEngineTestCase):
         final = self.store.load(item["id"])
         self.assertEqual(final["status"], "changes_required")
         self.assertEqual(final["tester_status"], "error")
+        self.assertEqual(final["test_gate"], "tester_not_pass")
         self.assertIn("disk full", final["tester_reason"])
         self.assertIn("APPROVE", final["review_report"])
 
