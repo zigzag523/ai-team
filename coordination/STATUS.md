@@ -17,7 +17,7 @@ The current `main` ref was fetched from GitHub and points to `7c800d5afee45994a7
 
 ## PR #46 SHA snapshot rule
 
-The stored PR #46 SHA is a **last-verified snapshot**, not a self-referential claim about the commit that writes this snapshot. GitHub reported branch HEAD `ddb1cfad20486a336b414d8136ce9b18af3149d9` at `2026-12-23T16:50:00Z` (UTC). The coordination update itself advances the branch; therefore this SHA/time pair intentionally records the last externally observed HEAD immediately before that update. This row was later refreshed to `431eb825385274613f4e098722f31d9b0c58da05` at `2026-12-23T17:05:00Z`; the final registry commit is the next update. Always fetch the live PR head before a new action or review; update `state.json` and this row together on the next refresh.
+The stored PR #46 SHA is a **last-verified snapshot**, not a self-referential claim about the commit that writes this snapshot. GitHub reported branch HEAD `ddb1cfad20486a336b414d8136ce9b18af3149d9` at `2026-12-23T16:50:00Z` (UTC). The coordination update itself advances the branch; therefore this SHA/time pair intentionally records the last externally observed HEAD immediately before that update. This row was later refreshed to `431eb825385274613f4e098722f31d9b0c58da05` at `2026-12-23T16:56:00Z`; the final registry commit is the next update. Always fetch the live PR head before a new action or review; update `state.json` and this row together on the next refresh.
 
 ## Merged baseline
 
@@ -137,7 +137,7 @@ This paragraph is retained only as history. On 2026-12-23 a real worktree was mo
 
 ## NIGHT SHIFT — 2026-12-23 (GPT-1 coordination)
 
-**Snapshot:** 2026-12-23T17:05:00Z. **Live main:** `7c800d5afee45994a76056e124e344e317f78a57`. **PR #46 last-verified head:** `431eb825385274613f4e098722f31d9b0c58da05` at `2026-12-23T17:05:00Z` — a last-verified pre-update snapshot; the final registry commit advances PR #46. **Hub:** #45.
+**Snapshot:** 2026-12-23T16:56:00Z. **Live main:** `7c800d5afee45994a76056e124e344e317f78a57`. **PR #46 last-verified head:** `431eb825385274613f4e098722f31d9b0c58da05` at `2026-12-23T16:56:00Z` — a last-verified pre-update snapshot; the final registry commit advances PR #46. **Hub:** #45.
 
 - `NIGHT-GPT1-COORD-001` is in progress under a GPT-1-confirmed lock (Hub #45 claim `8000478553`). Six NIGHT task IDs and three PR-tracking/history tasks are registered in `state.json`/`TASKS.md`.
 - PRs #55 and #56 are merged (05:16:06Z and 05:48:49Z) and recorded as `HISTORY-055`/`HISTORY-056`; current main includes them.
