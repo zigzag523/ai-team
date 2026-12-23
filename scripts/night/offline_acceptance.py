@@ -696,6 +696,11 @@ class AcceptanceRunner:
                 stage.detail = stage.detail or "pytest failed"
             if stage.timed_out:
                 stage.detail += f" (timeout after {self.default_timeout:g}s)"
+            elif "KeyboardInterrupt" in (stage.tail or "") and counts.get("failed", 0) == 0:
+                stage.detail = f"interrupted by KeyboardInterrupt after {counts.get('passed', 0)} passed"
+            elif stage.returncode not in (0, 1) and counts.get("failed", 0) == 0:
+                stage.detail = (f"{stage.detail}; pytest exit code {stage.returncode} with no failure summary"
+                                if stage.detail else f"pytest exit code {stage.returncode} with no failure summary")
 
     def worktree_kept(self) -> bool:
         return self.keep_worktree and self.worktree_path.exists()
