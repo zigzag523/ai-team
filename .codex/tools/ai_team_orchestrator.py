@@ -2762,6 +2762,46 @@ def review_task(args: argparse.Namespace) -> int:
     with task_lock(root, args.id), worker_slot(root, args.id, "review"):
         return _review_task_unlocked(args)
 
+def task_next_action(item: dict) -> tuple[str, str]:
+    """Return a short human label and the command that advances the task.
+
+    This is presentation-only: it never changes task state and never runs a
+    command. Unknown statuses deliberately fall back to manual inspection.
+    """
+    status = str(item.get("status") or "?")
+    task_id = str(item.get("id") or "<id>")
+    auto_pipeline = bool(item.get("auto_pipeline"))
+    if status in {"created", "planning"}:
+        return "Продолжить подготовку", f"resume --id {task_id}"
+    if status == "planned":
+        return "Выполнить план", f"execute --id {task_id}"
+    if status == "executing":
+        return "Продолжить выполнение", f"resume --id {task_id}"
+    if status == "executed":
+        return "Проверить результат ревью", f"review --id {task_id}"
+    if status in {"reviewing", "quota_paused", "router_paused", "interrupted"}:
+        return "Продолжить с сохранённого этапа", f"resume --id {task_id}"
+    if status == "changes_required":
+        if auto_pipeline:
+            return "Исправить по замечаниям ревью", f"resume --id {task_id}"
+        return "Проверить замечания и запустить исправление", ""
+    if status == "review_incomplete":
+        return "Повторить независимое ревью", f"review --id {task_id}"
+    if status in {"execution_failed", "review_failed", "plan_failed"}:
+        return "Повторить упавший этап", f"retry --id {task_id}"
+    if status in {"reviewed", "patch_ready"}:
+        if item.get("worktree") or item.get("result_state") in {
+            "ready_to_apply", "applied", "cleaned",
+        }:
+            return "Проверить применение результата", (
+                f"worktree-promote --id {task_id} --target <target>"
+            )
+        return "Просмотреть сохранённый результат", f"worktree-status --id {task_id}"
+    if status == "cancelled":
+        return "Задача отменена", ""
+    return "Проверить статус и ошибку", ""
+
+
 def task_store_warning_lines(store: TaskStore) -> list[str]:
     errors = getattr(store, "last_list_errors", [])
     if not errors:
@@ -2795,6 +2835,10 @@ def show_task(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     item = TaskStore(root).load(args.id)
     print(f"ID: {item['id']}\nСтатус: {item['status']}\nНазвание: {item['title']}\nСоздана: {item['created_at']}")
+    action, command = task_next_action(item)
+    print(f"Следующий шаг: {action}")
+    if command:
+        print(f"  {command}")
     if item.get("error"):
         print(f"Ошибка: {item['error']}")
     if item.get("plan"):
@@ -3684,6 +3728,10 @@ def task_status(args: argparse.Namespace) -> int:
     for item in items:
         extra = item.get("error") or ""
         print(f"{item['id']}  [{item.get('status', '?')}]  {item.get('title', '')}")
+        action, command = task_next_action(item)
+        print(f"  следующий шаг: {action}")
+        if command:
+            print(f"    {command}")
         if extra:
             print(f"  {extra[:240]}")
 

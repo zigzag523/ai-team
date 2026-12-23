@@ -870,6 +870,65 @@ class OrchestratorTests(unittest.TestCase):
             self.assertEqual(target.read_text(encoding="utf-8"), "unchanged")
 
 
+    def test_task_next_action_maps_states(self):
+        cases = {
+            "planned": ("Выполнить план", "execute --id abc1234567890123456"),
+            "executed": ("Проверить результат ревью", "review --id abc1234567890123456"),
+            "quota_paused": ("Продолжить с сохранённого этапа", "resume --id abc1234567890123456"),
+            "changes_required": ("Исправить по замечаниям ревью", "resume --id abc1234567890123456"),
+            "review_incomplete": ("Повторить независимое ревью", "review --id abc1234567890123456"),
+            "execution_failed": ("Повторить упавший этап", "retry --id abc1234567890123456"),
+        }
+        for status, expected in cases.items():
+            with self.subTest(status=status):
+                label, command = team.task_next_action({
+                    "id": "abc1234567890123456", "status": status, "auto_pipeline": True,
+                })
+                self.assertEqual(expected, (label, command))
+        label, command = team.task_next_action({
+            "id": "abc1234567890123456", "status": "changes_required", "auto_pipeline": False,
+        })
+        self.assertEqual("Проверить замечания и запустить исправление", label)
+        self.assertEqual("", command)
+        label, command = team.task_next_action({
+            "id": "abc1234567890123456", "status": "reviewed", "worktree": {},
+        })
+        self.assertEqual("Просмотреть сохранённый результат", label)
+        self.assertEqual("worktree-status --id abc1234567890123456", command)
+        label, command = team.task_next_action({
+            "id": "abc1234567890123456", "status": "reviewed", "worktree": {"branch": "feature"},
+        })
+        self.assertEqual("Проверить применение результата", label)
+        self.assertEqual(
+            "worktree-promote --id abc1234567890123456 --target <target>", command,
+        )
+        label, command = team.task_next_action({"id": "abc1234567890123456", "status": "cancelled"})
+        self.assertEqual("Задача отменена", label)
+        self.assertEqual("", command)
+
+    def test_show_task_prints_next_action(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Next action", "Check the next step", [])
+            item["status"] = "planned"
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"])
+            with patch("sys.stdout", new_callable=__import__("io").StringIO) as output:
+                self.assertEqual(team.show_task(args), 0)
+            text = output.getvalue()
+            self.assertIn("Следующий шаг: Выполнить план", text)
+            self.assertIn(f"execute --id {item['id']}", text)
+
     def test_list_tasks_warns_when_task_records_are_corrupt(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
