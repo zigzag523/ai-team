@@ -135,7 +135,7 @@ PROFILES: dict[str, Profile] = {
             _c("test_pr71_progress.py"),
             _c("test_pr72_dag.py"),
             _c("test_pr73_models.py"),
-            _c("test_cross_pr.py"),
+            _c("test_cross_pr_contracts.py"),
         ),
         notes="Clean merge of all five PR heads; runs every PR suite plus cross-PR contracts.",
     ),
