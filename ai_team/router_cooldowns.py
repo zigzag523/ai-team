@@ -119,9 +119,9 @@ def _fallback_retry_at(provider: str, model: str, current: float) -> float | Non
         entry = _fallback_bucket().get(route_key(provider, model))
     except Exception:
         return None
-    if entry is not None and entry[0] > current:
-        return float(entry[0])
-    return None
+    if entry is None:
+        return None
+    return _bounded_retry_at(entry[0], current)
 
 
 def _cooldown_delay(failures: int, retry_after: float | None) -> float:
@@ -131,14 +131,32 @@ def _cooldown_delay(failures: int, retry_after: float | None) -> float:
     return float(delay)
 
 
+def _bounded_retry_at(value: Any, current: float) -> float | None:
+    """Return a live cooldown deadline, bounded to MAX_BACKOFF_SECONDS.
+
+    Persisted state is untrusted input: a non-numeric, boolean, non-finite or
+    absurdly far-future value (corrupted file / clock jump) must not block a
+    route forever or crash status formatting. Active values are clamped to at
+    most one maximum backoff from ``current`` (still fail-closed), expired
+    values return None.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        numeric = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(numeric) or numeric <= current:
+        return None
+    return min(numeric, current + MAX_BACKOFF_SECONDS)
+
+
 def _route_retry_at_persistent(provider: str, model: str, current: float) -> float | None:
     stream, path, data = _read_locked()
     try:
         entry = data["routes"].get(route_key(provider, model))
         retry_at = entry.get("retry_at") if isinstance(entry, dict) else None
-        if isinstance(retry_at, (int, float)) and retry_at > current:
-            return float(retry_at)
-        return None
+        return _bounded_retry_at(retry_at, current)
     finally:
         fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
         stream.close()
@@ -329,16 +347,17 @@ def cooldown_status() -> str:
         for key, value in sorted(data.get("routes", {}).items()):
             if not isinstance(value, dict):
                 continue
-            retry_at = value.get("retry_at")
-            if (
-                isinstance(retry_at, (int, float)) and not isinstance(retry_at, bool)
-                and math.isfinite(float(retry_at)) and retry_at > now
-            ):
-                status = value.get("status")
-                cause = "network error" if status in ("network", None) else f"HTTP {status}"
-                entries.append(
-                    f"- {key}: {cause}; повтор после {format_retry_time(float(retry_at))} UTC"
-                )
+            retry_at = _bounded_retry_at(value.get("retry_at"), now)
+            if retry_at is None:
+                continue
+            status = value.get("status")
+            if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
+                cause = f"HTTP {status}"
+            else:
+                cause = "network error"
+            entries.append(
+                f"- {key}: {cause}; повтор после {format_retry_time(retry_at)} UTC"
+            )
         return "\n".join(entries) if entries else "Нет активных cooldown Router."
     finally:
         fcntl.flock(stream.fileno(), fcntl.LOCK_UN)

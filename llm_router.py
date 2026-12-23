@@ -285,6 +285,7 @@ def available_keys() -> dict[str, str]:
 
 
 MAX_USD_VALUE = 1_000_000.0
+MAX_LEDGER_TOKENS = 1_000_000_000_000
 
 
 def _validate_usd(value: Any, field_name: str, *, maximum: float = MAX_USD_VALUE) -> float:
@@ -301,7 +302,9 @@ def _validate_usd(value: Any, field_name: str, *, maximum: float = MAX_USD_VALUE
 
 
 def _validate_stored_financial_state(data: dict) -> None:
-    """Reject corrupt/non-finite money already persisted in the usage ledger."""
+    """Reject corrupt/non-finite money or counters already persisted in the ledger."""
+    if not isinstance(data, dict):
+        raise RuntimeError("Неверный формат файла статистики")
     for day in data.values():
         if not isinstance(day, dict):
             raise RuntimeError("Неверная запись дневного ledger Router.")
@@ -318,6 +321,11 @@ def _validate_stored_financial_state(data: dict) -> None:
                     numeric = float("nan")
                 if not math.isfinite(numeric) or numeric < 0:
                     raise RuntimeError(f"Повреждено финансовое поле ledger Router: {name}.")
+        for name in ("requests", "used_tokens", "reserved_tokens"):
+            if name in day:
+                value = day[name]
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise RuntimeError(f"Повреждено числовое поле ledger Router: {name}.")
         events = day.get("events", [])
         if not isinstance(events, list):
             raise RuntimeError("Повреждён список событий ledger Router.")
@@ -338,10 +346,22 @@ def _validate_stored_financial_state(data: dict) -> None:
                     numeric = float("nan")
                 if not math.isfinite(numeric) or numeric < 0 or numeric > MAX_USD_VALUE:
                     raise RuntimeError(f"Повреждено финансовое поле события ledger Router: {name}.")
+            if "reserved_tokens" in event:
+                value = event["reserved_tokens"]
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise RuntimeError("Повреждено поле reserved_tokens события ledger Router.")
+            if "tokens" in event and event["tokens"] is not None:
+                value = event["tokens"]
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise RuntimeError("Повреждено поле tokens события ledger Router.")
 
 
 def today_key() -> str:
     return datetime.now(timezone.utc).date().isoformat()
+
+
+def _reject_ledger_constant() -> None:
+    raise RuntimeError("Повреждено финансовое поле ledger Router: недопустимое число.")
 
 
 class CostBudgetExceeded(RuntimeError):
@@ -369,6 +389,24 @@ class BudgetLedger:
                 requests_per_minute: int | None = None,
                 tokens_per_minute: int | None = None) -> str:
         reservation = f"{os.getpid()}-{time.time_ns()}"
+        if isinstance(estimate_tokens, bool) or not isinstance(estimate_tokens, int):
+            raise ValueError("estimate_tokens должен быть целым числом от 1 до 1000000000000.")
+        if estimate_tokens < 1 or estimate_tokens > MAX_LEDGER_TOKENS:
+            raise ValueError("estimate_tokens должен быть целым числом от 1 до 1000000000000.")
+        if not isinstance(limits, dict):
+            raise ValueError("limits должен быть объектом.")
+        for limit_name in ("daily_request_limit", "daily_token_limit"):
+            limit_value = limits.get(limit_name, 0)
+            if isinstance(limit_value, bool) or not isinstance(limit_value, int) or limit_value < 0:
+                raise ValueError(f"{limit_name} должен быть целым числом >= 0.")
+        for limit_name, limit_value in (
+            ("requests_per_minute", requests_per_minute),
+            ("tokens_per_minute", tokens_per_minute),
+        ):
+            if limit_value is not None and (
+                isinstance(limit_value, bool) or not isinstance(limit_value, int) or limit_value < 1
+            ):
+                raise ValueError(f"{limit_name} должен быть целым числом >= 1.")
         if daily_budget_usd is None:
             raise ValueError("daily_budget_usd должен быть конечным числом от 0 до 1000000 USD.")
         daily_budget_usd = _validate_usd(daily_budget_usd, "daily_budget_usd")
@@ -452,12 +490,17 @@ class BudgetLedger:
     def settle(self, reservation: str, actual_tokens: int | None, status: str,
                finish_reason: str | None = None, *, actual_cost_usd: float | None = None,
                error_category: str | None = None, error_status: int | None = None) -> None:
-        if actual_cost_usd is not None and (
-            isinstance(actual_cost_usd, bool)
-            or not isinstance(actual_cost_usd, (int, float))
-            or not math.isfinite(float(actual_cost_usd))
+        if not isinstance(reservation, str) or not reservation or len(reservation) > 120:
+            raise ValueError("reservation id must be a non-empty string up to 120 characters.")
+        if not isinstance(status, str) or not re.fullmatch(r"[a-z_]{1,40}", status):
+            raise ValueError("status must be a short lowercase identifier.")
+        if actual_tokens is not None and (
+            isinstance(actual_tokens, bool) or not isinstance(actual_tokens, int)
+            or actual_tokens < 0 or actual_tokens > MAX_LEDGER_TOKENS
         ):
-            raise ValueError("actual_cost_usd must be a finite number.")
+            raise ValueError("actual_tokens must be an integer from 0 to 1000000000000.")
+        if actual_cost_usd is not None:
+            actual_cost_usd = _validate_usd(actual_cost_usd, "actual_cost_usd")
         with self._locked() as data:
             event = None
             day = None
@@ -498,8 +541,17 @@ class BudgetLedger:
             elif reserved_cost:
                 event["cost_reservation_retained"] = True
 
-    def release(self, reservation: str, reason: str = "not_sent") -> None:
-        """Return an unused reservation when no provider request was made."""
+    def release(self, reservation: str, reason: str | None = None) -> None:
+        """Return an unused reservation only with explicit proof it was not sent.
+
+        ``reason="not_sent"`` is the caller's proof that no provider request was
+        transmitted. The default is intentionally not a silent release: any
+        other/missing reason is rejected and the reservation stays charged.
+        """
+        if not isinstance(reservation, str) or not reservation or len(reservation) > 120:
+            raise ValueError("reservation id must be a non-empty string up to 120 characters.")
+        if reason != "not_sent":
+            raise ValueError("release is allowed only with proven reason='not_sent'.")
         with self._locked() as data:
             event = None
             day = None
@@ -610,9 +662,13 @@ class _LedgerLock:
             if self.path.exists():
                 if self.path.stat().st_size > 2 * 1024 * 1024:
                     raise RuntimeError("Файл статистики слишком большой")
-                self.data = json.loads(self.path.read_text(encoding="utf-8"))
+                self.data = json.loads(
+                    self.path.read_text(encoding="utf-8"),
+                    parse_constant=lambda _value: _reject_ledger_constant(),
+                )
                 if not isinstance(self.data, dict):
                     raise RuntimeError("Неверный формат файла статистики")
+                _validate_stored_financial_state(self.data)
         except (OSError, json.JSONDecodeError, RuntimeError) as exc:
             fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
             self.stream.close()
@@ -689,6 +745,8 @@ class ProviderError(Exception):
 
     def __post_init__(self):
         self.uncertain_result = self.uncertain_result is True
+        self.retry_after = _safe_retry_after_seconds(self.retry_after)
+        self.status = self.status if isinstance(self.status, int) and not isinstance(self.status, bool) else None
         self.provider_name = _safe_diag_value(self.provider_name, 80)
         self.provider_code = _safe_diag_value(self.provider_code, 40)
         self.error_type = _safe_diag_value(self.error_type, 80)
@@ -869,6 +927,68 @@ def _content_to_text(value) -> str:
     return ""
 
 
+def _legacy_message_text(content) -> str:
+    """Text of a validated unified-contract message part list."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part["text"] for part in content
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        )
+    return ""
+
+
+def _legacy_openai_messages(messages, label: str) -> list[dict[str, str]]:
+    """Translate the unified message contract to OpenAI chat messages."""
+    result: list[dict[str, str]] = []
+    for item in messages:
+        role = item.get("role")
+        if role == "tool":
+            raise ProviderError(
+                label, "tool-сообщения не поддерживаются legacy-адаптером",
+                category="invalid_request",
+            )
+        result.append({
+            "role": "system" if role == "developer" else role,
+            "content": _legacy_message_text(item.get("content")),
+        })
+    return result
+
+
+def _legacy_gemini_contents(messages, label: str) -> tuple[list[dict], str]:
+    """Translate the unified message contract to Gemini contents."""
+    contents: list[dict] = []
+    system_parts: list[str] = []
+    for item in messages:
+        role = item.get("role")
+        text = _legacy_message_text(item.get("content"))
+        if role in {"system", "developer"}:
+            if text:
+                system_parts.append(text)
+            continue
+        if role == "tool":
+            raise ProviderError(
+                label, "tool-сообщения не поддерживаются legacy-адаптером",
+                category="invalid_request",
+            )
+        if role not in {"user", "assistant"}:
+            raise ProviderError(
+                label, "неподдерживаемая роль сообщения для legacy-адаптера",
+                category="invalid_request",
+            )
+        contents.append({
+            "role": "model" if role == "assistant" else "user",
+            "parts": [{"text": text}],
+        })
+    if not contents:
+        raise ProviderError(
+            label, "сообщения не содержат пользовательского или модельного хода",
+            category="invalid_request",
+        )
+    return contents, "\n".join(system_parts)
+
+
 def _usage_count(value) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
@@ -891,6 +1011,31 @@ def _safe_finish_reason(value) -> str | None:
         return None
     value = re.sub(r"[^A-Za-z0-9_.:-]+", "_", value.strip())[:80]
     return value or None
+
+
+def _safe_retry_after_seconds(value) -> float | None:
+    """Bounded finite Retry-After seconds; rejects bool/NaN/infinity/negative."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        numeric = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(numeric) or numeric < 0:
+        return None
+    return min(numeric, 24 * 60 * 60.0)
+
+
+def _paid_roles(config: Any) -> list[str]:
+    """Return the owner-approved paid roles only when the shape is valid."""
+    if not isinstance(config, dict):
+        return []
+    paid_roles = config.get("paid_roles")
+    if type(paid_roles) is not list:
+        return []
+    if any(type(item) is not str or item not in ROLES for item in paid_roles):
+        return []
+    return paid_roles
 
 
 class ModelRouter:
@@ -948,13 +1093,15 @@ class ModelRouter:
                 header = exc.headers.get("Retry-After") if exc.headers else None
                 if header:
                     try:
-                        retry_after = max(0.0, float(header.strip()))
-                    except (TypeError, ValueError):
+                        retry_after = _safe_retry_after_seconds(float(header.strip()))
+                    except (TypeError, ValueError, OverflowError):
                         try:
                             retry_date = parsedate_to_datetime(header)
                             if retry_date.tzinfo is None:
                                 retry_date = retry_date.replace(tzinfo=timezone.utc)
-                            retry_after = max(0.0, (retry_date - datetime.now(timezone.utc)).total_seconds())
+                            retry_after = _safe_retry_after_seconds(
+                                (retry_date - datetime.now(timezone.utc)).total_seconds()
+                            )
                         except (TypeError, ValueError, OverflowError):
                             retry_after = None
             try:
@@ -1034,7 +1181,8 @@ class ModelRouter:
                 error_type="JSONDecodeError",
             ) from None
 
-    def _call_legacy(self, provider: str, model: str, prompt: str, system: str, max_output: int, timeout: int) -> tuple[str, int | None, int | None, int | None]:
+    def _call_legacy(self, provider: str, model: str, prompt: str, system: str, max_output: int, timeout: int,
+                     messages: Sequence[Mapping[str, Any]] | None = None) -> tuple[str, int | None, int | None, int | None]:
         meta = PROVIDERS[provider]
         key = self.keys.get(meta["key"])
         if not key:
@@ -1043,10 +1191,16 @@ class ModelRouter:
                 error_type="MissingCredentials",
             )
         if meta["kind"] == "gemini":
-            contents = [{"role": "user", "parts": [{"text": prompt}]}]
-            body = {"contents": contents, "generationConfig": {"maxOutputTokens": max_output}}
-            if system:
-                body["systemInstruction"] = {"parts": [{"text": system}]}
+            if messages:
+                contents, message_system = _legacy_gemini_contents(messages, meta["label"])
+                body = {"contents": contents, "generationConfig": {"maxOutputTokens": max_output}}
+                if message_system:
+                    body["systemInstruction"] = {"parts": [{"text": message_system}]}
+            else:
+                contents = [{"role": "user", "parts": [{"text": prompt}]}]
+                body = {"contents": contents, "generationConfig": {"maxOutputTokens": max_output}}
+                if system:
+                    body["systemInstruction"] = {"parts": [{"text": system}]}
             if model.startswith("models/"):
                 model = model[len("models/"):]
             url = f"{meta['base']}/models/{urllib.parse.quote(model, safe='')}:generateContent"
@@ -1101,11 +1255,14 @@ class ModelRouter:
                 total_tokens=total,
                 finish_reason=",".join(reasons)[:80] if reasons else None,
             )
-        messages = []
-        if system:
-            messages.append({"role": "system", "content": system})
-        messages.append({"role": "user", "content": prompt})
-        body = {"model": model, "messages": messages, "max_tokens": max_output, "stream": False}
+        if messages:
+            payload_messages = _legacy_openai_messages(messages, meta["label"])
+        else:
+            payload_messages = []
+            if system:
+                payload_messages.append({"role": "system", "content": system})
+            payload_messages.append({"role": "user", "content": prompt})
+        body = {"model": model, "messages": payload_messages, "max_tokens": max_output, "stream": False}
         url = f"{meta['base']}/chat/completions"
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "Accept": "application/json"}
         if provider == "openrouter":
@@ -1200,7 +1357,8 @@ class ModelRouter:
         if provider not in dynamic_ids:
             try:
                 text, inp, out, total = self._call_legacy(
-                    provider, model, prompt, system, max_output, timeout)
+                    provider, model, prompt, system, max_output, timeout,
+                    messages=messages)
             except ProviderError as exc:
                 # Attach the exact route model (only known here) so the
                 # Router classification keeps provider/model diagnostics.
@@ -1339,7 +1497,13 @@ class ModelRouter:
                  timeout_seconds: int | None = None) -> Result:
         if role not in ROLES:
             raise ValueError(f"Неизвестная роль {role}; выбери: {', '.join(ROLES)}")
-        if (not prompt or not str(prompt).strip()) and not messages:
+        if prompt is None:
+            prompt = ""
+        if system is None:
+            system = ""
+        if not isinstance(prompt, str) or not isinstance(system, str):
+            raise ValueError("prompt и system должны быть строками")
+        if not prompt.strip() and not messages:
             raise ValueError("prompt не должен быть пустым")
         if type(allow_paid) is not bool:
             raise ValueError("allow_paid must be boolean")
@@ -1381,19 +1545,21 @@ class ModelRouter:
                         or not isinstance(item["function"].get("name"), str)
                         or not isinstance(item["function"].get("parameters"), dict)):
                     raise ValueError("Некорректная схема инструмента (ожидается JSON Schema function)")
-        scan_text = prompt or ""
+        scan_parts: list[str] = [prompt] if prompt else []
         if messages:
-            parts = []
             for item in messages:
                 content = item.get("content")
                 if isinstance(content, str):
-                    parts.append(content)
+                    scan_parts.append(content)
                 elif isinstance(content, list):
-                    parts.extend(str(part.get("text", "")) for part in content
-                                 if isinstance(part, dict))
-            scan_text = "\n".join(parts)
+                    scan_parts.extend(str(part.get("text", "")) for part in content
+                                      if isinstance(part, dict))
+        # Both the legacy `prompt` shortcut and the unified `messages` sequence
+        # are scanned and estimated. A secret in `prompt` must never bypass the
+        # pre-flight check just because `messages` was supplied as well.
+        scan_text = "\n".join(scan_parts)
         initial_config = self._current_config()
-        role_level_paid = role in initial_config.get("paid_roles", [])
+        role_level_paid = role in _paid_roles(initial_config)
         # PR #26 semantics: a paid route needs BOTH the owner role approval
         # AND the explicit per-call consent. Either one alone never routes
         # to a paid provider.
@@ -1450,6 +1616,15 @@ class ModelRouter:
                 if required - {"chat"}:
                     rejection_reasons.append(f"{provider}/{model}: capabilities are not verified in the legacy catalogue")
                     continue
+                if messages and (
+                    any(item.get("role") == "tool" for item in messages)
+                    or not any(item.get("role") in {"user", "assistant"} for item in messages)
+                ):
+                    rejection_reasons.append(
+                        f"{provider}/{model}: legacy adapter supports text messages only "
+                        "(no tool messages and at least one user/assistant turn)"
+                    )
+                    continue
                 # Legacy provider/model pairs must be owner-confirmed free
                 # routes. An unconfirmed pair never reaches the network.
                 confirmed_model = model
@@ -1470,8 +1645,10 @@ class ModelRouter:
                     rejection_reasons.append(f"{provider}: provider is disabled")
                     continue
                 billing = definition.get("billing_type", "unknown")
-                if billing == "unknown":
-                    rejection_reasons.append(f"{provider}: billing type is unknown")
+                if billing not in {"free", "paid"}:
+                    rejection_reasons.append(
+                        f"{provider}: billing type is unknown or unsupported ({billing})"
+                    )
                     continue
                 if billing == "paid" and not (role_paid_allowed and definition.get("allow_paid") is True):
                     rejection_reasons.append(f"{provider}: paid route requires provider approval and allow_paid=True")
@@ -1506,7 +1683,7 @@ class ModelRouter:
                 rejection_reasons.append(f"{provider}/{model}: {str(exc)[:160]}")
         if not filtered:
             detail = "; ".join(rejection_reasons[-5:])
-            raise RuntimeError(
+            raise RouterConfigError(
                 f"Для роли {role} нет совместимых доступных маршрутов. "
                 + (detail if detail else "Настрой провайдеров, модели и fallback.")
             )
@@ -1517,7 +1694,7 @@ class ModelRouter:
         else:
             routes = filtered
         if not routes:
-            raise RuntimeError(f"Для роли {role} нет разрешённых маршрутов с нужными возможностями.")
+            raise RouterConfigError(f"Для роли {role} нет разрешённых маршрутов с нужными возможностями.")
         selected_routes = routes[:max_fallbacks + 1]
         # Cross-provider reliability: within the configured fallback budget,
         # keep a direct Gemini route reachable whenever one was eligible.
@@ -1579,10 +1756,13 @@ class ModelRouter:
                         category="provider_configuration", model=model,
                         error_type="ProviderConfigurationError",
                     )
-                    record_router_error(
-                        error, provider=provider, model=model, role=role,
-                        task_id=task_id, phase="credential_resolution",
-                    )
+                    try:
+                        record_router_error(
+                            error, provider=provider, model=model, role=role,
+                            task_id=task_id, phase="credential_resolution",
+                        )
+                    except Exception:
+                        pass
                     failures.append(f"{provider}: {str(exc)[:160]}")
                     continue
                 billing = definition.get("billing_type", "unknown")
@@ -1590,7 +1770,7 @@ class ModelRouter:
                     # Final owner permission re-read immediately before dispatch.
                     current = self._current_config()
                     if role_level_paid:
-                        if role not in current.get("paid_roles", []):
+                        if role not in _paid_roles(current):
                             raise ProviderError(
                                 provider,
                                 "Платное разрешение роли отозвано перед отправкой; запрос не выполнен.",
@@ -1618,10 +1798,13 @@ class ModelRouter:
                         category="provider_configuration", model=model,
                         error_type="MissingCredentials",
                     )
-                    record_router_error(
-                        error, provider=provider, model=model, role=role,
-                        task_id=task_id, phase="credential_resolution",
-                    )
+                    try:
+                        record_router_error(
+                            error, provider=provider, model=model, role=role,
+                            task_id=task_id, phase="credential_resolution",
+                        )
+                    except Exception:
+                        pass
                     failures.append(f"{provider}: ключ не настроен")
                     continue
                 billing = "free"
@@ -1809,6 +1992,11 @@ class ModelRouter:
             if isinstance(classified, (RouterRateLimitError, RouterTransientError)):
                 raise classified from None
         detail = "; ".join(failures[-6:]) or "нет доступных настроенных провайдеров"
+        if attempts == 0:
+            # Nothing was sent to any provider (only local skips/configuration
+            # failures). Surface a typed configuration error so callers do not
+            # mistake this certain pre-send failure for an uncertain result.
+            raise RouterConfigError("Все маршруты исчерпаны до отправки: " + detail)
         raise RuntimeError("Все маршруты исчерпаны: " + detail)
 
 
