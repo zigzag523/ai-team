@@ -13,10 +13,10 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 - **Allowed scope:** `coordination/**`, `tests/test_coordination.py`, `AGENTS.md`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `llm_router.py`, `ai_team/dispatcher.py`
 - **Dependencies:** —
-- **Branch / last verified commit / PR:** [`feature/coordination-hub`](https://github.com/zigzag523/ai-team/tree/feature/coordination-hub) / [`ddb1cfad20486a336b414d8136ce9b18af3149d9`](https://github.com/zigzag523/ai-team/commit/ddb1cfad20486a336b414d8136ce9b18af3149d9) / [#46](https://github.com/zigzag523/ai-team/pull/46)
-- **Last verified:** 2026-12-23T16:50:00Z; COORD-001 remains `review`, while `NIGHT-GPT1-COORD-001` holds the active GPT-1 lock for this registry repair.
+- **Branch / last verified commit / PR:** [`feature/coordination-hub`](https://github.com/zigzag523/ai-team/tree/feature/coordination-hub) / [`431eb825385274613f4e098722f31d9b0c58da05`](https://github.com/zigzag523/ai-team/commit/431eb825385274613f4e098722f31d9b0c58da05) / [#46](https://github.com/zigzag523/ai-team/pull/46)
+- **Last verified:** 2026-12-23T17:05:00Z; COORD-001 remains `review`, while `NIGHT-GPT1-COORD-001` holds the active GPT-1 lock for this registry repair.
 
-> PR #46 SHA `ddb1cfad20486a336b414d8136ce9b18af3149d9` was observed on GitHub at `2026-12-23T16:50:00Z` UTC before this registry update. The update itself advances PR #46, so this is a last-verified pre-update snapshot, not a self-referential promise. The worktree is available; the four local checks were run and passed (see STATUS.md). No merge.
+> PR #46 SHA `431eb825385274613f4e098722f31d9b0c58da05` was observed on GitHub at `2026-12-23T17:05:00Z` UTC. This final registry commit advances PR #46, so this is a last-verified pre-update snapshot, not a self-referential promise. The earlier `ddb1cfad` observation at 16:50:00Z was the previous refresh. The worktree is available; the local checks were run and passed (see STATUS.md). No merge.
 
 ### RECOVERY-042 — Finish execute-stage Router recovery PR #42
 

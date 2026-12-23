@@ -4,7 +4,7 @@
 **Executor:** GPT-1 (Solar Mini 4.5 FREE — `upstage/solar-mini-4-5:free`)
 **Branch:** `fix/coordination-hub-registry` (based on PR #46 live head `ddb1cfad20486a336b414d8136ce9b18af3149d9`)
 **Validation commit:** `6465ef8c88c2cd9a4197a075285d2c3840a7cfd2`; this report is the follow-up commit that advances PR #46.
-**PR #46:** open, not merged. HEAD at the validation run: `6465ef8c88c2cd9a4197a075285d2c3840a7cfd2`; base `main` `7c800d5afee45994a76056e124e344e317f78a57`; 13 changed files; GitHub `MERGEABLE`.
+**PR #46:** open, not merged. HEAD at the validation run: `431eb825385274613f4e098722f31d9b0c58da05`; base `main` `7c800d5afee45994a76056e124e344e317f78a57`; 13 changed files; GitHub `MERGEABLE`.
 **Model note:** actual model is Solar Mini 4.5 FREE. No paid/DeepSeek fallback, no live provider calls, no merge/deploy.
 
 ## Commands and exact results
@@ -34,9 +34,9 @@ The validator now:
 ## PR #46 update (no merge)
 
 - Branch `fix/coordination-hub-registry` was created from PR #46 live head `ddb1cfad` and contains the registry repair, validator rules, 30 new/updated tests, `PR_INVENTORY.md`, `INTEGRATION_ORDER.md`, `VALIDATION_REPORT.md` and refreshed coordination docs.
-- The same commit was fast-forwarded onto `feature/coordination-hub` (`ddb1cfa..6465ef8`), advancing PR #46 without merging.
+- The same commit was fast-forwarded onto `feature/coordination-hub` (`ddb1cfa..431eb82`), advancing PR #46 without merging.
 - PR #46 remains OPEN and `MERGEABLE`; no merge commit was created.
-- The registry's PR #46 record intentionally stores `ddb1cfad...` with `head_sha_semantics: last_verified_snapshot` and a note that the update commit advances the branch. This is the protocol-sanctioned last-verified pre-update snapshot, not a claim that the registry can contain its own commit hash.
+- The registry's PR #46 record intentionally stores `431eb825385274613f4e098722f31d9b0c58da05` with `head_sha_semantics: last_verified_snapshot` and a note that this report commit advances the branch. This is the protocol-sanctioned last-verified pre-update snapshot, not a claim that the registry can contain its own commit hash.
 
 ## Duplicate ownership scan — 2026-12-23T16:50:00Z
 
