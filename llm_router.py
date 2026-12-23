@@ -360,6 +360,20 @@ def today_key() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
+def _prune_ledger_days(data: dict, *, keep: int = 7) -> None:
+    """Keep only the newest UTC-day records; old days are never read again.
+
+    Without this the append-only per-day ledger grows without bound until the
+    2 MiB hard size limit makes the Router fail closed.
+    """
+    names = sorted(
+        name for name in data
+        if isinstance(name, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", name)
+    )
+    for old_name in names[:-keep]:
+        data.pop(old_name, None)
+
+
 def _reject_ledger_constant() -> None:
     raise RuntimeError("Повреждено финансовое поле ledger Router: недопустимое число.")
 
@@ -485,6 +499,7 @@ class BudgetLedger:
             day["reserved_tokens"] += estimate_tokens
             day["events"].append(event)
             day["events"] = [e for e in day["events"] if e.get("status") == "reserved"] + [e for e in day["events"] if e.get("status") != "reserved"][-1000:]
+            _prune_ledger_days(data)
         return reservation
 
     def settle(self, reservation: str, actual_tokens: int | None, status: str,
@@ -1043,7 +1058,9 @@ class ModelRouter:
                  opener: Callable | None = None, ledger: BudgetLedger | None = None,
                  provider_registry: ProviderRegistry | None = None,
                  secret_resolver: SecretResolver | None = None):
-        self.config = config or load_config()
+        # ``None`` means "load the persisted config"; an explicitly supplied
+        # (even empty) mapping must never silently fall back to disk config.
+        self.config = config if config is not None else load_config()
         self.keys = keys if keys is not None else available_keys()
         self.opener = opener if opener is not None else _safe_opener()
         self.ledger = ledger or BudgetLedger()

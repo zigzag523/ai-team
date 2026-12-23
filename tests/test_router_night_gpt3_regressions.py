@@ -94,7 +94,7 @@ class RouterBudgetRegressionTests(_EnvCase):
         self.assertIn("Попытки: 1/", after_once)
         self.assertIn("токенов: 150/", after_once)
 
-    def test_release_requires_explicit_not_sent_proof(self):
+    def test_router_budget_release_requires_explicit_not_sent_proof(self):
         ticket = budget.reserve_router_budget(100, 50, 2)
         with self.assertRaises(ValueError):
             budget.release_router_budget(ticket, reason="not_sent")
@@ -199,7 +199,25 @@ class BudgetLedgerRegressionTests(_EnvCase):
         self.assertEqual(summary["used_tokens"], 0)
         self.assertEqual(summary["reserved_tokens"], 10)
 
-    def test_release_requires_explicit_not_sent_proof(self):
+    def test_ledger_prunes_old_days_to_bound_file_growth(self):
+        from datetime import datetime, timedelta, timezone
+
+        today = datetime.now(timezone.utc).date()
+        days = {}
+        for offset in range(12, 0, -1):
+            days[(today - timedelta(days=offset)).isoformat()] = {
+                "requests": 1, "used_tokens": 0, "reserved_tokens": 0,
+                "used_cost_usd": 0.0, "reserved_cost_usd": 0.0, "events": [],
+            }
+        target = self.root / "usage.json"
+        target.write_text(json.dumps(days), encoding="utf-8")
+        ledger = self._ledger()
+        ledger.reserve(5, llm_router.default_config()["limits"])
+        stored = json.loads(target.read_text(encoding="utf-8"))
+        self.assertLessEqual(len(stored), 7)
+        self.assertIn(llm_router.today_key(), stored)
+
+    def test_ledger_release_requires_explicit_not_sent_proof(self):
         ledger = self._ledger()
         limits = llm_router.default_config()["limits"]
         ticket = ledger.reserve(10, limits)
@@ -240,6 +258,20 @@ class BudgetLedgerRegressionTests(_EnvCase):
                 target.write_text(json.dumps(payload, allow_nan=True), encoding="utf-8")
                 with self.assertRaises(RuntimeError):
                     self._ledger().reserve(5, limits)
+
+
+class RouterConstructionRegressionTests(_EnvCase):
+    def test_explicit_empty_config_does_not_fall_back_to_disk_config(self):
+        config_dir = self.root / "config" / "ai-team"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        (config_dir / "router.json").write_text(json.dumps({
+            "schema_version": 1,
+            "roles": {"general": [{"provider": "openrouter", "model": "openrouter/free"}]},
+            "paid_roles": [],
+        }), encoding="utf-8")
+        router = llm_router.ModelRouter(
+            config={}, keys={}, ledger=llm_router.BudgetLedger(self.root / "usage.json"))
+        self.assertEqual(router.config, {})
 
 
 class ProviderErrorRetryAfterRegressionTests(unittest.TestCase):

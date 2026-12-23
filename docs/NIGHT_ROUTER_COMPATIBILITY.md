@@ -159,6 +159,12 @@ billing, `invalid_key`/`permission_denied`/`paid_permission_denied` → auth.
   `RuntimeError`, the ledger is not silently reset.
 * RPM/TPM rolling 60-second window spans UTC days and excludes `released`
   events; unknown-usage settled events count their reserved tokens.
+* The ledger is bounded: on each reservation only the newest 7 UTC-day records
+  are kept (old days are never read again), so the append-only file cannot grow
+  until the 2 MiB fail-closed limit.
+* `ModelRouter(config=...)`: `None` loads persisted `router.json`; an explicitly
+  supplied mapping (even `{}`) is used as-is and never silently replaced by the
+  on-disk config.
 
 ### 1.3 `ai_team/router_budget.py` (local daily guardrail; used by Orchestrator)
 
@@ -246,6 +252,8 @@ pass after the fix.
 | 18 | `router_errors` `record_router_error` calls in credential resolution were not guarded (a diagnostics failure could abort routing) | guarded like the completion path |
 | 19 | `role_level_paid` used `role in initial_config.get("paid_roles", [])` (a string value could substring-match); dispatch re-check same | `_paid_roles()` strict list-of-known-roles validation |
 | 20 | `prompt`/`system` non-str crashed later with `TypeError` | explicit `ValueError` validation |
+| 21 | `BudgetLedger` kept every UTC day forever → append-only `usage.json` grows until the 2 MiB limit makes the Router fail closed | keep newest 7 day records on reservation; old days were never read |
+| 22 | `ModelRouter(config={})` used `config or load_config()` → an explicitly supplied empty mapping silently loaded the on-disk `router.json` | `config if config is not None else load_config()` |
 
 Out of scope / not changed: `ai_team/dispatcher.py`, `ai_team/router_adapter.py`,
 `ai_team/smart_model_manager.py`, `ai_team/quota_ledger.py`, provider configs,
@@ -380,7 +388,7 @@ Actions is UNAVAILABLE (billing/spending limit) and was not invoked.
 Commands / results after the fix:
 
 * `python -m pytest -q tests/test_router_night_gpt3_regressions.py`
-  — **30 passed, 51 subtests passed**
+  — **33 passed, 51 subtests passed**
 * Router-focused subset
   (`test_router_budget`, `test_router_policy`, `test_router_cooldowns`,
   `test_router_audit`, `test_router_reliability`, `test_router_selection`,
@@ -389,11 +397,11 @@ Commands / results after the fix:
   `test_free_router_guardrails`, `test_provider_diagnostics`,
   `test_task_router_diagnostics`, `test_release_security_regressions`,
   `test_tool_runtime`, `test_vision_router`, plus the new file)
-  — **307 passed, 119 subtests passed**
+  — **310 passed, 119 subtests passed**
 * `python -m compileall -q llm_router.py ai_team/router_budget.py
   ai_team/router_cooldowns.py ai_team/router_errors.py ai_team/router_policy.py`
   — exit 0
-* Full suite `python -m pytest -q` — **1083 passed, 283 subtests passed** with
+* Full suite `python -m pytest -q` — **1086 passed, 283 subtests passed** with
   3 deselected GPT-4 orchestrator tests (see below). The full unfiltered run
   aborts early with `KeyboardInterrupt` inside
   `tests/test_ai_team_orchestrator.py`: those tests globally patch
@@ -405,17 +413,19 @@ Commands / results after the fix:
   pre-existing timing flakes in GPT-4-owned test files, not modified here; no
   Router production change is involved.
 * Python 3.11.18 (CI-relevant): same full command with the same 3 deselections
-  — **1084 passed, 283 subtests passed**.
+  — **1086 passed, 283 subtests passed**.
 * Python 3.12.16: regression file + router-focused subset
   (`test_router_night_gpt3_regressions`, `test_router_budget`,
   `test_router_policy`, `test_router_cooldowns`, `test_llm_router_usage`,
   `test_universal_router`, `test_release_security_regressions`)
-  — **139 passed, 81 subtests passed**.
+  — **141 passed, 81 subtests passed**.
 
-Baseline proof that the regression tests target real defects: with the
-production files stashed to `origin/main`, the new tests fail **50
-tests/subfailures** in the budget/ledger/retry-after/cooldown groups; with the
-fix they pass.
+Baseline proof that the regression tests target real defects: with the four
+production files reverted to `origin/main`, the then-30-test regression file
+failed **50 tests/subfailures** in the budget/ledger/retry-after/cooldown
+groups. The 3 later tests (ledger day pruning, ledger release proof, explicit
+`config={}`) were added after committing the first fix set and each fails
+against the previous production code; all pass after the fix.
 
 NOT VERIFIED / BLOCKED:
 * GitHub Actions: UNAVAILABLE (billing/spending limit) — not run, not awaited.
