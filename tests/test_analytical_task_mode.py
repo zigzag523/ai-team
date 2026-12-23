@@ -70,7 +70,7 @@ class AnalyticalTaskModeTests(unittest.TestCase):
             "- src/core.py\n"
             "4. Этапы реализации\n"
         )
-        with self.assertRaisesRegex(RuntimeError, "analysis-only"):
+        with self.assertRaisesRegex(RuntimeError, "(?i)analysis-only"):
             team.validate_analysis_only_plan(report)
 
     def test_ordinary_implementation_plan_still_requires_exact_allow_list(self):
@@ -110,7 +110,8 @@ class AnalyticalTaskModeTests(unittest.TestCase):
                      "project_intelligence": "profile"},
                     research="off",
                 )
-            self.assertEqual(result[0], "## Анализ\nГотово.")
+            self.assertTrue(result[0].startswith("Планировщик: Router (router/free)\\n\\n"))
+            self.assertTrue(result[0].endswith("## Анализ\\nГотово."))
             self.assertIn("Верни аналитический отчёт", seen["prompt"])
             self.assertNotIn("Разрешённые к изменению файлы — точный список", seen["prompt"])
 
