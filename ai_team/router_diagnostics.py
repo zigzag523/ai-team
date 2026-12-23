@@ -547,11 +547,21 @@ def provider_status_snapshot() -> list[dict[str, Any]]:
         from ai_team.provider_platform import ProviderRegistry
         registry = ProviderRegistry()
         for item in registry.providers():
+            connection_state = item.get("connection_state")
+            if item.get("enabled") is not True:
+                state = "disabled"
+            elif item.get("adapter_available") is not True:
+                state = "adapter_missing"
+            elif connection_state == "available":
+                state = "endpoint_probe_ok"
+            elif connection_state == "unavailable":
+                state = "endpoint_probe_failed"
+            else:
+                state = "not_probed"
             providers[item["id"]] = {
                 "provider": item["id"],
-                "state": "disabled" if item.get("enabled") is not True
-                else "adapter_missing" if item.get("adapter_available") is not True
-                else "not_probed",
+                "state": state,
+                "last_checked_at": item.get("last_checked_at"),
                 "last_error": None,
             }
     except Exception:

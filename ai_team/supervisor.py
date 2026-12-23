@@ -602,7 +602,9 @@ def format_autonomy_report(status: dict[str, Any]) -> str:
         lines.extend(["", "Провайдеры Router (без сетевой проверки):"])
         labels = {
             "not_probed": "не проверялся",
-            "failed_recently": "недавний отказ",
+            "endpoint_probe_ok": "последняя проверка endpoint успешна (модель не проверена)",
+            "endpoint_probe_failed": "последняя проверка endpoint неуспешна",
+            "failed_recently": "недавний отказ генерации",
             "disabled": "отключён",
             "adapter_missing": "адаптер отсутствует",
         }
@@ -610,6 +612,9 @@ def format_autonomy_report(status: dict[str, Any]) -> str:
             provider = str(item.get("provider") or "unknown")[:60]
             state_name = str(item.get("state") or "not_probed")
             detail = labels.get(state_name, "состояние неизвестно")
+            checked_at = item.get("last_checked_at")
+            if checked_at:
+                detail += f"; последняя проверка {str(checked_at)[:19]}"
             model = item.get("last_error_model")
             category = item.get("last_error")
             if model:
