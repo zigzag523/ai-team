@@ -341,6 +341,21 @@ def confirm_keyboard(action: str, task_id: str) -> dict[str, Any]:
     ]}
 
 
+def _router_event_diagnostic_detail(payload: dict[str, Any]) -> str:
+    """Format the allow-listed structured diagnostic attached to a runtime event."""
+    record = payload.get("diagnostic")
+    if not isinstance(record, dict):
+        records = payload.get("diagnostics")
+        record = records[-1] if isinstance(records, list) and records else None
+    if not isinstance(record, dict):
+        return ""
+    try:
+        from ai_team.router_diagnostics import format_error
+        return format_error(record).splitlines()[0][:260]
+    except (TypeError, ValueError):
+        return ""
+
+
 def task_summary(item: dict[str, Any]) -> str:
     title = str(item.get("title") or "Без названия")[:180]
     lines = [f"📌 {title}", f"ID: {item.get('id')}", f"Статус: {item.get('status', '?')}"]
@@ -1552,7 +1567,7 @@ class Controller:
         router_detail = ""
         if last_router:
             router_payload = last_router.get("payload") if isinstance(last_router.get("payload"), dict) else {}
-            router_detail = str(
+            router_detail = _router_event_diagnostic_detail(router_payload) or str(
                 router_payload.get("error")
                 or (str(router_payload.get("provider") or "") + "/" + str(router_payload.get("model") or "")).strip("/")
             )
@@ -1612,7 +1627,7 @@ class Controller:
             lines.append("Событий для этого фильтра нет.")
         for event in selected:
             payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
-            detail = (
+            detail = _router_event_diagnostic_detail(payload) or (
                 payload.get("error") or payload.get("title") or payload.get("stage")
                 or payload.get("agent") or payload.get("reason") or payload.get("state") or ""
             )
@@ -1713,7 +1728,9 @@ class Controller:
                         else "⏸"
                     )
                     title = str(payload.get("title") or event.get("task_id") or "Задача")
-                    detail = str(payload.get("error") or payload.get("reason") or payload.get("stage") or "")
+                    detail = _router_event_diagnostic_detail(payload) or str(
+                        payload.get("error") or payload.get("reason") or payload.get("stage") or ""
+                    )
                     lines.append(f"{icon} {title[:100]} · {kind}")
                     if detail:
                         lines.append(detail[:220])
