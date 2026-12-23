@@ -81,6 +81,7 @@ EXECUTABLE_FILES = (
     "scripts/ai-team-service",
     "scripts/termux/setup.sh",
     "scripts/termux/validate.sh",
+    "scripts/termux/install-boot.sh",
     "scripts/termux/boot/50-ai-team.sh",
 )
 

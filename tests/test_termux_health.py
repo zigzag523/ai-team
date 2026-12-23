@@ -286,6 +286,13 @@ class StaticLayoutTests(HealthTestBase):
         self.assertEqual(report["state"], health.BLOCKED)
         self.assertTrue(any("shell syntax error" in e for e in report["errors"]))
 
+    def test_install_boot_must_be_executable(self):
+        (self.root / "scripts" / "termux" / "install-boot.sh").chmod(0o644)
+        report = self.collect()
+        self.assertEqual(report["state"], health.BLOCKED)
+        self.assertTrue(any("install-boot.sh: not executable" in e
+                            for e in report["errors"]))
+
     def test_symlink_executable_is_blocked(self):
         target = self.base / "target-script"
         _write(target, "#!/bin/sh\nexit 0\n", 0o755)
