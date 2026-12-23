@@ -1849,12 +1849,12 @@ def build_plan_prompt(item: dict) -> str:
             "ВЕРНИ ПЛАН В СЛЕДУЮЩЕМ ФОРМАТЕ:\n"
             "1. Понимание задачи и критерии готовности.\n"
             "2. Найденная архитектура: конкретные файлы/символы/тесты и доказательства.\n"
-            "3. Разрешённые к изменению файлы (точный список). Для read-only исследования укажи единственный read-only маркер.\n"
+            "3. Разрешённые к изменению файлы (точный список; не включай уже изменённые на старте файлы без необходимости). Для настоящего read-only исследования выведи ровно одну строку с read-only маркером; не подставляй фиктивные пути.\n"
             "4. Этапы реализации.\n"
             "5. Точные локальные тесты/проверки.\n"
             "6. Риски и условия остановки.\n"
             "7. Что останется непроверенным.\n"
-            "Заголовок раздела 3 обязан называться «Разрешённые к изменению файлы»; каждый путь — отдельным пунктом.\n"
+            "Заголовки разделов сохраняй дословно: раздел 3 — «Разрешённые к изменению файлы», раздел 4 — «Этапы реализации». Каждый путь раздела 3 — отдельный пункт.\n"
         )
     return f"""Ты главный аналитик проекта {item.get("project_name") or "репозитория"}. Выполни ТОЛЬКО исследование и составь план. НЕ изменяй файлы.
 
@@ -2057,6 +2057,15 @@ def _plan_regeneration_note(error: str) -> str:
     )
 
 
+def _analysis_only_regeneration_note(error: str) -> str:
+    return (
+        "\n\nПОВТОРНАЯ ПОПЫТКА: предыдущий аналитический отчёт не прошёл локальную проверку.\n"
+        f"Причина: {str(error)[:600]}\n"
+        "Составь отчёт заново в analysis-only режиме. Не добавляй раздел разрешённых к изменению файлов, "
+        "не предлагай патч, не заявляй о выполнении тестов, если они не запускались. Упоминания файлов — только факты/рекомендации.\n"
+    )
+
+
 def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
                            codex_bin: str, timeout: int,
                            research: str = "auto") -> tuple[str, str]:
@@ -2113,7 +2122,11 @@ def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
                 raise RuntimeError("В плане обнаружен текст, похожий на секрет; план не сохранён.")
         except RuntimeError as exc:
             last_validation_error = exc
-            correction = _plan_regeneration_note(str(exc))
+            correction = (
+                _analysis_only_regeneration_note(str(exc))
+                if item.get("analysis_only") is True
+                else _plan_regeneration_note(str(exc))
+            )
             print(
                 f"План не прошёл локальную валидацию: {exc}. "
                 "Повторная генерация плана с корректирующим требованием…",
@@ -2413,7 +2426,7 @@ def create_plan(args: argparse.Namespace) -> int:
             print("Репозиторий не изменялся на этапе планирования.")
             print("\n" + plan)
             if item.get("analysis_only") is True:
-                print("\\nAnalysis-only задача: выполнение, патчи и implementation review отключены.")
+                print("\nAnalysis-only задача: выполнение, патчи и implementation review отключены.")
             elif allowed_plan_paths(plan):
                 isolate_arg = " --isolate" if item.get("isolate") else ""
                 print(
