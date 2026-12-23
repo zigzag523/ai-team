@@ -1719,6 +1719,18 @@ def approval_gate(item: dict) -> tuple[bool, str, str]:
             return False, "tester_not_pass", (
                 f"Тестер не в статусе pass ({status or 'missing'}): {gate_reason}")
         return True, "", ""
+    if requirement == "not_required_docs":
+        # A documentation change has a mandatory consistency check.  Unavailable
+        # or incomplete Tester output is not a substitute for reviewer approval.
+        if status != "pass":
+            return False, "tester_not_pass_docs", (
+                f"Документационная проверка не прошла ({status or 'missing'}): {gate_reason}"
+            )
+        if not _checks_with_result(item, "documentation"):
+            return False, "tester_not_pass_docs", (
+                "PASS без обязательной CHECK: documentation_consistency"
+            )
+        return True, "", ""
     # Documentation/read-only: code tests are not mandatory, but a real failure
     # or an incomplete documentation check still blocks.
     if status in {"fail", "error", "incomplete"}:
@@ -1998,7 +2010,9 @@ def _skill_context(item: dict, role: str) -> str:
     """Attach up to two matched, data-only skills; never grant capabilities."""
     try:
         from ai_team.skills_v2 import SkillError, SkillRegistryV2
-        registry = SkillRegistryV2()
+        from ai_team import skills as legacy_skills
+        roots = [Path(legacy_skills.__file__).resolve().parent.parent / "skills"]
+        registry = SkillRegistryV2(roots)
         registry.discover()
         skills = registry.select(str(item.get("request", "")), role, limit=2, max_chars=8000)
         return registry.render(skills) if skills else ""
@@ -2506,11 +2520,21 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
         # incomplete required Tester enters one bounded repair cycle. Docs/
         # read-only work is exempt from code tests but not from a real failure.
         gate_allowed, gate_code, gate_message = approval_gate(item)
+        requirement, _reason = task_test_requirement(item)
         tester_status = str(item.get("tester_status") or "")
         tester_blocking = gate_code == "tester_not_pass"
         tester_note = gate_message if gate_message else ""
         item["test_gate"] = gate_code or "pass"
-        item["test_gate_requirement"] = task_test_requirement(item)[0]
+        item["test_gate_requirement"] = requirement
+        if (requirement == "not_required_docs" and verdict == "APPROVE"
+                and not gate_allowed and tester_status != "pass"):
+            item["status"] = "review_incomplete"
+            item["test_gate"] = gate_code or "tester_not_pass_docs"
+            item["error"] = gate_message
+            item["tester_note"] = gate_message
+            store.save(item)
+            print(f"APPROVE запрещён документационным гейтом: {gate_message}")
+            return 1
         if gate_code == "tester_unavailable_required":
             item["status"] = "review_incomplete"
             item["error"] = gate_message

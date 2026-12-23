@@ -339,9 +339,9 @@ class OrchestratorTests(unittest.TestCase):
             saved = team.TaskStore(root).load(item["id"])
             self.assertEqual(saved["status"], "changes_required")
             self.assertFalse(saved["auto_pipeline_complete"])
-            self.assertEqual(saved["test_gate"], "tester_not_pass")
+            self.assertEqual(saved["test_gate"], "tester_not_pass_docs")
 
-    def test_docs_unavailable_tester_does_not_block_when_reviewer_approves(self):
+    def test_docs_unavailable_tester_blocks_approve(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
             root = Path(td) / "repo"
             root.mkdir()
@@ -352,10 +352,11 @@ class OrchestratorTests(unittest.TestCase):
                 tester_status="unavailable",
                 checks=[],
             )
-            self.assertEqual(team.continue_auto_pipeline(root, item["id"], "codex", 10), 0)
+            self.assertEqual(team.continue_auto_pipeline(root, item["id"], "codex", 10), 1)
             saved = team.TaskStore(root).load(item["id"])
-            self.assertTrue(saved["auto_pipeline_complete"])
-            self.assertEqual(saved["test_gate"], "tester_unavailable_not_required")
+            self.assertFalse(saved["auto_pipeline_complete"])
+            self.assertIn(saved["status"], {"review_incomplete", "changes_required"})
+            self.assertEqual(saved["test_gate"], "tester_not_pass_docs")
 
     def test_analysis_only_never_requires_tests(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
