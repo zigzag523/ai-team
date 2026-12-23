@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from ai_team.runtime_monitor import redact
+from ai_team.tool_checkpoint import ToolCheckpointStore
 
 MAX_ERROR_CHARS = 400
 MAX_OUTPUT_CHARS = 8_000
@@ -485,6 +486,8 @@ class LoopOutcome:
     context_tokens: int = 0
     compactions: int = 0
     compaction_saved_chars: int = 0
+    checkpoint_status: str = ""
+    checkpoint_rejected: str = ""
 
 
 def estimate_tokens(value: Any) -> int:
@@ -679,6 +682,13 @@ def prepare_request(
     return [dict(item) for item in messages], base
 
 
+def _assistant_tool_calls(messages: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    for item in reversed(list(messages)):
+        if item.get("role") == "assistant" and item.get("tool_calls"):
+            return list(item["tool_calls"])
+    return []
+
+
 def run_tool_loop(
     request_fn: Callable[[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]]], Turn],
     *,
@@ -696,6 +706,8 @@ def run_tool_loop(
     parallel_tools: bool = False,
     context_policy: ContextPolicy | None = None,
     max_output_tokens: int = 1_600,
+    checkpoint_store: ToolCheckpointStore | None = None,
+    resume_checkpoint: bool = False,
 ) -> LoopOutcome:
     """Multi-step tool loop with hard limits, context governor and persistence.
 
@@ -728,11 +740,99 @@ def run_tool_loop(
     }
     compactions = 0
     saved_chars = 0
+    checkpoint_status = ""
+    checkpoint_rejected = ""
+    start_iteration = 1
+    completed_entries: list[dict[str, Any]] = []
+
+    if resume_checkpoint and checkpoint_store is not None:
+        checkpoint = checkpoint_store.load()
+        if checkpoint is not None:
+            checkpoint_status = str(checkpoint.get("status") or "")
+            if checkpoint_status == "final":
+                return LoopOutcome(
+                    "final", str(checkpoint.get("final_text") or ""),
+                    int(checkpoint.get("iteration") or 0),
+                    int(checkpoint.get("tool_calls_made") or 0),
+                    int(checkpoint.get("input_tokens") or 0),
+                    int(checkpoint.get("output_tokens") or 0),
+                    None, tuple(checkpoint.get("messages") or ()),
+                    checkpoint_status=checkpoint_status,
+                )
+            if checkpoint_status in {"limit", "cancelled"}:
+                return LoopOutcome(
+                    checkpoint_status, "",
+                    int(checkpoint.get("iteration") or 0),
+                    int(checkpoint.get("tool_calls_made") or 0),
+                    int(checkpoint.get("input_tokens") or 0),
+                    int(checkpoint.get("output_tokens") or 0),
+                    "checkpoint_" + checkpoint_status,
+                    tuple(checkpoint.get("messages") or ()),
+                    checkpoint_status=checkpoint_status,
+                )
+            stored_messages = checkpoint.get("messages") or []
+            if (len(stored_messages) < 2
+                    or stored_messages[0].get("role") != "system"
+                    or stored_messages[1].get("role") != "user"):
+                checkpoint_rejected = "checkpoint_messages_invalid"
+                return LoopOutcome(
+                    "limit", "", 0, 0, 0, 0, "checkpoint_incomplete", (),
+                    checkpoint_status=checkpoint_status,
+                    checkpoint_rejected=checkpoint_rejected,
+                )
+            messages = [dict(item) for item in stored_messages]
+            start_iteration = max(1, int(checkpoint.get("iteration") or 1))
+            calls_made = int(checkpoint.get("tool_calls_made") or 0)
+            total_in = int(checkpoint.get("input_tokens") or 0)
+            total_out = int(checkpoint.get("output_tokens") or 0)
+            completed_entries = [
+                dict(item) for item in (checkpoint.get("completed_calls") or ())
+                if isinstance(item, dict)
+            ]
+            if checkpoint_status == "executing":
+                # A crash before the first result of this iteration: re-run only
+                # if every pending call is read-only/idempotent. Mutations fail
+                # closed so a crash cannot silently duplicate side effects.
+                pending = _assistant_tool_calls(messages)
+                unsafe = []
+                for call in pending:
+                    name = str(call.get("name") or "")
+                    try:
+                        spec = registry.get(name)
+                    except ToolNotFound:
+                        unsafe.append(name)
+                        continue
+                    if spec.permission != "READ_ONLY":
+                        unsafe.append(name)
+                if unsafe:
+                    checkpoint_rejected = "checkpoint_incomplete_non_readonly:" + ",".join(unsafe[:5])
+                    return LoopOutcome(
+                        "limit", "", start_iteration - 1, calls_made, total_in, total_out,
+                        "checkpoint_incomplete", tuple(messages),
+                        checkpoint_status=checkpoint_status,
+                        checkpoint_rejected=checkpoint_rejected,
+                    )
 
     def persist(entry: Mapping[str, Any]) -> None:
         history.append(dict(entry))
         if history_sink is not None:
             history_sink(dict(entry))
+
+    def save_checkpoint(status: str, *, iteration: int, final_text: str = "",
+                        reason: str = "") -> None:
+        if checkpoint_store is None:
+            return
+        try:
+            checkpoint_store.save(
+                iteration=iteration, status=status, messages=messages,
+                completed_calls=completed_entries, input_tokens=total_in,
+                output_tokens=total_out, tool_calls_made=calls_made,
+                final_text=final_text, reason=reason,
+            )
+        except OSError:
+            # Checkpointing must not break a working stage; the next attempt
+            # can restart safely (mutations fail closed if resuming).
+            pass
 
     for iteration in range(1, max_iterations + 1):
         if context.cancelled():
@@ -752,6 +852,8 @@ def run_tool_loop(
             persist({"iteration": iteration, "event": "limit",
                      "reason": "context_limit",
                      "context_tokens": context_stats.get("context_tokens", 0)})
+            if checkpoint_store is not None:
+                save_checkpoint("limit", iteration=iteration, reason="context_limit")
             return LoopOutcome("limit", "", iteration - 1, calls_made,
                                total_in, total_out, "context_limit", tuple(history),
                                int(context_stats.get("context_tokens", 0)),
@@ -769,6 +871,8 @@ def run_tool_loop(
         except Exception as exc:  # noqa: BLE001 — provider errors stop the loop
             persist({"iteration": iteration, "event": "provider_error",
                      "error": f"{type(exc).__name__}: {redact(str(exc))}"[:400]})
+            if checkpoint_store is not None:
+                save_checkpoint("limit", iteration=iteration, reason="provider_error")
             return LoopOutcome("provider_error", "", iteration - 1, calls_made,
                                total_in, total_out, "provider_error", tuple(history),
                                last_context_stats.get("context_tokens", 0), compactions, saved_chars)
@@ -784,18 +888,24 @@ def run_tool_loop(
         if total_in + total_out > token_budget:
             persist({"iteration": iteration, "event": "limit",
                      "reason": "token_budget"})
+            if checkpoint_store is not None:
+                save_checkpoint("limit", iteration=iteration, reason="token_budget")
             return LoopOutcome("limit", turn.text, iteration, calls_made,
                                total_in, total_out, "token_budget", tuple(history),
                                last_context_stats.get("context_tokens", 0), compactions, saved_chars)
         if not turn.tool_calls:
             persist({"iteration": iteration, "event": "final",
                      "output_tokens": turn.output_tokens})
+            if checkpoint_store is not None:
+                save_checkpoint("final", iteration=iteration, final_text=turn.text)
             return LoopOutcome("final", turn.text, iteration, calls_made,
                                total_in, total_out, None, tuple(history),
                                last_context_stats.get("context_tokens", 0), compactions, saved_chars)
         if calls_made + len(turn.tool_calls) > max_tool_calls:
             persist({"iteration": iteration, "event": "limit",
                      "reason": "max_tool_calls"})
+            if checkpoint_store is not None:
+                save_checkpoint("limit", iteration=iteration, reason="max_tool_calls")
             return LoopOutcome("limit", turn.text, iteration, calls_made,
                                total_in, total_out, "max_tool_calls", tuple(history),
                                last_context_stats.get("context_tokens", 0), compactions, saved_chars)
@@ -814,6 +924,9 @@ def run_tool_loop(
                 for index, call in enumerate(turn.tool_calls)
             ],
         })
+
+        if checkpoint_store is not None:
+            save_checkpoint("executing", iteration=iteration, reason="iteration_started")
 
         def run_one(call: Mapping[str, Any]) -> ToolResult:
             return execute_call(registry, policy, call, context, budget, audit)
@@ -837,16 +950,29 @@ def run_tool_loop(
         for result in results:
             calls_made += 1
             messages.append(result.as_tool_message())
+            completed_entries.append({
+                "id": result.call_id,
+                "tool": result.name,
+                "ok": result.ok,
+                "error_kind": result.error_kind,
+                "duration_ms": result.duration_ms,
+            })
+            if checkpoint_store is not None:
+                save_checkpoint("in_flight", iteration=iteration, reason="tool_result")
             signature = json.dumps(
                 {"tool": result.name,
                  "args": _signature_args(turn, result)},
                 ensure_ascii=False, sort_keys=True)
             seen_signatures[signature] = seen_signatures.get(signature, 0) + 1
             if seen_signatures[signature] >= 3:
+                if checkpoint_store is not None:
+                    save_checkpoint("limit", iteration=iteration, reason="cycle_detected")
                 return LoopOutcome(
                     "limit", "", iteration, calls_made, total_in, total_out,
                     "cycle_detected", tuple(history),
                     last_context_stats.get("context_tokens", 0), compactions, saved_chars)
+    if checkpoint_store is not None:
+        save_checkpoint("limit", iteration=max_iterations, reason="max_iterations")
     return LoopOutcome("limit", "", max_iterations, calls_made,
                        total_in, total_out, "max_iterations", tuple(history),
                        last_context_stats.get("context_tokens", 0), compactions, saved_chars)

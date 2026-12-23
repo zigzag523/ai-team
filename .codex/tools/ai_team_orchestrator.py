@@ -1069,6 +1069,7 @@ def run_stage_tool_loop(
     from ai_team.route_readiness import VERDICT_READY, capability_readiness
     from ai_team.router_errors import classify_router_error
     from ai_team.task_store import TaskStore
+    from ai_team.tool_checkpoint import ToolCheckpointStore
     from ai_team.tool_runtime import (
         ContextPolicy, ToolAudit, ToolCallingUnsupported, ToolContext, Turn,
         run_tool_loop,
@@ -1104,6 +1105,21 @@ def run_stage_tool_loop(
     registry = build_default_registry()
     audit = ToolAudit(runtime_dir / "tool-audit.jsonl")
     task_id = str(item.get("id") or "") or None
+    snapshot_source = item.get("after_hashes") or item.get("baseline_hashes") or {}
+    snapshot_id = hashlib.sha256(
+        json.dumps(snapshot_source, ensure_ascii=False, sort_keys=True, default=str)
+        .encode("utf-8")
+    ).hexdigest()
+    checkpoint_store = ToolCheckpointStore(
+        runtime_dir,
+        task_id=task_id or "unknown",
+        snapshot_id=snapshot_id,
+        role=role,
+        stage=stage,
+    )
+    resume_checkpoint = str(item.get("status") or "") in {
+        "interrupted", "quota_paused", "router_paused", "executing",
+    }
     identity_box = {"identity": ""}
     captured: dict = {"exc": None}
     tools_used: list[str] = []
@@ -1156,6 +1172,8 @@ def run_stage_tool_loop(
                 keep_recent_messages=8,
             ),
             max_output_tokens=min(1_600, max(1, token_budget)),
+            checkpoint_store=checkpoint_store,
+            resume_checkpoint=resume_checkpoint,
         )
     except ToolCallingUnsupported as exc:
         result_base.update(status="unavailable", reason=str(exc))
