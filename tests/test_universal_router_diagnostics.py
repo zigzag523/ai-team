@@ -17,7 +17,7 @@ class FakeProviderError(Exception):
     def __init__(self, *, category=None, status=None, provider_code=None,
                  error_type=None, uncertain_result=False, retry_after=None,
                  finish_reason=None, request_id=None, generation_id=None,
-                 not_sent=False):
+                 not_sent=False, transient=False):
         super().__init__("MESSAGE-MUST-NEVER-BE-PERSISTED")
         self.category = category
         self.status = status
@@ -29,6 +29,7 @@ class FakeProviderError(Exception):
         self.request_id = request_id
         self.generation_id = generation_id
         self.not_sent = not_sent
+        self.transient = transient
 
 
 class UniversalRouterDiagnosticsTests(unittest.TestCase):
@@ -245,7 +246,8 @@ class UniversalRouterDiagnosticsTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("{broken", encoding="utf-8")
         self.assertEqual(diagnostics.read_errors(), [])
-        self.assertFalse(diagnostics.record_router_error(FakeProviderError()))
+        record = diagnostics.normalize_error(FakeProviderError())
+        self.assertFalse(diagnostics.record_error(record))
         self.assertEqual(path.read_text(encoding="utf-8"), "{broken")
 
     def test_old_router_task_records_need_no_new_task_schema_fields(self):
