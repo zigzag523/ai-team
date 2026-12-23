@@ -929,6 +929,31 @@ class OrchestratorTests(unittest.TestCase):
             self.assertIn("Следующий шаг: Выполнить план", text)
             self.assertIn(f"execute --id {item['id']}", text)
 
+    def test_task_status_prints_next_action(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+            item = team.TaskStore(root).create("Status action", "Check the status", [])
+            item["status"] = "planned"
+            team.TaskStore(root).save(item)
+            args = SimpleNamespace(root=str(root), codex_bin="codex", timeout=5)
+            with patch.object(team, "read_codex_usage", side_effect=team.CodexUsageError("offline")), \
+                 patch("ai_team.router_budget.router_budget_status", return_value="budget ok"), \
+                 patch("ai_team.router_cooldowns.cooldown_status", return_value="cooldown ok"), \
+                 patch("sys.stdout", new_callable=__import__("io").StringIO) as output:
+                self.assertEqual(team.task_status(args), 0)
+            text = output.getvalue()
+            self.assertIn("следующий шаг: Выполнить план", text)
+            self.assertIn(f"execute --id {item['id']}", text)
+
     def test_list_tasks_warns_when_task_records_are_corrupt(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
