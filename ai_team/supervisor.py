@@ -590,6 +590,39 @@ def format_autonomy_report(status: dict[str, Any]) -> str:
         lines.append("⚠️ Требуется вмешательство владельца.")
     else:
         lines.append("Вмешательство не требуется.")
+
+    # Provider status is strictly local metadata + recent error history.
+    # Key presence/configuration is not proof that a model is reachable.
+    try:
+        from ai_team.router_diagnostics import provider_status_snapshot
+        providers = provider_status_snapshot()
+    except Exception:
+        providers = []
+    if providers:
+        lines.extend(["", "Провайдеры Router (без сетевой проверки):"])
+        labels = {
+            "not_probed": "не проверялся",
+            "failed_recently": "недавний отказ",
+            "disabled": "отключён",
+            "adapter_missing": "адаптер отсутствует",
+        }
+        for item in providers[:12]:
+            provider = str(item.get("provider") or "unknown")[:60]
+            state_name = str(item.get("state") or "not_probed")
+            detail = labels.get(state_name, "состояние неизвестно")
+            model = item.get("last_error_model")
+            category = item.get("last_error")
+            if model:
+                detail += f"; модель {str(model)[:90]}"
+            if category:
+                detail += f"; причина {str(category)[:60]}"
+            lines.append(f"  • {provider}: {detail}")
+        if len(providers) > 12:
+            lines.append(f"  … ещё {len(providers) - 12} провайдер(ов)")
+        lines.append(
+            "Наличие API-ключа или запись в каталоге не означает, "
+            "что модель реально доступна."
+        )
     return "\n".join(lines)
 
 
