@@ -118,7 +118,15 @@ pkg install termux-api -y
 3. `./scripts/ai-team-service logs --component dispatcher --lines 200`
 4. `./scripts/ai-team-service logs --component telegram --lines 200`
 5. `python scripts/health_check.py`
-6. `python -m pytest -q`
+6. `python scripts/termux/health.py --json` — проверка обязательных файлов, версии
+   Python и заполнения диска (по умолчанию алерт/фейл на >=90%).
+7. `python -m pytest -q`
+
+`health.py` только читает состояние и не удаляет файлы. При заполнении диска
+(например, старые worktree/логи/артефакты) освободите место вручную или по
+разрешённой процедуре; скрипт не запускает автоматическую очистку. В Termux
+диск и фоновая работа конкурируют, поэтому 24/7-режим требует контроля заполнения
+и логов, а не только wake-lock.
 
 Состояние и логи хранятся отдельно от Git-рабочего дерева в каталоге состояния
 пользователя. Команды `stop` и `status` доступны локально в Termux; Telegram
