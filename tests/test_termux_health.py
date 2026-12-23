@@ -611,6 +611,27 @@ class RuntimeTests(HealthTestBase):
         self.assertEqual(report["state"], health.BLOCKED)
         self.assertTrue(any("symlink" in e for e in report["errors"]))
 
+    def test_config_and_state_directory_symlinks_are_blocked(self):
+        config_link = self.base / "config-link"
+        os.symlink(self.config, config_link)
+        report = health.collect(
+            self.root, config_dir=config_link, state_dir=self.state,
+            project_root=self.project, now=time.time(),
+        )
+        self.assertEqual(report["state"], health.BLOCKED)
+        self.assertTrue(any("config directory is a symlink" in e
+                            for e in report["errors"]))
+
+        state_link = self.base / "state-link"
+        os.symlink(self.state, state_link)
+        report = health.collect(
+            self.root, config_dir=self.config, state_dir=state_link,
+            project_root=self.project, now=time.time(),
+        )
+        self.assertEqual(report["state"], health.BLOCKED)
+        self.assertTrue(any("state directory is a symlink" in e
+                            for e in report["errors"]))
+
     def test_fallback_runtime_dead_pid_is_blocked(self):
         # No supervisor state, but a fresh runtime file claims a dead PID.
         runtime_dir = self.state / "orchestrator" / _digest(self.project) / "runtime"

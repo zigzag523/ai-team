@@ -57,7 +57,7 @@ configurations are **NOT VERIFIED** (no device/reboot/live calls allowed by the 
     CLI smoke checks; uses `PYTHON` so a project venv can be selected.
 
 - `tests/test_termux_health.py`
-  - 72 fault-injection/regression tests (see matrix), all passing locally.
+  - 73 fault-injection/regression tests (see matrix), all passing locally.
 
 ## Verification commands and exact results
 
@@ -66,7 +66,7 @@ From the worktree `/workspace/opt/data/AI_TEAM/gpt6-night/termux-reliability`
 
 ```sh
 python -m pytest tests/test_termux_health.py -q
-# 72 passed in ~10s
+# 73 passed in ~9s
 
 python scripts/health_check.py
 # exit 0; Python 3.13; 23 required files; 112 Python files parsed;
@@ -101,7 +101,7 @@ suite and may report the pre-existing watch flakiness. The Termux-specific accep
 | Scenario | Expected | Test |
 |---|---|---|
 | Missing required file / non-executable / group-writable script (incl. install-boot) | BLOCKED | `test_missing_required_file_is_blocked`, `test_non_executable_script_is_blocked`, `test_group_writable_script_is_blocked`, `test_install_boot_must_be_executable` |
-| Symlinked executable (`setup.sh`), router, `.env`, supervisor state, task, lock | BLOCKED | symlink tests incl. `test_symlink_executable_is_blocked`, `test_router_symlink_is_blocked`, `test_env_symlink_is_blocked`, `test_supervisor_state_symlink_is_blocked`, `test_task_lock_symlink_is_blocked` |
+| Symlinked executable (`setup.sh`), router, `.env`, supervisor state, task, lock, config/state directories | BLOCKED | symlink tests incl. `test_symlink_executable_is_blocked`, `test_router_symlink_is_blocked`, `test_env_symlink_is_blocked`, `test_supervisor_state_symlink_is_blocked`, `test_task_lock_symlink_is_blocked`, `test_config_and_state_directory_symlinks_are_blocked` |
 | Invalid JSON / partial task / corrupt supervisor state | BLOCKED | `test_corrupt_policy_is_blocked`, `test_corrupt_supervisor_state_is_blocked`, `test_corrupt_task_json_is_blocked`, `test_partial_task_is_blocked` |
 | Unknown task status | BLOCKED | `test_unknown_task_status_is_blocked` |
 | Oversized task (>2 MiB) | BLOCKED | `test_oversized_task_is_blocked` |
