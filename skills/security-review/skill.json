@@ -1,0 +1,8 @@
+{
+  "id": "security-review",
+  "name": "Security review",
+  "description": "Review a scoped diff for secrets, authorization/IDOR, injection, unsafe deserialization, crypto, dependency, and destructive-operation risks.",
+  "version": "1.0.0",
+  "agent_roles": ["reviewer", "planner"],
+  "triggers": ["security", "secrets", "auth", "authorization", "injection", "xss", "idor", "crypto", "dependency"]
+}

@@ -1988,13 +1988,13 @@ def use_router_mode(
 
 
 def _skill_context(item: dict, role: str) -> str:
-    """Attach at most one matched, data-only skill; never grant capabilities."""
+    """Attach up to two matched, data-only skills; never grant capabilities."""
     try:
-        from ai_team.skills import SkillError, SkillRegistry
-        registry = SkillRegistry()
+        from ai_team.skills_v2 import SkillError, SkillRegistryV2
+        registry = SkillRegistryV2()
         registry.discover()
-        skill = registry.select(str(item.get("request", "")), role)
-        return registry.render(skill) if skill else ""
+        skills = registry.select(str(item.get("request", "")), role, limit=2, max_chars=8000)
+        return registry.render(skills) if skills else ""
     except (SkillError, OSError, UnicodeError) as exc:
         # A broken optional skill cannot stop ordinary AI Team work.
         return f"\n\nSkill unavailable (rejected): {str(exc)[:300]}\n"
