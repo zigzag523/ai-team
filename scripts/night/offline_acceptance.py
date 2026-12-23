@@ -942,7 +942,8 @@ def main(argv: Iterable[str] | None = None) -> int:
 
     runner_dir = Path(__file__).resolve().parent.parent
     night_dir = Path(__file__).resolve().parent
-    contracts_src = runner_dir / "tests" / "night" / "contracts"
+    # Runner checkout layout: <repo>/scripts/night/offline_acceptance.py
+    contracts_src = runner_dir.parents[1] / "tests" / "night" / "contracts"
     if not contracts_src.exists():
         contracts_src = None
 
