@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ai_team.tool_checkpoint import ToolCheckpointStore
+from ai_team.tool_checkpoint import CheckpointTooLarge, ToolCheckpointStore
 from ai_team.tool_runtime import (
     ContextPolicy,
     ToolContext,
@@ -82,6 +82,45 @@ class CheckpointStoreTests(unittest.TestCase):
         raw = json.dumps(loaded, ensure_ascii=False)
         self.assertNotIn("sk-abcdefghijklmnop12345", raw)
         self.assertIn("[секрет скрыт]", raw)
+
+
+    def test_checkpoint_too_large_is_rejected_and_not_saved(self):
+        huge = [{"role": "tool", "tool_call_id": f"c{i}", "name": "read",
+                 "content": "x" * 200_000} for i in range(12)]
+        with self.assertRaises(CheckpointTooLarge):
+            self.store.save(
+                iteration=1, status="in_flight", messages=huge,
+                completed_calls=[], input_tokens=0, output_tokens=0,
+                tool_calls_made=0,
+            )
+        self.assertFalse(self.store.path.exists())
+        self.assertIsNone(self.store.load())
+
+    def test_truncated_checkpoint_is_not_loaded(self):
+        self.store.save(
+            iteration=1, status="in_flight", messages=[
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "task"},
+            ],
+            completed_calls=[], input_tokens=0, output_tokens=0,
+            tool_calls_made=0,
+        )
+        raw = self.store.path.read_text(encoding="utf-8")
+        self.store.path.write_text(raw[: len(raw) // 2], encoding="utf-8")
+        self.assertIsNone(self.store.load())
+
+    def test_oversized_existing_checkpoint_is_not_loaded(self):
+        self.store.save(
+            iteration=1, status="in_flight", messages=[
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "task"},
+            ],
+            completed_calls=[], input_tokens=0, output_tokens=0,
+            tool_calls_made=0,
+        )
+        original = self.store.path.read_bytes()
+        self.store.path.write_bytes(original + b" " * (1_600_000))
+        self.assertIsNone(self.store.load())
 
 
 class ToolLoopCheckpointTests(unittest.TestCase):

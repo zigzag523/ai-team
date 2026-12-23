@@ -66,6 +66,10 @@ def _safe_key(key: Mapping[str, Any] | None) -> str:
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
+class CheckpointTooLarge(OSError):
+    """Checkpoint payload exceeds the configured hard limit."""
+
+
 class ToolCheckpointStore:
     """One atomic checkpoint per task/snapshot/role/stage key."""
 
@@ -107,13 +111,21 @@ class ToolCheckpointStore:
             "reason": scrub_text(reason)[:500],
         })
         payload["digest"] = _digest(payload)
+        encoded = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")
+        if len(encoded) > MAX_CHECKPOINT_BYTES:
+            raise CheckpointTooLarge(
+                f"Checkpoint exceeds MAX_CHECKPOINT_BYTES={MAX_CHECKPOINT_BYTES}: "
+                f"{len(encoded)} bytes"
+            )
         self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd, tmp_name = tempfile.mkstemp(prefix=".checkpoint-", dir=str(self.path.parent))
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
+                stream.write(encoded.decode("utf-8"))
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp_name, self.path)
@@ -129,6 +141,8 @@ class ToolCheckpointStore:
         if not self.path.is_file():
             return None
         try:
+            if self.path.stat().st_size > MAX_CHECKPOINT_BYTES:
+                return None
             raw = self.path.read_text(encoding="utf-8")
             payload = json.loads(raw)
         except (OSError, ValueError):
