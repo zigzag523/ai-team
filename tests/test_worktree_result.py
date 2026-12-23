@@ -31,7 +31,8 @@ def _init_repo(root: Path) -> str:
     _git(root, "config", "user.name", "AI Team Tests")
     _git(root, "config", "user.email", "ai-team-tests@example.invalid")
     (root / "base.txt").write_text("base\n", encoding="utf-8")
-    _git(root, "add", "base.txt")
+    (root / "old.txt").write_text("old\n", encoding="utf-8")
+    _git(root, "add", ".")
     _git(root, "commit", "-qm", "initial")
     return _git(root, "rev-parse", "HEAD^{commit}")
 
@@ -107,6 +108,49 @@ class WorktreeResultTests(unittest.TestCase):
         with self.assertRaises(WorktreeResultError):
             apply_result(self.repo, item["id"], target, confirmed=False)
         (target / "user.txt").write_text("user\n", encoding="utf-8")
+        with self.assertRaises(WorktreeResultError):
+            apply_result(self.repo, item["id"], target, confirmed=True)
+
+    def test_apply_handles_new_deleted_renamed_binary_and_dry_run_is_non_destructive(self):
+        item = self._reviewed_task()
+        worktree = Path(item["worktree"]["path"])
+        (worktree / "old.txt").unlink()
+        (worktree / "base.txt").rename(worktree / "renamed.txt")
+        (worktree / "blob.bin").write_bytes(bytes(range(256)))
+        item["new_or_changed_paths"] = [
+            "new.txt", "old.txt", "base.txt", "renamed.txt", "blob.bin",
+        ]
+        TaskStore(self.repo).save(item)
+        recorded = record_task_result(self.repo, item, worktree)
+        self.assertEqual(recorded["result_state"], "ready_to_apply")
+
+        target = self.tmp / "target"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(target)], check=True)
+        checked = validate_apply_result(self.repo, item["id"], target)
+        self.assertTrue(checked["ok"])
+        self.assertEqual(
+            set(checked["paths"]),
+            {"new.txt", "old.txt", "base.txt", "renamed.txt", "blob.bin"},
+        )
+        # Dry-run must not touch the target.
+        self.assertFalse((target / "new.txt").exists())
+        self.assertFalse((target / "renamed.txt").exists())
+
+        applied = apply_result(self.repo, item["id"], target, confirmed=True)
+        self.assertEqual(applied["result_state"], "applied")
+        self.assertFalse((target / "old.txt").exists())
+        self.assertEqual((target / "renamed.txt").read_text(encoding="utf-8"), "base\n")
+        self.assertEqual((target / "blob.bin").read_bytes(), bytes(range(256)))
+        self.assertEqual((target / "new.txt").read_text(encoding="utf-8"), "hello\n")
+
+    def test_apply_rejects_tracked_dirty_target(self):
+        item = self._reviewed_task()
+        record_task_result(self.repo, item, Path(item["worktree"]["path"]))
+        target = self.tmp / "target"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(target)], check=True)
+        (target / "base.txt").write_text("dirty\n", encoding="utf-8")
+        with self.assertRaises(WorktreeResultError):
+            validate_apply_result(self.repo, item["id"], target)
         with self.assertRaises(WorktreeResultError):
             apply_result(self.repo, item["id"], target, confirmed=True)
 
