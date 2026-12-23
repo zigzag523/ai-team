@@ -30,6 +30,13 @@ from ai_team.runtime_monitor import redact
 MAX_ERROR_CHARS = 400
 MAX_OUTPUT_CHARS = 8_000
 MAX_AUDIT_ARGS_CHARS = 600
+# Conservative tokenizer estimate: 1 token per 3 characters for mixed text.
+# It deliberately overestimates for Cyrillic/JSON and underestimates only for
+# very long ASCII tokens, which is acceptable as a guard rail (not billing).
+TOKENS_PER_CHAR = 3
+DEFAULT_CONTEXT_SAFETY_MARGIN = 4_096
+DEFAULT_COMPACT_KEEP_RECENT = 8
+COMPACT_PREVIEW_CHARS = 1_200
 ARG_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 
@@ -475,6 +482,201 @@ class LoopOutcome:
     output_tokens: int = 0
     stop_reason: str | None = None
     history: tuple[Mapping[str, Any], ...] = ()
+    context_tokens: int = 0
+    compactions: int = 0
+    compaction_saved_chars: int = 0
+
+
+def estimate_tokens(value: Any) -> int:
+    """Conservative token estimate for a string/JSON-serializable value."""
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            text = str(value)
+    if not text:
+        return 0
+    return max(1, (len(text) + TOKENS_PER_CHAR - 1) // TOKENS_PER_CHAR)
+
+
+def _message_content(message: Mapping[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if content is None:
+        return ""
+    try:
+        return json.dumps(content, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return str(content)
+
+
+def _compact_tool_message(message: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep tool identity/status and a bounded preview; never drop the call ID."""
+    raw = _message_content(message)
+    name = str(message.get("name") or "tool")
+    try:
+        payload = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        payload = {}
+    ok = payload.get("ok") if isinstance(payload, Mapping) else None
+    error = payload.get("error") if isinstance(payload, Mapping) else None
+    preview = raw[:COMPACT_PREVIEW_CHARS]
+    if len(raw) > COMPACT_PREVIEW_CHARS:
+        preview += f"\n…[обрезано, символов: {len(raw)}]"
+    content = (
+        f"[tool result compressed: {name} ok={ok} chars={len(raw)}"
+        + (f" error={error}" if error else "")
+        + f"]\n{preview}"
+    )
+    result = dict(message)
+    result["content"] = content[:MAX_OUTPUT_CHARS]
+    return result
+
+
+def _compact_assistant_message(message: Mapping[str, Any]) -> dict[str, Any]:
+    result = dict(message)
+    content = _message_content(message)
+    if len(content) > COMPACT_PREVIEW_CHARS * 2:
+        result["content"] = content[:COMPACT_PREVIEW_CHARS * 2] + (
+            f"\n…[содержимого сообщения обрезано: {len(content)} символов]"
+        )
+    return result
+
+
+def compact_history(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    keep_recent: int = DEFAULT_COMPACT_KEEP_RECENT,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Compress old tool/assistant messages while preserving system/task/recent.
+
+    Returns (new_messages, original_chars, compacted_chars). System and task are
+    always kept intact; the most recent turns stay intact so the model can act on
+    current observations. Older tool results keep name/status/call id and a
+    preview, which is safer than dropping them and orphaning tool_call IDs.
+    """
+    items = [dict(item) for item in messages]
+    if not items:
+        return items, 0, 0
+    original_chars = sum(len(_message_content(item)) for item in items)
+    if len(items) <= max(2, keep_recent):
+        return items, original_chars, original_chars
+
+    system = items[0] if items[0].get("role") == "system" else None
+    user = items[1] if len(items) > 1 and items[1].get("role") == "user" else None
+    protected = [item for item in (system, user) if item is not None]
+    # Always keep the last two messages intact (usually an assistant/tool pair
+    # that the model needs for the next action); keep_recent protects more.
+    recent_start = max(2, len(items) - max(2, keep_recent))
+    compressed: list[dict[str, Any]] = list(protected)
+    for index, item in enumerate(items[2:], start=2):
+        if index >= recent_start:
+            compressed.append(dict(item))
+            continue
+        if item.get("role") == "tool":
+            compressed.append(_compact_tool_message(item))
+        elif item.get("role") == "assistant":
+            compressed.append(_compact_assistant_message(item))
+        else:
+            # Old user/system-like messages: preserve a bounded excerpt.
+            result = dict(item)
+            content = _message_content(item)
+            if len(content) > COMPACT_PREVIEW_CHARS:
+                result["content"] = content[:COMPACT_PREVIEW_CHARS] + (
+                    f"\n…[обрезано: {len(content)} символов]"
+                )
+            compressed.append(result)
+    compacted_chars = sum(len(_message_content(item)) for item in compressed)
+    return compressed, original_chars, compacted_chars
+
+
+@dataclass(frozen=True)
+class ContextPolicy:
+    context_window_tokens: int = 0
+    safety_margin_tokens: int = DEFAULT_CONTEXT_SAFETY_MARGIN
+    keep_recent_messages: int = DEFAULT_COMPACT_KEEP_RECENT
+    max_output_reserve_tokens: int = 1_600
+
+    def effective_budget(self) -> int:
+        if self.context_window_tokens <= 0:
+            return 0
+        return max(0, self.context_window_tokens - self.safety_margin_tokens)
+
+
+def prepare_request(
+    messages: Sequence[Mapping[str, Any]],
+    tools_schema: Sequence[Mapping[str, Any]],
+    policy: ContextPolicy,
+    *,
+    max_output_tokens: int | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Return messages that fit the model context, or a context_limit result.
+
+    The system/task and recent turns are never dropped. If even compacted
+    history plus tools and an output reserve does not fit, the caller must not
+    send the request; run_tool_loop converts that into an explicit limit.
+    """
+    tools = [dict(item) for item in tools_schema]
+    base = {
+        "requested": False,
+        "compacted": False,
+        "context_tokens": 0,
+        "original_chars": 0,
+        "compacted_chars": 0,
+        "compactions": 0,
+        "saved_chars": 0,
+        "reason": "",
+    }
+    if policy.context_window_tokens <= 0:
+        base["requested"] = True
+        base["context_tokens"] = (
+            estimate_tokens(list(messages)) + estimate_tokens(tools)
+            + int(max_output_tokens or 0)
+        )
+        return [dict(item) for item in messages], base
+
+    reserve = int(max_output_tokens or policy.max_output_reserve_tokens)
+    budget = policy.effective_budget()
+    if budget <= reserve:
+        base["reason"] = "context_limit"
+        return [dict(item) for item in messages], base
+
+    working = [dict(item) for item in messages]
+    for _ in range(4):
+        total = estimate_tokens(working) + estimate_tokens(tools) + reserve
+        base["context_tokens"] = total
+        if total <= budget:
+            base["requested"] = True
+            return working, base
+        compacted, original_chars, compacted_chars = compact_history(
+            working, keep_recent=policy.keep_recent_messages)
+        base["original_chars"] = original_chars
+        base["compacted_chars"] = compacted_chars
+        base["saved_chars"] = max(0, original_chars - compacted_chars)
+        base["compactions"] += 1
+        base["compacted"] = True
+        if estimate_tokens(compacted) + estimate_tokens(tools) + reserve > budget:
+            # The most recent tool outputs may themselves be large; compress
+            # down to the mandatory last pair before giving up.
+            tighter, tight_original, tight_compacted = compact_history(
+                compacted, keep_recent=2)
+            if tight_compacted < compacted_chars:
+                compacted, compacted_chars = tighter, tight_compacted
+                base["compacted_chars"] = compacted_chars
+                base["saved_chars"] = max(
+                    base["saved_chars"], tight_original - tight_compacted)
+        if compacted == working:
+            # No further safe reduction; do not send an oversized request.
+            base["reason"] = "context_limit"
+            return [dict(item) for item in messages], base
+        working = compacted
+    base["reason"] = "context_limit"
+    return [dict(item) for item in messages], base
 
 
 def run_tool_loop(
@@ -492,8 +694,16 @@ def run_tool_loop(
     deadline_seconds: float = 300.0,
     token_budget: int = 200_000,
     parallel_tools: bool = False,
+    context_policy: ContextPolicy | None = None,
+    max_output_tokens: int = 1_600,
 ) -> LoopOutcome:
-    """Multi-step tool loop with hard limits and per-iteration persistence."""
+    """Multi-step tool loop with hard limits, context governor and persistence.
+
+    ``context_policy`` enables per-request context protection. When enabled the
+    loop compacts old tool/assistant turns (never system/task/recent) and refuses
+    to send an oversized request. ``history_sink`` still receives the original
+    iteration events for audit/recovery.
+    """
     if max_iterations < 1 or max_tool_calls < 1:
         raise ValueError("Лимиты цикла должны быть положительными.")
     deadline = time.monotonic() + max(0.0, deadline_seconds)
@@ -510,6 +720,14 @@ def run_tool_loop(
     seen_signatures: dict[str, int] = {}
     total_in = total_out = 0
     calls_made = 0
+    governor = context_policy or ContextPolicy()
+    last_context_stats: dict[str, Any] = {
+        "requested": False, "compacted": False, "context_tokens": 0,
+        "original_chars": 0, "compacted_chars": 0, "compactions": 0,
+        "saved_chars": 0, "reason": "",
+    }
+    compactions = 0
+    saved_chars = 0
 
     def persist(entry: Mapping[str, Any]) -> None:
         history.append(dict(entry))
@@ -519,40 +737,68 @@ def run_tool_loop(
     for iteration in range(1, max_iterations + 1):
         if context.cancelled():
             return LoopOutcome("cancelled", "", iteration - 1, calls_made,
-                               total_in, total_out, "cancelled", tuple(history))
+                               total_in, total_out, "cancelled", tuple(history),
+                               last_context_stats.get("context_tokens", 0), compactions, saved_chars)
         if deadline_seconds <= 0 or time.monotonic() > deadline:
             return LoopOutcome("limit", "", iteration - 1, calls_made,
-                               total_in, total_out, "deadline", tuple(history))
+                               total_in, total_out, "deadline", tuple(history),
+                               last_context_stats.get("context_tokens", 0), compactions, saved_chars)
+        prepared, context_stats = prepare_request(
+            messages, tools_schema, governor,
+            max_output_tokens=max_output_tokens,
+        )
+        last_context_stats = context_stats
+        if not context_stats.get("requested"):
+            persist({"iteration": iteration, "event": "limit",
+                     "reason": "context_limit",
+                     "context_tokens": context_stats.get("context_tokens", 0)})
+            return LoopOutcome("limit", "", iteration - 1, calls_made,
+                               total_in, total_out, "context_limit", tuple(history),
+                               int(context_stats.get("context_tokens", 0)),
+                               compactions, saved_chars)
+        if context_stats.get("compactions"):
+            compactions += int(context_stats.get("compactions", 0))
+            saved_chars += int(context_stats.get("saved_chars", 0))
+            persist({"iteration": iteration, "event": "context_compacted",
+                     "original_chars": context_stats.get("original_chars", 0),
+                     "compacted_chars": context_stats.get("compacted_chars", 0),
+                     "saved_chars": context_stats.get("saved_chars", 0),
+                     "context_tokens": context_stats.get("context_tokens", 0)})
         try:
-            turn = request_fn(messages, tools_schema)
+            turn = request_fn(prepared, tools_schema)
         except Exception as exc:  # noqa: BLE001 — provider errors stop the loop
             persist({"iteration": iteration, "event": "provider_error",
                      "error": f"{type(exc).__name__}: {redact(str(exc))}"[:400]})
             return LoopOutcome("provider_error", "", iteration - 1, calls_made,
-                               total_in, total_out, "provider_error", tuple(history))
+                               total_in, total_out, "provider_error", tuple(history),
+                               last_context_stats.get("context_tokens", 0), compactions, saved_chars)
         if context.cancelled():
             # Owner pressed stop while the model was thinking: no tool call
             # of this turn is executed.
             persist({"iteration": iteration, "event": "cancelled"})
             return LoopOutcome("cancelled", turn.text, iteration, calls_made,
-                               total_in, total_out, "cancelled", tuple(history))
+                               total_in, total_out, "cancelled", tuple(history),
+                               last_context_stats.get("context_tokens", 0), compactions, saved_chars)
         total_in += turn.input_tokens or 0
         total_out += turn.output_tokens or 0
         if total_in + total_out > token_budget:
             persist({"iteration": iteration, "event": "limit",
                      "reason": "token_budget"})
             return LoopOutcome("limit", turn.text, iteration, calls_made,
-                               total_in, total_out, "token_budget", tuple(history))
+                               total_in, total_out, "token_budget", tuple(history),
+                               last_context_stats.get("context_tokens", 0), compactions, saved_chars)
         if not turn.tool_calls:
             persist({"iteration": iteration, "event": "final",
                      "output_tokens": turn.output_tokens})
             return LoopOutcome("final", turn.text, iteration, calls_made,
-                               total_in, total_out, None, tuple(history))
+                               total_in, total_out, None, tuple(history),
+                               last_context_stats.get("context_tokens", 0), compactions, saved_chars)
         if calls_made + len(turn.tool_calls) > max_tool_calls:
             persist({"iteration": iteration, "event": "limit",
                      "reason": "max_tool_calls"})
             return LoopOutcome("limit", turn.text, iteration, calls_made,
-                               total_in, total_out, "max_tool_calls", tuple(history))
+                               total_in, total_out, "max_tool_calls", tuple(history),
+                               last_context_stats.get("context_tokens", 0), compactions, saved_chars)
 
         assistant_content = turn.text or ""
         messages.append({
@@ -599,9 +845,11 @@ def run_tool_loop(
             if seen_signatures[signature] >= 3:
                 return LoopOutcome(
                     "limit", "", iteration, calls_made, total_in, total_out,
-                    "cycle_detected", tuple(history))
+                    "cycle_detected", tuple(history),
+                    last_context_stats.get("context_tokens", 0), compactions, saved_chars)
     return LoopOutcome("limit", "", max_iterations, calls_made,
-                       total_in, total_out, "max_iterations", tuple(history))
+                       total_in, total_out, "max_iterations", tuple(history),
+                       last_context_stats.get("context_tokens", 0), compactions, saved_chars)
 
 
 def _signature_args(turn: Turn, result: ToolResult) -> Any:
