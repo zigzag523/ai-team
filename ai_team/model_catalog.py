@@ -1688,9 +1688,16 @@ class ModelCatalog:
         )
         availability = _safe_text(meta.get("availability"), 40)
         if availability and availability.lower() in AVAILABILITY:
-            data["availability"] = availability.lower()
-        if isinstance(meta.get("verified"), bool):
-            data["verified"] = meta["verified"]
+            lowered = availability.lower()
+            # Discovery metadata is not execution proof: it cannot claim a
+            # model is available/verified.  Negative states remain useful.
+            if lowered in {
+                "unavailable", "removed", "rate_limited", "auth_error",
+                "billing_error", "unknown", "discovered",
+            }:
+                data["availability"] = lowered
+        # ``verified`` means execution-verified; discovery metadata must never
+        # upgrade it (a model listed by /models is still unverified).
         limitations = meta.get("limitations")
         if isinstance(limitations, list):
             data["limitations"] = [

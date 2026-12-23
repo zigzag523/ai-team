@@ -180,3 +180,29 @@ def test_disabled_provider_and_missing_credentials_do_not_discover(tmp_path: Pat
     disabled = catalog.discover_provider("p")
     assert disabled.ok is False
     assert disabled.error == "provider_disabled"
+
+
+def test_discovery_metadata_cannot_claim_verified_or_available(tmp_path: Path) -> None:
+    class OverOptimisticSource:
+        def discover_models(self, provider_id: str, timeout: int = 15) -> list[dict]:
+            return [{
+                "id": "m1", "verified": True, "availability": "available",
+                "capabilities": ["chat"], "capabilities_verified": True,
+            }]
+
+    catalog = ModelCatalog(
+        state_home=tmp_path / "state", source=OverOptimisticSource()
+    )
+    catalog.upsert_provider(
+        "p", label="Mock P", billing_type="free", api_key_env="P_KEY",
+        protocol="openai-compatible", base_url="https://p.invalid/v1",
+        enabled=True,
+        quotas=[{"period": "day", "unit": "token", "limit": 1000,
+                 "remaining": 1000, "source": "test"}],
+    )
+    result = catalog.discover_provider("p")
+    assert result.ok is True
+    model = catalog.model("p", "m1")
+    assert model is not None
+    assert model["verified"] is False
+    assert model["availability"] == "discovered"

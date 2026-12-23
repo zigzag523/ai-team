@@ -40,7 +40,10 @@ the existing router.
 5. Returns a `DiscoveryResult` with `new_models` and `removed_models`.
 
 Discovery never claims that a model in `/models` is working.  New models are
-`discovered`/unverified, not `available`/verified.  The status card reports
+`discovered`/unverified, not `available`/verified; optimistic `verified` or
+`available` fields in discovery metadata are ignored (only negative availability
+states are merged), and `verified=true` is set only by a recorded successful
+execution.  The status card reports
 `available/probed` and `discovered/unverified` separately.  The manager may use
 a discovered model as a candidate with `unverified=true` and a runtime fallback;
 hardened deployments can set `SelectionRequest.allow_unverified=False` to require
@@ -157,7 +160,8 @@ manager also tracks per-model/provider telemetry and latest cost/latency.
   `release_uncertain`; `finish`/`release` cannot accidentally release it.
 - Lease expiry of a `reserved` (never-sent) reservation refunds it; lease
   expiry of an `active` (possibly-sent) reservation converts it to `uncertain`,
-  appends an uncertain usage row and keeps the quota (and slot) held.
+  appends an uncertain usage row and keeps the quota (and slot) held.  Reopening
+  the ledger runs the same crash recovery automatically.
 - `finish` records exact input/output tokens, refuses duplicate settlement
   without double accounting, refunds unused token headroom, consumes extra
   usage fail-closed, and keeps the full planned reservation when usage is

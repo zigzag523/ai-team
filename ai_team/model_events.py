@@ -171,7 +171,7 @@ class ModelEvent:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": SCHEMA_VERSION,
-            "event_id": self.event_id,
+            "event_id": _safe(self.event_id, 80) or uuid.uuid4().hex,
             "type": self.type,
             "ts": _safe_ts(self.ts),
             "timestamp": _utc_iso(self.ts),
@@ -291,7 +291,7 @@ def progress_event(event: ModelEvent) -> dict[str, Any]:
     to_model = _safe(event.to_model_id, 200)
     base = {
         "source": "ai-team-model-manager",
-        "event_id": event.event_id,
+        "event_id": _safe(event.event_id, 80) or event.event_id,
         "timestamp": _utc_iso(event.ts),
         "agent_id": _safe(event.agent_id, 120),
         "task_id": _safe(event.task_id, 120),
@@ -326,8 +326,6 @@ def progress_event(event: ModelEvent) -> dict[str, Any]:
         payload.update({"event": "catalog_updated"})
     elif event.type == EVENT_COMPLETION:
         payload.update({"event": "completion_completed"})
-    elif event.type == EVENT_MODEL_SWITCHED:
-        payload.update({"event": "model_switched"})
     if event.type == EVENT_CATALOG_UPDATED:
         payload.pop("model", None)
     if event.type == EVENT_MODEL_SWITCHED:

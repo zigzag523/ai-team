@@ -40,12 +40,27 @@ def _data_line(data: Mapping[str, Any]) -> str | None:
         if key not in data:
             continue
         value = data[key]
-        if key in {"cooldown_seconds", "retry_after"} and isinstance(value, (int, float)):
+        # Only scalar diagnostics are exposed; a nested mapping could smuggle
+        # credentials through an otherwise allowed key.
+        if not isinstance(value, (str, int, float, bool)):
+            continue
+        if key in {"cooldown_seconds", "retry_after"} and isinstance(value, (int, float)) and not isinstance(value, bool):
             value = f"{float(value):.1f}s"
-        elif key == "cost_usd" and isinstance(value, (int, float)):
+        elif key == "cost_usd" and isinstance(value, (int, float)) and not isinstance(value, bool):
             value = f"${float(value):.6f}"
         parts.append(f"{key}={_escape(value)}")
     return "; ".join(parts) if parts else None
+
+
+def _redact_text(text: str) -> str:
+    try:
+        from ai_team.secret_scan import SECRET_PATTERNS
+
+        for pattern in SECRET_PATTERNS:
+            text = pattern.sub("[redacted]", text)
+    except Exception:
+        return text
+    return text
 
 
 def format_model_event(event: ModelEvent) -> str:
@@ -109,7 +124,7 @@ def format_model_event(event: ModelEvent) -> str:
     detail = _data_line(payload.get("data") or {})
     if detail:
         lines.append(f"  {detail}")
-    text = "\n".join(line for line in lines if line)
+    text = _redact_text("\n".join(line for line in lines if line))
     return text[:4000]
 
 
@@ -184,7 +199,7 @@ class TelegramModelEventBridge:
         switches: Iterable[ModelEvent] = (),
     ) -> None:
         text = render_status(catalog, assignments, switches)
-        self._dispatch(html.escape(text, quote=True))
+        self._dispatch(html.escape(_redact_text(text), quote=True))
 
 
 __all__ = ["format_model_event", "TelegramModelEventBridge"]

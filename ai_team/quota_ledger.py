@@ -176,6 +176,9 @@ class QuotaLedger:
             os.chmod(self.db_path, 0o600)
         except OSError:
             pass
+        # Crash recovery: a reservation left reserved/active by a killed process
+        # is reclaimed deterministically when the ledger is reopened.
+        self.reclaim_expired()
 
     def _open(self) -> sqlite3.Connection:
         try:

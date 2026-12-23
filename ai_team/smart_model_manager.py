@@ -1230,6 +1230,9 @@ class SmartModelManager:
             raw_context = model.get("context_window")
             context = _safe_positive_int(raw_context)
             context_unknown = False
+            prompt_tokens = max(
+                1, (len(request.prompt or "") + len(request.system or "")) // 4
+            )
             if request.required_context_tokens is not None:
                 if context is not None and context < int(request.required_context_tokens):
                     result.append(self._blocked(
@@ -1240,6 +1243,13 @@ class SmartModelManager:
                     ))
                     continue
                 context_unknown = context is None
+            elif context is not None and context < prompt_tokens:
+                result.append(self._blocked(
+                    model, provider, "context_too_small",
+                    f"Контекст {context} меньше оценки промпта {prompt_tokens}.",
+                    None, False, False, {},
+                ))
+                continue
             raw_max_output = model.get("max_output_tokens")
             max_output = _safe_positive_int(raw_max_output)
             if request.required_max_output_tokens is not None:

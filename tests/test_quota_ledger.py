@@ -419,3 +419,29 @@ def test_shared_provider_quota_is_shared_across_models_on_same_key(tmp_path: Pat
     assert m1.id != m2.id
     assert ledger.current_quotas("q", "m1", "K2")[0].remaining == 400
     assert ledger.current_quotas("q", "m2", "K2")[0].remaining == 400
+
+
+def test_reopen_reclaims_crash_leftovers(tmp_path: Path) -> None:
+    state = tmp_path / "ledger"
+    clock = FakeClock(1000.0)
+    ledger = QuotaLedger(state_home=state, clock=clock, lease_seconds=100)
+    never_sent = ledger.reserve(
+        agent_id="a1", provider_id="p", model_id="m", api_key_env="K",
+        planned_tokens=100, quotas=[bucket(1000)], concurrency_limit=4,
+    )
+    sent = ledger.reserve(
+        agent_id="a2", provider_id="p", model_id="m", api_key_env="K",
+        planned_tokens=100, quotas=[bucket(1000)], concurrency_limit=4,
+    )
+    ledger.mark_active(sent.id)
+    ledger.close()
+    reopened = QuotaLedger(
+        state_home=state, clock=FakeClock(1200.0), lease_seconds=100
+    )
+    snap = reopened.snapshot()
+    states = {row["id"]: row["state"] for row in snap["reservations"]}
+    assert states[never_sent.id] == "expired"
+    assert states[sent.id] == "uncertain"
+    assert reopened.current_quotas("p", "m", "K")[0].remaining == 900
+    reopened.release_uncertain(sent.id)
+    assert reopened.current_quotas("p", "m", "K")[0].remaining == 1000
