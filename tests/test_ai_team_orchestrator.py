@@ -151,6 +151,227 @@ class OrchestratorTests(unittest.TestCase):
                     self.assertEqual(saved["status"], "review_incomplete")
                     self.assertFalse(saved["auto_pipeline_complete"])
 
+    def _reviewed_item(self, root: Path, *, plan: str, changed: list[str],
+                       tester_status: str, checks: list[dict],
+                       report: str = "Verdict: APPROVE",
+                       repair_cycles: int = 0) -> dict:
+        store = team.TaskStore(root)
+        item = store.create("Test gate", "Exercise the test gate", [])
+        item["status"] = "reviewed"
+        item["auto_pipeline"] = True
+        item["plan"] = plan
+        item["new_or_changed_paths"] = changed
+        item["tester_status"] = tester_status
+        item["tester_checks"] = checks
+        item["review_report"] = report
+        item["repair_cycles"] = repair_cycles
+        store.save(item)
+        return item
+
+    def test_run_tester_stage_rejects_pass_without_coverage(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Tester gate", "Check coverage", [])
+            item["plan"] = "3. Разрешённые к изменению файлы\n- src/app.py\n4. Этапы"
+            item["new_or_changed_paths"] = ["src/app.py"]
+            text = "TESTER_VERDICT: PASS\nCHECK: smoke -> PASS\n"
+            fake = {"status": "final", "text": text, "iterations": 1, "tools_used": []}
+            with patch.object(team, "run_stage_tool_loop", return_value=fake):
+                result = team.run_tester_stage(root, item, root)
+            self.assertEqual(result["status"], "incomplete")
+            self.assertIn("test_coverage", result["reason"])
+
+    def test_run_tester_stage_accepts_pass_with_coverage(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Tester gate", "Check coverage", [])
+            item["plan"] = "3. Разрешённые к изменению файлы\n- src/app.py\n4. Этапы"
+            item["new_or_changed_paths"] = ["src/app.py"]
+            text = "TESTER_VERDICT: PASS\nCHECK: test_coverage -> PASS\nCHECK: smoke -> PASS\n"
+            fake = {"status": "final", "text": text, "iterations": 1, "tools_used": []}
+            with patch.object(team, "run_stage_tool_loop", return_value=fake):
+                result = team.run_tester_stage(root, item, root)
+            self.assertEqual(result["status"], "pass")
+
+    def test_test_requirement_classification(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            store = team.TaskStore(root)
+
+            analysis = store.create("Analysis", "Analyze only", [])
+            analysis["analysis_only"] = True
+            analysis["plan"] = "Отчёт без изменений файлов."
+            self.assertEqual(team.task_test_requirement(analysis)[0],
+                             "not_required_analysis")
+
+            read_only = store.create("Read-only", "Inspect only", [])
+            read_only["plan"] = "3. Разрешённые к изменению файлы\n- Нет файлов для изменения (read-only исследование).\n4. Этапы"
+            self.assertEqual(team.task_test_requirement(read_only)[0],
+                             "not_required_readonly")
+
+            docs = store.create("Docs", "Update docs", [])
+            docs["plan"] = "3. Разрешённые к изменению файлы\n- README.md\n4. Этапы"
+            docs["new_or_changed_paths"] = ["README.md"]
+            self.assertEqual(team.task_test_requirement(docs)[0], "not_required_docs")
+
+            code = store.create("Code", "Fix code", [])
+            code["plan"] = "3. Разрешённые к изменению файлы\n- src/app.py\n4. Этапы"
+            code["new_or_changed_paths"] = ["src/app.py"]
+            self.assertEqual(team.task_test_requirement(code)[0], "required")
+
+    def test_required_pass_with_coverage_allows_approve(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            item = self._reviewed_item(
+                root,
+                plan="3. Разрешённые к изменению файлы\n- src/app.py\n4. Этапы",
+                changed=["src/app.py"],
+                tester_status="pass",
+                checks=[{"name": "test_coverage", "result": "pass"}],
+            )
+            self.assertEqual(team.continue_auto_pipeline(root, item["id"], "codex", 10), 0)
+            saved = team.TaskStore(root).load(item["id"])
+            self.assertTrue(saved["auto_pipeline_complete"])
+            self.assertEqual(saved["test_gate"], "pass")
+
+    def test_required_pass_without_coverage_does_not_complete(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            item = self._reviewed_item(
+                root,
+                plan="3. Разрешённые к изменению файлы\n- src/app.py\n4. Этапы",
+                changed=["src/app.py"],
+                tester_status="pass",
+                checks=[{"name": "smoke", "result": "pass"}],
+                repair_cycles=2,
+            )
+            self.assertEqual(team.continue_auto_pipeline(root, item["id"], "codex", 10), 1)
+            saved = team.TaskStore(root).load(item["id"])
+            self.assertEqual(saved["status"], "changes_required")
+            self.assertFalse(saved["auto_pipeline_complete"])
+            self.assertEqual(saved["test_gate"], "tester_not_pass")
+
+    def test_required_unavailable_tester_blocks_approve(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            item = self._reviewed_item(
+                root,
+                plan="3. Разрешённые к изменению файлы\n- src/app.py\n4. Этапы",
+                changed=["src/app.py"],
+                tester_status="unavailable",
+                checks=[],
+                repair_cycles=0,
+            )
+            self.assertEqual(team.continue_auto_pipeline(root, item["id"], "codex", 10), 1)
+            saved = team.TaskStore(root).load(item["id"])
+            self.assertEqual(saved["status"], "review_incomplete")
+            self.assertFalse(saved["auto_pipeline_complete"])
+            self.assertEqual(saved["test_gate"], "tester_unavailable_required")
+
+    def test_repair_cycle_cannot_bypass_required_test_gate(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            item = self._reviewed_item(
+                root,
+                plan="3. Разрешённые к изменению файлы\n- src/app.py\n4. Этапы",
+                changed=["src/app.py"],
+                tester_status="pass",
+                checks=[{"name": "smoke", "result": "pass"}],
+            )
+            with patch.object(team, "execute_task", side_effect=AssertionError("repair must not bypass gate")):
+                with self.assertRaises(AssertionError):
+                    team.continue_auto_pipeline(root, item["id"], "codex", 10)
+            saved = team.TaskStore(root).load(item["id"])
+            self.assertFalse(saved["auto_pipeline_complete"])
+            self.assertEqual(saved["repair_cycles"], 1)
+            self.assertEqual(saved["status"], "planned")
+
+    def test_docs_pass_with_documentation_check_allows_approve(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            item = self._reviewed_item(
+                root,
+                plan="3. Разрешённые к изменению файлы\n- README.md\n4. Этапы",
+                changed=["README.md"],
+                tester_status="pass",
+                checks=[{"name": "documentation_consistency", "result": "pass"}],
+            )
+            self.assertEqual(team.continue_auto_pipeline(root, item["id"], "codex", 10), 0)
+            saved = team.TaskStore(root).load(item["id"])
+            self.assertTrue(saved["auto_pipeline_complete"])
+
+    def test_docs_pass_without_documentation_check_incompletes(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            item = self._reviewed_item(
+                root,
+                plan="3. Разрешённые к изменению файлы\n- README.md\n4. Этапы",
+                changed=["README.md"],
+                tester_status="pass",
+                checks=[{"name": "spellcheck", "result": "pass"}],
+                repair_cycles=2,
+            )
+            self.assertEqual(team.continue_auto_pipeline(root, item["id"], "codex", 10), 1)
+            saved = team.TaskStore(root).load(item["id"])
+            self.assertEqual(saved["status"], "changes_required")
+            self.assertFalse(saved["auto_pipeline_complete"])
+            self.assertEqual(saved["test_gate"], "tester_not_pass")
+
+    def test_docs_unavailable_tester_does_not_block_when_reviewer_approves(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            item = self._reviewed_item(
+                root,
+                plan="3. Разрешённые к изменению файлы\n- README.md\n4. Этапы",
+                changed=["README.md"],
+                tester_status="unavailable",
+                checks=[],
+            )
+            self.assertEqual(team.continue_auto_pipeline(root, item["id"], "codex", 10), 0)
+            saved = team.TaskStore(root).load(item["id"])
+            self.assertTrue(saved["auto_pipeline_complete"])
+            self.assertEqual(saved["test_gate"], "tester_unavailable_not_required")
+
+    def test_analysis_only_never_requires_tests(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            store = team.TaskStore(root)
+            item = store.create("Analysis only", "Inspect and report", [])
+            item["analysis_only"] = True
+            item["status"] = "planned"
+            item["plan"] = "Отчёт без изменений файлов."
+            store.save(item)
+            self.assertEqual(team.task_test_requirement(item)[0], "not_required_analysis")
+            self.assertEqual(team.continue_auto_pipeline(root, item["id"], "codex", 10), 0)
+            saved = store.load(item["id"])
+            self.assertTrue(saved["auto_pipeline_complete"])
+            self.assertNotIn("new_or_changed_paths", saved)
+
     def test_auto_pipeline_marks_approved_task_complete_and_does_not_repeat(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
             root = Path(td) / "repo"
@@ -1306,6 +1527,8 @@ class OrchestratorTests(unittest.TestCase):
                     latest["status"] = "reviewed"
                     latest["review_report"] = "Verdict: APPROVE"
                     latest["review_source"] = "test"
+                    latest["tester_status"] = "pass"
+                    latest["tester_checks"] = [{"name": "test_coverage", "result": "pass"}]
                     store.save(latest)
                 return 0
 

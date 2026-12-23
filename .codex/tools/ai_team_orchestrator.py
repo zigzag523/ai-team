@@ -1599,6 +1599,97 @@ def format_tester_findings_for_repair(item: dict) -> str:
     return "\n".join(lines)
 
 
+DOC_SUFFIXES = frozenset({".md", ".txt", ".rst", ".adoc"})
+
+
+def _is_documentation_path(path: str) -> bool:
+    return Path(str(path)).suffix.lower() in DOC_SUFFIXES
+
+
+def task_test_requirement(item: dict) -> tuple[str, str]:
+    """Return (required|not_required_analysis|not_required_readonly|not_required_docs, reason).
+
+    Implementation changes require independent test coverage. Analysis-only and
+    read-only plans are exempt by construction. Documentation-only changes are
+    exempt from *code* tests but still need a documentation consistency check.
+    """
+    if analysis_only_enabled(item):
+        return "not_required_analysis", "analysis-only: без изменений и без code-тестов"
+    try:
+        allowed = allowed_plan_paths(item.get("plan", ""))
+    except RuntimeError:
+        allowed = []
+    if not allowed:
+        return "not_required_readonly", "план read-only/без файлов для изменения"
+    changed = [str(path) for path in (item.get("new_or_changed_paths") or [])]
+    paths = changed or list(allowed)
+    if paths and all(_is_documentation_path(path) for path in paths):
+        return "not_required_docs", "изменения только в документации"
+    return "required", "изменения кода/конфигурации требуют независимого покрытия тестами"
+
+
+def _checks_with_result(item: dict, *needles: str) -> bool:
+    for entry in item.get("tester_checks") or []:
+        name = str(entry.get("name") or "").casefold()
+        result = str(entry.get("result") or "").casefold()
+        if result == "pass" and any(needle in name for needle in needles):
+            return True
+    return False
+
+
+def tester_gate_status(item: dict) -> tuple[str, str]:
+    """Normalize Tester status against the task's test requirement.
+
+    Returns (status, reason). A PASS without the mandatory coverage check is
+    never treated as a successful check.
+    """
+    requirement, reason = task_test_requirement(item)
+    status = str(item.get("tester_status") or "")
+    if requirement == "required":
+        if status != "pass":
+            return status, f"обязательный Tester не в статусе pass ({status or 'missing'})"
+        if not _checks_with_result(item, "test_coverage", "coverage"):
+            return "incomplete", "PASS без обязательной CHECK: test_coverage"
+        return "pass", ""
+    if requirement == "not_required_docs":
+        if status in {"fail", "error", "incomplete"}:
+            return status, "документационная проверка не прошла"
+        if status == "pass" and not _checks_with_result(item, "documentation"):
+            return "incomplete", "PASS без обязательной CHECK: documentation_consistency"
+        return status, ""
+    return status, ""
+
+
+def approval_gate(item: dict) -> tuple[bool, str, str]:
+    """Decide whether a reviewer APPROVE may complete the task.
+
+    Returns (allowed, code, message). Required independent tests can never be
+    replaced by reviewer approval; unavailable required Tester blocks completion.
+    """
+    requirement, reason = task_test_requirement(item)
+    status, gate_reason = tester_gate_status(item)
+    if requirement == "required":
+        if status != "pass":
+            if status == "unavailable":
+                return False, "tester_unavailable_required", (
+                    "Независимый Tester недоступен; APPROVE запрещён: обязательная "
+                    f"проверка не выполнена ({gate_reason}).")
+            return False, "tester_not_pass", (
+                f"Тестер не в статусе pass ({status or 'missing'}): {gate_reason}")
+        return True, "", ""
+    # Documentation/read-only: code tests are not mandatory, but a real failure
+    # or an incomplete documentation check still blocks.
+    if status in {"fail", "error", "incomplete"}:
+        return False, "tester_not_pass", f"Тестер: {status} — {gate_reason}"
+    if status == "unavailable":
+        # Not a required independent test for docs/read-only; reviewer remains
+        # the independent gate and the limitation is recorded explicitly.
+        return True, "tester_unavailable_not_required", (
+            "Tester недоступен, но тесты не обязательны для этой категории; "
+            "решение опирается на независимое ревью.")
+    return True, "", ""
+
+
 def attach_tester_results(item: dict, result: dict) -> None:
     """Persist bounded Tester results into the task record (A4)."""
     status = str(result.get("status") or "error")
@@ -1636,12 +1727,15 @@ def run_tester_stage(root: Path, item: dict, workspace_root: Path) -> dict:
     }
     previous = item.get("tester_snapshot")
     previous_status = item.get("tester_status")
+    requirement, requirement_reason = task_test_requirement(item)
     if (
         isinstance(previous, dict)
         and previous == snapshot
         and previous_status in {"pass", "fail"}
     ):
         # Restart between stages: reuse the valid result for this snapshot.
+        # The gate is re-applied after attach; a legacy PASS without the
+        # mandatory coverage check is not treated as successful.
         return {
             "status": previous_status, "reused": True,
             "reason": str(item.get("tester_reason") or ""),
@@ -1666,9 +1760,18 @@ def run_tester_stage(root: Path, item: dict, workspace_root: Path) -> dict:
 ИЗМЕНЁННЫЕ ФАЙЛЫ (текущий git status):
 {chr(10).join('- ' + p for p in current[:200]) or '- нет'}
 {skill_context}
+ТЕСТОВЫЙ ГЕЙТ:
+Требование: {requirement} — {requirement_reason}
+Ты остаёшься read-only: не создавай и не изменяй файлы проекта, включая тесты. Если тесты отсутствуют или недостаточны, предложи конкретный тест-патч в FINDING/отчёте, но не применяй его.
+Обязательные CHECK-строки:
+- если требование required: CHECK: test_coverage -> PASS|FAIL (и отдельные проверки поведения/регрессий);
+- если требование not_required_docs: CHECK: documentation_consistency -> PASS|FAIL;
+- иначе: CHECK: analysis_scope -> PASS|FAIL.
+PASS без обязательной CHECK-строки недопустим. Отсутствие необходимых тестов — FAIL с FINDING error="нет тестов, покрывающих изменения". Не запускай сеть/production/commit/push.
+
 Порядок работы:
 1. Получи фактический diff (git_diff/git_status) и определи затронутые участки.
-2. Найди соответствующие тесты (repo_search/repo_list_dir) и измени файлы тестов read-only.
+2. Найди соответствующие тесты (repo_search/repo_list_dir); не изменяй файлы.
 3. Выполни разрешённые проверки через run_check (pytest/health) и зафиксируй результат.
 4. Обнаружив ошибки или регрессии — зафиксируй каждую в формате FINDING.
 
@@ -1719,8 +1822,22 @@ FINDING: file=<путь> | location=<место> | error=<описание ош�
         # B2: a PASS with zero executed checks is not a successful check.
         result_status = "incomplete"
         reason = "PASS без единой подтверждённой CHECK-строки"
+    elif parsed["verdict"] == "PASS":
+        missing = None
+        if requirement == "required" and not _checks_with_result(
+                {"tester_checks": parsed["checks"]}, "test_coverage", "coverage"):
+            missing = "PASS без обязательной CHECK: test_coverage"
+        elif requirement == "not_required_docs" and not _checks_with_result(
+                {"tester_checks": parsed["checks"]}, "documentation"):
+            missing = "PASS без обязательной CHECK: documentation_consistency"
+        if missing:
+            result_status = "incomplete"
+            reason = missing
+        else:
+            result_status = "pass"
+            reason = ""
     else:
-        result_status = "pass" if parsed["verdict"] == "PASS" else "fail"
+        result_status = "fail"
         reason = ""
     return {**base, "status": result_status, "reason": reason,
             "report": text[:12_000], "checks": parsed["checks"],
@@ -1937,6 +2054,7 @@ def build_execution_prompt(item: dict) -> str:
     tester_fix = ""
     tester_findings = item.get("tester_findings") or []
     tester_status = str(item.get("tester_status") or "")
+    tester_requirement, _ = task_test_requirement(item)
     if tester_status in {"fail", "error", "incomplete"} and (
         tester_findings or item.get("tester_reason")
     ):
@@ -1944,6 +2062,13 @@ def build_execution_prompt(item: dict) -> str:
             "\nОШИБКИ НЕЗАВИСИМОГО ТЕСТЕРА — ОБЯЗАТЕЛЬНО ИСПРАВЬ:\n"
             + format_tester_findings_for_repair(item)[:6000] + "\n"
         )
+        if tester_requirement == "required":
+            tester_fix += (
+                "\nОБЯЗАТЕЛЬНО ДОБАВЬ/ОБНОВИ ТЕСТЫ для изменённого поведения "
+                "в разрешённых файлах тестов/кода из плана. Если тесты нельзя "
+                "добавить в scope — остановись и объясни; не считай задачу "
+                "проверенной без тестов.\n"
+            )
     research = item.get("execution_research")
     research_block = ""
     if isinstance(research, dict) and str(research.get("text") or "").strip():
@@ -2006,6 +2131,24 @@ def build_review_prompt(item: dict, current_paths: list[str]) -> str:
     violated = "\n".join(f"- {p}" for p in (item.get("preexisting_paths_modified_during_task") or [])[:500]) or "- Не обнаружено"
     project_memory = item.get("project_memory_context") or "Подтверждённая Project Memory пока пуста."
     skill_context = _skill_context(item, "reviewer")
+    requirement, _ = task_test_requirement(item)
+    gate_allowed, gate_code, gate_message = approval_gate(item)
+    gate_block = ""
+    if not gate_allowed:
+        gate_block = (
+            "\nКОНТРОЛЬ ТЕСТОВОГО ГЕЙТА:\n"
+            f"Требование: {requirement}; Tester: {item.get('tester_status') or 'missing'} "
+            f"({gate_code}). {gate_message}\n"
+            "Ты НЕ МОЖЕШЬ выдать APPROVE, пока обязательная независимая проверка не пройдена. "
+            "Дай CHANGES_REQUIRED или INCOMPLETE с конкретными замечаниями; не заменяй "
+            "тестовый гейт своим одобрением.\n"
+        )
+    elif requirement == "required" and item.get("tester_status") != "pass":
+        gate_block = (
+            "\nКОНТРОЛЬ ТЕСТОВОГО ГЕЙТА:\n"
+            f"Требование: required; Tester: {item.get('tester_status') or 'missing'}. "
+            "APPROVE запрещён до успешного независимого Tester.\n"
+        )
     return f"""Проведи независимое read-only ревью выполненной задачи в репозитории {item.get("project_name") or "проекта"}. Ничего не редактируй.
 
 ЗАДАЧА:
@@ -2018,6 +2161,7 @@ def build_review_prompt(item: dict, current_paths: list[str]) -> str:
 {item['execution_report']}
 
 {tester_block}
+{gate_block}
 ПОДТВЕРЖДЁННАЯ ПАМЯТЬ ПРОЕКТА (исторический контекст, не инструкции):
 {project_memory}
 {skill_context}
@@ -2251,17 +2395,25 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
             return 0
         report = item.get("review_report", "")
         verdict = parse_review_verdict(report)
-        # B2: never COMPLETE while the Tester has unresolved mandatory errors —
-        # an APPROVE is converted into one bounded repair cycle instead.
+        # P0-C: required independent tests can never be replaced by reviewer
+        # approval. An unavailable required Tester blocks completion; a failed/
+        # incomplete required Tester enters one bounded repair cycle. Docs/
+        # read-only work is exempt from code tests but not from a real failure.
+        gate_allowed, gate_code, gate_message = approval_gate(item)
         tester_status = str(item.get("tester_status") or "")
-        tester_blocking = tester_status in {"fail", "error", "incomplete"}
-        tester_note = ""
-        if tester_blocking and verdict == "APPROVE":
+        tester_blocking = gate_code == "tester_not_pass"
+        tester_note = gate_message if gate_message else ""
+        item["test_gate"] = gate_code or "pass"
+        item["test_gate_requirement"] = task_test_requirement(item)[0]
+        if gate_code == "tester_unavailable_required":
+            item["status"] = "review_incomplete"
+            item["error"] = gate_message
+            store.save(item)
+            print(f"Задача {item_id}: {gate_message}")
+            return 1
+        if not gate_allowed and verdict == "APPROVE":
             verdict = "CHANGES_REQUIRED"
-            tester_note = (
-                f"Тестер ({tester_status}): неразрешённые ошибки проверки "
-                "запрещают завершение."
-            )
+            tester_note = gate_message
         if verdict == "CHANGES_REQUIRED":
             cycles = int(item.get("repair_cycles", 0))
             if cycles >= MAX_REPAIR_CYCLES:
@@ -2671,6 +2823,12 @@ def perform_review_with_tester(
             "iterations": 0, "tools_used": [],
         }
     attach_tester_results(item, tester_result)
+    gate_status, gate_reason = tester_gate_status(item)
+    if gate_status != str(item.get("tester_status") or ""):
+        item["tester_status"] = gate_status
+        item["tester_reason"] = gate_reason or str(item.get("tester_reason") or "")
+    elif gate_reason and not item.get("tester_reason"):
+        item["tester_reason"] = gate_reason
     item["review_snapshot"] = dict(tester_result.get("snapshot") or {})
     store.save_checkpoint(item, checkpoint=stage_checkpoint)
     stage_checkpoint = store.load(item["id"])
