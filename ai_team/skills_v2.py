@@ -17,9 +17,16 @@ from typing import Any, Iterable
 SKILL_ID = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 ROLES = frozenset({"planner", "coder", "reviewer", "tester"})
+STOPWORDS = frozenset({
+    "and", "are", "but", "can", "for", "from", "has", "have", "into", "its",
+    "not", "only", "other", "should", "than", "that", "the", "their", "them",
+    "then", "there", "these", "they", "this", "those", "what", "when", "which",
+    "who", "will", "with", "would", "you", "your",
+})
 EXECUTABLE_SUFFIXES = {".py", ".sh", ".bash", ".zsh", ".js", ".ts", ".rb", ".pl", ".exe", ".so"}
 FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?", re.S)
 DEFAULT_MAX_CHARS = 8_000
+MAX_SKILL_FILE_BYTES = 256_000
 DEFAULT_LIMIT = 2
 
 
@@ -139,6 +146,11 @@ class SkillRegistryV2:
                 meta = directory / "skill.json"
                 if not instruction.is_file():
                     raise SkillError(f"Skill '{directory.name}' requires SKILL.md")
+                if instruction.stat().st_size > MAX_SKILL_FILE_BYTES:
+                    raise SkillError(
+                        f"Skill '{directory.name}' SKILL.md exceeds "
+                        f"{MAX_SKILL_FILE_BYTES} bytes"
+                    )
                 for path in directory.rglob("*"):
                     if path.is_symlink() or (path.is_file() and path.suffix.lower() in EXECUTABLE_SUFFIXES):
                         raise SkillError(f"Skill '{directory.name}' contains disallowed executable or symlink: {path.name}")
@@ -149,6 +161,8 @@ class SkillRegistryV2:
                 if not metadata:
                     if not meta.is_file():
                         raise SkillError(f"Skill '{directory.name}' requires SKILL.md frontmatter or skill.json")
+                    if meta.stat().st_size > MAX_SKILL_FILE_BYTES:
+                        raise SkillError(f"Skill '{directory.name}' skill.json is too large")
                     try:
                         metadata = json.loads(meta.read_text(encoding="utf-8"))
                     except (OSError, json.JSONDecodeError) as exc:
@@ -233,9 +247,18 @@ class SkillRegistryV2:
                 if trigger.casefold() in normalized:
                     score = max(score, len(trigger))
             if not score:
-                # Lexical fallback: meaningful shared words, not a single character.
-                query = {word for word in re.findall(r"\w+", normalized) if len(word) > 2}
-                corpus = {word for word in re.findall(r"\w+", f"{skill.name} {skill.description} {' '.join(skill.triggers)}".casefold()) if len(word) > 2}
+                # Lexical fallback: meaningful shared words, not a single character or stopword.
+                query = {
+                    word for word in re.findall(r"\w+", normalized)
+                    if len(word) > 2 and word not in STOPWORDS
+                }
+                corpus = {
+                    word for word in re.findall(
+                        r"\w+",
+                        f"{skill.name} {skill.description} {' '.join(skill.triggers)}".casefold(),
+                    )
+                    if len(word) > 2 and word not in STOPWORDS
+                }
                 score = len(query & corpus)
                 if score:
                     score = 2

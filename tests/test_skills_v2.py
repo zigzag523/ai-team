@@ -34,6 +34,19 @@ class SkillsV2Tests(unittest.TestCase):
         selected = self.registry.select("debug a failing test", "coder", limit=1, max_chars=4000)
         self.assertEqual(["debugging"], [skill.id for skill in selected])
 
+    def test_oversized_skill_file_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill = root / "large-skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text(
+                "---\nid: large-skill\nname: Large\ndescription: Too large\nversion: 1.0.0\n"
+                "roles: [coder]\ntriggers: [large]\n---\n" + "x" * 300_000,
+                encoding="utf-8",
+            )
+            with self.assertRaises(SkillError):
+                SkillRegistryV2([root]).discover()
+
     def test_executable_or_symlink_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
