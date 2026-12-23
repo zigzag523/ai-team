@@ -1,0 +1,60 @@
+# Validation Report — NIGHT-GPT1-COORD-001
+
+**Date:** 2026-12-23T16:55:00Z (UTC)
+**Executor:** GPT-1 (Solar Mini 4.5 FREE — `upstage/solar-mini-4-5:free`)
+**Branch:** `fix/coordination-hub-registry` (based on PR #46 live head `ddb1cfad20486a336b414d8136ce9b18af3149d9`)
+**Validation commit:** `6465ef8c88c2cd9a4197a075285d2c3840a7cfd2`; this report is the follow-up commit that advances PR #46.
+**PR #46:** open, not merged. HEAD at the validation run: `6465ef8c88c2cd9a4197a075285d2c3840a7cfd2`; base `main` `7c800d5afee45994a76056e124e344e317f78a57`; 13 changed files; GitHub `MERGEABLE`.
+**Model note:** actual model is Solar Mini 4.5 FREE. No paid/DeepSeek fallback, no live provider calls, no merge/deploy.
+
+## Commands and exact results
+
+| Check | Command | Result |
+|---|---|---|
+| Registry validation | `python -m coordination.validate` | exit 0 — `Coordination validation OK: registry, 6 docs, task/PR/ownership references; 8 warning(s)` |
+| Coordination tests | `python -m pytest tests/test_coordination.py -q` | **30 passed in 0.05s** |
+| Compilation | `python -m compileall -q coordination tests/test_coordination.py` | exit 0 — `COMPILEALL_OK` |
+| Whitespace/diff check | `git diff --check` | exit 0 — `DIFF_CHECK_OK` |
+| Full repository suite | `python -m pytest -q` | **1004 passed, 153 subtests passed in 47.73s** |
+
+Validator warnings (expected, not errors):
+- PR #26 uses the documented `legacy_pr_pending_port` exception (PR is 147 commits behind main; GPT-1 triage only).
+- PR #42 uses the documented `historical_handoff_review` exception (submitted historical diff retained for review after GPT-2's scoped handoff).
+
+The validator now:
+- rejects empty/non-string/duplicate allowed/forbidden scope entries and allowed/forbidden overlaps;
+- rejects non-string/empty dependency IDs without crashing on nested scopes;
+- treats an expired task lock as an **error**, not a warning;
+- skips active scope/forbidden/assignee exception checks for merged PRs while still requiring a unique file owner;
+- requires open PRs to carry `head_sha_checked_at` and `head_sha_semantics` (`live_head` or `last_verified_snapshot`);
+- requires PR #46's head SHA/time pair to be present and marked `last_verified_snapshot` when it predates the update commit;
+- rejects PR file owners who are not known participants;
+- preserves historical merged PRs with `ownership_checked: false` and no `file_owners` (compatibility with PRs #37/#38).
+
+## PR #46 update (no merge)
+
+- Branch `fix/coordination-hub-registry` was created from PR #46 live head `ddb1cfad` and contains the registry repair, validator rules, 30 new/updated tests, `PR_INVENTORY.md`, `INTEGRATION_ORDER.md`, `VALIDATION_REPORT.md` and refreshed coordination docs.
+- The same commit was fast-forwarded onto `feature/coordination-hub` (`ddb1cfa..6465ef8`), advancing PR #46 without merging.
+- PR #46 remains OPEN and `MERGEABLE`; no merge commit was created.
+- The registry's PR #46 record intentionally stores `ddb1cfad...` with `head_sha_semantics: last_verified_snapshot` and a note that the update commit advances the branch. This is the protocol-sanctioned last-verified pre-update snapshot, not a claim that the registry can contain its own commit hash.
+
+## Duplicate ownership scan — 2026-12-23T16:50:00Z
+
+- Only one in-progress task has an active lock: `NIGHT-GPT1-COORD-001` (GPT-1, Hub #45 claim `8000478553`).
+- Zero exclusive ownership overlaps with different owners.
+- Overlapping non-done scopes are parent/child or PR-umbrella records, not simultaneous active ownership: `RTR-02/05/07` + `RTR-NOTSENT-001` + `NIGHT-GPT3-ROUTER-001` (frozen PR #49 / night audit); `TERMUX-A-01…A-06` + `NIGHT-GPT6-TERMUX-001` (frozen PR #50 / night audit); `COORD-001` umbrella + `NIGHT-GPT1-COORD-001` canonical PR #46. `TRACK-PR-070/071/072` are blocked/frozen.
+
+## Not verified / limitations
+
+- GitHub Actions is BLOCKED/UNAVAILABLE (account billing/spending-limit restriction); no CI job was run, restarted or awaited. Local results above are not CI results.
+- No live provider calls, production commands, Telegram/Android actions, merges or deploys were performed.
+- Physical Android reboot / 24-7 Termux uptime is NOT VERIFIED.
+- PR #70/#71/#72 remain OPEN/unmerged; PR #73 remains OPEN/unmerged. None is part of `main`.
+- PR #69 is an integration snapshot of component PRs #57–68, not a duplicate implementation; see `PR_INVENTORY.md` and `INTEGRATION_ORDER.md`.
+
+## Next autonomous steps
+
+1. GPT-2 independent review/merge decision on PR #46 (GPT-2 retains all merge authority).
+2. GPT-2 cross-PR acceptance for #69–73 (`NIGHT-GPT2-ARCH-001`).
+3. GPT-3 Router audit/contract (`NIGHT-GPT3-ROUTER-001`), GPT-4 offline QA harness (`NIGHT-GPT4-QA-001`), GPT-5 model manager (`NIGHT-GPT5-MODELS-001`), GPT-6 Termux audit (`NIGHT-GPT6-TERMUX-001`).
+4. Re-run this report after any new commit; update the PR #46 last-verified snapshot only with a fresh `gh` observation.
