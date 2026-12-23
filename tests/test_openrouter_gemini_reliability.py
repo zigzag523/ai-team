@@ -1388,7 +1388,7 @@ class P0UncertainResultRegressionTests(_EnvTestCase):
         )
         with self.assertRaises(ROUTER.ProviderError) as caught:
             router.generate("general", NORMAL_PROMPT)
-        self.assertEqual(caught.exception.category, "invalid_response")
+        self.assertEqual(caught.exception.category, "malformed_json")
         self.assertTrue(caught.exception.uncertain_result)
         self._assert_only_openrouter_called(calls)
 
