@@ -132,6 +132,16 @@ An attempt to classify the findings from the redacted JSON report could not reli
 - Do not rewrite Git history or rotate credentials solely on the basis of an unclassified pattern match.
 - Keep the original audit artifacts access-controlled; share only redacted summaries.
 
+## Повторная проверка 2026-12-23
+
+- Исходные 11 working-tree и 17 history-находок перепроверены по путям из отчёта:
+  все находятся под `tests/`.
+- Значения находок не читались/не публиковались; повторный redacted отчёт даёт те же
+  классы `generic-api-key`.
+- Это **не** классификация: подтвердить, что все — синтетические фикстуры, по отдельности
+  не удалось; широкий allowlist не добавлялся.
+- Статус остаётся **NOT CLEARED**; security clearance не выдаётся.
+
 ## Final status
 
 **GITLEAKS SCAN: FINDINGS DETECTED**  
