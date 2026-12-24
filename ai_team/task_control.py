@@ -448,19 +448,6 @@ class TaskControl:
 
         return self._run_state_action("delete", task_id, revision, timeout)
 
-    def _run_state_action(
-        self,
-        action: str,
-        task_id: str,
-        revision: int | None,
-        timeout: float | None,
-    ) -> TaskActionResult:
-        prepared = self._state_action(action, task_id, revision, timeout)
-        if isinstance(prepared, TaskActionResult):
-            return prepared
-        argv, value = prepared
-        return self._run(action, argv, value)
-
     # -- internals --------------------------------------------------------
 
     def _state_action(
@@ -483,8 +470,6 @@ class TaskControl:
             return self._invalid(action, error)
         if not self.root.is_dir():
             return self._invalid(action, f"Project root is not a directory: {self.root}")
-        if revision is None:  # pragma: no cover - rejected by _validate_revision
-            return self._invalid(action, "Expected revision must be a non-negative integer.")
         argv = [
             sys.executable,
             "-m",
@@ -497,6 +482,19 @@ class TaskControl:
             str(revision),
         ]
         return argv, value
+
+    def _run_state_action(
+        self,
+        action: str,
+        task_id: str,
+        revision: int | None,
+        timeout: float | None,
+    ) -> TaskActionResult:
+        prepared = self._state_action(action, task_id, revision, timeout)
+        if isinstance(prepared, TaskActionResult):
+            return prepared
+        argv, value = prepared
+        return self._run(action, argv, value)
 
     def _run(
         self,
@@ -769,6 +767,16 @@ def _module_main(argv: list[str] | None = None) -> int:
                     return _envelope(True, 0, task=updated)
 
                 if args.action == "cancel":
+                    if int(item.get("revision", 0)) != revision:
+                        return _envelope(
+                            False,
+                            2,
+                            task=item,
+                            diagnostic=(
+                                f"TaskConflictError: expected revision {revision}, "
+                                f"found {item.get('revision')}"
+                            ),
+                        )
                     if item.get("status") not in CANCELLABLE_STATUSES:
                         return _envelope(
                             False,
