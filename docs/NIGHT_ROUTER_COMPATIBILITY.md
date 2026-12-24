@@ -456,10 +456,12 @@ PR #91 / PR #49. It also closes two gaps identified during the current review:
   The state is re-read after credential resolution in both Router and
   ProviderRegistry, before adapter dispatch.
 - A reservation is released only when `ProviderError.not_sent is True`, there is
-  no HTTP status, and the error is not uncertain. The built-in adapter sets
-  this marker only for a positively classified pre-connect DNS/refused error.
-  Generic/custom `AdapterError(category="network")` remains untrusted and
-  defaults to `not_sent=False`; sent/uncertain requests retain reservations.
+  no HTTP status, and the error is not uncertain. Positive proof is carried by
+  built-in pre-dispatch guards (secret scan, incompatible model, paid dispatch
+  guard), the unavailable-model guard after credential resolution, and
+  positively classified pre-connect DNS/refused transport failures. Generic
+  custom `AdapterError(category="network")` and unmarked `ProviderPlatformError`
+  from custom registries remain untrusted; sent/uncertain requests retain reservations.
 
 The GPT-3-owned regression file is the only test-path exception authorized by
 Hub #45 comment 8016153672. Existing GPT-4 test files remain untouched.
