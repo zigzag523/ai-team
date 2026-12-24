@@ -368,9 +368,19 @@ def read_tool_history(root: Path) -> list[dict[str, Any]]:
     return result
 
 
+def _mapping_records(records: Iterable[Any]) -> list[dict[str, Any]]:
+    """Keep only mapping records from a journal/records sequence.
+
+    A partially written or schema-drifted journal can contain null, scalar or
+    list entries.  Skipping a bad record keeps it from aborting the whole
+    progress calculation; valid records still count.
+    """
+    return [record for record in records if isinstance(record, dict)]
+
+
 def _usage_for_task(events: Iterable[Mapping[str, Any]], task_id: str) -> list[dict[str, Any]]:
     return [
-        event for event in events
+        event for event in _mapping_records(events)
         if str(event.get("task_id") or "") == task_id
         and str(event.get("status") or "") not in {"reserved", "released"}
     ]
@@ -462,7 +472,7 @@ def _tool_events_for_task(
     events: Iterable[Mapping[str, Any]], task_id: str,
 ) -> list[dict[str, Any]]:
     return [
-        event for event in events
+        event for event in _mapping_records(events)
         if str(event.get("task_id") or "") == task_id
         and str(event.get("type") or "").startswith(("tool.", "tool_"))
     ]
@@ -641,6 +651,7 @@ def _derive_stages(
     now: float,
 ) -> tuple[list[StageState], tuple[str, ...], str]:
     """Return ordered visible stages, their states and the current stage key."""
+    events = _mapping_records(events)
     status = str(task.get("status") or "")
     created_at = ts_epoch(task.get("created_at"))
     started_at = ts_epoch(task.get("started_at")) or ts_epoch(next(
@@ -1145,6 +1156,9 @@ def collect_task_progress(
 ) -> TaskProgress:
     """Build the full progress model for one task from real records."""
     now = time.time() if now is None else float(now)
+    events = _mapping_records(events)
+    usage_events = _mapping_records(usage_events)
+    tool_events = _mapping_records(tool_events)
     task_id = str(task.get("id") or "")
     task_events = [event for event in events if str(event.get("task_id") or "") == task_id]
     task_events.sort(key=lambda event: (int(event.get("id") or 0), str(event.get("at") or "")))
@@ -2294,12 +2308,15 @@ class ProgressBoard:
             events = self.events.tail(500)
         except Exception:  # noqa: BLE001
             return
+        events = _mapping_records(events)
         for event in events:
             self._add_event(event)
         if events:
             self._cursor = max(int(event.get("id") or 0) for event in events)
 
     def _add_event(self, event: Mapping[str, Any]) -> None:
+        if not isinstance(event, dict):
+            return
         try:
             event_id = int(event.get("id") or 0)
         except (TypeError, ValueError):
@@ -2321,6 +2338,7 @@ class ProgressBoard:
 
     def observe(self, events: Sequence[Mapping[str, Any]]) -> None:
         """Consume new journal events (also called by the Telegram controller)."""
+        events = _mapping_records(events)
         with self._lock:
             for event in events:
                 self._add_event(event)
@@ -2372,6 +2390,7 @@ class ProgressBoard:
                 events = self.events.read_events(self._cursor, limit=200)
             except Exception:  # noqa: BLE001
                 return
+            events = _mapping_records(events)
             if not events:
                 return
             new_tasks: set[str] = set()

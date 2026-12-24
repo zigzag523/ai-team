@@ -600,3 +600,64 @@ def test_out_of_order_stage_completion_is_clamped(tmp_path):
     assert planning.duration_seconds is None or planning.duration_seconds >= 0
     assert "повторно" in (planning.note or "").lower()
     assert progress.percent is not None
+
+
+# ---------------------------------------------------------------------------
+# BH-03 / QA-71-01: non-dict journal records are skipped, never fatal
+# ---------------------------------------------------------------------------
+
+BAD_RECORDS = [None, 1, "x", []]
+
+
+def _journal_event(event_id, *, task_id="0123456789",
+                   event_type="task.started", offset=0.0):
+    return {"id": event_id, "task_id": task_id, "type": event_type, "at": iso(offset)}
+
+
+def test_collect_task_progress_skips_non_dict_journal_records():
+    task = {"id": "0123456789", "status": "running"}
+    valid_before = _journal_event(1, offset=0)
+    valid_after = _journal_event(2, offset=30)
+    now = 1766558460.0
+    expected = collect_task_progress(task, [valid_before, valid_after], now=now)
+    actual = collect_task_progress(
+        task, [None, 1, "x", [], valid_before, None, valid_after], now=now,
+    )
+    # The valid records around the bad ones are still counted identically.
+    assert actual == expected
+
+
+def test_collect_task_progress_empty_journal_is_valid():
+    progress = collect_task_progress(
+        {"id": "0123456789", "status": "running"}, [], now=1766558460.0,
+    )
+    assert progress.task["id"] == "0123456789"
+    assert progress.percent is None
+    assert progress.agents == []
+
+
+def test_collect_task_progress_skips_non_dict_usage_and_tool_records():
+    task = {"id": "0123456789", "status": "running"}
+    usage = {"task_id": "0123456789", "role": "coder", "provider": "p",
+             "model": "m", "tokens": 10, "at": iso(0)}
+    tool = {"task_id": "0123456789", "role": "coder", "type": "tool.call",
+            "tool": "t", "ok": True, "at": iso(1)}
+    progress = collect_task_progress(
+        task, [],
+        usage_events=[None, 1, "x", [], usage],
+        tool_events=[None, 2, "y", [], tool],
+        now=1766558460.0,
+    )
+    agent = next(item for item in progress.agents if item.role == "coder")
+    assert agent.tokens == 10
+    assert agent.tool_calls == 1
+
+
+def test_progress_board_observe_skips_non_dict_records(tmp_path):
+    board, _events, _state = make_env(tmp_path, FakeAPI())
+    valid = _journal_event(7, offset=0)
+    board.observe([None, 1, "x", [], valid])
+    assert board._events_by_task.get("0123456789") == [valid]
+    # A later batch containing only bad records must not drop the valid event.
+    board.observe([None, "x", []])
+    assert board._events_by_task.get("0123456789") == [valid]
