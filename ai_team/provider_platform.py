@@ -229,9 +229,9 @@ class AdapterError(ProviderPlatformError):
         self.transient = transient
         self.retry_after = retry_after
         self.uncertain_result = uncertain_result is True
-        # Positive proof is set only by the built-in transport when it can
-        # identify a pre-connect DNS/refused failure. Generic adapter errors
-        # default to False and never imply that a request was not sent.
+        # The built-in transport sets this only for a positively classified
+        # pre-connect DNS/refused failure. Custom adapters default to False
+        # and must provide their own positive evidence before setting it.
         self.not_sent = not_sent is True and status is None and self.uncertain_result is not True
         # Bounded upstream diagnostics (no message text, no credentials).
         self.provider_name = _safe_diag_text(provider_name, 80)
