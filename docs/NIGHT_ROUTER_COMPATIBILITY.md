@@ -262,7 +262,7 @@ secrets, existing GPT-4 tests.
 
 ---
 
-## 3. GPT-5 (`router_adapter.py`, `smart_model_manager.py`, `quota_ledger.py` at PR #73 head `ab6bb28`)
+## 3. GPT-5 (`router_adapter.py`, `smart_model_manager.py`, `quota_ledger.py` at live PR #73 head `2ae2f4c` / `2ae2f4cb017010a6bc933ee77c4cfd3c2ddd2307`; base `7c800d5a`, 58 commits behind current main `9594b4e`; read-only recheck 2026-12-24)
 
 ### 3.1 Confirmed contract mismatches / gaps (read-only evidence; GPT-5 owns fixes)
 
@@ -323,29 +323,46 @@ secrets, existing GPT-4 tests.
    `router_configuration` as a pre-send route rejection (route blocked /
    `requires_user_action`), not as a network cooldown.
 
-6. **`_ModelRouterRunner` drops tool calls and finish reason.** `RunnerResult`
-   has `request_id`/`finish_reason` fields but the runner always sets them to
-   `None` and does not forward `Result.tool_calls`; a tool loop through the
-   adapter cannot see Router tool calls. If manager tool execution is required,
-   add a field to `RunnerResult` (GPT-5 scope).
+6. **Tool-call propagation is still missing; finish reason/request ID are now forwarded.**
+   At live PR #73 head `2ae2f4c`, `RunnerResult` contains `request_id` and
+   `finish_reason`, and `_ModelRouterRunner.run` forwards both from the Router
+   result. However, `RunnerResult` has no `tool_calls` field and the runner
+   does not forward `Result.tool_calls`; a tool loop through the adapter cannot
+   see Router tool calls. If manager tool execution is required, add a field to
+   `RunnerResult` (GPT-5 scope).
 
-7. **Uncertain result mapping.** Router raises `ProviderError(uncertain_result=
-   True)` for timeout/uncertain network/5xx/empty/malformed responses and
-   retains its ledger reservation. `classify_router_error` turns it into
-   `RouterTransientError(uncertain_result=True)` whose `to_record()` is now
-   `retryable=False`. Manager's `complete()` already raises `UncertainResult`
-   and calls `ledger.finish(..., uncertain=True)`; verify the manager does not
-   release that reservation through `finally` (it currently calls
-   `finish(..., uncertain=False)` in `finally` only when `settled` is still
-   false; an unexpected `BaseException` after send could take that path —
-   consider `uncertain=True` there).
+7. **Uncertain-result accounting is now present at the live PR #73 head.**
+   Static recheck shows `ModelCatalog.record_execution(..., uncertain=True)`
+   increments `uncertain_results`, and the manager's `finally` branch calls
+   `ledger.finish(..., uncertain=True)` when `sent` is true but settlement did
+   not complete. The earlier QA-73-02 finding appears fixed in this head; keep
+   a regression test on the successor and verify it survives the current-main
+   port. Router-side uncertain errors still must not be retried or released.
 
-8. **`QuotaLedger` robustness (GPT-5 scope, observed at PR head and fixed/edited
-   in their working tree):** `_positive_int` accepts floats/strings and
-   `_positive_int(float("inf"))` raises `OverflowError` instead of `ValueError`;
-   reservation deltas used `planned_tokens` only (their working tree now debits
-   `actual > reserved`, re-verify at merged head). Router-side `router_budget`
-   equivalents are strict and tested here.
+8. **`QuotaLedger` input validation and idempotency remain open at live PR #73
+   head.** `_positive_int` accepts floats/strings through `int(value)` and does
+   not catch `OverflowError` for `float("inf")`. `reserve(request_id=...)`
+   persists `request_id` but performs no lookup/deduplication before inserting
+   a new reservation; SmartModelManager passes `request.task_id` as
+   `request_id`. On the positive side, `finish()` now debits actual token usage
+   above the reservation (and retains full reservation when usage is unknown).
+   GPT-5 should port strict parsing, idempotency/replay semantics, and the
+   actual-over-reserved debit together with focused tests.
+
+9. **Cooldown is marked twice across the Router/Manager boundary.**
+   `ModelRouter.generate` marks 429/network cooldowns, then
+   `SmartModelManager.complete` marks the same route again after the runner
+   returns an error. With the adapter's single-route config (`max_fallbacks=0`),
+   one 429 can increment failures twice and produce an excessive cooldown.
+   Establish one owner for cooldown accounting and add a mock-transport
+   end-to-end regression (GPT-5 owns the manager side; GPT-3 owns Router side).
+
+10. **Reported task-id fallback/replay edge case (not independently reproduced
+    in this read-only recheck).** Issue #98 reports fallback blocked after the
+    first route failure when `request.task_id` is set. The live head passes
+    `request.task_id` as the quota `request_id`, while `reserve()` currently
+    has no request-id lookup. GPT-5 should reproduce this on its current-main
+    successor and reconcile it with the request-id idempotency fix above.
 
 ### 3.2 Interfaces GPT-5 can rely on from this task
 
