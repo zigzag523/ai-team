@@ -48,7 +48,11 @@ CAPABILITIES = frozenset({
 
 
 class ProviderPlatformError(RuntimeError):
-    """Safe provider platform configuration or operation failure."""
+    """Safe provider platform failure with optional positive pre-dispatch proof."""
+
+    def __init__(self, message: str, *, not_sent: bool = False) -> None:
+        super().__init__(message)
+        self.not_sent = not_sent is True
 
 
 def _safe_diag_text(value: Any, limit: int = 80) -> str | None:
@@ -1485,7 +1489,8 @@ class ProviderRegistry:
         current_model = self.model(provider_id, request.model)
         if getattr(current_model, "connection_state", "configured") == "unavailable":
             raise ProviderPlatformError(
-                f"Model '{provider_id}/{request.model}' connection is unavailable; request blocked."
+                f"Model '{provider_id}/{request.model}' connection is unavailable; request blocked.",
+                not_sent=True,
             )
         if set(request.required_capabilities) - set(current_model.capabilities):
             raise ProviderPlatformError(
