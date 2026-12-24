@@ -380,7 +380,16 @@ secrets, existing GPT-4 tests.
 
 ---
 
-## 5. Local verification (offline, Python 3.13.18)
+## 5. Historical local verification of frozen PR #91 source (offline)
+
+**Important provenance:** the results below were recorded on the earlier PR #91
+source branch (`gpt3/night-router-077`, based on `7c800d5a`), before the
+current-main successor was created. They are historical evidence for that
+source candidate only; they are **not** test results for PR #103 or its
+`9594b4e` base. PR #103's new connection-state / positive-`not_sent` changes
+and the 5 appended regression tests have not been executed locally in this
+session. See the current-main successor addendum below and PR #103 for the
+pending validation gate.
 
 Environment: `/workspace/opt/data/AI_TEAM/optimize/venv-3.13/bin/python`
 (Python 3.13.18, pytest 9.2.0). No network calls, no provider calls; GitHub
