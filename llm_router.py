@@ -1471,7 +1471,7 @@ class ModelRouter:
             raise
         except ProviderPlatformError as exc:
             raise ProviderError(
-                provider, str(exc), False, category="provider_configuration"
+                provider, str(exc), False, category="provider_configuration", not_sent=True,
             ) from None
         try:
             result = self.provider_registry.complete(
@@ -1508,7 +1508,8 @@ class ModelRouter:
                 else "provider_configuration"
             )
             raise ProviderError(
-                provider, str(exc), False, category=category, not_sent=True,
+                provider, str(exc), False, category=category,
+                not_sent=getattr(exc, "not_sent", False) is True,
             ) from None
         except TypeError:
             # A wrapper that advertises keyword support but drops the
