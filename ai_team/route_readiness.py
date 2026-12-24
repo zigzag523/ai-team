@@ -37,6 +37,16 @@ _ADD_MODEL_HINT = (
     "allow-list роли (раздел «Модели» Telegram-меню)"
 )
 
+# connection_state values that mean "reachable / not reported unhealthy".
+# Anything else — including a future or malformed value — fails closed and is
+# never reported READY. "available" is written by health_check(); the default
+# "configured" means not yet probed.
+_READY_CONNECTION_STATES = frozenset({"configured", "available"})
+
+
+def _is_ready_connection_state(state: str) -> bool:
+    return str(state or "").strip().lower() in _READY_CONNECTION_STATES
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -127,9 +137,10 @@ def capability_readiness(
                 allowed.setdefault((provider_id, model_id), []).append(role)
 
     candidates: list[dict[str, Any]] = []
+    unreadable_entries = 0
     try:
         provider_ids = sorted(registry.provider_ids)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 — corrupt catalogue must not crash
         report["reasons"] = [f"каталог провайдеров повреждён ({type(exc).__name__})"]
         return report
 
@@ -137,8 +148,10 @@ def capability_readiness(
         try:
             provider = registry.provider(provider_id)
             specs = registry.models(provider_id, include_disabled=True)
-        except Exception:  # noqa: BLE001 — skip unreadable entries, keep diagnosis
+        except Exception:  # noqa: BLE001 — keep diagnosis, fail closed if nothing readable
+            unreadable_entries += 1
             continue
+        provider_state = str(provider.get("connection_state") or "configured")
         for spec in specs:
             if capability not in set(spec.capabilities):
                 continue
@@ -149,6 +162,16 @@ def capability_readiness(
             billing = str(provider.get("billing_type") or "unknown")
             if billing != "free":
                 reasons.append(f"не бесплатный маршрут (billing={billing})")
+            model_state = str(spec.connection_state or "configured")
+            blocked_state = next(
+                (state for state in (provider_state, model_state)
+                 if not _is_ready_connection_state(state)),
+                None,
+            )
+            if blocked_state is not None:
+                reasons.append(
+                    f"провайдер/модель недоступен (connection_state={blocked_state})"
+                )
             try:
                 adapter_ok = registry.supports_request_capabilities(
                     provider_id, {capability})
@@ -179,6 +202,8 @@ def capability_readiness(
                 "free_roles": roles_hit,
                 "key_present": bool(key_ok),
                 "key_env": env_name,
+                "connection_state": model_state,
+                "provider_connection_state": provider_state,
                 "ready": not reasons,
                 "reasons": reasons,
             }
@@ -186,12 +211,19 @@ def capability_readiness(
             report["models"].append(entry)
 
     if not candidates:
-        report["verdict"] = VERDICT_NOT_CONFIGURED
-        report["reasons"] = [
-            f"в каталоге нет моделей с явно заявленной capability "
-            f"'{capability}'",
-            _ADD_MODEL_HINT.format(capability=capability),
-        ]
+        if unreadable_entries:
+            report["verdict"] = VERDICT_UNAVAILABLE
+            report["reasons"] = [
+                f"каталог/реестр провайдеров нечитаем ({unreadable_entries} "
+                "запис(ей)); fail-closed, не READY"
+            ]
+        else:
+            report["verdict"] = VERDICT_NOT_CONFIGURED
+            report["reasons"] = [
+                f"в каталоге нет моделей с явно заявленной capability "
+                f"'{capability}'",
+                _ADD_MODEL_HINT.format(capability=capability),
+            ]
         return report
 
     if any(entry["ready"] for entry in candidates):
