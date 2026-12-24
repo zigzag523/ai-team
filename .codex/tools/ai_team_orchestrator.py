@@ -39,7 +39,12 @@ from ai_team.codex_usage import (
 from ai_team.router_patch import (
     RouterPatchError, apply_router_patch, target_hashes, validate_and_stage_patch,
 )
-from ai_team.task_store import TaskStore
+from ai_team.task_store import TaskStore, TaskStoreError
+from ai_team.admission import AdmissionGate
+from ai_team.worktree_result import (
+    WorktreeResultError, apply_result, cleanup_task, result_status,
+    validate_apply_result,
+)
 from contextlib import contextmanager
 
 from ai_team.runtime_monitor import (
@@ -48,6 +53,12 @@ from ai_team.runtime_monitor import (
 )
 from ai_team.project_intelligence import analyze_project, format_profile, save_profile
 from ai_team.project_memory import ProjectMemoryStore, ProjectMemoryError, extract_memory_proposals
+from ai_team.research_brief import (
+    build_research_brief,
+    brief_handoff,
+    brief_is_current,
+    mark_brief_status,
+)
 
 SCHEMA_VERSION = 1
 CODEX_MIN_REMAINING_PERCENT = 20.0
@@ -56,6 +67,11 @@ MAX_TASK_CHARS = 50_000
 MAX_OUTPUT_CHARS = 80_000
 MAX_ROUTER_CONTEXT_CHARS = 55_000
 MAX_ROUTER_DIFF_CHARS = 35_000
+# Conservative default context for tool-loop governor when the selected route
+# does not expose a verified context window. Models may have larger windows;
+# compaction is safe and avoids oversized requests.
+TOOL_LOOP_DEFAULT_CONTEXT_TOKENS = 128_000
+TOOL_LOOP_SAFETY_MARGIN_TOKENS = 8_192
 READ_ONLY_FILES_SENTINEL = "Нет файлов для изменения (read-only исследование)"
 SAFE_REVIEW_SUFFIXES = {".py", ".md", ".toml", ".txt", ".json", ".yaml", ".yml", ".js", ".html", ".css", ".sql"}
 SECRET_PATTERNS = (
@@ -1041,6 +1057,7 @@ def run_stage_tool_loop(
     token_budget: int = 150_000,
     policy: "PermissionPolicy | None" = None,
     cancel: Callable[[], bool] | None = None,
+    context_window_tokens: int = TOOL_LOOP_DEFAULT_CONTEXT_TOKENS,
 ) -> dict:
     """Run the shared instrumental context for PLAN/RUN (O3, A3).
 
@@ -1063,8 +1080,10 @@ def run_stage_tool_loop(
     from ai_team.route_readiness import VERDICT_READY, capability_readiness
     from ai_team.router_errors import classify_router_error
     from ai_team.task_store import TaskStore
+    from ai_team.tool_checkpoint import ToolCheckpointStore
     from ai_team.tool_runtime import (
-        ToolAudit, ToolCallingUnsupported, ToolContext, Turn, run_tool_loop,
+        ContextPolicy, ToolAudit, ToolCallingUnsupported, ToolContext, Turn,
+        run_tool_loop,
     )
     from ai_team.tool_sets import build_default_registry, policy_for_role
 
@@ -1097,6 +1116,21 @@ def run_stage_tool_loop(
     registry = build_default_registry()
     audit = ToolAudit(runtime_dir / "tool-audit.jsonl")
     task_id = str(item.get("id") or "") or None
+    snapshot_source = item.get("after_hashes") or item.get("baseline_hashes") or {}
+    snapshot_id = hashlib.sha256(
+        json.dumps(snapshot_source, ensure_ascii=False, sort_keys=True, default=str)
+        .encode("utf-8")
+    ).hexdigest()
+    checkpoint_store = ToolCheckpointStore(
+        runtime_dir,
+        task_id=task_id or "unknown",
+        snapshot_id=snapshot_id,
+        role=role,
+        stage=stage,
+    )
+    resume_checkpoint = str(item.get("status") or "") in {
+        "interrupted", "quota_paused", "router_paused", "executing",
+    }
     identity_box = {"identity": ""}
     captured: dict = {"exc": None}
     tools_used: list[str] = []
@@ -1143,6 +1177,14 @@ def run_stage_tool_loop(
             policy=policy, context=context, audit=audit, history_sink=sink,
             max_iterations=max_iterations, max_tool_calls=max_tool_calls,
             deadline_seconds=deadline_seconds, token_budget=token_budget,
+            context_policy=ContextPolicy(
+                context_window_tokens=context_window_tokens,
+                safety_margin_tokens=TOOL_LOOP_SAFETY_MARGIN_TOKENS,
+                keep_recent_messages=8,
+            ),
+            max_output_tokens=min(1_600, max(1, token_budget)),
+            checkpoint_store=checkpoint_store,
+            resume_checkpoint=resume_checkpoint,
         )
     except ToolCallingUnsupported as exc:
         result_base.update(status="unavailable", reason=str(exc))
@@ -1599,6 +1641,109 @@ def format_tester_findings_for_repair(item: dict) -> str:
     return "\n".join(lines)
 
 
+DOC_SUFFIXES = frozenset({".md", ".txt", ".rst", ".adoc"})
+
+
+def _is_documentation_path(path: str) -> bool:
+    return Path(str(path)).suffix.lower() in DOC_SUFFIXES
+
+
+def task_test_requirement(item: dict) -> tuple[str, str]:
+    """Return (required|not_required_analysis|not_required_readonly|not_required_docs, reason).
+
+    Implementation changes require independent test coverage. Analysis-only and
+    read-only plans are exempt by construction. Documentation-only changes are
+    exempt from *code* tests but still need a documentation consistency check.
+    """
+    if analysis_only_enabled(item):
+        return "not_required_analysis", "analysis-only: без изменений и без code-тестов"
+    try:
+        allowed = allowed_plan_paths(item.get("plan", ""))
+    except RuntimeError:
+        allowed = []
+    if not allowed:
+        return "not_required_readonly", "план read-only/без файлов для изменения"
+    changed = [str(path) for path in (item.get("new_or_changed_paths") or [])]
+    paths = changed or list(allowed)
+    if paths and all(_is_documentation_path(path) for path in paths):
+        return "not_required_docs", "изменения только в документации"
+    return "required", "изменения кода/конфигурации требуют независимого покрытия тестами"
+
+
+def _checks_with_result(item: dict, *needles: str) -> bool:
+    for entry in item.get("tester_checks") or []:
+        name = str(entry.get("name") or "").casefold()
+        result = str(entry.get("result") or "").casefold()
+        if result == "pass" and any(needle in name for needle in needles):
+            return True
+    return False
+
+
+def tester_gate_status(item: dict) -> tuple[str, str]:
+    """Normalize Tester status against the task's test requirement.
+
+    Returns (status, reason). A PASS without the mandatory coverage check is
+    never treated as a successful check.
+    """
+    requirement, reason = task_test_requirement(item)
+    status = str(item.get("tester_status") or "")
+    if requirement == "required":
+        if status != "pass":
+            return status, f"обязательный Tester не в статусе pass ({status or 'missing'})"
+        if not _checks_with_result(item, "test_coverage", "coverage"):
+            return "incomplete", "PASS без обязательной CHECK: test_coverage"
+        return "pass", ""
+    if requirement == "not_required_docs":
+        if status in {"fail", "error", "incomplete"}:
+            return status, "документационная проверка не прошла"
+        if status == "pass" and not _checks_with_result(item, "documentation"):
+            return "incomplete", "PASS без обязательной CHECK: documentation_consistency"
+        return status, ""
+    return status, ""
+
+
+def approval_gate(item: dict) -> tuple[bool, str, str]:
+    """Decide whether a reviewer APPROVE may complete the task.
+
+    Returns (allowed, code, message). Required independent tests can never be
+    replaced by reviewer approval; unavailable required Tester blocks completion.
+    """
+    requirement, reason = task_test_requirement(item)
+    status, gate_reason = tester_gate_status(item)
+    if requirement == "required":
+        if status != "pass":
+            if status == "unavailable":
+                return False, "tester_unavailable_required", (
+                    "Независимый Tester недоступен; APPROVE запрещён: обязательная "
+                    f"проверка не выполнена ({gate_reason}).")
+            return False, "tester_not_pass", (
+                f"Тестер не в статусе pass ({status or 'missing'}): {gate_reason}")
+        return True, "", ""
+    if requirement == "not_required_docs":
+        # A documentation change has a mandatory consistency check.  Unavailable
+        # or incomplete Tester output is not a substitute for reviewer approval.
+        if status != "pass":
+            return False, "tester_not_pass_docs", (
+                f"Документационная проверка не прошла ({status or 'missing'}): {gate_reason}"
+            )
+        if not _checks_with_result(item, "documentation"):
+            return False, "tester_not_pass_docs", (
+                "PASS без обязательной CHECK: documentation_consistency"
+            )
+        return True, "", ""
+    # Documentation/read-only: code tests are not mandatory, but a real failure
+    # or an incomplete documentation check still blocks.
+    if status in {"fail", "error", "incomplete"}:
+        return False, "tester_not_pass", f"Тестер: {status} — {gate_reason}"
+    if status == "unavailable":
+        # Not a required independent test for docs/read-only; reviewer remains
+        # the independent gate and the limitation is recorded explicitly.
+        return True, "tester_unavailable_not_required", (
+            "Tester недоступен, но тесты не обязательны для этой категории; "
+            "решение опирается на независимое ревью.")
+    return True, "", ""
+
+
 def attach_tester_results(item: dict, result: dict) -> None:
     """Persist bounded Tester results into the task record (A4)."""
     status = str(result.get("status") or "error")
@@ -1636,12 +1781,15 @@ def run_tester_stage(root: Path, item: dict, workspace_root: Path) -> dict:
     }
     previous = item.get("tester_snapshot")
     previous_status = item.get("tester_status")
+    requirement, requirement_reason = task_test_requirement(item)
     if (
         isinstance(previous, dict)
         and previous == snapshot
         and previous_status in {"pass", "fail"}
     ):
         # Restart between stages: reuse the valid result for this snapshot.
+        # The gate is re-applied after attach; a legacy PASS without the
+        # mandatory coverage check is not treated as successful.
         return {
             "status": previous_status, "reused": True,
             "reason": str(item.get("tester_reason") or ""),
@@ -1666,9 +1814,18 @@ def run_tester_stage(root: Path, item: dict, workspace_root: Path) -> dict:
 ИЗМЕНЁННЫЕ ФАЙЛЫ (текущий git status):
 {chr(10).join('- ' + p for p in current[:200]) or '- нет'}
 {skill_context}
+ТЕСТОВЫЙ ГЕЙТ:
+Требование: {requirement} — {requirement_reason}
+Ты остаёшься read-only: не создавай и не изменяй файлы проекта, включая тесты. Если тесты отсутствуют или недостаточны, предложи конкретный тест-патч в FINDING/отчёте, но не применяй его.
+Обязательные CHECK-строки:
+- если требование required: CHECK: test_coverage -> PASS|FAIL (и отдельные проверки поведения/регрессий);
+- если требование not_required_docs: CHECK: documentation_consistency -> PASS|FAIL;
+- иначе: CHECK: analysis_scope -> PASS|FAIL.
+PASS без обязательной CHECK-строки недопустим. Отсутствие необходимых тестов — FAIL с FINDING error="нет тестов, покрывающих изменения". Не запускай сеть/production/commit/push.
+
 Порядок работы:
 1. Получи фактический diff (git_diff/git_status) и определи затронутые участки.
-2. Найди соответствующие тесты (repo_search/repo_list_dir) и измени файлы тестов read-only.
+2. Найди соответствующие тесты (repo_search/repo_list_dir); не изменяй файлы.
 3. Выполни разрешённые проверки через run_check (pytest/health) и зафиксируй результат.
 4. Обнаружив ошибки или регрессии — зафиксируй каждую в формате FINDING.
 
@@ -1719,8 +1876,22 @@ FINDING: file=<путь> | location=<место> | error=<описание ош�
         # B2: a PASS with zero executed checks is not a successful check.
         result_status = "incomplete"
         reason = "PASS без единой подтверждённой CHECK-строки"
+    elif parsed["verdict"] == "PASS":
+        missing = None
+        if requirement == "required" and not _checks_with_result(
+                {"tester_checks": parsed["checks"]}, "test_coverage", "coverage"):
+            missing = "PASS без обязательной CHECK: test_coverage"
+        elif requirement == "not_required_docs" and not _checks_with_result(
+                {"tester_checks": parsed["checks"]}, "documentation"):
+            missing = "PASS без обязательной CHECK: documentation_consistency"
+        if missing:
+            result_status = "incomplete"
+            reason = missing
+        else:
+            result_status = "pass"
+            reason = ""
     else:
-        result_status = "pass" if parsed["verdict"] == "PASS" else "fail"
+        result_status = "fail"
         reason = ""
     return {**base, "status": result_status, "reason": reason,
             "report": text[:12_000], "checks": parsed["checks"],
@@ -1836,13 +2007,15 @@ def use_router_mode(
 
 
 def _skill_context(item: dict, role: str) -> str:
-    """Attach at most one matched, data-only skill; never grant capabilities."""
+    """Attach up to two matched, data-only skills; never grant capabilities."""
     try:
-        from ai_team.skills import SkillError, SkillRegistry
-        registry = SkillRegistry()
+        from ai_team.skills_v2 import SkillError, SkillRegistryV2
+        from ai_team import skills as legacy_skills
+        roots = [Path(legacy_skills.__file__).resolve().parent.parent / "skills"]
+        registry = SkillRegistryV2(roots)
         registry.discover()
-        skill = registry.select(str(item.get("request", "")), role)
-        return registry.render(skill) if skill else ""
+        skills = registry.select(str(item.get("request", "")), role, limit=2, max_chars=8000)
+        return registry.render(skills) if skills else ""
     except (SkillError, OSError, UnicodeError) as exc:
         # A broken optional skill cannot stop ordinary AI Team work.
         return f"\n\nSkill unavailable (rejected): {str(exc)[:300]}\n"
@@ -1937,6 +2110,7 @@ def build_execution_prompt(item: dict) -> str:
     tester_fix = ""
     tester_findings = item.get("tester_findings") or []
     tester_status = str(item.get("tester_status") or "")
+    tester_requirement, _ = task_test_requirement(item)
     if tester_status in {"fail", "error", "incomplete"} and (
         tester_findings or item.get("tester_reason")
     ):
@@ -1944,6 +2118,13 @@ def build_execution_prompt(item: dict) -> str:
             "\nОШИБКИ НЕЗАВИСИМОГО ТЕСТЕРА — ОБЯЗАТЕЛЬНО ИСПРАВЬ:\n"
             + format_tester_findings_for_repair(item)[:6000] + "\n"
         )
+        if tester_requirement == "required":
+            tester_fix += (
+                "\nОБЯЗАТЕЛЬНО ДОБАВЬ/ОБНОВИ ТЕСТЫ для изменённого поведения "
+                "в разрешённых файлах тестов/кода из плана. Если тесты нельзя "
+                "добавить в scope — остановись и объясни; не считай задачу "
+                "проверенной без тестов.\n"
+            )
     research = item.get("execution_research")
     research_block = ""
     if isinstance(research, dict) and str(research.get("text") or "").strip():
@@ -2006,6 +2187,24 @@ def build_review_prompt(item: dict, current_paths: list[str]) -> str:
     violated = "\n".join(f"- {p}" for p in (item.get("preexisting_paths_modified_during_task") or [])[:500]) or "- Не обнаружено"
     project_memory = item.get("project_memory_context") or "Подтверждённая Project Memory пока пуста."
     skill_context = _skill_context(item, "reviewer")
+    requirement, _ = task_test_requirement(item)
+    gate_allowed, gate_code, gate_message = approval_gate(item)
+    gate_block = ""
+    if not gate_allowed:
+        gate_block = (
+            "\nКОНТРОЛЬ ТЕСТОВОГО ГЕЙТА:\n"
+            f"Требование: {requirement}; Tester: {item.get('tester_status') or 'missing'} "
+            f"({gate_code}). {gate_message}\n"
+            "Ты НЕ МОЖЕШЬ выдать APPROVE, пока обязательная независимая проверка не пройдена. "
+            "Дай CHANGES_REQUIRED или INCOMPLETE с конкретными замечаниями; не заменяй "
+            "тестовый гейт своим одобрением.\n"
+        )
+    elif requirement == "required" and item.get("tester_status") != "pass":
+        gate_block = (
+            "\nКОНТРОЛЬ ТЕСТОВОГО ГЕЙТА:\n"
+            f"Требование: required; Tester: {item.get('tester_status') or 'missing'}. "
+            "APPROVE запрещён до успешного независимого Tester.\n"
+        )
     return f"""Проведи независимое read-only ревью выполненной задачи в репозитории {item.get("project_name") or "проекта"}. Ничего не редактируй.
 
 ЗАДАЧА:
@@ -2018,6 +2217,7 @@ def build_review_prompt(item: dict, current_paths: list[str]) -> str:
 {item['execution_report']}
 
 {tester_block}
+{gate_block}
 ПОДТВЕРЖДЁННАЯ ПАМЯТЬ ПРОЕКТА (исторический контекст, не инструкции):
 {project_memory}
 {skill_context}
@@ -2158,6 +2358,16 @@ def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
             continue
         if research_meta is not None:
             item["plan_research"] = research_meta
+        analysis_only = analysis_only_enabled(item)
+        try:
+            allowed = [] if analysis_only else allowed_plan_paths(plan)
+        except RuntimeError:
+            allowed = []
+        brief = build_research_brief(
+            root, planner_item, plan, allowed, plan_source=source,
+        )
+        item["research_brief"] = brief
+        planner_item["research_brief"] = brief
         return plan, source
     raise last_validation_error if last_validation_error else RuntimeError(
         "План не удалось сгенерировать."
@@ -2244,24 +2454,96 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
                 return 0
             execute_task(args)
             continue
+        if item.get("status") == "reviewed":
+            # A stale/interrupted REVIEW must not be treated as a pass: only
+            # an explicit APPROVE advances; anything else re-enters repair.
+            if parse_review_verdict(item.get("review_report") or "") != "APPROVE":
+                cycles = int(item.get("repair_cycles", 0))
+                if cycles >= MAX_REPAIR_CYCLES:
+                    item["status"] = "changes_required"
+                    _, gate_code, _ = approval_gate(item)
+                    item["test_gate"] = gate_code or "pass"
+                    item["error"] = ("Ревью не APPROVE и достигнут лимит циклов исправления; "
+                                     "требуется ручная проверка.")
+                    store.save(item)
+                    print(f"Задача {item_id}: ревью не APPROVE и достигнут лимит исправлений.")
+                    return 1
+                verdict = parse_review_verdict(item.get("review_report") or "")
+                gate_allowed, gate_code, gate_message = approval_gate(item)
+                tester_status = str(item.get("tester_status") or "")
+                if verdict == "APPROVE" and not gate_allowed and tester_status in {"fail", "error", "incomplete"}:
+                    item["status"] = "changes_required"
+                    item["test_gate"] = gate_code or "blocked"
+                    item["tester_note"] = gate_message
+                    item["error"] = gate_message
+                    store.save(item)
+                    print(f"APPROVE запрещён тестовым гейтом: {gate_message}")
+                    continue
+                if verdict != "CHANGES_REQUIRED":
+                    item["status"] = "review_incomplete"
+                    item["error"] = "Ревью не дало ни APPROVE, ни CHANGES_REQUIRED; нужна ручная проверка."
+                    store.save(item)
+                    print(item["error"])
+                    return 1
+                item["status"] = "changes_required"
+                store.save(item)
+                continue
         if item.get("status") == "executed":
-            review_task(args)
+            review_code = review_task(args)
+            if review_code != 0:
+                current = store.load(item_id)
+                if current.get("status") in {"changes_required", "planned"}:
+                    continue
+                return review_code
+            continue
+        if item.get("status") == "changes_required":
+            cycles = int(item.get("repair_cycles", 0))
+            if cycles >= MAX_REPAIR_CYCLES:
+                print(f"Задача {item_id}: достигнут лимит исправлений; требуется ручная проверка.")
+                return 1
+            if not item.get("review_feedback"):
+                item["review_feedback"] = (
+                    (item.get("review_report") or "")[:20_000]
+                    + "\n\n" + (item.get("tester_note") or item.get("error") or "")
+                )[:24_000]
+            item["repair_cycles"] = cycles + 1
+            item["status"] = "planned"
+            item["error"] = "Запущен ограниченный цикл исправления по замечаниям ревью/тестера."
+            store.save(item)
             continue
         if item.get("status") != "reviewed":
             return 0
         report = item.get("review_report", "")
         verdict = parse_review_verdict(report)
-        # B2: never COMPLETE while the Tester has unresolved mandatory errors —
-        # an APPROVE is converted into one bounded repair cycle instead.
+        # P0-C: required independent tests can never be replaced by reviewer
+        # approval. An unavailable required Tester blocks completion; a failed/
+        # incomplete required Tester enters one bounded repair cycle. Docs/
+        # read-only work is exempt from code tests but not from a real failure.
+        gate_allowed, gate_code, gate_message = approval_gate(item)
+        requirement, _reason = task_test_requirement(item)
         tester_status = str(item.get("tester_status") or "")
-        tester_blocking = tester_status in {"fail", "error", "incomplete"}
-        tester_note = ""
-        if tester_blocking and verdict == "APPROVE":
+        tester_blocking = gate_code == "tester_not_pass"
+        tester_note = gate_message if gate_message else ""
+        item["test_gate"] = gate_code or "pass"
+        item["test_gate_requirement"] = requirement
+        if (requirement == "not_required_docs" and verdict == "APPROVE"
+                and not gate_allowed and tester_status != "pass"):
+            item["status"] = "review_incomplete"
+            item["test_gate"] = gate_code or "tester_not_pass_docs"
+            item["error"] = gate_message
+            item["tester_note"] = gate_message
+            store.save(item)
+            print(f"APPROVE запрещён документационным гейтом: {gate_message}")
+            return 1
+        if gate_code == "tester_unavailable_required":
+            item["status"] = "review_incomplete"
+            item["error"] = gate_message
+            store.save(item)
+            print(f"Задача {item_id}: {gate_message}")
+            return 1
+        if not gate_allowed and verdict == "APPROVE":
             verdict = "CHANGES_REQUIRED"
-            tester_note = (
-                f"Тестер ({tester_status}): неразрешённые ошибки проверки "
-                "запрещают завершение."
-            )
+            tester_note = gate_message
         if verdict == "CHANGES_REQUIRED":
             cycles = int(item.get("repair_cycles", 0))
             if cycles >= MAX_REPAIR_CYCLES:
@@ -2293,11 +2575,24 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
             item["error"] = "Нет единственного явного вердикта APPROVE; нужна ручная проверка."
             store.save(item)
             return 1
+        if item.get("result_state") not in {"ready_to_apply", "applied", "cleaned"} and (
+            item.get("worktree") or item.get("isolate") is True
+        ):
+            ok, saved, error = _record_review_result(root, store, item, root)
+            if not ok:
+                saved["status"] = "review_incomplete"
+                saved["error"] = f"Результат не сохранён: {error}"
+                store.save(saved)
+                print(f"Задача {item_id}: {error}")
+                return 1
+            item = saved
         item["auto_pipeline_complete"] = True
         item["error"] = ""
         store.save(item)
         print(f"Задача {item_id}: автоматический цикл успешно завершён.")
         return 0
+    # Defensive: an exhausted or interrupted loop must surface as a failure.
+    return 1
 
 
 
@@ -2493,8 +2788,25 @@ def _execution_preflight_research(root: Path, item: dict, workspace_root: Path) 
     """
     from ai_team.tool_runtime import PermissionPolicy
 
-    request = str(item.get("request") or "")
     plan = str(item.get("plan") or "")
+    try:
+        allowed_paths = allowed_plan_paths(plan)
+    except RuntimeError:
+        allowed_paths = []
+    brief = item.get("research_brief")
+    if brief_is_current(brief, root, plan, allowed_paths):
+        handoff = brief_handoff(brief)
+        print("Планировщик уже собрал исследование; повторный preflight пропущен.")
+        return {
+            "status": "skipped",
+            "reason": "planner_brief",
+            "text": handoff,
+            "iterations": 0,
+            "calls": 0,
+            "tools_used": [],
+        }
+
+    request = str(item.get("request") or "")
     task = (
         "Собери факты для реализации (только чтение, без изменений):\n"
         f"ЗАДАЧА: {request[:2000]}\n"
@@ -2527,7 +2839,13 @@ def _execution_preflight_research(root: Path, item: dict, workspace_root: Path) 
         if contains_secret_like_text(text):
             print("Предупреждение: предварительное исследование отброшено "
                   "(текст похож на секрет).", file=sys.stderr)
+            if isinstance(brief, dict):
+                item["research_brief"] = mark_brief_status(brief, "unverified")
             return {"status": "dropped", "reason": "secret_like"}
+        fresh = build_research_brief(
+            root, item, plan, allowed_paths, plan_source="preflight",
+        )
+        item["research_brief"] = fresh
         return {
             "status": "final",
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -2536,6 +2854,8 @@ def _execution_preflight_research(root: Path, item: dict, workspace_root: Path) 
             "identity": outcome["identity"],
         }
     reason = str(outcome.get("reason") or status)
+    if isinstance(brief, dict):
+        item["research_brief"] = mark_brief_status(brief, "unverified")
     if status == "unavailable":
         print("Предупреждение: инструменты исследования выполнения недоступны "
               f"({reason}); Codex получит только утверждённый план.",
@@ -2671,6 +2991,12 @@ def perform_review_with_tester(
             "iterations": 0, "tools_used": [],
         }
     attach_tester_results(item, tester_result)
+    gate_status, gate_reason = tester_gate_status(item)
+    if gate_status != str(item.get("tester_status") or ""):
+        item["tester_status"] = gate_status
+        item["tester_reason"] = gate_reason or str(item.get("tester_reason") or "")
+    elif gate_reason and not item.get("tester_reason"):
+        item["tester_reason"] = gate_reason
     item["review_snapshot"] = dict(tester_result.get("snapshot") or {})
     store.save_checkpoint(item, checkpoint=stage_checkpoint)
     stage_checkpoint = store.load(item["id"])
@@ -2690,6 +3016,34 @@ def perform_review_with_tester(
         lock_root=root,
     )
     return report, source, stage_checkpoint
+
+
+def _record_review_result(
+    root: Path, store: TaskStore, item: dict, workspace_root: Path,
+) -> tuple[bool, dict, str]:
+    """Persist the reviewed patch; a failed export must not become a completion."""
+    from ai_team.worktree_result import WorktreeResultError, record_task_result
+
+    latest = dict(item)
+    if not latest.get("new_or_changed_paths") and not latest.get("worktree"):
+        latest["result_state"] = "not_needed"
+        latest["result_error"] = ""
+        store.save(latest)
+        return True, latest, ""
+    ws_root = Path(workspace_root) if workspace_root else root
+    try:
+        if not (ws_root / ".git").exists():
+            ws_root = root
+    except OSError:
+        ws_root = root
+    try:
+        saved = record_task_result(root, latest, ws_root)
+        return True, saved, ""
+    except (WorktreeResultError, OSError, ValueError) as exc:
+        latest["result_state"] = "blocked"
+        latest["result_error"] = f"{type(exc).__name__}: {str(exc)[:1000]}"
+        store.save(latest)
+        return False, latest, latest["result_error"]
 
 
 def _review_task_unlocked(args: argparse.Namespace) -> int:
@@ -2728,9 +3082,55 @@ def _review_task_unlocked(args: argparse.Namespace) -> int:
         if contains_secret_like_text(report):
             raise RuntimeError("В ревью обнаружен текст, похожий на секрет; отчёт не сохранён.")
         item["review_report"] = report
+        verdict = parse_review_verdict(report)
+        gate_allowed, gate_code, gate_message = approval_gate(item)
+        if verdict != "APPROVE":
+            tester_label = {
+                "fail": "Тестер: fail",
+                "incomplete": "Тестер: incomplete",
+                "error": "Тестер: error",
+                "unavailable": "Тестер: unavailable",
+            }.get(item.get("tester_status"), "Тестер: не проверен")
+            item["status"] = "changes_required" if verdict == "CHANGES_REQUIRED" else "review_incomplete"
+            item["test_gate"] = gate_code or "pass"
+            item["error"] = (
+                f"Ревью не дало APPROVE ({tester_label}); требуется repair/ручная проверка."
+            )
+            if gate_message:
+                item["tester_note"] = gate_message
+                item["error"] = f"{item['error']}\n\n{gate_message}"[:24_000]
+            elif item.get("tester_note"):
+                item["error"] = f"{item['error']}\n\n{item['tester_note']}"[:24_000]
+            item["active_stage"] = ""
+            store.save_checkpoint(item, checkpoint=stage_checkpoint)
+            print(item["error"])
+            return 1
+        if not gate_allowed:
+            if item.get("tester_status") in {"fail", "error", "incomplete"}:
+                item["status"] = "changes_required"
+            else:
+                item["status"] = "review_incomplete"
+            item["error"] = gate_message
+            item["tester_note"] = gate_message
+            item["test_gate"] = gate_code or "blocked"
+            item["active_stage"] = ""
+            store.save_checkpoint(item, checkpoint=stage_checkpoint)
+            print(f"APPROVE запрещён тестовым гейтом: {gate_message}")
+            return 1
         item["status"] = "reviewed"
+        item["test_gate"] = gate_code or "pass"
+        item["test_gate_requirement"] = task_test_requirement(item)[0]
         item["active_stage"] = ""
         store.save_checkpoint(item, checkpoint=stage_checkpoint)
+        ok, saved, error = _record_review_result(root, store, item, Path(workspace_root))
+        if not ok:
+            saved["status"] = "review_incomplete"
+            saved["active_stage"] = ""
+            store.save(saved)
+            print(f"Ревью выполнено, но результат не удалось сохранить: {error}")
+            return 1
+        item = saved
+        print(f"Результат сохранён для применения: {item.get('result_patch')}")
         print(f"Ревью завершено. ID задачи: {item['id']} (источник: {item.get('review_source', 'unknown')})\n\n{report}")
         return 0
     except Exception as exc:
@@ -2805,6 +3205,57 @@ def show_task(args: argparse.Namespace) -> int:
         print("\n========== ОТЧЁТ ИСПОЛНИТЕЛЯ ==========\n" + item["execution_report"])
     if item.get("review_report"):
         print("\n========== РЕВЬЮ ==========\n" + item["review_report"])
+    return 0
+
+
+def worktree_status_cmd(args: argparse.Namespace) -> int:
+    root = project_root(Path(args.root) if args.root else None)
+    print(json.dumps(result_status(root, args.id), ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def worktree_promote_cmd(args: argparse.Namespace) -> int:
+    root = project_root(Path(args.root) if args.root else None)
+    from ai_team.worktree_result import WorktreeResultError, validate_apply_result
+
+    try:
+        result = validate_apply_result(root, args.id, Path(args.target))
+    except WorktreeResultError as exc:
+        print(f"Promotion dry-run отклонён: {exc}")
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    print("Promotion dry-run: патч применим; применение не выполнено.")
+    return 0
+
+
+def worktree_apply_cmd(args: argparse.Namespace) -> int:
+    root = project_root(Path(args.root) if args.root else None)
+    from ai_team.worktree_result import WorktreeResultError, apply_result
+
+    if not args.yes:
+        print("Применение требует явного подтверждения: --yes (patch без commit/merge).")
+        return 2
+    try:
+        item = apply_result(root, args.id, Path(args.target), confirmed=True)
+    except WorktreeResultError as exc:
+        print(f"Применение отклонено: {exc}")
+        return 1
+    print(f"Результат применён (без commit/merge): {item.get('result_state')}")
+    print(f"Пути: {', '.join(item.get('result_applied_paths') or [])[:1000]}")
+    return 0
+
+
+def worktree_cleanup_cmd(args: argparse.Namespace) -> int:
+    root = project_root(Path(args.root) if args.root else None)
+    from ai_team.worktree_result import WorktreeResultError, cleanup_task
+
+    try:
+        item = cleanup_task(root, args.id)
+    except WorktreeResultError as exc:
+        print(f"Очистка отклонена: {exc}")
+        return 1
+    print(f"Worktree очищен/проверен: {item.get('result_state')}")
+    print(f"Патч сохранён: {item.get('result_patch')}")
     return 0
 
 
@@ -3077,6 +3528,13 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             item["pause_stage"] = ""
         elif stage == "execute":
             allowed_paths = resume_allowed_paths or []
+            brief = item.get("research_brief")
+            if brief_is_current(brief, workspace_root, item["plan"], allowed_paths):
+                item["execution_research"] = {
+                    "status": "skipped",
+                    "reason": "planner_brief",
+                    "text": brief_handoff(brief),
+                }
             baseline = set(item.get("baseline_paths") or [])
             newly_changed = set(current_paths) - baseline
             if not newly_changed.issubset(set(allowed_paths)):
@@ -3110,7 +3568,42 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
                 raise RuntimeError("В ревью обнаружен текст, похожий на секрет; отчёт не сохранён.")
             item["review_report"] = report
             item["review_source"] = source
+            verdict = parse_review_verdict(report)
+            if verdict != "APPROVE":
+                tester_label = {
+                    "fail": "Тестер: fail",
+                    "incomplete": "Тестер: incomplete",
+                    "error": "Тестер: error",
+                    "unavailable": "Тестер: unavailable",
+                }.get(item.get("tester_status"), "Тестер: не проверен")
+                _, gate_code, gate_message = approval_gate(item)
+                item["status"] = "changes_required" if verdict == "CHANGES_REQUIRED" else "review_incomplete"
+                item["error"] = (
+                    f"Ревью не дало APPROVE ({tester_label}); требуется repair/ручная проверка."
+                )
+                if gate_message:
+                    item["tester_note"] = gate_message
+                    item["error"] = f"{item['error']}\n\n{gate_message}"[:24_000]
+                item["test_gate"] = gate_code or "pass"
+                item["active_stage"] = ""
+                store.save_checkpoint(item, checkpoint=stage_checkpoint)
+                print(item["error"])
+                return 1
+            gate_allowed, gate_code, gate_message = approval_gate(item)
+            if not gate_allowed:
+                item["status"] = ("changes_required"
+                                  if item.get("tester_status") in {"fail", "error", "incomplete"}
+                                  else "review_incomplete")
+                item["error"] = gate_message
+                item["tester_note"] = gate_message
+                item["test_gate"] = gate_code or "blocked"
+                item["active_stage"] = ""
+                store.save_checkpoint(item, checkpoint=stage_checkpoint)
+                print(f"APPROVE запрещён тестовым гейтом: {gate_message}")
+                return 1
             item["status"] = "reviewed"
+            item["test_gate"] = gate_code or "pass"
+            item["test_gate_requirement"] = task_test_requirement(item)[0]
             item["pause_stage"] = ""
         item["active_stage"] = ""
         store.save_checkpoint(item, checkpoint=stage_checkpoint)
@@ -3509,6 +4002,8 @@ def watch_all_task(args: argparse.Namespace) -> int:
     started_at = utc_now()
     warned_legacy: set[str] = set()
     warned_scope_waits: dict[str, str] = {}
+    warned_admission: set[str] = set()
+    admission = AdmissionGate(max_workers=control["workers"])
     last_candidates: list[dict] = []
     last_error = ""
     lease = InstanceLease(store.directory / "watch-all.instance.lock")
@@ -3541,6 +4036,7 @@ def watch_all_task(args: argparse.Namespace) -> int:
                             if not future.done():
                                 continue
                             task_id = futures.pop(future)
+                            admission.release(task_id)
                             try:
                                 outcome, detail = future.result()
                             except Exception as exc:  # noqa: BLE001
@@ -3593,6 +4089,19 @@ def watch_all_task(args: argparse.Namespace) -> int:
                                         print(
                                             f"{task_id}: оставлена в очереди без изменений — "
                                             "для автоматической обработки нужен --isolate."
+                                        )
+                                    continue
+                                scope: list[str] = []
+                                try:
+                                    scope = allowed_plan_paths(str(listed.get("plan") or ""))
+                                except RuntimeError:
+                                    scope = []
+                                if not admission.try_acquire(task_id, scope):
+                                    if task_id not in warned_admission:
+                                        warned_admission.add(task_id)
+                                        print(
+                                            f"{task_id}: ожидает освобождения слота/scope "
+                                            f"({', '.join(scope) or 'read-only'})."
                                         )
                                     continue
                                 futures[pool.submit(
@@ -3801,7 +4310,7 @@ def tools_command(args: argparse.Namespace) -> int:
     """Role tool loop (Phase D): Router requests, Tool Runtime executes."""
     import time as _time
     from ai_team.tool_runtime import (
-        ToolAudit, ToolContext, Turn, run_tool_loop,
+        ContextPolicy, ToolAudit, ToolContext, Turn, run_tool_loop,
     )
     from ai_team.tool_sets import build_default_registry, policy_for_role
 
@@ -3854,6 +4363,12 @@ def tools_command(args: argparse.Namespace) -> int:
         audit=audit, history_sink=_append_history,
         max_iterations=max_iterations, max_tool_calls=max_tool_calls,
         deadline_seconds=deadline_seconds,
+        context_policy=ContextPolicy(
+            context_window_tokens=TOOL_LOOP_DEFAULT_CONTEXT_TOKENS,
+            safety_margin_tokens=TOOL_LOOP_SAFETY_MARGIN_TOKENS,
+            keep_recent_messages=8,
+        ),
+        max_output_tokens=1_200,
     )
     print(f"status={outcome.status} iterations={outcome.iterations} "
           f"tool_calls={outcome.tool_calls_made} "
@@ -4100,6 +4615,25 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--timeout", type=int, default=1800)
     review.add_argument("--reviewer", choices=("auto", "codex", "router"), help="переопределить источник ревью")
     review.set_defaults(func=review_task)
+
+    wt_status = sub.add_parser("worktree-status", help="показать сохранённый результат/патч задачи")
+    wt_status.add_argument("id")
+    wt_status.set_defaults(func=worktree_status_cmd)
+
+    wt_promote = sub.add_parser("worktree-promote", help="dry-run проверки применения сохранённого результата к target (без изменений)")
+    wt_promote.add_argument("id")
+    wt_promote.add_argument("--target", required=True, help="целевой Git-репозиторий на том же baseline")
+    wt_promote.set_defaults(func=worktree_promote_cmd)
+
+    wt_apply = sub.add_parser("worktree-apply", help="явно применить сохранённый патч к чистому target (без commit/merge)")
+    wt_apply.add_argument("id")
+    wt_apply.add_argument("--target", required=True, help="целевой Git-репозиторий на том же baseline")
+    wt_apply.add_argument("--yes", action="store_true", help="подтвердить применение")
+    wt_apply.set_defaults(func=worktree_apply_cmd)
+
+    wt_cleanup = sub.add_parser("worktree-cleanup", help="безопасно очистить clean/pinned worktree, сохранив патч")
+    wt_cleanup.add_argument("id")
+    wt_cleanup.set_defaults(func=worktree_cleanup_cmd)
 
     quota = sub.add_parser("quota", help="прочитать лимиты Codex без запуска модельной генерации")
     quota.add_argument("--codex-bin", default="codex")

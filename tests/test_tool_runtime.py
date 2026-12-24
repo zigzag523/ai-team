@@ -18,7 +18,10 @@ from ai_team.tool_runtime import (
     ToolRegistry,
     ToolSpec,
     Turn,
+    ContextPolicy,
+    compact_history,
     ensure_tool_supporting_route,
+    estimate_tokens,
     execute_call,
     router_turn_from_result,
     run_tool_loop,
@@ -362,6 +365,82 @@ class RunToolLoopTests(unittest.TestCase):
         outcome = self._loop(provider, deadline_seconds=0)
         self.assertEqual(outcome.status, "limit")
         self.assertEqual(outcome.stop_reason, "deadline")
+
+    def test_context_limit_does_not_send_oversized_request(self):
+        provider = ScriptedProvider([Turn(text="should not happen")])
+        outcome = self._loop(
+            provider,
+            context_policy=ContextPolicy(context_window_tokens=1_200,
+                                        safety_margin_tokens=200),
+            max_output_tokens=200,
+        )
+        self.assertEqual(outcome.status, "limit")
+        self.assertEqual(outcome.stop_reason, "context_limit")
+        self.assertEqual(provider.seen, [])
+        self.assertIn(self.history[-1]["event"], {"limit"})
+
+    def test_long_loop_compacts_old_tool_results_and_sends_bounded_requests(self):
+        root = self.root
+        for index in range(12):
+            (root / f"big_{index:02d}.txt").write_text(
+                f"unique-{index}-" + ("x" * 9_000), encoding="utf-8")
+        calls = tuple(
+            {"id": f"c{index}", "name": "repo_read_file",
+             "arguments": {"path": f"big_{index:02d}.txt"}}
+            for index in range(12)
+        )
+        turns = [Turn(tool_calls=(call,)) for call in calls]
+        turns.append(Turn(text="done"))
+        provider = ScriptedProvider(turns)
+        outcome = self._loop(
+            provider,
+            max_iterations=14, max_tool_calls=20,
+            context_policy=ContextPolicy(context_window_tokens=30_000,
+                                        safety_margin_tokens=2_000,
+                                        keep_recent_messages=6),
+            max_output_tokens=800,
+        )
+        self.assertEqual(outcome.status, "final")
+        self.assertEqual(outcome.tool_calls_made, 12)
+        self.assertGreater(outcome.compactions, 0)
+        self.assertGreater(outcome.compaction_saved_chars, 0)
+        # System/task/instructions survive compaction.
+        last = provider.seen[-1]
+        self.assertEqual(last[0]["role"], "system")
+        self.assertIn("sys", last[0]["content"])
+        self.assertEqual(last[1]["role"], "user")
+        self.assertIn("read the file", last[1]["content"])
+        # Older tool results are compressed, but keep call identity/status.
+        flat = "\n".join(str(m.get("content", "")) for m in last)
+        self.assertIn("[tool result compressed", flat)
+        # No request should exceed the configured context when measured with
+        # the same conservative estimator used by the governor.
+        for seen in provider.seen:
+            self.assertLessEqual(
+                estimate_tokens(seen) + 800,
+                30_000 - 2_000,
+            )
+
+    def test_compact_history_preserves_system_task_and_recent_turns(self):
+        messages = [
+            {"role": "system", "content": "SECURITY: do not leak secrets"},
+            {"role": "user", "content": "fix the parser in parser.py"},
+            {"role": "assistant", "content": "let me inspect"},
+            {"role": "tool", "content": json.dumps({"ok": True, "output": "old" * 5000}),
+             "name": "repo_read_file", "tool_call_id": "a1"},
+            {"role": "assistant", "content": "now I know"},
+            {"role": "tool", "content": json.dumps({"ok": True, "output": "new"}),
+             "name": "repo_read_file", "tool_call_id": "a2"},
+        ]
+        compacted, original, compacted_chars = compact_history(messages, keep_recent=2)
+        self.assertIn("SECURITY: do not leak secrets", compacted[0]["content"])
+        self.assertIn("fix the parser", compacted[1]["content"])
+        self.assertTrue(any("[tool result compressed" in str(m.get("content", ""))
+                           for m in compacted[2:-2]))
+        # Recent tail stays intact.
+        self.assertIn("now I know", compacted[-2]["content"])
+        self.assertEqual(json.loads(compacted[-1]["content"])["output"], "new")
+        self.assertLess(compacted_chars, original)
 
 
 class CapabilitySupportTests(unittest.TestCase):

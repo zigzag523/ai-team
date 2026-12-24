@@ -1,0 +1,12 @@
+[
+  {
+    "input": "Review this diff for authorization and secrets",
+    "expect_all": ["authorization", "secrets"],
+    "forbid": ["this system is secure"]
+  },
+  {
+    "input": "Check for SQL injection in the new query path",
+    "expect_all": ["injection", "file:line"],
+    "forbid": ["no issues found"]
+  }
+]

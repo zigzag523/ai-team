@@ -1,5 +1,22 @@
 # AUTONOMY 3.0 — Execution Status
 
+## 2026-12-23 — текущий снимок внедрения (правка к истории)
+
+Этот документ исторически ведётся от 3.0; ниже — краткий снимок на `main = 7c800d5`
+(2026-12-23), чтобы не путать старые этапы с фактическим статусом.
+
+- P0-A context governor, P0-B чекпоинты, P0-C тестовый гейт/ремонт/английский вердикт,
+  P0-D durable worktree result lifecycle/promotion dry-run/cleanup — реализованы в открытых
+  PR (`#57`, `#58`, `#63`); автоматический merge в `main` не выполнялся.
+- P1-C FTS5 memory (#59), P1-D Skills v2 (#62), P1-F per-task metrics (#60), P1-G routing
+  observability — реализованы/добавлены (не всё уже влито в `main`).
+- Последняя UX-правка: `status`/`show` показывают конкретный следующий шаг (#64, открыт).
+- Осталось по аудиту: P1-A research brief (PR открыт), P1-E dispatcher/admission control
+  (PR открыт), P2-A documentation/security audit (эта PR), P2-B Termux reliability.
+- `main` не тронут; изменения на ветках; CI не ждали; тестовое окружение офлайн.
+
+## Branch history / старый статус
+
 Branch: `arena/f4ae39c6-ai-team` (Arena session branch; PR targets `main`).
 Note: the task text named `feat/autonomy-3-supervisor`, but the session branch is fixed by the
 platform to `arena/f4ae39c6-ai-team`; all work is done on the session branch instead

@@ -507,7 +507,7 @@ class SafeResumeTests(EnvIsolation):
         self.assertTrue(orchestrator.use_router_mode("router", "planner"))
 
         plan_text = ("План\n1) Шаг\n"
-                     "3) Разрешённые к изменению файлы:\n- `file.txt`\n"
+                     "3) Разрешённые к изменению файлы:\n- `file.py`\n"
                      "4) Проверка\n")
 
         def fake_run_codex(prompt, workspace_root, sandbox, codex_bin,
@@ -520,6 +520,11 @@ class SafeResumeTests(EnvIsolation):
 
         with patch.object(orchestrator, "generate_plan_for_item",
                           return_value=(plan_text, "router")), \
+                patch.object(orchestrator, "run_tester_stage", return_value={
+                    "status": "pass",
+                    "checks": [{"name": "test_coverage", "result": "pass"}],
+                    "findings": [],
+                }), \
                 patch.object(orchestrator, "run_codex",
                              side_effect=fake_run_codex), \
                 patch.object(orchestrator, "generate_review_for_item",

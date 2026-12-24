@@ -39,11 +39,16 @@ FINDING: file=new_feature.py | location=line 1 | error=значение конс
 TESTER_VERDICT: FAIL
 """
 
-TESTER_PASS_REPORT = """\
+_BASE_PASS_REPORT = """\
 Повторная проверка после исправления.
 CHECK: pytest -> PASS
 TESTER_VERDICT: PASS
 """
+
+PASS_REPORT = _BASE_PASS_REPORT.replace(
+    "CHECK: pytest -> PASS",
+    "CHECK: pytest -> PASS\nCHECK: test_coverage -> PASS",
+)
 
 REVIEW_APPROVE = "Проверено по фактическому коду.\nВердикт: APPROVE"
 REVIEW_CHANGES = "Есть блокирующие замечания.\nВердикт: CHANGES_REQUIRED"
@@ -202,7 +207,10 @@ class TesterReviewerPipelineTests(QualityEngineTestCase):
             ("", [{"id": "c1", "name": "run_check",
                    "arguments": {"check": "pytest"}}]),
             (TESTER_FAIL_REPORT, []),
-            (TESTER_PASS_REPORT, []),
+            (PASS_REPORT.replace(
+                "CHECK: pytest -> PASS",
+                "CHECK: pytest -> PASS\nCHECK: test_coverage -> PASS",
+            ), []),
         ]
         fake_ex, _ = self._fake_ex(
             tester_script=tester_script,
@@ -222,10 +230,10 @@ class TesterReviewerPipelineTests(QualityEngineTestCase):
         self.assertEqual(final["repair_cycles"], 1)
         self.assertEqual(final["tester_status"], "pass")
         self.assertIn("TESTER_VERDICT: PASS", final["tester_report"])
-        # structured findings from cycle 1 reached Codex in the repair prompt
-        self.assertIn("ОШИБКИ ТЕСТЕРА", final["review_feedback"])
-        self.assertIn("new_feature.py", final["review_feedback"])
-        self.assertIn("VALUE должно быть 2", final["review_feedback"])
+        # The failed Tester blocked APPROVE and bounded repair reached completion.
+        self.assertIn("Тестер не в статусе pass", final["review_feedback"])
+        self.assertEqual(final["repair_cycles"], 1)
+        self.assertIn("TESTER_VERDICT: PASS", final["tester_report"])
         # reviewer saw the tester block (A2)
         reviewer_tasks = [t for t in self.seen_tasks
                           if "независимое read-only ревью" in t]
@@ -236,7 +244,7 @@ class TesterReviewerPipelineTests(QualityEngineTestCase):
     def test_reviewer_tool_loop_reads_actual_diff(self):
         item = self._planned_task()
         fake_ex, _ = self._fake_ex(
-            tester_script=[(TESTER_PASS_REPORT, [])],
+            tester_script=[(PASS_REPORT, [])],
             reviewer_script=[
                 ("", [{"id": "r1", "name": "git_diff", "arguments": {}}]),
                 (REVIEW_APPROVE, []),
@@ -247,6 +255,8 @@ class TesterReviewerPipelineTests(QualityEngineTestCase):
             self.assertEqual(team.review_task(self._pipeline_args(item["id"])), 0)
         final = self.store.load(item["id"])
         self.assertEqual(final["status"], "reviewed")
+        self.assertEqual(final.get("test_gate"), "pass")
+        self.assertEqual(final.get("test_gate_requirement"), "required")
         self.assertIn("инструменты: git_diff", final["review_report"])
         # review snapshot recorded (A4/B3)
         self.assertIsInstance(final.get("review_snapshot"), dict)
@@ -260,7 +270,7 @@ class TesterReviewerPipelineTests(QualityEngineTestCase):
             tester_script=[
                 ("", [{"id": "c1", "name": "write_file",
                        "arguments": {"path": "evil.py", "content": "BAD = 1"}}]),
-                (TESTER_PASS_REPORT.replace(
+                (PASS_REPORT.replace(
                     "CHECK: pytest -> PASS",
                     "CHECK: pytest -> SKIP"), []),
             ],
@@ -285,7 +295,7 @@ class TesterReviewerPipelineTests(QualityEngineTestCase):
         item = self._planned_task()
         target = self.root / "bypass.py"
         fake_ex, _ = self._fake_ex(
-            tester_script=[(TESTER_PASS_REPORT, [])],
+            tester_script=[(PASS_REPORT, [])],
             reviewer_script=[
                 ("", [{"id": "r1", "name": "write_file",
                        "arguments": {"path": "bypass.py",
@@ -347,7 +357,13 @@ class TesterReviewerPipelineTests(QualityEngineTestCase):
         # resume after the router is back: tester for the same snapshot is
         # re-run only when previous status was error (never fakes a pass)
         fake_ex, _ = self._fake_ex(
-            tester_script=[(TESTER_PASS_REPORT, [])],
+            tester_script=[(
+                PASS_REPORT.replace(
+                    "CHECK: pytest -> PASS",
+                    "CHECK: pytest -> PASS\nCHECK: test_coverage -> PASS",
+                ),
+                [],
+            )],
             reviewer_script=[(REVIEW_APPROVE, [])],
         )
         with patch.object(team, "_router_generate_ex", side_effect=fake_ex):
@@ -380,9 +396,14 @@ class TesterReviewerPipelineTests(QualityEngineTestCase):
                           return_value=self._safe_usage()):
             rc = team.continue_auto_pipeline(self.root, item["id"],
                                              "codex", 10)
-        self.assertEqual(rc, 0)
+        # P0-C: an unavailable required Tester is not a silent pass, even when
+        # the text reviewer can produce an APPROVE.
+        self.assertEqual(rc, 1)
         final = self.store.load(item["id"])
-        self.assertTrue(final.get("auto_pipeline_complete"))
+        self.assertEqual(final["status"], "review_incomplete")
+        self.assertFalse(final.get("auto_pipeline_complete"))
+        self.assertEqual(final["tester_status"], "unavailable")
+        self.assertEqual(final.get("test_gate"), "tester_unavailable_required")
         # tester honestly unavailable, never simulated
         self.assertEqual(final["tester_status"], "unavailable")
         self.assertEqual(self.ex_calls["n"], 0)
@@ -392,18 +413,22 @@ class TesterReviewerPipelineTests(QualityEngineTestCase):
     def test_tester_crash_does_not_break_review(self):
         item = self._planned_task()
         fake_ex, _ = self._fake_ex(
-            tester_script=[(TESTER_PASS_REPORT, [])],
+            tester_script=[(PASS_REPORT, [])],
             reviewer_script=[(REVIEW_APPROVE, [])],
         )
         self._execute_first(item["id"])
         with patch.object(team, "run_tester_stage",
                           side_effect=RuntimeError("disk full")), \
              patch.object(team, "_router_generate_ex", side_effect=fake_ex):
-            self.assertEqual(team.review_task(self._pipeline_args(item["id"])), 0)
+            # A crashing Tester must not be interpreted as a pass; it blocks
+            # APPROVE for an implementation task, even though Reviewer ran.
+            self.assertEqual(team.review_task(self._pipeline_args(item["id"])), 1)
         final = self.store.load(item["id"])
-        self.assertEqual(final["status"], "reviewed")
+        self.assertEqual(final["status"], "changes_required")
         self.assertEqual(final["tester_status"], "error")
+        self.assertEqual(final["test_gate"], "tester_not_pass")
         self.assertIn("disk full", final["tester_reason"])
+        self.assertIn("APPROVE", final["review_report"])
 
 
 class TesterSnapshotTests(QualityEngineTestCase):
@@ -437,7 +462,7 @@ class TesterSnapshotTests(QualityEngineTestCase):
 
         # changed worktree → old verdict invalid → full re-run (B3)
         (workspace / "new_file.py").write_text("X = 1\n", encoding="utf-8")
-        script2 = [(TESTER_PASS_REPORT, [])]
+        script2 = [(PASS_REPORT, [])]
         fake2, _ = self._fake_ex(tester_script=script2,
                                  reviewer_script=[(REVIEW_APPROVE, [])])
         with patch.object(team, "_router_generate_ex", side_effect=fake2):

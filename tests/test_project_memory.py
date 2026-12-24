@@ -146,6 +146,16 @@ class ProjectMemoryTests(unittest.TestCase):
         self.assertEqual(len(category_results), 1)
         self.assertEqual(category_results[0]["category"], "decisions")
 
+    def test_search_uses_fts_candidate_ids(self):
+        first, _ = self.store.add("architecture", "The billing service owns invoice calculation.")
+        second, _ = self.store.add("known_issues", "The dashboard has an unrelated analytics issue.")
+        self.store.approve(first["id"])
+        self.store.approve(second["id"])
+        with patch.object(self.store, "_fts_ids", return_value={first["id"]}) as fts:
+            results = self.store.search("billing unrelated analytics", limit=10)
+        self.assertEqual([first["id"]], [item["id"] for item in results])
+        fts.assert_called_once()
+
     def test_search_defaults_to_approved_status_only(self):
         self.store.add("architecture", "A pending memory note about scheduling.")
         self.assertEqual(self.store.search("scheduling"), [])
@@ -217,6 +227,49 @@ class ProjectMemoryTests(unittest.TestCase):
         self.assertEqual(proposals[0]["confidence"], 0.92)
         self.assertEqual(extract_memory_proposals("No proposals"), [])
         self.assertEqual(extract_memory_proposals("PROJECT_MEMORY_PROPOSALS_JSON: not json"), [])
+
+    def test_fts_index_preserves_entries_and_recovers(self):
+        first, _ = self.store.add("architecture", "The API adapter lives in app/api.py.")
+        second, _ = self.store.add("decisions", "Use SQLite only after measuring file-store limits.")
+        pending, _ = self.store.add("known_issues", "The worker has a private pending outage signal.")
+        self.store.approve(first["id"])
+        self.store.approve(second["id"])
+        self.assertTrue(self.store.index_path.is_file())
+
+        results = self.store.search("adapter", limit=10)
+        ids = {item["id"] for item in results}
+        self.assertIn(first["id"], ids)
+        self.assertNotIn(pending["id"], ids)
+        limits = self.store.search("SQLite limits", limit=10)
+        self.assertIn(second["id"], {item["id"] for item in limits})
+
+        # A missing/corrupt index must degrade to the lexical path, not lose memory.
+        self.store.index_path.unlink()
+        recovered = self.store.search("adapter HTTP", limit=10)
+        self.assertIn(first["id"], {item["id"] for item in recovered})
+        self.assertIn(second["id"], {item["id"] for item in self.store.search("SQLite limits", limit=10)})
+
+        # Any write rebuilds the index and keeps all entries searchable.
+        third, _ = self.store.add("verified_facts", "A new verified fact about backups.")
+        self.store.approve(third["id"])
+        rebuilt = self.store.search("backups", limit=10)
+        self.assertIn(third["id"], {item["id"] for item in rebuilt})
+        self.assertIn(first["id"], {item["id"] for item in self.store.search("adapter", limit=10)})
+
+    def test_migration_preserves_approved_entries_and_pending_exclusion(self):
+        approved, _ = self.store.add("architecture", "Legacy approved architecture fact.")
+        pending, _ = self.store.add("constraints", "Legacy pending constraint.")
+        self.store.approve(approved["id"])
+        # Simulate a pre-FTS install: index absent, memory.json intact.
+        self.store.index_path.unlink(missing_ok=True)
+        self.assertIn("Legacy approved architecture fact", self.store.get_context("legacy architecture"))
+        self.assertNotIn("Legacy pending constraint", self.store.get_context("legacy constraint"))
+        # Next write rebuilds the index without dropping the approved entry.
+        new, _ = self.store.add("verified_facts", "Post-migration verified fact.")
+        self.store.approve(new["id"])
+        self.assertIn("Legacy approved architecture fact", self.store.get_context("legacy architecture"))
+        self.assertNotIn("Legacy pending constraint", self.store.get_context("legacy constraint"))
+        self.assertIn("Post-migration verified fact", self.store.get_context("post-migration verified"))
 
     def test_cli_commands_add_pending_approve_search_and_archive(self):
         self.assertEqual(main(["--root", str(self.root), "add", "decisions", "Use an adapter for HTTP clients."]), 0)

@@ -6,7 +6,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from ai_team.project_intelligence import analyze_project, format_profile, profile_path, save_profile
+from ai_team.project_intelligence import (
+    analyze_project,
+    format_profile,
+    profile_path,
+    relevant_python_symbols,
+    save_profile,
+)
 
 
 class ProjectIntelligenceTests(unittest.TestCase):
@@ -132,6 +138,21 @@ class ProjectIntelligenceTests(unittest.TestCase):
             profile = analyze_project(root, max_files=1)
             self.assertEqual(profile["inventory"]["files"], 1)
             self.assertTrue(profile["inventory"]["truncated"])
+
+    def test_symbol_ranking_and_limit_warnings_are_preserved(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "service.py").write_text("def run(): pass\n", encoding="utf-8")
+            (root / "other.py").write_text("def unrelated(): pass\n", encoding="utf-8")
+            (root / "third.py").write_text("def third(): pass\n", encoding="utf-8")
+            profile = analyze_project(root, max_files=2)
+            self.assertTrue(profile["inventory"]["truncated"])
+            self.assertTrue(any("Индекс ограничен" in item for item in profile["recommendations"]))
+            ranked = relevant_python_symbols(profile, "run service", limit=5)
+            self.assertEqual("service.py", ranked[0]["path"])
+            rendered = format_profile(profile, query="run service")
+            self.assertIn("Кандидаты по тексту задачи", rendered)
+            self.assertIn("Индекс ограничен", rendered)
 
 
 if __name__ == "__main__":

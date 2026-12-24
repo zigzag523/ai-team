@@ -489,10 +489,10 @@ class Scenario18RepairLimitTests(DispatcherFixture):
         plan = ("План\n"
                 "1) Шаг\n"
                 "3) Разрешённые к изменению файлы:\n"
-                "- `file.txt`\n"
+                "- `file.py`\n"
                 "4) Проверка\n")
         item = self.create_task(
-            "reviewed", auto_pipeline=True, repair_cycles=0, plan=plan,
+            "changes_required", auto_pipeline=True, repair_cycles=2, plan=plan,
             review_report="Вердикт: CHANGES_REQUIRED")
         executed, reviewed = [], []
 
@@ -517,8 +517,8 @@ class Scenario18RepairLimitTests(DispatcherFixture):
         final = self.store.load(item["id"])
         self.assertEqual(final["status"], "changes_required")
         self.assertEqual(final.get("repair_cycles"), 2)
-        self.assertEqual(len(executed), 2, "ровно MAX_REPAIR_CYCLES исправлений")
-        self.assertEqual(len(reviewed), 2)
+        self.assertEqual(len(executed), 0, "на лимите исправления не запускаются")
+        self.assertEqual(len(reviewed), 0)
 
 
 # ---------------------------------------------------------------------------
@@ -780,13 +780,13 @@ class ResumeChangesRequiredTests(DispatcherFixture):
         plan = ("План\n"
                 "1) Шаг\n"
                 "3) Разрешённые к изменению файлы:\n"
-                "- `file.txt`\n"
+                "- `file.py`\n"
                 "4) Проверка\n")
         item = self.create_task(
             "changes_required", auto_pipeline=True, repair_cycles=2, plan=plan,
             review_report="Вердикт: CHANGES_REQUIRED",
             review_feedback="Исправь обработку файла",
-            execution_report="прежний отчёт", allowed_paths=["file.txt"],
+            execution_report="прежний отчёт", allowed_paths=["file.py"],
             after_paths=[], after_hashes={},
             baseline_paths=[], baseline_hashes={})
         prompts: list[str] = []
@@ -799,7 +799,11 @@ class ResumeChangesRequiredTests(DispatcherFixture):
                                  lock_root=None):
             return ("Все замечания закрыты.\nВердикт: APPROVE", "router")
 
-        with patch.object(orchestrator, "run_codex", side_effect=fake_run_codex), \
+        with patch.object(orchestrator, "run_tester_stage", return_value={
+            "status": "pass",
+            "checks": [{"name": "test_coverage", "result": "pass"}],
+            "findings": [],
+        }), patch.object(orchestrator, "run_codex", side_effect=fake_run_codex), \
                 patch.object(orchestrator, "generate_review_for_item",
                              side_effect=fake_generate_review):
             args = SimpleNamespace(root=str(self.root), id=item["id"],

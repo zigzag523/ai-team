@@ -695,8 +695,21 @@ def event_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
     task_failures = task_completions = 0
     measured_router_tokens = 0
     measured_router_calls = 0
-    model_usage: dict[str, dict[str, int]] = defaultdict(lambda: {"calls": 0, "tokens": 0})
+    model_usage: dict[str, dict[str, int]] = defaultdict(
+        lambda: {"calls": 0, "tokens": 0, "cached_tokens": 0}
+    )
     stage_completed_by_agent: dict[str, int] = defaultdict(int)
+    task_stage_started: dict[tuple[str, str], list[float]] = defaultdict(list)
+    task_stage_seconds: dict[tuple[str, str], list[float]] = defaultdict(list)
+    task_router_tokens: dict[str, int] = defaultdict(int)
+    task_router_cached: dict[str, int] = defaultdict(int)
+    task_router_calls: dict[str, int] = defaultdict(int)
+    task_router_failures: dict[str, int] = defaultdict(int)
+    task_retries: dict[str, int] = defaultdict(int)
+    task_ids: set[str] = set()
+    task_outcomes: dict[str, str] = {}
+    measured_router_cached_tokens = 0
+    model_agent_stats: dict[tuple[str, str], dict[str, Any]] = {}
 
     def timestamp(event: dict[str, Any]) -> float | None:
         try:
@@ -716,6 +729,8 @@ def event_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
         at_epoch = timestamp(event)
         if at_epoch is None:
             continue
+        if task_id:
+            task_ids.add(task_id)
 
         if kind == "task.created" and task_id:
             task_created[task_id] = at_epoch
@@ -726,39 +741,79 @@ def event_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
                 queue_waits.append(max(0.0, at_epoch - created))
         elif kind == "task.stage_started":
             stage_started[(task_id, stage)].append(at_epoch)
+            task_stage_started[(task_id, stage)].append(at_epoch)
         elif kind == "task.stage_completed":
             key = (task_id, stage)
             if stage_started.get(key):
                 duration = max(0.0, at_epoch - stage_started[key].pop(0))
                 stage_durations[stage].append(duration)
+                if task_stage_started.get(key):
+                    task_stage_seconds[key].append(
+                        max(0.0, at_epoch - task_stage_started[key].pop(0))
+                    )
                 if agent:
                     worker_durations[agent].append(duration)
                     stage_completed_by_agent[agent] += 1
         elif kind == "task.retrying":
             retries += 1
+            if task_id:
+                task_retries[task_id] += 1
         elif kind == "router.requested":
             router_requests += 1
+            if task_id:
+                task_router_calls[task_id] += 1
             router_started[(task_id, agent)].append(at_epoch)
         elif kind in {"router.completed", "router.failed"}:
             if kind == "router.failed":
                 router_failures += 1
+                if task_id:
+                    task_router_failures[task_id] += 1
             key = (task_id, agent)
+            duration = None
             if router_started.get(key):
-                router_latencies.append(max(0.0, at_epoch - router_started[key].pop(0)))
+                duration = max(0.0, at_epoch - router_started[key].pop(0))
+                router_latencies.append(duration)
             if kind == "router.completed":
                 model = str(payload.get("provider") or "") + "/" + str(payload.get("model") or "")
-                if model != "/":
-                    model_usage[model]["calls"] += 1
+                if model == "/":
+                    model = "unknown"
+                stats = model_agent_stats.setdefault((model, agent), {
+                    "calls": 0, "failures": 0, "tokens": 0, "cached_tokens": 0,
+                    "latency_seconds": [],
+                })
+                stats["calls"] += 1
+                if duration is not None:
+                    stats["latency_seconds"].append(duration)
                 tokens = payload.get("total_tokens")
+                cached = payload.get("cached_tokens")
+                if not isinstance(cached, int) or isinstance(cached, bool) or cached < 0:
+                    cached = 0
                 if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0:
                     measured_router_tokens += tokens
                     measured_router_calls += 1
-                    if model != "/":
+                    task_router_tokens[task_id] += tokens
+                    if model != "unknown":
+                        model_usage[model]["calls"] += 1
                         model_usage[model]["tokens"] += tokens
+                        model_usage[model]["cached_tokens"] += cached
+                if cached:
+                    stats["cached_tokens"] += cached
+                    measured_router_cached_tokens += cached
+                    task_router_cached[task_id] += cached
+            else:
+                stats = model_agent_stats.setdefault(("unknown", agent), {
+                    "calls": 0, "failures": 0, "tokens": 0, "cached_tokens": 0,
+                    "latency_seconds": [],
+                })
+                stats["failures"] += 1
         elif kind == "task.failed":
             task_failures += 1
+            if task_id:
+                task_outcomes[task_id] = "failed"
         elif kind == "task.completed":
             task_completions += 1
+            if task_id:
+                task_outcomes[task_id] = "completed"
             created = task_created.get(task_id)
             if created is not None:
                 task_durations.append(max(0.0, at_epoch - created))
@@ -771,6 +826,22 @@ def event_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
         }
         for name, values in stage_durations.items() if values
     }
+    by_task: dict[str, dict[str, Any]] = {}
+    for task_id in sorted(task_ids):
+        stages = {
+            stage: {"count": len(values), "total_seconds": sum(values)}
+            for (tid, stage), values in task_stage_seconds.items()
+            if tid == task_id and values
+        }
+        by_task[task_id] = {
+            "status": task_outcomes.get(task_id, ""),
+            "retries": task_retries.get(task_id, 0),
+            "router_requests": task_router_calls.get(task_id, 0),
+            "router_failures": task_router_failures.get(task_id, 0),
+            "router_tokens": task_router_tokens.get(task_id) or None,
+            "router_cached_tokens": task_router_cached.get(task_id) or None,
+            "stages": stages,
+        }
     worker_stats = {
         name: {
             "completed_stages": stage_completed_by_agent[name],
@@ -793,7 +864,24 @@ def event_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
             sum(router_latencies) / len(router_latencies) if router_latencies else None
         ),
         "measured_router_tokens": measured_router_tokens if measured_router_calls else None,
+        "measured_router_cached_tokens": (
+            measured_router_cached_tokens if measured_router_cached_tokens else None
+        ),
         "router_models": dict(model_usage),
+        "by_task": by_task,
+        "router_model_detail": {
+            f"{model}|{agent}": {
+                "calls": stats["calls"],
+                "failures": stats["failures"],
+                "tokens": stats["tokens"],
+                "cached_tokens": stats["cached_tokens"],
+                "average_latency_seconds": (
+                    sum(stats["latency_seconds"]) / len(stats["latency_seconds"])
+                    if stats["latency_seconds"] else None
+                ),
+            }
+            for (model, agent), stats in sorted(model_agent_stats.items())
+        },
     }
 
 
