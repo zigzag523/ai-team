@@ -803,7 +803,9 @@ class RouterConnectionAndNotSentTests(_EnvCase):
             def __init__(self):
                 self.after_key = False
                 self.adapter_calls = 0
-                self.opener = lambda *_args, **_kwargs: self.fail("opener must not run")
+                def forbidden_opener(*_args, **_kwargs):
+                    raise AssertionError("opener must not run")
+                self.opener = forbidden_opener
 
             def provider(self, _provider_id):
                 return {
@@ -830,7 +832,7 @@ class RouterConnectionAndNotSentTests(_EnvCase):
             def supported_request_capabilities(self):
                 return frozenset()
 
-            def complete_adapter(self, *_args, **_kwargs):
+            def complete(self, *_args, **_kwargs):
                 self.adapter_calls += 1
                 raise AssertionError("adapter must not be dispatched")
 
