@@ -15,7 +15,9 @@ Rules enforced here (never inferred, never automatic):
 - the provider must be enabled, billed as ``free`` and its API-key
   environment variable must be *present* (fact only — values are never
   read into the report, logs or stdout);
-- a paid or unapproved model can never be reported as ready.
+- a paid or unapproved model can never be reported as ready;
+- the provider/model `connection_state` must not report an unhealthy or
+  unavailable connection; unknown/malformed values fail closed (not READY).
 
 The module performs NO API requests by default. An explicit probe (opt-in)
 sends one tiny request to the first ready model only.
@@ -46,6 +48,25 @@ _READY_CONNECTION_STATES = frozenset({"configured", "available"})
 
 def _is_ready_connection_state(state: str) -> bool:
     return str(state or "").strip().lower() in _READY_CONNECTION_STATES
+
+
+_MISSING = object()
+
+
+def _normalise_connection_state(
+    value: Any, *, default: str = "configured",
+) -> str:
+    """Return a lowercased state, or "" for a present but malformed value.
+
+    A missing catalogue key uses the schema default ("configured"); a present
+    null/empty/non-string value is malformed and fails closed instead of being
+    silently upgraded to the ready default.
+    """
+    if value is _MISSING:
+        return default
+    if isinstance(value, str) and value.strip():
+        return value.strip().lower()
+    return ""
 
 
 def _utc_now() -> str:
@@ -87,7 +108,8 @@ def capability_readiness(
 
     ``verdict`` is one of READY / NOT_CONFIGURED / UNAVAILABLE. ``models``
     contains one entry per catalogue model declaring the capability with
-    per-condition booleans and human-readable reasons.
+    per-condition booleans and human-readable reasons; each entry also carries
+    ``connection_state`` and ``provider_connection_state``.
     """
     del root  # readiness is read from the owner's XDG config + env, not the repo
     report: dict[str, Any] = {
@@ -151,7 +173,8 @@ def capability_readiness(
         except Exception:  # noqa: BLE001 — keep diagnosis, fail closed if nothing readable
             unreadable_entries += 1
             continue
-        provider_state = str(provider.get("connection_state") or "configured")
+        provider_state = _normalise_connection_state(
+            provider.get("connection_state", _MISSING))
         for spec in specs:
             if capability not in set(spec.capabilities):
                 continue
@@ -162,15 +185,16 @@ def capability_readiness(
             billing = str(provider.get("billing_type") or "unknown")
             if billing != "free":
                 reasons.append(f"не бесплатный маршрут (billing={billing})")
-            model_state = str(spec.connection_state or "configured")
+            model_state = _normalise_connection_state(spec.connection_state)
             blocked_state = next(
                 (state for state in (provider_state, model_state)
-                 if not _is_ready_connection_state(state)),
+                 if not state or not _is_ready_connection_state(state)),
                 None,
             )
             if blocked_state is not None:
                 reasons.append(
-                    f"провайдер/модель недоступен (connection_state={blocked_state})"
+                    "провайдер/модель недоступен "
+                    f"(connection_state={blocked_state or 'invalid/missing'})"
                 )
             try:
                 adapter_ok = registry.supports_request_capabilities(
@@ -202,28 +226,35 @@ def capability_readiness(
                 "free_roles": roles_hit,
                 "key_present": bool(key_ok),
                 "key_env": env_name,
-                "connection_state": model_state,
-                "provider_connection_state": provider_state,
+                "connection_state": model_state or "invalid",
+                "provider_connection_state": provider_state or "invalid",
                 "ready": not reasons,
                 "reasons": reasons,
             }
             candidates.append(entry)
             report["models"].append(entry)
 
+    if unreadable_entries:
+        reasons = [
+            f"каталог/реестр провайдеров нечитаем ({unreadable_entries} "
+            "запис(ей)); отказ, не READY"
+        ]
+        for entry in candidates:
+            for reason in entry["reasons"]:
+                label = f"{entry['provider']}/{entry['model']}: {reason}"
+                if label not in reasons:
+                    reasons.append(label)
+        report["verdict"] = VERDICT_UNAVAILABLE
+        report["reasons"] = reasons[:8]
+        return report
+
     if not candidates:
-        if unreadable_entries:
-            report["verdict"] = VERDICT_UNAVAILABLE
-            report["reasons"] = [
-                f"каталог/реестр провайдеров нечитаем ({unreadable_entries} "
-                "запис(ей)); fail-closed, не READY"
-            ]
-        else:
-            report["verdict"] = VERDICT_NOT_CONFIGURED
-            report["reasons"] = [
-                f"в каталоге нет моделей с явно заявленной capability "
-                f"'{capability}'",
-                _ADD_MODEL_HINT.format(capability=capability),
-            ]
+        report["verdict"] = VERDICT_NOT_CONFIGURED
+        report["reasons"] = [
+            f"в каталоге нет моделей с явно заявленной capability "
+            f"'{capability}'",
+            _ADD_MODEL_HINT.format(capability=capability),
+        ]
         return report
 
     if any(entry["ready"] for entry in candidates):

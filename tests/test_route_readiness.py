@@ -212,3 +212,92 @@ def test_unreadable_catalog_entries_fail_closed(
 
     assert report["verdict"] == VERDICT_UNAVAILABLE
     assert any("нечита" in reason for reason in report["reasons"])
+
+
+def test_model_only_unavailable_blocks_even_if_provider_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, spec = _provider_and_model(
+        "fake", "configured", model_state="unavailable")
+    _install(monkeypatch, {"fake": (provider, spec)})
+
+    report = _readiness()
+
+    assert report["verdict"] == VERDICT_UNAVAILABLE
+    entry = _model(report)
+    assert entry["ready"] is False
+    assert entry["connection_state"] == "unavailable"
+    assert any("connection_state=unavailable" in reason for reason in report["reasons"])
+
+
+def test_unknown_connection_state_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, spec = _provider_and_model("fake", "weird")
+    _install(monkeypatch, {"fake": (provider, spec)})
+
+    report = _readiness()
+
+    assert report["verdict"] == VERDICT_UNAVAILABLE
+    assert any("connection_state=weird" in reason for reason in report["reasons"])
+
+
+def test_empty_connection_state_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, spec = _provider_and_model("fake", "")
+    _install(monkeypatch, {"fake": (provider, spec)})
+
+    report = _readiness()
+
+    assert report["verdict"] == VERDICT_UNAVAILABLE
+    assert any(
+        "connection_state=invalid/missing" in reason
+        for reason in report["reasons"]
+    )
+
+
+def test_partial_unreadable_catalog_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    good_provider, good_spec = _provider_and_model("good", "configured")
+
+    class _PartialRegistry:
+        @property
+        def provider_ids(self) -> set[str]:
+            return {"good", "broken"}
+
+        def provider(self, provider_id: str) -> dict[str, Any]:
+            if provider_id == "broken":
+                raise RuntimeError("unreadable provider broken")
+            return good_provider
+
+        def models(
+            self, provider_id: str, *, include_disabled: bool = False,
+        ) -> list[ModelSpec]:
+            if provider_id == "broken":
+                raise RuntimeError("unreadable models broken")
+            return [good_spec]
+
+        def supports_request_capabilities(
+            self, provider_id: str, required: set[str] | frozenset[str],
+        ) -> bool:
+            return True
+
+    monkeypatch.setattr(
+        provider_platform, "ProviderRegistry", _PartialRegistry,
+    )
+    monkeypatch.setattr(
+        "ai_team.router_policy.load_policy",
+        lambda *args, **kwargs: {"router_free_routes": {"planner": [
+            {"provider": "good", "model": "vision-model"},
+            {"provider": "broken", "model": "vision-model"},
+        ]}},
+    )
+    monkeypatch.setenv("FAKE_TEST_API_KEY", "synthetic-test-value")
+    monkeypatch.setattr("ai_team.config_health.load_local_env", lambda: [])
+
+    report = _readiness()
+
+    assert report["verdict"] == VERDICT_UNAVAILABLE
+    assert any("нечита" in reason for reason in report["reasons"])
