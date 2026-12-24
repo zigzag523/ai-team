@@ -387,7 +387,7 @@ source branch (`gpt3/night-router-077`, based on `7c800d5a`), before the
 current-main successor was created. They are historical evidence for that
 source candidate only; they are **not** test results for PR #103 or its
 `9594b4e` base. PR #103's new connection-state / positive-`not_sent` changes
-and the 5 appended regression tests have not been executed locally in this
+and the 8 appended regression tests have not been executed locally in this
 session. See the current-main successor addendum below and PR #103 for the
 pending validation gate.
 
