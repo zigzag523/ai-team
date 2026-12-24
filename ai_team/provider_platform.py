@@ -569,7 +569,10 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         body: dict[str, Any] | None, timeout: int, *, sent: bool,
     ) -> dict[str, Any]:
         if body is not None and contains_secret_in_payload(body):
-            raise AdapterError("Request payload looks like it contains a secret.", category="secret_guard")
+            raise AdapterError(
+                "Request payload looks like it contains a secret.",
+                category="secret_guard", not_sent=True,
+            )
         data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
@@ -681,16 +684,25 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         opener: Callable, model: ModelSpec, *, dispatch_guard: Callable[[], bool] | None = None,
     ) -> ProviderResponse:
         if "chat" not in model.capabilities:
-            raise AdapterError("Selected model is not declared as chat-capable.", category="incompatible_model")
+            raise AdapterError(
+                "Selected model is not declared as chat-capable.",
+                category="incompatible_model", not_sent=True,
+            )
         if dispatch_guard is not None:
             # Final owner/provider/role revalidation immediately before the
             # network send; a denial stops the request before any HTTP call.
             try:
                 allowed = dispatch_guard()
             except Exception:
-                raise AdapterError("Paid dispatch guard failed; request blocked.", category="dispatch_denied") from None
+                raise AdapterError(
+                    "Paid dispatch guard failed; request blocked.",
+                    category="dispatch_denied", not_sent=True,
+                ) from None
             if allowed is False:
-                raise AdapterError("Dispatch guard denied the request.", category="dispatch_denied")
+                raise AdapterError(
+                    "Dispatch guard denied the request.",
+                    category="dispatch_denied", not_sent=True,
+                )
         messages: list[dict[str, Any]] = []
         has_images = False
         if request.messages:
