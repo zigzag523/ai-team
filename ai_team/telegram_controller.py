@@ -35,6 +35,7 @@ from ai_team.agent_registry import (
 from ai_team.stats import format_task_stats
 from ai_team.task_store import TaskConflictError, TaskStore, TaskStoreError
 from ai_team.runtime_monitor import RuntimeMonitor, event_metrics, format_duration, redact
+from ai_team.progress_dashboard import ProgressBoard, ProgressStateStore
 from ai_team.router_policy import PAID_PROVIDERS, load_policy
 from ai_team.supervision import collect_autonomy_status, write_heartbeat
 from ai_team.supervisor import format_autonomy_report
@@ -78,6 +79,7 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("events", "История событий проекта"),
     ("autonomy", "Состояние Supervisor и Dispatcher AUTONOMY 3.0"),
     ("status", "Сводка AI Team"),
+    ("progress", "Карточки и этапы активных задач в реальном времени"),
     ("supervisor", "Состояние автономной системы (Supervisor/Dispatcher)"),
     ("tasks", "Список задач с фильтрами"),
     ("list", "Алиас /tasks — список задач"),
@@ -743,6 +745,13 @@ class Controller:
         self.monitor = RuntimeMonitor(TaskStore(root).directory)
         self.events = self.monitor.events
         self.event_cursor = self.events.load_cursor()
+        try:
+            self.progress = ProgressBoard(
+                root, self.api, owner_id, events=self.events,
+                state_store=ProgressStateStore(root),
+            )
+        except Exception:  # noqa: BLE001 — dashboards must not block control
+            self.progress = None
         if not (self.monitor.runtime_directory / "telegram-events.cursor").exists():
             latest = self.events.tail(1)
             if latest:
@@ -2212,6 +2221,19 @@ class Controller:
                 self._show_help(chat_id)
             elif command in {"/dashboard", "/status"}:
                 self._show_dashboard(chat_id)
+            elif command == "/progress":
+                parts = text.split()
+                if len(parts) >= 2 and TASK_ID_RE.fullmatch(parts[1]):
+                    section = parts[2] if len(parts) > 2 and parts[2] in {"stages", "agents", "result"} else "card"
+                    if self.progress is None:
+                        self.api.send(chat_id, "Прогресс-дашборд недоступен: ошибка инициализации.")
+                    else:
+                        message_id = self.progress.store.task_message(chat_id, parts[1])
+                        self.progress.show_task(chat_id, message_id, parts[1], section)
+                elif self.progress is not None:
+                    self.progress.show_overview(chat_id)
+                else:
+                    self.api.send(chat_id, "Прогресс-дашборд недоступен: ошибка инициализации.")
             elif command == "/supervisor":
                 self._show_supervisor(chat_id)
             elif command == "/events":
@@ -2765,6 +2787,8 @@ class Controller:
             "ℹ️ СПРАВКА AI TEAM\n\n"
             "/start — открыть панель\n"
             "/status — состояние и активность\n"
+            "/progress — карточка текущей задачи с этапами, агентами и инструментами\n"
+            "/progress <task_id> — подробности конкретной задачи\n"
             "/supervisor — автономия: Supervisor, Dispatcher, перезапуски, паузы\n"
             "/tasks или /list — список задач\n"
             "/new — создать задачу через бесплатный Router\n"
@@ -3306,7 +3330,21 @@ class Controller:
         self.api.answer_callback(callback_id)
         parts = data.split(":")
         try:
-            if data == "home:menu":
+            if self.progress is not None and data.startswith("progress:"):
+                if len(parts) == 4 and parts[0] == "progress" and parts[1] in {"view", "task"}:
+                    view = parts[3] if parts[3] in {"card", "stages", "agents", "result", "details"} else "card"
+                    if view == "details":
+                        view = "result"
+                    self.progress.show_task(chat_id, message_id, parts[2], view)
+                elif len(parts) == 3 and parts[0] == "progress" and parts[1] == "refresh":
+                    self.progress.refresh_task(parts[2], chat_id)
+                elif data == "progress:list":
+                    self.progress.show_task_list(chat_id, message_id, scope="all")
+                elif data == "progress:overview":
+                    self.progress.show_overview(chat_id, message_id)
+                else:
+                    raise RuntimeError("Неизвестная кнопка прогресса.")
+            elif data == "home:menu":
                 self._home(chat_id, message_id)
             elif data == "tasks:search":
                 self.pending_new_task = False
@@ -3748,6 +3786,12 @@ class Controller:
                 print(f"Inbox recovery: update {record['update_id']} не восстановлен ({type(exc).__name__}).")
         if interrupted:
             self._notify_interrupted_updates(interrupted)
+        if self.progress is not None:
+            try:
+                self.progress.resume()
+                self.progress.start()
+            except Exception as exc:  # noqa: BLE001 — dashboard must not block control
+                print(f"Прогресс-дашборд не запущен ({type(exc).__name__}); команды /progress работают при ручном запросе.")
         attempt = 0
         while True:
             try:
@@ -3770,6 +3814,8 @@ class Controller:
                 for update in updates:
                     self._ingest_update(update)
                 self._poll_system_events()
+                if self.progress is not None:
+                    self.progress.tick()
             except KeyboardInterrupt:
                 print("AI Team Telegram controller остановлен.")
                 return
