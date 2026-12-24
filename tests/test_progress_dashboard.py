@@ -756,3 +756,56 @@ def test_progress_board_load_initial_events_skips_non_scalar_journal_ids(tmp_pat
     board, _events, _state = make_env(tmp_path, FakeAPI(), events=events)
     assert board._events_by_task.get(task_id) == [valid]
     assert board._cursor == 5
+
+
+@pytest.mark.parametrize("bad_id", [3.5, 4.5])
+def test_collect_task_progress_rejects_non_integral_float_ids(bad_id):
+    """BH-12: a non-integral float id must not truncate onto a real id (3.5 -> 3)."""
+    task = {"id": "0123456789", "status": "running"}
+    clean = [_journal_event(3, offset=0), _journal_event(4, offset=30)]
+    now = 1766558460.0
+    expected = collect_task_progress(task, clean, now=now)
+    malformed = {"id": bad_id, "task_id": "0123456789",
+                 "type": "task.completed", "at": iso(10)}
+    actual = collect_task_progress(task, [malformed, *clean], now=now)
+    assert actual == expected
+
+
+def test_collect_task_progress_accepts_integral_float_ids():
+    """3.0 is unambiguous and must keep working next to integer ids."""
+    task = {"id": "0123456789", "status": "running"}
+    as_int = [_journal_event(3, offset=0), _journal_event(4, offset=30)]
+    as_float = [{**event, "id": float(event["id"])} for event in as_int]
+    now = 1766558460.0
+    assert collect_task_progress(task, as_float, now=now) == collect_task_progress(
+        task, as_int, now=now
+    )
+
+
+def test_progress_board_observe_rejects_non_integral_float_ids(tmp_path):
+    board, _events, _state = make_env(tmp_path, FakeAPI())
+    valid = _journal_event(7, offset=0)
+    malformed = {"id": 3.5, "task_id": "0123456789",
+                 "type": "task.started", "at": iso(0)}
+    board.observe([malformed, valid])
+    assert board._events_by_task.get("0123456789") == [valid]
+
+
+@pytest.mark.parametrize("bad_id", [3.5, 4.5])
+def test_progress_board_rejects_non_integral_float_ids(tmp_path, bad_id):
+    root = tmp_path / "proj"
+    root.mkdir()
+    store = TaskStore(root)
+    task = store.create("Тест", "x", baseline_paths=["."])
+    task_id = task["id"]
+    events = EventStore(TaskStore(root).directory)
+    malformed = {"id": bad_id, "task_id": task_id,
+                 "type": "task.started", "at": iso(0)}
+    valid = _journal_event(5, task_id=task_id, offset=0)
+    events.path.write_text(
+        json.dumps(malformed) + "\n" + json.dumps(valid) + "\n",
+        encoding="utf-8",
+    )
+    board, _events, _state = make_env(tmp_path, FakeAPI(), events=events)
+    assert board._events_by_task.get(task_id) == [valid]
+    assert board._cursor == 5

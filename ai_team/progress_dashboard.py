@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -381,16 +382,22 @@ def _mapping_records(records: Iterable[Any]) -> list[dict[str, Any]]:
 def _event_id(event: Mapping[str, Any]) -> int | None:
     """Return a usable integer journal id, or None for a malformed row.
 
-    A schema-drifted row can be a dict whose ``id`` is itself a dict, list or
-    bool.  ``int()`` on those raises and aborts the whole task progress, so
-    they are treated as unusable instead of being coerced silently.
+    A schema-drifted row can be a dict whose ``id`` is itself a dict, list,
+    bool or a non-integral number.  ``int()`` on those truncates (3.5 -> 3)
+    and can collide with a real id, so they are treated as unusable instead
+    of being coerced silently.  Integral floats (3.0) are accepted; NaN and
+    infinities are not.
     """
     raw = event.get("id")
     if isinstance(raw, bool):
         return None
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            return None
+        return int(raw)
     try:
         return int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -680,7 +687,9 @@ def _derive_stages(
     # Event-driven transitions.  ids keep late/out-of-order journal entries safe.
     transitions: list[tuple[int, float, str, str]] = []
     for event in events:
-        event_id = int(event.get("id") or 0)
+        event_id = _event_id(event)
+        if event_id is None:
+            continue
         at = ts_epoch(event.get("at"))
         if at is None:
             continue
@@ -2337,11 +2346,8 @@ class ProgressBoard:
     def _add_event(self, event: Mapping[str, Any]) -> None:
         if not isinstance(event, dict):
             return
-        try:
-            event_id = int(event.get("id") or 0)
-        except (TypeError, ValueError):
-            return
-        if event_id <= 0:
+        event_id = _event_id(event)
+        if event_id is None or event_id <= 0:
             return
         task_id = str(event.get("task_id") or "")
         if task_id:
@@ -2350,7 +2356,7 @@ class ProgressBoard:
                 pass
             else:
                 bucket.append(dict(event))
-                bucket.sort(key=lambda item: (int(item.get("id") or 0), str(item.get("at") or "")))
+                bucket.sort(key=lambda item: (_event_id(item) or 0, str(item.get("at") or "")))
                 if len(bucket) > 2000:
                     del bucket[:-2000]
         if event_id > self._cursor:
@@ -2467,10 +2473,14 @@ class ProgressBoard:
             event for event in self._events_by_task.get(task_id, [])
             if str(event.get("type") or "").startswith(("tool.", "tool_"))
         ]
-        seen_tool_ids = {int(event.get("id") or 0) for event in journal_tools}
+        seen_tool_ids = {
+            event_id for event in journal_tools if (event_id := _event_id(event)) is not None
+        }
         merged_tools = list(journal_tools)
         for event in tools:
-            event_id = int(event.get("id") or 0)
+            event_id = _event_id(event)
+            if event_id is None:
+                continue
             if event_id and event_id in seen_tool_ids:
                 continue
             merged_tools.append(event)
