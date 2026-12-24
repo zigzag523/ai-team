@@ -678,6 +678,9 @@ class RouterConnectionAndNotSentTests(_EnvCase):
                     self.opener(None, timeout=1)
                     from ai_team.provider_platform import ProviderPlatformError
                     raise ProviderPlatformError("custom adapter failed after opener")
+                if self.error == "explicit_platform_not_sent":
+                    from ai_team.provider_platform import ProviderPlatformError
+                    raise ProviderPlatformError("registry blocked before dispatch", not_sent=True)
                 raise self.error
             from ai_team.provider_platform import ProviderResponse
             return ProviderResponse(text="ok", input_tokens=1, output_tokens=1, total_tokens=2)
@@ -741,6 +744,19 @@ class RouterConnectionAndNotSentTests(_EnvCase):
         self.assertTrue(any(event.get("status") == "released" for event in summary["events"]))
 
 
+    def test_explicit_provider_platform_not_sent_marker_releases_reservation(self):
+        from ai_team.provider_platform import ProviderPlatformError
+        opened = []
+        opener = lambda *_args, **_kwargs: opened.append(True)
+        registry = self.Registry(opener, error="explicit_platform_not_sent")
+        router = self._dynamic_router(registry, opener)
+        with self.assertRaises(RuntimeError):
+            router.generate("general", "hello")
+        self.assertEqual(opened, [])
+        summary = router.ledger.summary()
+        self.assertEqual(summary["reserved_tokens"], 0)
+        self.assertEqual(summary["requests"], 0)
+
     def test_generic_custom_platform_error_after_opener_retains_reservation(self):
         opened = []
         opener = lambda *_args, **_kwargs: opened.append(True)
@@ -777,6 +793,52 @@ class RouterConnectionAndNotSentTests(_EnvCase):
             )
         self.assertFalse(timeout_error.exception.not_sent)
         self.assertTrue(timeout_error.exception.uncertain_result)
+
+    def test_provider_registry_unavailable_after_key_resolution_sets_not_sent(self):
+        from ai_team.provider_platform import (
+            ModelSpec, ProviderPlatformError, ProviderRegistry, ProviderRequest,
+        )
+
+        class GuardedRegistry(ProviderRegistry):
+            def __init__(self):
+                self.after_key = False
+                self.adapter_calls = 0
+                self.opener = lambda *_args, **_kwargs: self.fail("opener must not run")
+
+            def provider(self, _provider_id):
+                return {
+                    "id": "dynamic", "enabled": True, "billing_type": "free",
+                    "protocol": "openai-compatible", "base_url": "https://provider.invalid",
+                }
+
+            def model(self, _provider_id, model_id):
+                return ModelSpec(
+                    provider="dynamic", model_id=model_id, display_name=model_id,
+                    protocol="openai-compatible", connection_state=(
+                        "unavailable" if self.after_key else "configured"
+                    ),
+                )
+
+            def _api_key(self, _definition):
+                self.after_key = True
+                return "unit-key"
+
+            def _adapter(self, _definition):
+                return self
+
+            @property
+            def supported_request_capabilities(self):
+                return frozenset()
+
+            def complete_adapter(self, *_args, **_kwargs):
+                self.adapter_calls += 1
+                raise AssertionError("adapter must not be dispatched")
+
+        registry = GuardedRegistry()
+        with self.assertRaises(ProviderPlatformError) as caught:
+            ProviderRegistry.complete(registry, "dynamic", ProviderRequest(model="m1", prompt="hello"))
+        self.assertTrue(caught.exception.not_sent)
+        self.assertEqual(registry.adapter_calls, 0)
 
     def test_adapter_pre_dispatch_guards_carry_positive_not_sent_proof(self):
         from ai_team.provider_platform import (
