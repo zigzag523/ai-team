@@ -600,3 +600,260 @@ def test_out_of_order_stage_completion_is_clamped(tmp_path):
     assert planning.duration_seconds is None or planning.duration_seconds >= 0
     assert "повторно" in (planning.note or "").lower()
     assert progress.percent is not None
+
+
+# ---------------------------------------------------------------------------
+# BH-03 / QA-71-01: non-dict journal records are skipped, never fatal
+# ---------------------------------------------------------------------------
+
+BAD_RECORDS = [None, 1, "x", []]
+
+
+def _journal_event(event_id, *, task_id="0123456789",
+                   event_type="task.started", offset=0.0):
+    return {"id": event_id, "task_id": task_id, "type": event_type, "at": iso(offset)}
+
+
+def test_collect_task_progress_skips_non_dict_journal_records():
+    task = {"id": "0123456789", "status": "running"}
+    valid_before = _journal_event(1, offset=0)
+    valid_after = _journal_event(2, offset=30)
+    now = 1766558460.0
+    expected = collect_task_progress(task, [valid_before, valid_after], now=now)
+    actual = collect_task_progress(
+        task, [None, 1, "x", [], valid_before, None, valid_after], now=now,
+    )
+    # The valid records around the bad ones are still counted identically.
+    assert actual == expected
+
+
+def test_collect_task_progress_empty_journal_is_valid():
+    progress = collect_task_progress(
+        {"id": "0123456789", "status": "running"}, [], now=1766558460.0,
+    )
+    assert progress.task["id"] == "0123456789"
+    assert progress.percent is None
+    assert progress.agents == []
+
+
+def test_collect_task_progress_skips_non_dict_usage_and_tool_records():
+    task = {"id": "0123456789", "status": "running"}
+    usage = {"task_id": "0123456789", "role": "coder", "provider": "p",
+             "model": "m", "tokens": 10, "at": iso(0)}
+    tool = {"task_id": "0123456789", "role": "coder", "type": "tool.call",
+            "tool": "t", "ok": True, "at": iso(1)}
+    progress = collect_task_progress(
+        task, [],
+        usage_events=[None, 1, "x", [], usage],
+        tool_events=[None, 2, "y", [], tool],
+        now=1766558460.0,
+    )
+    agent = next(item for item in progress.agents if item.role == "coder")
+    assert agent.tokens == 10
+    assert agent.tool_calls == 1
+
+
+def test_progress_board_observe_skips_non_dict_records(tmp_path):
+    board, _events, _state = make_env(tmp_path, FakeAPI())
+    valid = _journal_event(7, offset=0)
+    board.observe([None, 1, "x", [], valid])
+    assert board._events_by_task.get("0123456789") == [valid]
+    # A later batch containing only bad records must not drop the valid event.
+    board.observe([None, "x", []])
+    assert board._events_by_task.get("0123456789") == [valid]
+
+
+BAD_JOURNAL_ENTRIES = [None, 1, "x", [], [1, 2], 3.5, True]
+
+
+@pytest.mark.parametrize("bad", BAD_JOURNAL_ENTRIES)
+def test_collect_task_progress_skips_each_bad_journal_entry_type(bad):
+    task = {"id": "0123456789", "status": "running"}
+    valid = [_journal_event(1, offset=0), _journal_event(2, offset=30)]
+    now = 1766558460.0
+    expected = collect_task_progress(task, valid, now=now)
+    for journal in ([bad, *valid], [*valid, bad], [valid[0], bad, valid[1]]):
+        actual = collect_task_progress(task, journal, now=now)
+        assert actual == expected, f"bad entry of type {type(bad).__name__} changed the result"
+
+
+@pytest.mark.parametrize("bad", BAD_JOURNAL_ENTRIES)
+def test_collect_task_progress_counts_valid_after_bad_journal_rows(bad):
+    task = {"id": "0123456789", "status": "running"}
+    started = _journal_event(1, event_type="task.started", offset=0)
+    tool = _journal_event(2, event_type="tool.call", offset=10)
+    completed = _journal_event(3, event_type="task.completed", offset=20)
+    now = 1766558460.0
+    clean = collect_task_progress(task, [started, tool, completed], now=now)
+    dirty = collect_task_progress(
+        task, [bad, started, bad, tool, bad, completed], now=now,
+    )
+    # Valid records before, between and after the junk are counted identically.
+    assert dirty == clean
+
+
+def test_collect_task_progress_all_journal_entries_invalid_returns_valid_progress():
+    task = {"id": "0123456789", "status": "running"}
+    now = 1766558460.0
+    expected = collect_task_progress(task, [], now=now)
+    actual = collect_task_progress(task, BAD_JOURNAL_ENTRIES, now=now)
+    assert actual == expected
+
+
+def test_collect_task_progress_interleaved_non_dict_usage_and_tool_records():
+    task = {"id": "0123456789", "status": "running"}
+    usage_clean = [
+        {"task_id": "0123456789", "role": "coder", "provider": "p", "model": "m",
+         "tokens": 10, "at": iso(0)},
+        {"task_id": "0123456789", "role": "coder", "provider": "p", "model": "m",
+         "tokens": 5, "at": iso(5)},
+    ]
+    tool_clean = [
+        {"task_id": "0123456789", "role": "coder", "type": "tool.call",
+         "tool": "t1", "ok": True, "at": iso(1)},
+        {"task_id": "0123456789", "role": "coder", "type": "tool.call",
+         "tool": "t2", "ok": True, "at": iso(2)},
+    ]
+    now = 1766558460.0
+    expected = collect_task_progress(
+        task, [], usage_events=usage_clean, tool_events=tool_clean, now=now,
+    )
+    actual = collect_task_progress(
+        task, [],
+        usage_events=[None, usage_clean[0], "x", usage_clean[1], []],
+        tool_events=[1, tool_clean[0], [], tool_clean[1], "y"],
+        now=now,
+    )
+    assert actual == expected
+
+
+@pytest.mark.parametrize("bad_id", [{"a": 1}, [1], {"nested": [2]}, True])
+def test_collect_task_progress_skips_non_scalar_journal_ids(bad_id):
+    task = {"id": "0123456789", "status": "running"}
+    valid = [_journal_event(1, offset=0), _journal_event(2, offset=30)]
+    now = 1766558460.0
+    expected = collect_task_progress(task, valid, now=now)
+    malformed = {"id": bad_id, "task_id": "0123456789",
+                 "type": "task.started", "at": iso(15)}
+    actual = collect_task_progress(task, [malformed, *valid], now=now)
+    assert actual == expected
+
+
+def test_progress_board_load_initial_events_skips_non_scalar_journal_ids(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    store = TaskStore(root)
+    task = store.create("Тест", "x", baseline_paths=["."])
+    task_id = task["id"]
+    events = EventStore(TaskStore(root).directory)
+    malformed = {"id": {"a": 1}, "task_id": task_id,
+                 "type": "task.started", "at": iso(0)}
+    valid = _journal_event(5, task_id=task_id, offset=0)
+    events.path.write_text(
+        json.dumps(malformed) + "\n" + json.dumps(valid) + "\n",
+        encoding="utf-8",
+    )
+    board, _events, _state = make_env(tmp_path, FakeAPI(), events=events)
+    assert board._events_by_task.get(task_id) == [valid]
+    assert board._cursor == 5
+
+
+@pytest.mark.parametrize("bad_id", [3.5, 4.5])
+def test_collect_task_progress_rejects_non_integral_float_ids(bad_id):
+    """BH-12: a non-integral float id must not truncate onto a real id (3.5 -> 3)."""
+    task = {"id": "0123456789", "status": "running"}
+    clean = [_journal_event(3, offset=0), _journal_event(4, offset=30)]
+    now = 1766558460.0
+    expected = collect_task_progress(task, clean, now=now)
+    malformed = {"id": bad_id, "task_id": "0123456789",
+                 "type": "task.completed", "at": iso(10)}
+    actual = collect_task_progress(task, [malformed, *clean], now=now)
+    assert actual == expected
+
+
+def test_collect_task_progress_accepts_integral_float_ids():
+    """3.0 is unambiguous and must keep working next to integer ids."""
+    task = {"id": "0123456789", "status": "running"}
+    as_int = [_journal_event(3, offset=0), _journal_event(4, offset=30)]
+    as_float = [{**event, "id": float(event["id"])} for event in as_int]
+    now = 1766558460.0
+    assert collect_task_progress(task, as_float, now=now) == collect_task_progress(
+        task, as_int, now=now
+    )
+
+
+def test_progress_board_observe_rejects_non_integral_float_ids(tmp_path):
+    board, _events, _state = make_env(tmp_path, FakeAPI())
+    valid = _journal_event(7, offset=0)
+    malformed = {"id": 3.5, "task_id": "0123456789",
+                 "type": "task.started", "at": iso(0)}
+    board.observe([malformed, valid])
+    assert board._events_by_task.get("0123456789") == [valid]
+
+
+@pytest.mark.parametrize("bad_id", [3.5, 4.5])
+def test_progress_board_rejects_non_integral_float_ids(tmp_path, bad_id):
+    root = tmp_path / "proj"
+    root.mkdir()
+    store = TaskStore(root)
+    task = store.create("Тест", "x", baseline_paths=["."])
+    task_id = task["id"]
+    events = EventStore(TaskStore(root).directory)
+    malformed = {"id": bad_id, "task_id": task_id,
+                 "type": "task.started", "at": iso(0)}
+    valid = _journal_event(5, task_id=task_id, offset=0)
+    events.path.write_text(
+        json.dumps(malformed) + "\n" + json.dumps(valid) + "\n",
+        encoding="utf-8",
+    )
+    board, _events, _state = make_env(tmp_path, FakeAPI(), events=events)
+    assert board._events_by_task.get(task_id) == [valid]
+    assert board._cursor == 5
+
+
+# BH-12 edge cases: 0.5 and -1.5 truncate onto real ids (0 and -1), NaN and
+# inf are non-finite.  None of them may be coerced into the journal ids.
+EDGE_FLOAT_IDS = [0.5, -1.5, float("nan"), float("inf")]
+
+
+@pytest.mark.parametrize("bad_id", EDGE_FLOAT_IDS)
+def test_collect_task_progress_rejects_edge_float_ids(bad_id):
+    task = {"id": "0123456789", "status": "running"}
+    clean = [_journal_event(3, offset=0), _journal_event(4, offset=30)]
+    now = 1766558460.0
+    expected = collect_task_progress(task, clean, now=now)
+    malformed = {"id": bad_id, "task_id": "0123456789",
+                 "type": "task.completed", "at": iso(10)}
+    actual = collect_task_progress(task, [malformed, *clean], now=now)
+    assert actual == expected
+
+
+@pytest.mark.parametrize("bad_id", EDGE_FLOAT_IDS)
+def test_progress_board_observe_rejects_edge_float_ids(tmp_path, bad_id):
+    board, _events, _state = make_env(tmp_path, FakeAPI())
+    valid = _journal_event(7, offset=0)
+    malformed = {"id": bad_id, "task_id": "0123456789",
+                 "type": "task.started", "at": iso(0)}
+    board.observe([malformed, valid])
+    assert board._events_by_task.get("0123456789") == [valid]
+    assert board._cursor == 7
+
+
+@pytest.mark.parametrize("bad_id", EDGE_FLOAT_IDS)
+def test_progress_board_rejects_edge_float_ids(tmp_path, bad_id):
+    root = tmp_path / "proj"
+    root.mkdir()
+    store = TaskStore(root)
+    task = store.create("Тест", "x", baseline_paths=["."])
+    task_id = task["id"]
+    events = EventStore(TaskStore(root).directory)
+    malformed = {"id": bad_id, "task_id": task_id,
+                 "type": "task.started", "at": iso(0)}
+    valid = _journal_event(5, task_id=task_id, offset=0)
+    events.path.write_text(
+        json.dumps(malformed) + "\n" + json.dumps(valid) + "\n",
+        encoding="utf-8",
+    )
+    board, _events, _state = make_env(tmp_path, FakeAPI(), events=events)
+    assert board._events_by_task.get(task_id) == [valid]
+    assert board._cursor == 5
