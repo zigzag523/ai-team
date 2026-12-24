@@ -14,6 +14,11 @@ SECRET_PATTERNS = (
         r"(?i)\b(?:[A-Z0-9_-]*(?:API[_-]?KEY|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|PLAYEROK[_-]?TOKEN|"
         r"SECRET|PASSWORD|PRIVATE[_-]?KEY|COOKIE)[A-Z0-9_-]*)\s*[:=]\s*['\"]?[^\s'\"]{12,}"
     ),
+    re.compile(
+        r"(?i)(?<![A-Za-z0-9])(?:(?:API[_-]?KEY|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|PLAYEROK[_-]?TOKEN|"
+        r"TOKEN|PASSWD|SECRET|PASSWORD|PRIVATE[_-]?KEY|COOKIE|CREDENTIALS?)(?![A-Za-z0-9]))"
+        r"\s*[:=]\s*(?:'([^'\n]{8,})'|\"([^\"\n]{8,})\"|[^\s'\"]{12,}|(?:[^\s'\"]{1,}\s+){2,}[^\s'\"]{1,})"
+    ),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
 )
 

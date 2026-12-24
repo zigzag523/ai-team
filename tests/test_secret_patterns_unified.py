@@ -48,5 +48,30 @@ class UnifiedSecretPatternsTests(unittest.TestCase):
         self.assertFalse(contains_secret_in_payload({"count": 42}))
 
 
+def test_spaced_and_quoted_values_are_detected():
+    # Regression BH-2026-12-24-21: the old pattern required a single
+    # whitespace-free, unquoted value, so passphrases/quoted values leaked.
+    cases = (
+        "password: my pass phrase",
+        "api_key = 'super secret value'",
+        'access_token="abcdefghijklmnopqrstuvwxyz"',
+        "token: a b c d e f",
+        "client_secret = top secret value",
+    )
+    for text in cases:
+        assert contains_secret_like_text(text), text
+
+
+def test_normal_text_is_not_flagged():
+    cases = (
+        "Fix user-facing copy",
+        "password reset instructions",
+        "the token expires soon",
+        "tokenizer: 123456789012",
+    )
+    for text in cases:
+        assert not contains_secret_like_text(text), text
+
+
 if __name__ == "__main__":
     unittest.main()
