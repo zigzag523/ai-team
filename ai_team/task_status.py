@@ -7,9 +7,12 @@ Status strings are not changed; existing readers keep working unchanged.
 The canonical set is exactly the vocabulary ``ai_team/task_store.py`` validates
 on every read and write (``TASK_STATUSES``); the pinned test in
 ``tests/test_task_status.py`` asserts that equality so a future status added to
-one side cannot drift silently. Classification sets are anchored to the existing
-``ai_team/stats.py`` and ``ai_team/supervision.py`` sets, so no status currently
-used by those readers is lost or reinterpreted.
+one side cannot drift silently. ``TERMINAL_STATUSES`` and ``PAUSED_STATUSES``
+are the existing ``ai_team/stats.py`` / ``ai_team/supervision.py`` sets (pinned
+by tests); ``ACTIVE_STATUSES`` is the exact complement and intentionally also
+includes ``planned``, ``patch_ready`` and ``executed``, which
+``stats.ACTIVE_STATUSES`` omits. No status string changes and no existing
+reader is modified in this slice.
 
 S2 (#129, Task Recovery) may adopt these helpers in ``task_recovery.py`` without
 any data migration.
@@ -72,8 +75,10 @@ ACTIVE_STATUSES: Final[frozenset[str]] = (
     CANONICAL_STATUSES - TERMINAL_STATUSES - PAUSED_STATUSES
 )
 
-#: Statuses with no outgoing transitions. Every other canonical status must
-#: have at least one explicit transition; the test enforces this invariant.
+#: Statuses with no outgoing transitions. ``is_terminal`` is not the same
+#: predicate: terminal statuses may still carry explicit retry/resume edges.
+#: Every non-sink canonical status must have at least one transition; the test
+#: enforces this invariant.
 SINK_STATUSES: Final[frozenset[str]] = frozenset({"reviewed", "cancelled"})
 
 #: Audited legacy spelling -> canonical status.
@@ -157,8 +162,9 @@ def is_active(status: str) -> bool:
 def can_transition(previous: str, new: str) -> bool:
     """Return whether ``previous -> new`` is an explicit reviewed transition.
 
-    Both sides must be canonical; unknown values raise
-    :class:`UnknownStatusError` rather than returning a permissive ``True``.
+    Both sides must be canonical; unknown or non-string values raise
+    :class:`UnknownStatusError` (fail closed) instead of returning ``False``, so
+    a caller cannot silently treat an unknown status as a valid transition.
     """
     current = canonicalize(previous)
     target = canonicalize(new)

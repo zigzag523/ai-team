@@ -8,6 +8,7 @@ classification partition, and the explicit transition table.
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 from ai_team import stats, supervision, task_status, telegram_controller
 from ai_team.task_store import TASK_STATUSES
@@ -70,6 +71,22 @@ class CanonicalVocabularyTests(unittest.TestCase):
         # Unmapped synonyms fail closed instead of being silently remapped.
         with self.assertRaises(task_status.UnknownStatusError):
             task_status.canonicalize("done")
+
+    def test_legacy_alias_branch_maps_and_validates_target(self):
+        # Exercises the alias path with an audited-looking temporary mapping;
+        # production data has no aliases, so this must not change defaults.
+        with mock.patch.object(task_status, "LEGACY_ALIASES", {"done": "executed"}):
+            self.assertEqual(task_status.canonicalize("done"), "executed")
+        # An alias to an unknown target must fail closed, not return the alias.
+        with mock.patch.object(task_status, "LEGACY_ALIASES", {"done": "not-a-status"}):
+            with self.assertRaises(task_status.UnknownStatusError):
+                task_status.canonicalize("done")
+
+    def test_canonicalize_is_idempotent(self):
+        for status in sorted(task_status.CANONICAL_STATUSES):
+            with self.subTest(status=status):
+                once = task_status.canonicalize(status)
+                self.assertEqual(task_status.canonicalize(once), once)
 
 
 class ClassificationTests(unittest.TestCase):
@@ -154,7 +171,8 @@ class TransitionTests(unittest.TestCase):
         ("interrupted", "executing"),
         ("quota_paused", "executing"),
         ("router_paused", "executing"),
-        # Cancellation is allowed from any non-terminal-for-cancel state.
+        # Cancellation: asserted here for two representative states; the transition
+        # table covers every non-cancelled status.
         ("created", "cancelled"),
         ("executing", "cancelled"),
     )
@@ -209,6 +227,38 @@ class TransitionTests(unittest.TestCase):
         for status in sorted(task_status.CANONICAL_STATUSES):
             with self.subTest(status=status):
                 self.assertNotIn(status, task_status.allowed_transitions(status))
+
+    def test_all_transition_targets_are_canonical(self):
+        for status in sorted(task_status.CANONICAL_STATUSES - task_status.SINK_STATUSES):
+            for target in task_status.allowed_transitions(status):
+                with self.subTest(source=status, target=target):
+                    self.assertIn(target, task_status.CANONICAL_STATUSES)
+
+    def test_every_status_is_reachable_from_created(self):
+        reachable = {"created"}
+        frontier = ["created"]
+        while frontier:
+            current = frontier.pop()
+            for target in task_status.allowed_transitions(current):
+                if target not in reachable:
+                    reachable.add(target)
+                    frontier.append(target)
+        self.assertEqual(reachable, set(task_status.CANONICAL_STATUSES))
+
+    def test_terminal_statuses_may_have_explicit_resume_transitions(self):
+        # is_terminal means "closed for the automated pipeline", not "no
+        # outgoing": closed statuses still carry explicit retry/resume edges.
+        for status in (
+            "changes_required",
+            "review_incomplete",
+            "execution_failed",
+            "review_failed",
+            "plan_failed",
+        ):
+            with self.subTest(status=status):
+                self.assertTrue(task_status.is_terminal(status))
+                self.assertTrue(task_status.allowed_transitions(status))
+        self.assertEqual(task_status.allowed_transitions("reviewed"), frozenset())
 
     def test_active_set_includes_statuses_missing_from_stats_active(self):
         # stats.ACTIVE_STATUSES omits planned/patch_ready/executed; the new
