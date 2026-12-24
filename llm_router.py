@@ -1091,7 +1091,8 @@ class ModelRouter:
     def _post_json(self, url: str, headers: dict, payload: dict, timeout: int, provider: str) -> dict:
         if contains_secret_in_payload(payload):
             raise ProviderError(
-                provider, "сериализуемый payload содержит текст, похожий на секрет; запрос не отправлен"
+                provider, "сериализуемый payload содержит текст, похожий на секрет; запрос не отправлен",
+                not_sent=True,
             )
         request = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
         try:
@@ -1175,6 +1176,7 @@ class ModelRouter:
             raise ProviderError(
                 provider, message, True,
                 category=category, uncertain_result=uncertain,
+                not_sent=category == "network" and uncertain is False,
                 error_type=error_type,
             ) from None
         except (TimeoutError, OSError, http.client.HTTPException) as exc:
@@ -1189,6 +1191,7 @@ class ModelRouter:
             raise ProviderError(
                 provider, message, True,
                 category=category, uncertain_result=uncertain,
+                not_sent=category == "network" and uncertain is False,
                 error_type=error_type,
             ) from None
         except UnicodeDecodeError:
