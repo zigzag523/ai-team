@@ -48,7 +48,11 @@ CAPABILITIES = frozenset({
 
 
 class ProviderPlatformError(RuntimeError):
-    """Safe provider platform configuration or operation failure."""
+    """Safe provider platform failure with optional positive pre-dispatch proof."""
+
+    def __init__(self, message: str, *, not_sent: bool = False) -> None:
+        super().__init__(message)
+        self.not_sent = not_sent is True
 
 
 def _safe_diag_text(value: Any, limit: int = 80) -> str | None:
@@ -211,6 +215,7 @@ class AdapterError(ProviderPlatformError):
         transient: bool = False,
         retry_after: float | None = None,
         uncertain_result: bool = False,
+        not_sent: bool = False,
         provider_name: str | None = None,
         provider_code: str | int | None = None,
         error_type: str | None = None,
@@ -228,6 +233,10 @@ class AdapterError(ProviderPlatformError):
         self.transient = transient
         self.retry_after = retry_after
         self.uncertain_result = uncertain_result is True
+        # Positive proof is set only by the built-in transport when it can
+        # identify a pre-connect DNS/refused failure. Generic adapter errors
+        # default to False and never imply that a request was not sent.
+        self.not_sent = not_sent is True and status is None and self.uncertain_result is not True
         # Bounded upstream diagnostics (no message text, no credentials).
         self.provider_name = _safe_diag_text(provider_name, 80)
         self.provider_code = _safe_diag_text(provider_code, 40)
@@ -619,11 +628,16 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             # and every other transport error are uncertain because the
             # request may already have reached the provider.
             category, uncertain = network_error_classification(exc, sent=sent)
+            # Only the built-in single-request transport can positively prove
+            # DNS/refused happened before connect. A generic custom-adapter
+            # AdapterError(category="network") does not carry this proof.
+            not_sent = sent is True and category == "network" and uncertain is False
             transport_cause = getattr(exc, "reason", None) or exc
             raise AdapterError(
                 "Provider request timed out; remote completion may be unknown."
                 if category == "timeout_uncertain" else "Provider network request failed.",
                 category=category, transient=True, uncertain_result=uncertain,
+                not_sent=not_sent,
                 error_type=type(transport_cause).__name__,
             ) from None
         except UnicodeDecodeError:
@@ -1473,6 +1487,11 @@ class ProviderRegistry:
                 f"Provider '{provider_id}' approval was revoked before dispatch; request blocked."
             )
         current_model = self.model(provider_id, request.model)
+        if getattr(current_model, "connection_state", "configured") == "unavailable":
+            raise ProviderPlatformError(
+                f"Model '{provider_id}/{request.model}' connection is unavailable; request blocked.",
+                not_sent=True,
+            )
         if set(request.required_capabilities) - set(current_model.capabilities):
             raise ProviderPlatformError(
                 f"Model '{provider_id}/{request.model}' capabilities changed before dispatch."
