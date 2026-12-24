@@ -15,6 +15,7 @@ import time
 import unittest
 import urllib.error
 import io
+import socket
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -751,6 +752,31 @@ class RouterConnectionAndNotSentTests(_EnvCase):
         summary = router.ledger.summary()
         self.assertGreater(summary["reserved_tokens"], 0)
         self.assertEqual(summary["requests"], 1)
+
+    def test_builtin_transport_marks_only_proven_preconnect_failure_not_sent(self):
+        from ai_team.provider_platform import AdapterError, OpenAICompatibleAdapter
+
+        def dns_opener(*_args, **_kwargs):
+            raise urllib.error.URLError(socket.gaierror("Name or service not known"))
+
+        with self.assertRaises(AdapterError) as dns_error:
+            OpenAICompatibleAdapter._request(
+                dns_opener, "https://provider.invalid/chat", "POST", {},
+                {"model": "m1", "messages": []}, 1, sent=True,
+            )
+        self.assertTrue(dns_error.exception.not_sent)
+        self.assertFalse(dns_error.exception.uncertain_result)
+
+        def timeout_opener(*_args, **_kwargs):
+            raise urllib.error.URLError(TimeoutError("timed out"))
+
+        with self.assertRaises(AdapterError) as timeout_error:
+            OpenAICompatibleAdapter._request(
+                timeout_opener, "https://provider.invalid/chat", "POST", {},
+                {"model": "m1", "messages": []}, 1, sent=True,
+            )
+        self.assertFalse(timeout_error.exception.not_sent)
+        self.assertTrue(timeout_error.exception.uncertain_result)
 
     def test_adapter_error_network_category_does_not_imply_not_sent(self):
         from ai_team.provider_platform import AdapterError
