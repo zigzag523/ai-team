@@ -61,3 +61,10 @@ Only durable events are recorded here. Detailed command transcripts belong nowhe
 - Test evidence: 3.13 main 1085 passed / 4 failures (watch test + cooldown test); 3.14 main 1086 passed / 1 failure (watch test); audit branch #95 1540/296 on 3.13. The watch failure is pre-existing on main-based branches and fixed in unmerged #95.
 - `python3 coordination/validate.py`: 0 errors, 8 warnings; registry 42 tasks, 24 PRs, 11 decisions. This section is part of the PR #99 refresh commit; final hash is in the Hub #45 report.
 - No merge/deploy/release; no source outside coordination/** edited.
+
+## 2026-12-24T11:11Z — Run update (Commander/PLANNER registry scope)
+
+- Registry refresh PR #108 (branch `planner/registry-refresh-20261224`, based on PR #99 head 83b11d1, cumulative): state.json updated_at/main.checked_at = 2026-12-24T11:11:54Z; added COMMANDER-2026-12-24-03 (P1/GPT-1/ready/coordination/**); updated QA-71-01-RESIDUAL (PR #107 ec8335e BH-10 fixed, BH-12 open), QA-73-01-RESIDUAL (#98 P1 residual, no main fix), NIGHT-GPT1-COORD-001 (PR #108 supersedes #99). TASKS.md/STATUS.md/LOG.md updated; validate.py 0 errors / 8 warnings; 43 tasks.
+- Local 3.13.18 full suite 1 failed / 1087 passed / 234 subtests (39.47s): only the known load-dependent watcher test; compileall OK; ruff E9,F821 = 14 known.
+- Assignments E1-2026-12-24-03 (#104), E2-2026-12-24-03 (#107 BH-12), T-2026-12-24-03 (read-only #100/#101 + BH-12 spec) published in #45/#96; no claim/lock entries because PLANNER/EXECUTOR-1/EXECUTOR-2/TESTER are not registered participants — GPT-2 ownership decision required.
+- No merge/deploy/release; no source outside coordination/** edited; no direct commits to main.
