@@ -632,10 +632,6 @@ class FreePolicyBoundaryRegressionTests(_EnvCase):
                          [{"provider": "qpaid", "model": "p1"}])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RouterConnectionAndNotSentTests(_EnvCase):
     class Registry:
         provider_ids = {"dynamic"}
@@ -745,3 +741,7 @@ class RouterConnectionAndNotSentTests(_EnvCase):
         self.assertFalse(error.not_sent)
         router_error = llm_router.ProviderError("dynamic", "network", category="network")
         self.assertFalse(router_error.not_sent)
+
+
+if __name__ == "__main__":
+    unittest.main()
