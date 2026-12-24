@@ -38,6 +38,18 @@ def _fake(result: ProcessResult | None = None) -> FakeRunner:
     return FakeRunner(result)
 
 
+def _arg_value(argv: list[str], name: str) -> str | None:
+    """Return ``--name value`` or ``--name=value`` from an argv list."""
+
+    prefix = f"{name}="
+    for index, arg in enumerate(argv):
+        if arg == name:
+            return argv[index + 1] if index + 1 < len(argv) else None
+        if arg.startswith(prefix):
+            return arg[len(prefix) :]
+    return None
+
+
 def _json_result(payload: dict[str, Any]) -> ProcessResult:
     return ProcessResult(0, json.dumps(payload, ensure_ascii=False), "")
 
@@ -90,9 +102,9 @@ def test_submit_builds_existing_cli_command(tmp_path: Path) -> None:
     argv = call["argv"]
     assert argv[:6] == [sys.executable, "-m", "ai_team", "--root", str(tmp_path), "run"]
     assert argv[-1] == "Fix the parser"
-    assert argv[argv.index("--title") + 1] == "Parser fix"
-    assert argv[argv.index("--planner") + 1] == "router"
-    assert argv[argv.index("--reviewer") + 1] == "router"
+    assert _arg_value(argv, "--title") == "Parser fix"
+    assert _arg_value(argv, "--planner") == "router"
+    assert _arg_value(argv, "--reviewer") == "router"
     assert call["timeout"] == 120
     assert call["cwd"] == str(tmp_path)
 
@@ -106,6 +118,59 @@ def test_submit_accepts_dash_leading_request(tmp_path: Path) -> None:
     argv = fake.calls[0]["argv"]
     assert argv[-2] == "--"
     assert argv[-1] == "-do not start"
+
+
+def test_submit_accepts_dash_leading_title(tmp_path: Path) -> None:
+    fake = _fake(ProcessResult(0, "submitted", ""))
+
+    result = TaskControl(root=tmp_path, runner=fake).submit(
+        "Do it", title="-weird title"
+    )
+
+    assert result.ok
+    assert _arg_value(fake.calls[0]["argv"], "--title") == "-weird title"
+
+
+def test_submit_rejects_empty_title(tmp_path: Path) -> None:
+    fake = _fake(ProcessResult(0, "ok", ""))
+
+    result = TaskControl(root=tmp_path, runner=fake).submit("Do it", title="   ")
+
+    assert not result.ok and result.exit_code == 2
+    assert not fake.calls
+
+
+def test_plan_rejects_empty_title(tmp_path: Path) -> None:
+    fake = _fake(ProcessResult(0, "ok", ""))
+
+    result = TaskControl(root=tmp_path, runner=fake).plan("   ", "Do it")
+
+    assert not result.ok and result.exit_code == 2
+    assert not fake.calls
+
+
+@pytest.mark.parametrize(
+    "action,kwargs",
+    [
+        ("submit", {"planner": "bad"}),
+        ("submit", {"reviewer": "bad"}),
+        ("plan", {"planner": "bad"}),
+        ("plan", {"reviewer": "bad"}),
+    ],
+)
+def test_submit_plan_rejects_invalid_router(
+    tmp_path: Path, action: str, kwargs: dict[str, str]
+) -> None:
+    fake = _fake(ProcessResult(0, "ok", ""))
+    control = TaskControl(root=tmp_path, runner=fake)
+
+    if action == "submit":
+        result = control.submit("Do it", **kwargs)
+    else:
+        result = control.plan("T", "Do it", **kwargs)
+
+    assert not result.ok and result.exit_code == 2
+    assert not fake.calls
 
 
 def test_submit_uses_default_timeout(tmp_path: Path) -> None:
@@ -496,6 +561,20 @@ def test_default_subprocess_pause_rejects_manual_action_task(
     assert not result.ok and result.exit_code == 2
     assert "manual action" in result.diagnostic.lower()
     assert store.load(item["id"])["pause_requested"] is False
+
+
+def test_default_subprocess_pause_allows_auto_pipeline_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, store = _isolated_project(tmp_path, monkeypatch)
+    item = store.create("Auto task", "Do the thing", [], auto_pipeline=True)
+    item["status"] = "executed"
+    store.save(item)
+
+    result = TaskControl(root=root).pause(item["id"], revision=item["revision"])
+
+    assert result.ok
+    assert store.load(item["id"])["pause_requested"] is True
 
 
 # ---------------------------------------------------------------------------

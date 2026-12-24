@@ -38,8 +38,9 @@ from ai_team.task_store import TaskStore
 
 TASK_ID_PATTERN = re.compile(r"^[a-f0-9]{10}$")
 
-# Mirror of the CLI's task-state sets so the seam stays import-light and does
-# not depend on the Telegram controller (ARENA-2-owned, heavy imports).
+# Mirror of telegram_controller.py's task-state sets so the seam stays
+# import-light and does not depend on the Telegram controller (ARENA-2-owned,
+# heavy imports).
 PAUSABLE_STATUSES = frozenset(
     {"planning", "planned", "executing", "executed", "reviewing", "reviewed"}
 )
@@ -279,7 +280,7 @@ class TaskControl:
             "run",
         ]
         if title is not None:
-            argv.extend(["--title", title.strip()])
+            argv.append("--title=" + title.strip())
         argv.extend(
             ["--planner", planner, "--reviewer", reviewer, "--", request.strip()]
         )
@@ -423,12 +424,7 @@ class TaskControl:
     ) -> TaskActionResult:
         """Request a safe-boundary pause for a task."""
 
-        action = "pause"
-        prepared = self._state_action(action, task_id, revision, timeout)
-        if isinstance(prepared, TaskActionResult):
-            return prepared
-        argv, value = prepared
-        return self._run(action, argv, value)
+        return self._run_state_action("pause", task_id, revision, timeout)
 
     def cancel(
         self,
@@ -439,12 +435,7 @@ class TaskControl:
     ) -> TaskActionResult:
         """Cancel a task in a cancellable state."""
 
-        action = "cancel"
-        prepared = self._state_action(action, task_id, revision, timeout)
-        if isinstance(prepared, TaskActionResult):
-            return prepared
-        argv, value = prepared
-        return self._run(action, argv, value)
+        return self._run_state_action("cancel", task_id, revision, timeout)
 
     def delete(
         self,
@@ -455,7 +446,15 @@ class TaskControl:
     ) -> TaskActionResult:
         """Delete a task that is not in an active state."""
 
-        action = "delete"
+        return self._run_state_action("delete", task_id, revision, timeout)
+
+    def _run_state_action(
+        self,
+        action: str,
+        task_id: str,
+        revision: int | None,
+        timeout: float | None,
+    ) -> TaskActionResult:
         prepared = self._state_action(action, task_id, revision, timeout)
         if isinstance(prepared, TaskActionResult):
             return prepared
@@ -484,7 +483,8 @@ class TaskControl:
             return self._invalid(action, error)
         if not self.root.is_dir():
             return self._invalid(action, f"Project root is not a directory: {self.root}")
-        assert revision is not None
+        if revision is None:  # pragma: no cover - rejected by _validate_revision
+            return self._invalid(action, "Expected revision must be a non-negative integer.")
         argv = [
             sys.executable,
             "-m",
@@ -494,7 +494,7 @@ class TaskControl:
             "--root",
             str(self.root),
             "--revision",
-            str(int(revision)),
+            str(revision),
         ]
         return argv, value
 
@@ -589,7 +589,11 @@ class TaskControl:
         action: str,
         result: TaskActionResult,
     ) -> TaskActionResult:
-        """Attach the task record when a CLI-backed action reported an ID."""
+        """Attach the task record when a CLI-backed action reported an ID.
+
+        ``ok`` mirrors the CLI exit status; a record-read problem is reported
+        in ``diagnostic`` without turning a successful action into a failure.
+        """
 
         if action not in {"submit", "plan", "resume"} or not result.ok:
             return result
