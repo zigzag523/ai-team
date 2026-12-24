@@ -498,8 +498,15 @@ class BudgetLedger:
             elif reserved_cost:
                 event["cost_reservation_retained"] = True
 
-    def release(self, reservation: str, reason: str = "not_sent") -> None:
-        """Return an unused reservation when no provider request was made."""
+    def release(self, reservation: str, reason: str | None = None) -> None:
+        """Return an unused reservation only with explicit not-sent proof.
+
+        ``reason="not_sent"`` is the caller's proof that no provider request
+        was transmitted. The default is intentionally not a silent release:
+        any other/missing reason is rejected and the reservation stays charged.
+        """
+        if reason != "not_sent":
+            raise ValueError("release is allowed only with proven reason='not_sent'.")
         with self._locked() as data:
             event = None
             day = None
@@ -686,9 +693,14 @@ class ProviderError(Exception):
     generation_id: str | None = None
     rate_limits: dict = field(default_factory=dict)
     model: str | None = None
+    not_sent: bool = False
 
     def __post_init__(self):
         self.uncertain_result = self.uncertain_result is True
+        # Positive proof only: never infer "not sent" from
+        # uncertain_result=False alone, and never combine it with a status
+        # or an uncertain outcome.
+        self.not_sent = self.not_sent is True and self.status is None and self.uncertain_result is not True
         self.provider_name = _safe_diag_value(self.provider_name, 80)
         self.provider_code = _safe_diag_value(self.provider_code, 40)
         self.error_type = _safe_diag_value(self.error_type, 80)
@@ -1245,7 +1257,12 @@ class ModelRouter:
                     )
                 _model_fn = getattr(self.provider_registry, "model", None)
                 if callable(_model_fn):
-                    _model_fn(provider, model)
+                    current_spec = _model_fn(provider, model)
+                    if getattr(current_spec, "connection_state", "configured") == "unavailable":
+                        raise ProviderError(
+                            provider, "provider model connection is unavailable",
+                            category="provider_configuration", model=model, not_sent=True,
+                        )
             elif allow_paid is True:
                 # No provider definition available to revalidate: a paid
                 # dispatch cannot be proven authorized here.
@@ -1302,6 +1319,7 @@ class ModelRouter:
             raise ProviderError(
                 provider, str(exc), exc.transient, exc.status, exc.retry_after,
                 exc.category, uncertain_result=exc.uncertain_result,
+                not_sent=getattr(exc, "not_sent", False) is True,
                 provider_name=getattr(exc, "provider_name", None),
                 provider_code=getattr(exc, "provider_code", None),
                 error_type=getattr(exc, "error_type", None),
@@ -1480,6 +1498,11 @@ class ModelRouter:
                     rejection_reasons.append(f"{provider}: paid route requires provider approval and allow_paid=True")
                     continue
                 spec = self.provider_registry.model(provider, model)
+                if getattr(spec, "connection_state", "configured") == "unavailable":
+                    rejection_reasons.append(
+                        f"{provider}/{model}: provider model connection is unavailable"
+                    )
+                    continue
                 missing = required - set(spec.capabilities)
                 if missing:
                     rejection_reasons.append(
@@ -1574,6 +1597,13 @@ class ModelRouter:
                     definition = self.provider_registry.provider(provider)
                     # Pre-dispatch key availability check (secret resolution).
                     self.provider_registry._api_key(definition)
+                    # Re-read after credential resolution: a model that became
+                    # unavailable while the key was being resolved must never
+                    # be dispatched. No reservation exists yet, so this is a
+                    # pure pre-send skip with no budget movement.
+                    current_spec = self.provider_registry.model(provider, model)
+                    if getattr(current_spec, "connection_state", "configured") == "unavailable":
+                        raise ProviderPlatformError("Provider model connection is unavailable.")
                 except ProviderPlatformError as exc:
                     # Configuration/key resolution failure is recorded without
                     # forwarding the exception text or any secret-shaped value.
@@ -1700,10 +1730,22 @@ class ModelRouter:
                     actual = _reported_usage_total(
                         exc.input_tokens, exc.output_tokens, exc.total_tokens
                     )
-                    self.ledger.settle(
-                        reservation, actual, "failed", finish_reason=exc.finish_reason,
-                        error_category=exc.category, error_status=exc.status,
-                    )
+                    if (
+                        getattr(exc, "not_sent", False) is True
+                        and exc.status is None
+                        and exc.uncertain_result is not True
+                        and not is_uncertain_router_error(exc)
+                    ):
+                        # Positive proof that nothing was transmitted: return
+                        # the reservation exactly once. Any other failure
+                        # (including uncertain_result=False alone) keeps or
+                        # settles the reservation conservatively.
+                        self.ledger.release(reservation, reason="not_sent")
+                    else:
+                        self.ledger.settle(
+                            reservation, actual, "failed", finish_reason=exc.finish_reason,
+                            error_category=exc.category, error_status=exc.status,
+                        )
                     failures.append(f"{provider}: {exc}")
                     last_provider_error = exc
                     classified = classify_router_error(exc)
@@ -1812,6 +1854,11 @@ class ModelRouter:
             if isinstance(classified, (RouterRateLimitError, RouterTransientError)):
                 raise classified from None
         detail = "; ".join(failures[-6:]) or "нет доступных настроенных провайдеров"
+        if attempts == 0:
+            # Nothing was sent to any provider (only local skips/configuration
+            # failures): surface a typed configuration error so callers do not
+            # mistake this certain pre-send failure for an uncertain result.
+            raise RouterConfigError("Все маршруты исчерпаны до отправки: " + detail)
         raise RuntimeError("Все маршруты исчерпаны: " + detail)
 
 
