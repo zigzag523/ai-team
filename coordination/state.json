@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-24T02:50:00Z",
+  "updated_at": "2026-12-24T03:57:50Z",
   "main": {
     "ref": "main",
     "sha": "9594b4ee3d703aa985d88e29113932154a413682",
     "url": "https://github.com/zigzag523/ai-team/commit/9594b4ee3d703aa985d88e29113932154a413682",
-    "checked_at": "2026-12-24T02:50:00Z"
+    "checked_at": "2026-12-24T03:57:50Z"
   },
   "coordination_hub": {
     "issue": 45,
@@ -739,11 +739,12 @@
       ],
       "dependencies": [],
       "prs": [
-        46
+        46,
+        99
       ],
       "branch": "fix/coordination-hub-registry-2026-12-24",
-      "commit": null,
-      "updated_at": "2026-12-24T02:50:00Z",
+      "commit": "63f34cb87c4c91014014a9a67086a4eb9210a2fc",
+      "updated_at": "2026-12-24T03:57:50Z",
       "lock": {
         "owner": "GPT-1",
         "confirmed_by": "GPT-2",
@@ -752,8 +753,8 @@
         "expires_at": "2026-12-25T02:50:00Z",
         "scope": "task-specific per Hub #45"
       },
-      "notes": "Registry refresh executed 2026-12-24 by the Commander in GPT-1 registry scope (owner directive 8016283580 §8: registry updates are administrative follow-up, not a gate). main 9594b4e; #46 MERGED (merge commit 9594b4e, PR head f91a54ff). 23 PRs registered; #69/#94/#95 documented as not registered (integration/scope-deferred) because the per-file ownership contract cannot represent cross-owner integration snapshots. Branch fix/coordination-hub-registry-2026-12-24, PR pending. No merge.",
-      "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/coordination-hub-registry"
+      "notes": "Registry refresh executed 2026-12-24 by the Commander in GPT-1 registry scope (owner directive 8016283580 section 8: registry updates are administrative follow-up, not a gate). main 9594b4e; #46 MERGED (merge commit 9594b4e, PR head f91a54ff). 23 PRs registered; #69/#94/#95 documented as not registered (integration/scope-deferred) because the per-file ownership contract cannot represent cross-owner integration snapshots. PR #99 branch fix/coordination-hub-registry-2026-12-24, head 63f34cb87c4c91014014a9a67086a4eb9210a2fc, OPEN, MERGEABLE, 0 reviews, CI BLOCKED_BILLING; no merge. This run adds QA-73-01-RESIDUAL (GPT-5) and QA-71-01-RESIDUAL (GPT-8) for the Bug Hunter residuals BH-02 (issue #98) and BH-03, and records that PR #100 (head 9f92b89) and #101 (head a9558dc) are MERGEABLE and locally verified (1086 passed / 232 subtests on 3.11-3.13 with the pre-existing watch test deselected) but are NOT registered because Bug Hunter is not a registry participant; no merge. Main has a red watch test; PR #95 contains a _sleep indirection fix and passes 1540/296 on 3.13, but #95 remains NO MERGE (D-0008).",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/coordination-hub-registry-2026-12-24"
     },
     {
       "id": "NIGHT-GPT2-ARCH-001",
@@ -1333,6 +1334,76 @@
       ],
       "notes": "Claim confirmed by GPT-2 8016153672 §8 (runtime_monitor.py/project_memory.py/tool_runtime.py excluded because PR #69 already changes them). P2: passphrases with spaces not redacted; redact() does not recurse tuple/set/bytes. #85 successor not yet opened.",
       "updated_at": "2026-12-24T02:50:00Z"
+    },
+    {
+      "id": "QA-73-01-RESIDUAL",
+      "title": "QA-73-01 residual: terminal replay after definite failure must reborrow quota (issue #98)",
+      "priority": "P1",
+      "assignee": "GPT-5",
+      "status": "ready",
+      "expected_result": "Implement QuotaLedger.reserve semantics: replay for active/uncertain/successful reservations returns the existing reservation; a released/expired reservation after a definite failure creates a NEW reservation with matching parameters while keeping terminal rows for audit; add regressions for stable task_id 429->fallback success, replay after definite failure creating a new reservation, replay after success staying idempotent, and concurrent duplicate while active returning the same reservation. Verify with a fake catalog (429 then OK), no live providers or paid routes.",
+      "allowed_scope": [
+        "ai_team/quota_ledger.py",
+        "ai_team/smart_model_manager.py",
+        "tests/test_quota_ledger.py",
+        "tests/test_smart_model_manager.py"
+      ],
+      "forbidden_scope": [
+        "llm_router.py",
+        "ai_team/router_policy.py",
+        "ai_team/router_budget.py",
+        "ai_team/router_cooldowns.py",
+        "ai_team/router_errors.py",
+        "ai_team/provider_platform.py",
+        "tests/test_universal_router.py",
+        "tests/test_llm_router_usage.py",
+        "coordination/**"
+      ],
+      "dependencies": [
+        "NIGHT-GPT5-MODELS-001"
+      ],
+      "prs": [],
+      "branch": "gpt5/qa-73-01-terminal-replay",
+      "commit": null,
+      "updated_at": "2026-12-24T03:57:50Z",
+      "lock": null,
+      "notes": "Bug Hunter BH-2026-12-24-02 / issue #98 (opened 2026-12-24T02:43:52Z). Root cause: QuotaLedger.reserve returns a terminal released/expired reservation for the same request_id; SmartModelManager reuses request.task_id per route attempt, so mark_active raises QuotaError and the manager aborts instead of falling back. Not fixed on main or on #73 head 2ae2f4cb. Sequential continuation of NIGHT-GPT5-MODELS-001 (same files/lock), not a parallel edit. Acceptance: fake catalog free-a/m-a1 429 then free-a/m-a2 ok, max_fallbacks=2, request.task_id set -> success on m-a2; replay after definite failure creates a new reservation; replay after success remains idempotent; concurrent duplicate while active returns the same reservation. No live providers/paid routes.",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/gpt5/qa-73-01-terminal-replay",
+      "commit_url": null
+    },
+    {
+      "id": "QA-71-01-RESIDUAL",
+      "title": "QA-71-01 residual: non-dict journal entries must be skipped (Bug Hunter BH-03)",
+      "priority": "P2",
+      "assignee": "GPT-8",
+      "status": "ready",
+      "expected_result": "Harden collect_task_progress and ProgressBoard ingestion to skip non-dict JSONL/JSON entries (null, number, string, list) instead of raising AttributeError; add regressions with [123], [None], ['x'], [[]] for event/usage/tool events; verify /progress renders the task and the existing malformed-id stable-key ordering fix still passes. Do not edit ai_team/telegram_controller.py.",
+      "allowed_scope": [
+        "ai_team/progress_dashboard.py",
+        "tests/test_progress_dashboard.py"
+      ],
+      "forbidden_scope": [
+        "ai_team/telegram_controller.py",
+        "llm_router.py",
+        "ai_team/router_policy.py",
+        "ai_team/quota_ledger.py",
+        "ai_team/smart_model_manager.py",
+        "ai_team/agent_dispatch.py",
+        "ai_team/skills_v2.py",
+        "ai_team/secret_scan.py",
+        "coordination/**"
+      ],
+      "dependencies": [
+        "NIGHT-GPT8-TELEGRAM-PROGRESS-001"
+      ],
+      "prs": [],
+      "branch": "gpt8/qa-71-01-non-dict-journal",
+      "commit": null,
+      "updated_at": "2026-12-24T03:57:50Z",
+      "lock": null,
+      "notes": "Bug Hunter BH-2026-12-24-03 (ownership was contested GPT-4/GPT-8). Per GPT-2 comment 8016153672 section 5, progress_dashboard.py and its test are GPT-8-owned; ai_team/telegram_controller.py remains GPT-4-owned. Repro: collect_task_progress(..., [123]) raises AttributeError; same for [None], ['x'], [[]]. Not fixed on main or on #71 head ceed9bd6. Sequential continuation of NIGHT-GPT8-TELEGRAM-PROGRESS-001 (same files/lock), not a parallel edit. Acceptance: malformed entries are skipped, the task renders, the malformed-id ordering fix still passes, and no controller edits. No live Telegram.",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/gpt8/qa-71-01-non-dict-journal",
+      "commit_url": null
     }
   ],
   "pull_requests": [
@@ -2212,6 +2283,51 @@
       "ownership_exceptions": [],
       "head_sha_checked_at": "2026-12-24T02:50:00Z",
       "head_sha_semantics": "live_head"
+    },
+    {
+      "number": 99,
+      "title": "coordination: refresh registry (main 9594b4e), ownership handoffs, validator handoff exceptions",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "9594b4ee3d703aa985d88e29113932154a413682",
+      "head": "fix/coordination-hub-registry-2026-12-24",
+      "head_sha": "63f34cb87c4c91014014a9a67086a4eb9210a2fc",
+      "merge_base_sha": null,
+      "behind_main": 1,
+      "changed_files": [
+        "coordination/DECISIONS.md",
+        "coordination/LOG.md",
+        "coordination/OWNERSHIP.md",
+        "coordination/PROTOCOL.md",
+        "coordination/PR_INVENTORY.md",
+        "coordination/STATUS.md",
+        "coordination/TASKS.md",
+        "coordination/VALIDATION_REPORT.md",
+        "coordination/state.json",
+        "coordination/validate.py",
+        "tests/test_coordination.py"
+      ],
+      "task_id": "NIGHT-GPT1-COORD-001",
+      "url": "https://github.com/zigzag523/ai-team/pull/99",
+      "note": "OPEN, MERGEABLE, 0 reviews, CI BLOCKED_BILLING (zero-step jobs, not a test result). Registry refresh; no merge. Head advances with the registry commit that writes this snapshot, so re-fetch before review/merge.",
+      "ownership_checked": true,
+      "file_owners": {
+        "coordination/DECISIONS.md": "GPT-1",
+        "coordination/LOG.md": "GPT-1",
+        "coordination/OWNERSHIP.md": "GPT-1",
+        "coordination/PROTOCOL.md": "GPT-1",
+        "coordination/PR_INVENTORY.md": "GPT-1",
+        "coordination/STATUS.md": "GPT-1",
+        "coordination/TASKS.md": "GPT-1",
+        "coordination/VALIDATION_REPORT.md": "GPT-1",
+        "coordination/state.json": "GPT-1",
+        "coordination/validate.py": "GPT-1",
+        "tests/test_coordination.py": "GPT-1"
+      },
+      "ownership_exceptions": [],
+      "head_sha_checked_at": "2026-12-24T03:57:50Z",
+      "head_sha_semantics": "last_verified_snapshot"
     }
   ],
   "ownership": [
@@ -3045,6 +3161,30 @@
         "GPT-2"
       ],
       "source": "coordination/validate.py, coordination/state.json"
+    },
+    {
+      "id": "D-0011",
+      "date": "2026-12-24",
+      "class": "operational evidence and registry policy",
+      "decision": "Record the 2026-12-24 run: PR #100 (lease flock, head 9f92b89) and PR #101 (agent-registry flock, head a9558dc) are MERGEABLE, CI BLOCKED_BILLING, and locally verified on Python 3.11 and 3.13 (1086 passed / 232 subtests with the pre-existing watch test deselected; the new concurrency tests pass), but they are NOT merged and NOT registered in state.json because Bug Hunter is not a registry participant. Add QA-73-01-RESIDUAL (GPT-5, issue #98 / BH-02 terminal replay) and QA-71-01-RESIDUAL (GPT-8, BH-03 non-dict journal entries) as sequential continuations of their in-progress parents; neither defect is fixed on main. Main has a red watch test; PR #95 contains a _sleep indirection fix and passes 1540/296 on 3.13, but PR #95 remains NO MERGE (D-0008). No merge without GPT-2 independent review; CI stays BLOCKED_BILLING, never green.",
+      "reason": "Keeps the registry and Hub truthful about what was actually executed, distinguishes local evidence from CI/merge status, and avoids fabricating ownership for an executor outside the participant set.",
+      "consequences": "QA-73-01/QA-71-01 residuals are tracked with exact scopes and owners but are not claimed fixed. PR #100/#101 need GPT-2 independent review/merge and a registry participant decision; PR #95 stays unmerged. CI remains BLOCKED_BILLING.",
+      "applies_to": [
+        "GPT-1",
+        "GPT-2",
+        "GPT-3",
+        "GPT-4",
+        "GPT-5",
+        "GPT-6",
+        "GPT-7",
+        "GPT-8",
+        "GPT-9",
+        "GPT-10",
+        "GPT-11",
+        "ARENA-1",
+        "ARENA-2"
+      ],
+      "source": "Hub #45, Bug Hunter report 8018000745, issue #98, local pytest runs 2026-12-24T03:57Z"
     }
   ],
   "status_rules": {

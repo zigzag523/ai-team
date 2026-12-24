@@ -80,3 +80,15 @@ No pending architecture-policy proposal is recorded in this initial snapshot. Ne
 **Applies to:** GPT-1, GPT-2
 
 **Source:** coordination/validate.py, coordination/state.json
+
+### D-0011 — 2026-12-24 run: Bug Hunter PRs, QA residuals, watch-test evidence (2026-12-24)
+
+**Decision:** Record the 2026-12-24 run: PR #100 (lease flock, head `9f92b89`) and PR #101 (agent-registry flock, head `a9558dc`) are MERGEABLE, CI BLOCKED_BILLING, and locally verified on Python 3.11 and 3.13 (1086 passed / 232 subtests with the pre-existing watch test deselected; the new concurrency tests pass), but they are NOT merged and NOT registered in `state.json` because Bug Hunter is not a registry participant. Add `QA-73-01-RESIDUAL` (GPT-5, issue #98 / BH-02 terminal replay) and `QA-71-01-RESIDUAL` (GPT-8, BH-03 non-dict journal entries) as sequential continuations of their in-progress parents; neither defect is fixed on main. Main has a red watch test (`test_watch_empty_routes_never_resumes_and_can_restart_when_route_appears`); PR #95 contains a `_sleep` indirection fix and passes 1540/296 on 3.13, but PR #95 remains NO MERGE (D-0008). No merge without GPT-2 independent review; CI stays BLOCKED_BILLING, never green.
+
+**Reason:** Keeps the registry and Hub truthful about what was actually executed, distinguishes local evidence from CI/merge status, and avoids fabricating ownership for an executor outside the participant set.
+
+**Consequences:** QA-73-01/QA-71-01 residuals are tracked with exact scopes and owners but are not claimed fixed. PR #100/#101 need GPT-2 independent review/merge and a registry participant decision; PR #95 stays unmerged. CI remains BLOCKED_BILLING.
+
+**Applies to:** GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, GPT-7, GPT-8, GPT-9, GPT-10, GPT-11, ARENA-1, ARENA-2
+
+**Source:** Hub #45, Bug Hunter report 8018000745, issue #98, local pytest runs 2026-12-24T03:57Z

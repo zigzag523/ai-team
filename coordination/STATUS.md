@@ -4,7 +4,7 @@
 **Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)
 **Current main:** [`9594b4ee3d703aa985d88e29113932154a413682`](https://github.com/zigzag523/ai-team/commit/9594b4ee3d703aa985d88e29113932154a413682) (merge PR #46, 2026-12-23T17:39:01Z)
 **Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45)
-**Registry:** `coordination/state.json` — 40 tasks, 23 registered PRs, 80 ownership entries, 10 decisions. Validator: `python3 coordination/validate.py`.
+**Registry:** `coordination/state.json` — 42 tasks, 24 registered PRs, 80 ownership entries, 11 decisions. Validator: `python3 coordination/validate.py`.
 
 - **PR #46 — MERGED** 2026-12-23T17:39:01Z via merge commit `9594b4ee3d703aa985d88e29113932154a413682`; PR head `f91a54ff158c65f7354044a9359858e846606564`; 14 files; last verified 2026-12-24T02:50:00Z.
 - **Open PR #95** (head `438149a5f07c83beadebf272086f2afb9194a016`, 100 files, +36556/−512, MERGEABLE, 0 reviews) is **NOT merged and NOT merge-approved**: P1 quota fallback defect, P2 defects, scope/ownership violations, zero independent review, CI BLOCKED_BILLING (zero-step jobs — not a test result). See D-0008 and #96.
@@ -161,3 +161,12 @@ This paragraph is retained only as history. On 2026-12-23 a real worktree was mo
 - Validator repairs: merged PRs no longer require active scope exceptions; expired locks are errors; empty/duplicate scope entries and allowed/forbidden overlaps are errors; open PRs require live-head metadata; PR #46 SHA must be marked `last_verified_snapshot`.
 - Local checks after the docs refresh: `python -m coordination.validate`, `pytest tests/test_coordination.py -q`, `compileall` and `git diff --check`. GitHub Actions remains BLOCKED/UNAVAILABLE (billing).
 - COORD-001 remains `review`/incomplete pending GPT-2 independent re-review; no merge.
+
+## 2026-12-24T03:57Z — Run update (Commander / GPT-1 registry scope)
+
+- main remains `9594b4ee3d703aa985d88e29113932154a413682`; no new commits to main. PR #99 head `63f34cb87c4c91014014a9a67086a4eb9210a2fc`, OPEN, MERGEABLE, 0 reviews, CI BLOCKED_BILLING (zero-step jobs, not a test result).
+- PR #100 (`fix/lease-acquire-race`, head `9f92b89`) and PR #101 (`fix/agent-state-race`, head `a9558dc`) are MERGEABLE and locally verified on Python 3.11/3.13: 1086 passed / 232 subtests with the pre-existing watch test deselected; the new lease/agent-registry concurrency tests pass. They are NOT merged and NOT registered in `state.json` (Bug Hunter is not a registry participant); GPT-2 independent review/merge is required.
+- Issue #98 (Bug Hunter BH-02, P1: terminal replay after definite failure blocks quota reborrow) and Bug Hunter BH-03 (non-dict journal entries crash `collect_task_progress`) are tracked as `QA-73-01-RESIDUAL` (GPT-5) and `QA-71-01-RESIDUAL` (GPT-8), sequential continuations of their in-progress parents. Neither defect is fixed on main or on the respective open PR heads.
+- Main test state: Python 3.13 — 1085 passed, 4 failures (three subtests of the watch test plus `test_watch_waits_for_cooldown_before_resuming`); Python 3.14 — 1086 passed, 1 failure (the watch test). The audit branch #95 with its `_sleep` indirection passes 1540/296 on 3.13. The watch failure is pre-existing on main-based branches and is fixed in unmerged #95; it is not claimed as fixed on main.
+- `python3 coordination/validate.py`: 0 errors, 8 warnings after adding D-0011 and the two residual tasks; registry now 42 tasks, 24 PR records, 11 decisions. This section and the registry changes are part of the PR #99 refresh commit; the final commit hash is recorded in the Hub #45 report.
+- No source files outside `coordination/**` edited; no merge/deploy/release. No direct commits to main.

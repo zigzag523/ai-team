@@ -52,3 +52,12 @@ Only durable events are recorded here. Detailed command transcripts belong nowhe
 - Ownership transfers/handoffs recorded for GPT-7..GPT-11 per GPT-2 comment 8016153672; D-0006..D-0010 added; validator extended with handoff_pending_transfer/integration_scope_deferred (deferred_by required, owner checks retained) and PARTICIPANTS extended to GPT-11.
 - `python3 coordination/validate.py`: 0 errors, 8 warnings (documented legacy/handoff exceptions).
 - No source files outside coordination/** edited; no commit/push/PR/merge/deploy yet.
+
+## 2026-12-24T03:57:00Z — Run update (Commander / GPT-1 registry scope)
+
+- main unchanged at 9594b4e; no direct commits. PR #99 head 63f34cb, OPEN/MERGEABLE/0 reviews/CI BLOCKED_BILLING.
+- PR #100 (head 9f92b89) and #101 (head a9558dc): MERGEABLE, CI BLOCKED_BILLING, locally verified 1086 passed / 232 subtests on 3.11–3.13 with the pre-existing watch test deselected; new concurrency tests pass. Not merged/registered (Bug Hunter not a registry participant); GPT-2 review/merge required.
+- Added `QA-73-01-RESIDUAL` (GPT-5, issue #98 / BH-02) and `QA-71-01-RESIDUAL` (GPT-8, BH-03) as ready sequential continuations; neither defect fixed on main.
+- Test evidence: 3.13 main 1085 passed / 4 failures (watch test + cooldown test); 3.14 main 1086 passed / 1 failure (watch test); audit branch #95 1540/296 on 3.13. The watch failure is pre-existing on main-based branches and fixed in unmerged #95.
+- `python3 coordination/validate.py`: 0 errors, 8 warnings; registry 42 tasks, 24 PRs, 11 decisions. This section is part of the PR #99 refresh commit; final hash is in the Hub #45 report.
+- No merge/deploy/release; no source outside coordination/** edited.

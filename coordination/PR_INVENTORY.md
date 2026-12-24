@@ -42,3 +42,18 @@ Registered in `coordination/state.json` (23 PRs). Open PRs are not part of `main
 - #25/#26 are 221 commits behind on `integration/validate-pr23-pr24` — read-only triage only.
 - #44/#47/#49/#50 are 74 commits behind; #70–#73/#86/#91–#93 are 58 commits behind.
 - #49 is CONFLICTING/DIRTY and frozen; #93 is FAIL_LOCAL and must not be relabeled PASS; #95 has 0 reviews and no valid CI signal.
+
+## Bug Hunter fixes — verified, not registered (2026-12-24T03:57Z)
+
+| PR | State | Head | Files | Verification | Disposition |
+|---|---|---|---|---|---|
+| #100 | open | `fix/lease-acquire-race` → `9f92b89fde479c42671c7407c92e02f2879932b9` | 2 (`ai_team/leases.py`, `tests/test_leases_concurrent.py`) | MERGEABLE; CI BLOCKED_BILLING; full suite 3.11/3.13: 1086 passed, 1 deselected (pre-existing watch test), 232 subtests; new concurrency test passes. | Bug Hunter fix; GPT-2 independent review/merge required; not registered (Bug Hunter not a participant). |
+| #101 | open | `fix/agent-state-race` → `a9558dc0e873d6ab495b7b08e1b89cdaf1f92f6d` | 2 (`ai_team/agent_registry.py`, `tests/test_agent_registry_concurrent.py`) | MERGEABLE; CI BLOCKED_BILLING; full suite 3.13: 1086 passed, 1 deselected, 232 subtests; 3.11: 1085 passed + 1 flaky telegram heartbeat test that passes in isolation; new concurrency test passes. | Bug Hunter fix; GPT-2 independent review/merge required; not registered. |
+
+## QA residual / Bug Hunter reports (2026-12-24)
+
+| Report | Severity | Owner / task | Status |
+|---|---|---|---|
+| Issue #98 / BH-02 — terminal replay after definite failure returns a dead reservation and blocks FREE_FIRST fallback | High / P1 | GPT-5 / `QA-73-01-RESIDUAL` | Open; not fixed on main or #73; sequential continuation of NIGHT-GPT5-MODELS-001. |
+| BH-03 — non-dict journal entries (`null`/number/string/list) crash `collect_task_progress` | Medium / P2 | GPT-8 / `QA-71-01-RESIDUAL` | Open; ownership resolved to GPT-8 per 8016153672 §5; `telegram_controller.py` remains GPT-4. |
+| Watch test red on main (`test_watch_empty_routes...` patches `time.sleep` but the implementation sleeps via auth recovery) | Test/implementation | Fixed in unmerged #95 via `_sleep` indirection; 1540/296 on 3.13 | Pre-existing on main-based branches; not fixed on main; #95 NO MERGE (D-0008). |

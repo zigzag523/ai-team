@@ -511,3 +511,27 @@ These records are canonical in `state.json`; this page is the human-readable boa
 | NIGHT-GPT9-DAG-DELEGATION-001 | GPT-9 | in_progress | P0 | `ai_team/agent_dispatch.py` | #72 | gpt9/dag-successor |
 | NIGHT-GPT10-SKILLS-001 | GPT-10 | in_progress | P0 | `ai_team/skills_v2.py` | — | gpt10/skills-v2-hardening |
 | NIGHT-GPT11-APPSEC-001 | GPT-11 | in_progress | P0 | `ai_team/secret_scan.py` | — | gpt11/appsec-redaction |
+| QA-73-01-RESIDUAL | GPT-5 | ready | P1 | `ai_team/quota_ledger.py` | — | gpt5/qa-73-01-terminal-replay |
+| QA-71-01-RESIDUAL | GPT-8 | ready | P2 | `ai_team/progress_dashboard.py` | — | gpt8/qa-71-01-non-dict-journal |
+
+### QA-73-01-RESIDUAL — QA-73-01 residual: terminal replay must reborrow quota (issue #98)
+
+- **Priority / assignee / status:** P1 / GPT-5 / `ready` (sequential continuation of NIGHT-GPT5-MODELS-001; same files and lock, not a parallel edit)
+- **Expected result:** Implement `QuotaLedger.reserve` semantics: a replay for an active/uncertain/successful reservation returns the existing reservation; a `released`/`expired` reservation after a definite failure creates a NEW reservation with matching parameters while keeping terminal rows for audit. Add regressions for stable `task_id` 429→fallback success, replay after definite failure creating a new reservation, replay after success staying idempotent, and concurrent duplicate while active returning the same reservation. Verify with a fake catalog (429 then OK); no live providers or paid routes.
+- **Allowed scope:** `ai_team/quota_ledger.py`, `ai_team/smart_model_manager.py`, `tests/test_quota_ledger.py`, `tests/test_smart_model_manager.py`
+- **Forbidden scope:** `llm_router.py`, `ai_team/router_policy.py`, `ai_team/router_budget.py`, `ai_team/router_cooldowns.py`, `ai_team/router_errors.py`, `ai_team/provider_platform.py`, `tests/test_universal_router.py`, `tests/test_llm_router_usage.py`, `coordination/**`
+- **Dependencies:** `NIGHT-GPT5-MODELS-001`
+- **Branch:** `gpt5/qa-73-01-terminal-replay` (not created yet)
+- **Evidence / notes:** Bug Hunter BH-2026-12-24-02 / issue #98 (opened 2026-12-24T02:43:52Z). Root cause: `QuotaLedger.reserve` returns a terminal `released`/`expired` reservation for the same `request_id`; `SmartModelManager` reuses `request.task_id` per route attempt, so `mark_active` raises `QuotaError` and the manager aborts instead of falling back. Repro: fake catalog `free-a/m-a1` 429 then `free-a/m-a2` ok, `max_fallbacks=2`, `request.task_id="task-1"` → expected success on m-a2, actual `RouteUnavailable(reason="quota_ledger_error")` after one call. Not fixed on main or on #73 head `2ae2f4cb`.
+- **Acceptance:** the four regressions above pass on Python 3.11–3.13; the existing fallback test (without `task_id`) still passes; no live providers/paid routes; independent review before any merge.
+
+### QA-71-01-RESIDUAL — QA-71-01 residual: non-dict journal entries must be skipped (Bug Hunter BH-03)
+
+- **Priority / assignee / status:** P2 / GPT-8 / `ready` (sequential continuation of NIGHT-GPT8-TELEGRAM-PROGRESS-001; same files and lock, not a parallel edit)
+- **Expected result:** Harden `collect_task_progress` and `ProgressBoard` ingestion to skip non-dict JSONL/JSON entries (`null`, number, string, list) instead of raising `AttributeError`; add regressions with `[123]`, `[None]`, `["x"]`, `[[]]` for event/usage/tool events; verify `/progress` renders the task and the existing malformed-id stable-key ordering fix still passes. Do not edit `ai_team/telegram_controller.py`.
+- **Allowed scope:** `ai_team/progress_dashboard.py`, `tests/test_progress_dashboard.py`
+- **Forbidden scope:** `ai_team/telegram_controller.py`, `llm_router.py`, `ai_team/router_policy.py`, `ai_team/quota_ledger.py`, `ai_team/smart_model_manager.py`, `ai_team/agent_dispatch.py`, `ai_team/skills_v2.py`, `ai_team/secret_scan.py`, `coordination/**`
+- **Dependencies:** `NIGHT-GPT8-TELEGRAM-PROGRESS-001`
+- **Branch:** `gpt8/qa-71-01-non-dict-journal` (not created yet)
+- **Evidence / notes:** Bug Hunter BH-2026-12-24-03 (ownership was contested GPT-4/GPT-8). Per GPT-2 comment 8016153672 §5, `progress_dashboard.py` and its test are GPT-8-owned; `telegram_controller.py` remains GPT-4-owned. Repro: `collect_task_progress(..., [123])` → `AttributeError: 'int' object has no attribute 'get'`; same for `[None]`, `["x"]`, `[[]]`. Not fixed on main or on #71 head `ceed9bd6`.
+- **Acceptance:** malformed entries are skipped, the task renders, the malformed-id ordering fix still passes, no controller edits, and the focused suite passes on 3.11–3.13.
