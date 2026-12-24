@@ -354,8 +354,13 @@ secrets, existing GPT-4 tests.
 * `Result` fields and `tool_calls` tuple as in §1.1; `attempts` is the global
   attempt counter for the call.
 * `ProviderError` (`provider`, `message`, `transient`, `status`, `retry_after`,
-  `category`, `uncertain_result`, diagnostics, `model`) and the typed
+  `category`, `uncertain_result`, `not_sent`, diagnostics, `model`) and the typed
   `Router*` errors with `to_record()` for persistence.
+* `not_sent=True` is positive evidence, not a synonym for `category="network"`:
+  built-in pre-dispatch guards and positively classified pre-connect
+  DNS/refused failures may set it; generic custom adapter/platform errors and
+  uncertain transport failures must leave it false. Router budget release
+  requires this explicit marker, no HTTP status, and no uncertainty.
 * Router cooldown store (`ai_team/router_cooldowns.py`) is the same store the
   manager reads/writes: route key is `provider/model` (Gemini `models/` prefix
   stripped); 429/quota route exclusion is shared.
