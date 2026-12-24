@@ -24,12 +24,13 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
@@ -90,6 +91,7 @@ class TaskActionResult:
     ok: bool
     exit_code: int
     task: dict[str, Any] | None = None
+    task_id: str | None = None
     tasks: tuple[dict[str, Any], ...] = ()
     diagnostic: str = ""
     timed_out: bool = False
@@ -125,6 +127,21 @@ def _last_meaningful_line(text: str) -> str:
         if stripped:
             return stripped[:500]
     return ""
+
+
+def _extract_task_id(text: str) -> str | None:
+    """Extract the task ID printed by the existing CLI on success."""
+
+    patterns = (
+        re.compile(r"Создана задача AI Team:\s*([a-f0-9]{10})"),
+        re.compile(r"ID задачи:\s*([a-f0-9]{10})"),
+        re.compile(r"Задача\s+([a-f0-9]{10})\s+продолжена"),
+    )
+    for pattern in patterns:
+        match = pattern.search(text)
+        if match is not None:
+            return match.group(1)
+    return None
 
 
 def _parse_envelope(text: str) -> dict[str, Any] | None:
@@ -260,11 +277,12 @@ class TaskControl:
             "--root",
             str(self.root),
             "run",
-            request.strip(),
         ]
         if title is not None:
             argv.extend(["--title", title.strip()])
-        argv.extend(["--planner", planner, "--reviewer", reviewer])
+        argv.extend(
+            ["--planner", planner, "--reviewer", reviewer, "--", request.strip()]
+        )
         return self._run(action, argv, value)
 
     def plan(
@@ -315,11 +333,12 @@ class TaskControl:
                 temporary.unlink(missing_ok=True)
                 raise
         else:
-            temporary = Path(task_file).expanduser()
-            if temporary.is_symlink() or not temporary.is_file():
+            candidate = Path(task_file).expanduser()
+            if candidate.is_symlink() or not candidate.is_file():
                 return self._invalid(
-                    action, f"Task file does not exist or is a symlink: {temporary}"
+                    action, f"Task file does not exist or is a symlink: {candidate}"
                 )
+            temporary = candidate.resolve()
 
         assert temporary is not None
         argv = [
@@ -329,10 +348,8 @@ class TaskControl:
             "--root",
             str(self.root),
             "plan",
-            "--title",
-            title.strip(),
-            "--task-file",
-            str(temporary),
+            "--title=" + title.strip(),
+            "--task-file=" + str(temporary),
             "--planner",
             planner,
             "--reviewer",
@@ -407,28 +424,10 @@ class TaskControl:
         """Request a safe-boundary pause for a task."""
 
         action = "pause"
-        invalid = self._validate_task_id(action, task_id)
-        if invalid is not None:
-            return invalid
-        revision_error = self._validate_revision(action, revision)
-        if revision_error is not None:
-            return revision_error
-        value, error = self._timeout(timeout, action)
-        if error:
-            return self._invalid(action, error)
-        if not self.root.is_dir():
-            return self._invalid(action, f"Project root is not a directory: {self.root}")
-        argv = [
-            sys.executable,
-            "-m",
-            "ai_team.task_control",
-            "pause",
-            task_id,
-            "--root",
-            str(self.root),
-            "--revision",
-            str(int(revision)),
-        ]
+        prepared = self._state_action(action, task_id, revision, timeout)
+        if isinstance(prepared, TaskActionResult):
+            return prepared
+        argv, value = prepared
         return self._run(action, argv, value)
 
     def cancel(
@@ -441,28 +440,10 @@ class TaskControl:
         """Cancel a task in a cancellable state."""
 
         action = "cancel"
-        invalid = self._validate_task_id(action, task_id)
-        if invalid is not None:
-            return invalid
-        revision_error = self._validate_revision(action, revision)
-        if revision_error is not None:
-            return revision_error
-        value, error = self._timeout(timeout, action)
-        if error:
-            return self._invalid(action, error)
-        if not self.root.is_dir():
-            return self._invalid(action, f"Project root is not a directory: {self.root}")
-        argv = [
-            sys.executable,
-            "-m",
-            "ai_team.task_control",
-            "cancel",
-            task_id,
-            "--root",
-            str(self.root),
-            "--revision",
-            str(int(revision)),
-        ]
+        prepared = self._state_action(action, task_id, revision, timeout)
+        if isinstance(prepared, TaskActionResult):
+            return prepared
+        argv, value = prepared
         return self._run(action, argv, value)
 
     def delete(
@@ -475,6 +456,23 @@ class TaskControl:
         """Delete a task that is not in an active state."""
 
         action = "delete"
+        prepared = self._state_action(action, task_id, revision, timeout)
+        if isinstance(prepared, TaskActionResult):
+            return prepared
+        argv, value = prepared
+        return self._run(action, argv, value)
+
+    # -- internals --------------------------------------------------------
+
+    def _state_action(
+        self,
+        action: str,
+        task_id: str,
+        revision: int | None,
+        timeout: float | None,
+    ) -> tuple[list[str], float] | TaskActionResult:
+        """Validate and build the argv for pause/cancel/delete."""
+
         invalid = self._validate_task_id(action, task_id)
         if invalid is not None:
             return invalid
@@ -486,20 +484,19 @@ class TaskControl:
             return self._invalid(action, error)
         if not self.root.is_dir():
             return self._invalid(action, f"Project root is not a directory: {self.root}")
+        assert revision is not None
         argv = [
             sys.executable,
             "-m",
             "ai_team.task_control",
-            "delete",
+            action,
             task_id,
             "--root",
             str(self.root),
             "--revision",
             str(int(revision)),
         ]
-        return self._run(action, argv, value)
-
-    # -- internals --------------------------------------------------------
+        return argv, value
 
     def _run(
         self,
@@ -538,14 +535,17 @@ class TaskControl:
                     or _last_meaningful_line(result.stdout)
                     or f"exit code {result.returncode}"
                 )
-            return TaskActionResult(
-                action=action,
-                ok=ok,
-                exit_code=result.returncode,
-                diagnostic=diagnostic,
-                stdout=result.stdout,
-                stderr=result.stderr,
-                argv=tuple(argv),
+            return self._with_task_record(
+                action,
+                TaskActionResult(
+                    action=action,
+                    ok=ok,
+                    exit_code=result.returncode,
+                    diagnostic=diagnostic,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                    argv=tuple(argv),
+                ),
             )
 
         ok = envelope.get("ok") is True and result.returncode == 0
@@ -569,17 +569,45 @@ class TaskControl:
                 or _last_meaningful_line(result.stdout)
                 or f"exit code {result.returncode}"
             )
-        return TaskActionResult(
-            action=action,
-            ok=ok,
-            exit_code=exit_code,
-            task=task,
-            tasks=tasks,
-            diagnostic=diagnostic,
-            stdout=result.stdout,
-            stderr=result.stderr,
-            argv=tuple(argv),
+        return self._with_task_record(
+            action,
+            TaskActionResult(
+                action=action,
+                ok=ok,
+                exit_code=exit_code,
+                task=task,
+                tasks=tasks,
+                diagnostic=diagnostic,
+                stdout=result.stdout,
+                stderr=result.stderr,
+                argv=tuple(argv),
+            ),
         )
+
+    def _with_task_record(
+        self,
+        action: str,
+        result: TaskActionResult,
+    ) -> TaskActionResult:
+        """Attach the task record when a CLI-backed action reported an ID."""
+
+        if action not in {"submit", "plan", "resume"} or not result.ok:
+            return result
+        task_id = _extract_task_id(result.stdout)
+        if task_id is None:
+            return result
+        try:
+            task = TaskStore(self.root).load(task_id)
+        except Exception as exc:  # noqa: BLE001 — report, do not hide success
+            return replace(
+                result,
+                task_id=task_id,
+                diagnostic=(
+                    f"Task {task_id} was created/updated, but its record could "
+                    f"not be read: {type(exc).__name__}: {exc}"
+                ),
+            )
+        return replace(result, task_id=task_id, task=task, diagnostic="")
 
     @staticmethod
     def _invalid(action: str, diagnostic: str) -> TaskActionResult:
@@ -618,6 +646,8 @@ class TaskControl:
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             return None, "Timeout must be a number of seconds or None."
         value = float(timeout)
+        if not math.isfinite(value):
+            return None, "Timeout must be a finite number of seconds."
         if value <= 0:
             return None, "Timeout must be greater than zero."
         return value, None
@@ -655,9 +685,19 @@ def _module_main(argv: list[str] | None = None) -> int:
     root = Path(args.root).expanduser()
     if args.action == "status":
         try:
-            tasks = TaskStore(root).list()
+            store = TaskStore(root)
+            tasks = store.list()
+            errors = store.last_list_errors
         except Exception as exc:  # noqa: BLE001 — reported as structured JSON
             return _envelope(False, 2, diagnostic=f"{type(exc).__name__}: {exc}")
+        if errors:
+            detail = "; ".join(f"{name}: {error}" for name, error in errors)
+            return _envelope(
+                False,
+                2,
+                tasks=tasks,
+                diagnostic=f"Task list incomplete: {detail}",
+            )
         return _envelope(True, 0, tasks=tasks)
 
     task_id = args.task_id or ""

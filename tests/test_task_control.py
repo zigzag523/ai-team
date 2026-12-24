@@ -89,12 +89,23 @@ def test_submit_builds_existing_cli_command(tmp_path: Path) -> None:
     call = fake.calls[0]
     argv = call["argv"]
     assert argv[:6] == [sys.executable, "-m", "ai_team", "--root", str(tmp_path), "run"]
-    assert argv[6] == "Fix the parser"
+    assert argv[-1] == "Fix the parser"
     assert argv[argv.index("--title") + 1] == "Parser fix"
     assert argv[argv.index("--planner") + 1] == "router"
     assert argv[argv.index("--reviewer") + 1] == "router"
     assert call["timeout"] == 120
     assert call["cwd"] == str(tmp_path)
+
+
+def test_submit_accepts_dash_leading_request(tmp_path: Path) -> None:
+    fake = _fake(ProcessResult(0, "submitted", ""))
+
+    result = TaskControl(root=tmp_path, runner=fake).submit("-do not start")
+
+    assert result.ok
+    argv = fake.calls[0]["argv"]
+    assert argv[-2] == "--"
+    assert argv[-1] == "-do not start"
 
 
 def test_submit_uses_default_timeout(tmp_path: Path) -> None:
@@ -121,7 +132,8 @@ def test_plan_writes_request_to_temp_task_file(tmp_path: Path) -> None:
     def runner(argv: list[str], *, timeout: float | None, cwd: str | None) -> ProcessResult:
         captured["argv"] = list(argv)
         captured["timeout"] = timeout
-        path = Path(argv[argv.index("--task-file") + 1])
+        value = next(arg for arg in argv if arg.startswith("--task-file="))
+        path = Path(value.split("=", 1)[1])
         captured["path"] = path
         captured["content"] = path.read_text(encoding="utf-8")
         return ProcessResult(0, "planned", "")
@@ -133,7 +145,7 @@ def test_plan_writes_request_to_temp_task_file(tmp_path: Path) -> None:
     assert result.ok
     assert captured["content"] == "Do the thing"
     assert "plan" in captured["argv"]
-    assert captured["argv"][captured["argv"].index("--title") + 1] == "My task"
+    assert "--title=My task" in captured["argv"]
     assert captured["timeout"] == 60
     assert not captured["path"].exists()
 
@@ -144,7 +156,8 @@ def test_plan_uses_existing_task_file(tmp_path: Path) -> None:
     seen: dict[str, str] = {}
 
     def runner(argv: list[str], *, timeout: float | None, cwd: str | None) -> ProcessResult:
-        seen["path"] = argv[argv.index("--task-file") + 1]
+        value = next(arg for arg in argv if arg.startswith("--task-file="))
+        seen["path"] = value.split("=", 1)[1]
         return ProcessResult(0, "ok", "")
 
     result = TaskControl(root=tmp_path, runner=runner).plan(
@@ -326,7 +339,7 @@ def test_timeout_is_reported_as_timed_out(tmp_path: Path) -> None:
     assert "timed out" in result.diagnostic.lower()
 
 
-@pytest.mark.parametrize("bad", [0, -1, True, "5"])
+@pytest.mark.parametrize("bad", [0, -1, True, "5", float("nan"), float("inf")])
 def test_invalid_timeout_returns_structured_error(tmp_path: Path, bad: Any) -> None:
     fake = _fake()
 
@@ -363,6 +376,126 @@ def test_invalid_root_returns_structured_error(tmp_path: Path) -> None:
     assert not result.ok and result.exit_code == 2
     assert "root" in result.diagnostic.lower()
     assert fake.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Task records returned by CLI-backed actions
+# ---------------------------------------------------------------------------
+
+
+def test_submit_returns_task_record_from_cli_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, store = _isolated_project(tmp_path, monkeypatch)
+    item = _planned_task(root, store)
+    fake = _fake(ProcessResult(0, f"Создана задача AI Team: {item['id']}\n", ""))
+
+    result = TaskControl(root=root, runner=fake).submit("Do it")
+
+    assert result.ok
+    assert result.task_id == item["id"]
+    assert result.task is not None and result.task["id"] == item["id"]
+
+
+def test_plan_returns_task_record_from_cli_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, store = _isolated_project(tmp_path, monkeypatch)
+    item = _planned_task(root, store)
+    fake = _fake(
+        ProcessResult(0, f"План готов. ID задачи: {item['id']} (источник: router)\n", "")
+    )
+
+    result = TaskControl(root=root, runner=fake).plan("T", "Do it")
+
+    assert result.ok
+    assert result.task_id == item["id"]
+    assert result.task is not None and result.task["id"] == item["id"]
+
+
+def test_resume_returns_task_record_from_cli_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, store = _isolated_project(tmp_path, monkeypatch)
+    item = _planned_task(root, store)
+    fake = _fake(
+        ProcessResult(
+            0,
+            f"Задача {item['id']} продолжена на этапе execute; статус: executing.\n",
+            "",
+        )
+    )
+
+    result = TaskControl(root=root, runner=fake).resume(item["id"])
+
+    assert result.ok
+    assert result.task_id == item["id"]
+    assert result.task is not None and result.task["id"] == item["id"]
+
+
+def test_plan_accepts_dash_leading_title(tmp_path: Path) -> None:
+    fake = _fake(ProcessResult(0, "ok", ""))
+
+    result = TaskControl(root=tmp_path, runner=fake).plan("-weird title", "Do it")
+
+    assert result.ok
+    assert "--title=-weird title" in fake.calls[0]["argv"]
+
+
+def test_plan_resolves_relative_task_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    task_file = caller / "task.txt"
+    task_file.write_text("relative request", encoding="utf-8")
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.chdir(caller)
+    seen: dict[str, str] = {}
+
+    def runner(argv: list[str], *, timeout: float | None, cwd: str | None) -> ProcessResult:
+        value = next(arg for arg in argv if arg.startswith("--task-file="))
+        seen["path"] = value.split("=", 1)[1]
+        return ProcessResult(0, "ok", "")
+
+    result = TaskControl(root=root, runner=runner).plan(
+        "T", "ignored", task_file="task.txt"
+    )
+
+    assert result.ok
+    assert Path(seen["path"]).is_absolute()
+    assert Path(seen["path"]) == task_file.resolve()
+
+
+def test_default_subprocess_status_reports_list_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, store = _isolated_project(tmp_path, monkeypatch)
+    item = _planned_task(root, store)
+    (store.directory / "broken.json").write_text("{not json", encoding="utf-8")
+
+    result = TaskControl(root=root).status()
+
+    assert not result.ok
+    assert result.exit_code == 2
+    assert result.diagnostic.startswith("Task list incomplete")
+    assert any(task["id"] == item["id"] for task in result.tasks)
+
+
+def test_default_subprocess_pause_rejects_manual_action_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, store = _isolated_project(tmp_path, monkeypatch)
+    item = store.create("Manual task", "Do the thing", [], auto_pipeline=False)
+    item["status"] = "planned"
+    store.save(item)
+
+    result = TaskControl(root=root).pause(item["id"], revision=item["revision"])
+
+    assert not result.ok and result.exit_code == 2
+    assert "manual action" in result.diagnostic.lower()
+    assert store.load(item["id"])["pause_requested"] is False
 
 
 # ---------------------------------------------------------------------------
