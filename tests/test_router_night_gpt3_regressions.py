@@ -673,6 +673,10 @@ class RouterConnectionAndNotSentTests(_EnvCase):
                     self.opener(None, timeout=1)
                     from ai_team.provider_platform import AdapterError
                     raise AdapterError("generic adapter network failure", category="network")
+                if self.error == "opener_then_platform_error":
+                    self.opener(None, timeout=1)
+                    from ai_team.provider_platform import ProviderPlatformError
+                    raise ProviderPlatformError("custom adapter failed after opener")
                 raise self.error
             from ai_team.provider_platform import ProviderResponse
             return ProviderResponse(text="ok", input_tokens=1, output_tokens=1, total_tokens=2)
@@ -734,6 +738,19 @@ class RouterConnectionAndNotSentTests(_EnvCase):
         self.assertEqual(summary["reserved_tokens"], 0)
         self.assertEqual(summary["requests"], 0)
         self.assertTrue(any(event.get("status") == "released" for event in summary["events"]))
+
+
+    def test_generic_custom_platform_error_after_opener_retains_reservation(self):
+        opened = []
+        opener = lambda *_args, **_kwargs: opened.append(True)
+        registry = self.Registry(opener, error="opener_then_platform_error")
+        router = self._dynamic_router(registry, opener)
+        with self.assertRaises(RuntimeError):
+            router.generate("general", "hello")
+        self.assertEqual(opened, [True])
+        summary = router.ledger.summary()
+        self.assertGreater(summary["reserved_tokens"], 0)
+        self.assertEqual(summary["requests"], 1)
 
     def test_adapter_error_network_category_does_not_imply_not_sent(self):
         from ai_team.provider_platform import AdapterError
