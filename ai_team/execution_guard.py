@@ -70,13 +70,17 @@ def parse_bound_verdict(
     if not isinstance(report, str) or not isinstance(snapshot_digest, str) or len(snapshot_digest) < 8:
         return None
     matches = list(VERDICT_PATTERN.finditer(report))
-    if not matches:
+    if len(matches) != 1:
+        # Ambiguous or contradictory reports are not reviews; fail closed.
+        # The old "last match wins" logic accepted an APPROVE that followed a
+        # CHANGES_REQUIRED line, and any short snapshot prefix was treated as
+        # the full digest.
         return None
-    match = matches[-1]
+    match = matches[0]
     if match.group(2) != task_id:
         return None
     bound = match.group(3).lower()
     expected = snapshot_digest.lower()
-    if not (bound == expected or expected.startswith(bound) or bound.startswith(expected)):
+    if bound != expected:
         return None
     return match.group(1).upper()
