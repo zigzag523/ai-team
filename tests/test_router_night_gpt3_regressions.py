@@ -816,7 +816,8 @@ class RouterConnectionAndNotSentTests(_EnvCase):
             def model(self, _provider_id, model_id):
                 return ModelSpec(
                     provider="dynamic", model_id=model_id, display_name=model_id,
-                    protocol="openai-compatible", connection_state=(
+                    protocol="openai-compatible", capabilities=frozenset({"chat"}),
+                    connection_state=(
                         "unavailable" if self.after_key else "configured"
                     ),
                 )
