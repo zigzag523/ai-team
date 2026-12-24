@@ -92,3 +92,15 @@ No pending architecture-policy proposal is recorded in this initial snapshot. Ne
 **Applies to:** GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, GPT-7, GPT-8, GPT-9, GPT-10, GPT-11, ARENA-1, ARENA-2
 
 **Source:** Hub #45, Bug Hunter report 8018000745, issue #98, local pytest runs 2026-12-24T03:57Z
+
+### D-0012 — 2026-12-24T1142Z run: PR #107 BH-12, issue #109, registry refresh, governance gap
+
+**Decision:** Record the 2026-12-24T1142Z run: EXECUTOR-2 completed E2-2026-12-24-03 (PR #107 BH-12 non-integral float journal id) with commit `142378e2a43f5b24111e0946ada136a7f3cd46a0`, 2 files +76/−13 vs `ec8335e`; 6 new regressions pass on the fix and 5/6 fail on the pre-fix control; focused 53/53 on 3.11/3.12/3.13; full suite 1109 passed / 236 subtests on each of 3.11, 3.12 and 3.13; PR #107 is OPEN, base unmerged #71 `ceed9bd6`, 0 reviews, own CI 6/6 real pass, not a main merge candidate. Bug Hunter 11:15Z confirmed on main (executed repro) three lease/agent-registry defects fixed on unmerged PR #100 `b227a70348` and PR #101 `a9558dc0e8`: `acquire_lease` double-acquire (P1), `reclaim_stale_leases` TOCTOU (P2), `agent_registry` lost update (P2); issue #109 opened at 11:18:36Z. PR #108 is OPEN, base main 9594b4e, head `201ffbb`, MERGEABLE, 0 reviews, own CI 3.11/3.12/3.13 green (plus Netlify) on 11:12Z; it is the cumulative registry refresh superseding #99. E1-2026-12-24-03 (PR #104 matrix) and T-2026-12-24-03 (read-only #100/#101 review + BH-12 spec) are PUBLISHED but have no claims/locks; E2-2026-12-24-04 (BH-12 edge-case hardening + PR #107 merge-readiness package) was published to EXECUTOR-2. `docs/routines-model` branch `18f61cb` is committed/pushed (GLOSSARY.md, docs/adr/0002-0004) with no PR at 11:40Z; this run opens the PR. GOVERNANCE GAP: PLANNER/EXECUTOR-1/EXECUTOR-2/TESTER are not registered participants/owners, so no formal claim/lock can be recorded in `state.json`; Hub claims are the record until GPT-2/owner registration. No merge, no main commit, no force-push, no deploy/release. QA-73-01 remains P1 and is not assigned without a GPT-5 handoff.
+
+**Reason:** Keeps the registry and Hub truthful about executed work, distinguishes branch fixes and local evidence from merges/main CI, records issue #109 and the PR #107/#108 heads, and documents the participant/ownership gap that prevents formal claims for the new PLANNER/EXECUTOR-1/EXECUTOR-2/TESTER roles.
+
+**Consequences:** QA-71-01 is fixed on PR #107 but unmerged; QA-73-01 remains P1 and unassigned; PR #100/#101 fixes are verified but unreviewed/unmerged; PR #108 is the current registry refresh and needs owner/independent review; the new-role claims remain Hub-only until registration. No merge or main commit.
+
+**Applies to:** GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, GPT-7, GPT-8, GPT-9, GPT-10, GPT-11, ARENA-1, ARENA-2
+
+**Source:** Hub #45 reports 8030902563, 8030951313, Bug Hunter 8018000745 (11:19Z), EXECUTOR-2 report 11:28:35Z, Merge Gate 11:35:27Z, live `gh pr checks`
