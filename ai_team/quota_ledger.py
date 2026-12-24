@@ -98,6 +98,22 @@ class Reservation:
         }
 
 
+def _reservation_from_row(row: Any) -> Reservation:
+    return Reservation(
+        id=str(row["id"]),
+        agent_id=row["agent_id"],
+        provider_id=str(row["provider_id"]),
+        model_id=str(row["model_id"]),
+        api_key_env=str(row["api_key_env"]),
+        planned_tokens=int(row["planned_tokens"]),
+        max_tokens=int(row["max_tokens"]),
+        created_at=float(row["created_at"]),
+        expires_at=float(row["expires_at"]),
+        started_at=float(row["started_at"]) if row["started_at"] is not None else None,
+        state=str(row["state"]),
+    )
+
+
 def _epoch(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -268,6 +284,16 @@ class QuotaLedger:
         """
         try:
             self._conn.executescript(schema)
+            # Unique request_id enforces reservation idempotency across
+            # processes; legacy databases with duplicates keep the in-code
+            # check-before-insert path instead of failing to open.
+            try:
+                self._conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_reservations_request_id "
+                    "ON reservations(request_id) WHERE request_id IS NOT NULL"
+                )
+            except sqlite3.DatabaseError:
+                pass
             with self._write_transaction() as conn:
                 row = conn.execute(
                     "SELECT value FROM meta WHERE key = 'schema_version'"
@@ -566,6 +592,10 @@ class QuotaLedger:
         planned = _positive_int(planned_tokens)
         if planned < 1:
             raise ValueError("planned_tokens must be >= 1")
+        if request_id is not None:
+            if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 200:
+                raise ValueError("request_id must be a non-empty string up to 200 chars")
+            request_id = request_id.strip()
         ceiling = _positive_int(max_tokens if max_tokens is not None else planned)
         if ceiling < planned:
             ceiling = planned
@@ -581,6 +611,25 @@ class QuotaLedger:
         now = self._now()
         bucket_rows = [self._normalize_bucket(q) for q in quotas]
         with self._write_transaction() as conn:
+            if request_id is not None:
+                existing = conn.execute(
+                    "SELECT * FROM reservations WHERE request_id=? LIMIT 1",
+                    (request_id,),
+                ).fetchone()
+                if existing is not None:
+                    # Same parameters -> idempotent replay; changed parameters
+                    # under the same key are a caller error, not a new booking.
+                    if (
+                        str(existing["provider_id"]) != provider_id
+                        or str(existing["model_id"]) != model_id
+                        or str(existing["api_key_env"]) != api_key_env
+                        or int(existing["planned_tokens"]) != planned
+                        or int(existing["max_tokens"]) != ceiling
+                    ):
+                        raise QuotaError(
+                            "request_id already used with different reservation parameters."
+                        )
+                    return _reservation_from_row(existing)
             self._reclaim_expired_locked(conn, now)
             active = conn.execute(
                 "SELECT COUNT(*) AS n FROM reservations "
@@ -637,16 +686,26 @@ class QuotaLedger:
                     }
                 )
             reservation_id = _new_id()
-            conn.execute(
-                "INSERT INTO reservations(id, agent_id, provider_id, model_id, api_key_env, "
-                "planned_tokens, max_tokens, deltas, state, created_at, expires_at, request_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?)",
-                (
-                    reservation_id, agent_id, provider_id, model_id, api_key_env,
-                    planned, ceiling, json.dumps(deltas, ensure_ascii=False),
-                    now, now + lease, request_id,
-                ),
-            )
+            try:
+                conn.execute(
+                    "INSERT INTO reservations(id, agent_id, provider_id, model_id, api_key_env, "
+                    "planned_tokens, max_tokens, deltas, state, created_at, expires_at, request_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?)",
+                    (
+                        reservation_id, agent_id, provider_id, model_id, api_key_env,
+                        planned, ceiling, json.dumps(deltas, ensure_ascii=False),
+                        now, now + lease, request_id,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                if request_id is not None:
+                    existing = conn.execute(
+                        "SELECT * FROM reservations WHERE request_id=? LIMIT 1",
+                        (request_id,),
+                    ).fetchone()
+                    if existing is not None:
+                        return _reservation_from_row(existing)
+                raise QuotaError("reservation id conflict")
             return Reservation(
                 id=reservation_id,
                 agent_id=agent_id,
@@ -731,8 +790,8 @@ class QuotaLedger:
                     "Reservation is held as uncertain; use release_uncertain()."
                 )
             deltas = self._load_deltas(row["deltas"])
-            uncertain = bool(uncertain) and not success
-            if success:
+            uncertain = bool(uncertain)
+            if success and not uncertain:
                 state = "finished"
                 release_reason = None
             elif uncertain:
@@ -743,7 +802,7 @@ class QuotaLedger:
             else:
                 state = "released"
                 release_reason = _safe_error_code(error_code) or "failed"
-            if success:
+            if success and not uncertain:
                 if actual_tokens is not None:
                     actual = _positive_int(actual_tokens)
                     for delta in deltas:
@@ -775,7 +834,7 @@ class QuotaLedger:
                             row["api_key_env"], delta, amount=int(delta["amount"]),
                         )
             usage_id = _new_id()
-            total_for_usage = actual_tokens if success else None
+            total_for_usage = actual_tokens if (success and not uncertain) else None
             conn.execute(
                 "INSERT INTO usage(id, reservation_id, agent_id, provider_id, model_id, "
                 "status, input_tokens, output_tokens, total_tokens, latency_ms, error_code, "
@@ -788,8 +847,8 @@ class QuotaLedger:
                     row["provider_id"],
                     row["model_id"],
                     "uncertain" if uncertain else ("success" if success else "error"),
-                    input_tokens if success else None,
-                    output_tokens if success else None,
+                    input_tokens if (success and not uncertain) else None,
+                    output_tokens if (success and not uncertain) else None,
                     total_for_usage,
                     latency_ms,
                     _safe_error_code(error_code),

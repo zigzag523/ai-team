@@ -331,6 +331,7 @@ class RunnerResult:
     headers: Mapping[str, str] = field(default_factory=dict)
     request_id: str | None = None
     finish_reason: str | None = None
+    cached_tokens: int | None = None
 
 
 class RouteRunner(Protocol):
@@ -817,23 +818,38 @@ class SmartModelManager:
 
                     # Definite rate limit/quota or pre-send transport failure:
                     # cooldown this route and try the next allowed route only.
-                    if status == 429 or code in {"rate_limited", "quota_exhausted"}:
-                        try:
-                            mark_route_failed(
+                    # If the underlying Router already recorded this failure
+                    # (adapter path), do not double-count it: one 429 must
+                    # produce one 60s cooldown, not 120s.
+                    already_cooling = False
+                    try:
+                        already_cooling = (
+                            route_retry_at(
                                 plan.route.provider_id,
                                 plan.route.model_id,
-                                429,
-                                float(retry_after) if retry_after is not None else None,
+                                now=_now(self._clock),
                             )
-                        except Exception:
-                            pass
-                        cooldown = self._cooldown_seconds(plan.route)
-                    else:
-                        try:
-                            mark_route_network_failed(plan.route.provider_id, plan.route.model_id)
-                        except Exception:
-                            pass
-                        cooldown = self._cooldown_seconds(plan.route)
+                            is not None
+                        )
+                    except Exception:
+                        already_cooling = False
+                    if not already_cooling:
+                        if status == 429 or code in {"rate_limited", "quota_exhausted"}:
+                            try:
+                                mark_route_failed(
+                                    plan.route.provider_id,
+                                    plan.route.model_id,
+                                    429,
+                                    float(retry_after) if retry_after is not None else None,
+                                )
+                            except Exception:
+                                pass
+                        else:
+                            try:
+                                mark_route_network_failed(plan.route.provider_id, plan.route.model_id)
+                            except Exception:
+                                pass
+                    cooldown = self._cooldown_seconds(plan.route)
                     excluded.append(plan.route.key)
                     events.append(self._event(
                         EVENT_MODEL_SWITCHED,

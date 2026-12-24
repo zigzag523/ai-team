@@ -434,13 +434,18 @@ def _as_text(value: Any, default: str = "") -> str:
 def _as_int(value: Any, default: int = 0) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
     return int(value)
 
 
 def _as_confidence(value: Any, default: float = 0.6) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
-    return max(0.0, min(1.0, float(value)))
+    number = float(value)
+    if not math.isfinite(number):
+        return default
+    return max(0.0, min(1.0, number))
 
 
 def _parse_timestamp(value: Any) -> datetime | None:
@@ -535,19 +540,27 @@ def _reference_time(
             if (
                 isinstance(mtime, (int, float))
                 and not isinstance(mtime, bool)
+                and math.isfinite(float(mtime))
                 and mtime > 0
             ):
-                candidates.append(datetime.fromtimestamp(float(mtime), timezone.utc))
+                try:
+                    candidates.append(datetime.fromtimestamp(float(mtime), timezone.utc))
+                except (OverflowError, OSError, ValueError):
+                    pass
     if not candidates:
         return datetime.max.replace(tzinfo=timezone.utc)
     return max(candidates)
 
 
 def _warning_priority(warning: dict[str, Any]) -> int:
-    priority = _as_int(warning.get("priority"), -1)
-    if priority >= 0:
-        return max(0, min(4, priority))
-    return _SEVERITY_PRIORITY.get(str(warning.get("severity") or "medium"), 2)
+    raw = warning.get("priority")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return _SEVERITY_PRIORITY.get(str(warning.get("severity") or "medium"), 2)
+    if isinstance(raw, float) and not math.isfinite(raw):
+        # NaN/inf cannot be ranked meaningfully: keep the warning visible via
+        # its severity but rank it after every valid finite priority.
+        return 4
+    return max(0, min(4, int(raw)))
 
 
 def _coerce_warning(
@@ -1132,7 +1145,7 @@ def rank_warnings(
     scored.sort(
         key=lambda item: (
             0 if item.get("critical") else 1,
-            -float(item.get("score", 0.0)),
+            -_as_float(item.get("score"), 0.0),
             _normalize_text(item.get("path") or ""),
             _as_text(item.get("id")),
         )
@@ -1439,10 +1452,18 @@ def rank_project_files(
         if degree:
             score += 0.15 * math.log1p(degree)
         mtime = record.get("mtime")
-        if isinstance(mtime, (int, float)) and not isinstance(mtime, bool) and mtime > 0:
-            age_days = (
-                reference - datetime.fromtimestamp(float(mtime), timezone.utc)
-            ).total_seconds() / 86_400
+        if (
+            isinstance(mtime, (int, float))
+            and not isinstance(mtime, bool)
+            and math.isfinite(float(mtime))
+            and mtime > 0
+        ):
+            try:
+                age_days = (
+                    reference - datetime.fromtimestamp(float(mtime), timezone.utc)
+                ).total_seconds() / 86_400
+            except (OverflowError, OSError, ValueError):
+                age_days = 0.0
             if age_days > 1800:
                 score -= 1.0
             elif age_days > 365:
@@ -1512,7 +1533,7 @@ def rank_project_files(
                     -int(item.get("is_entrypoint")),
                     -int(item.get("is_manifest")),
                     -int(item.get("is_test")),
-                    -float(item.get("score", 0.0)),
+                    -_as_float(item.get("score"), 0.0),
                     item["path"],
                 )
             )
@@ -1694,7 +1715,10 @@ def _ranked_file_lines(
     lines = [
         "РАНЖИРОВАННЫЕ ФАЙЛЫ ("
         + ("задача: " + _safe_label(query, 160) if query else "структурный приоритет")
-        + "):"
+        + "):",
+        # Backwards-compatible section label used by the Planner prompt and
+        # existing tests (PR #69 contract); the v2 ranking lives under it.
+        "Кандидаты по тексту задачи (эвристика, подсказки для проверки):",
     ]
     if not ranked:
         lines.append("  Файлы не найдены.")
@@ -1717,7 +1741,10 @@ def _ranked_file_lines(
 def _as_float(value: Any, default: float = 0.0) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
-    return float(value)
+    number = float(value)
+    if not math.isfinite(number):
+        return default
+    return number
 
 
 def _edge_lines(

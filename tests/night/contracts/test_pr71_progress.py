@@ -106,7 +106,9 @@ def test_string_event_id_does_not_crash_repro_qa71_01():
         task = TaskStore(root).load(task_id)
         progress = collect_task_progress(task, events.tail(200), now=1766501200)
         assert progress is not None
-        assert "Задача" in render_task_card(progress, section="card", now=1766501200)
+        card = render_task_card(progress, section="card", now=1766501200)
+        assert "Dashboard contract" in card
+        assert task_id in card
 
 
 # ---------------------------------------------------------------------------

@@ -21,6 +21,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
+from ai_team.secret_scan import contains_secret_like_text, redact
+
 SCHEMA_VERSION = 1
 MAX_ENTRIES = 500
 MAX_CONTENT_CHARS = 2_000
@@ -36,21 +38,6 @@ CATEGORIES = frozenset({
 })
 STATUSES = frozenset({"pending", "approved", "rejected", "archived"})
 
-_SECRET_PATTERNS = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{25,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{15,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}"),
-    re.compile(
-        r"(?i)\b(?:[A-Z0-9_-]*(?:API[_-]?KEY|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|"
-        r"CLIENT[_-]?SECRET|PASSWORD|PASSWD|PRIVATE[_-]?KEY|COOKIE|AUTH[_-]?TOKEN)"
-        r"[A-Z0-9_-]*)\s*[:=]\s*['\"]?[^\s'\"]{8,}"
-    ),
-)
 _WORD_RE = re.compile(r"[^\w]+", flags=re.UNICODE)
 
 
@@ -78,7 +65,16 @@ def _parse_time(value: str) -> datetime:
 
 
 def _has_secret(value: str) -> bool:
-    return any(pattern.search(value) for pattern in _SECRET_PATTERNS)
+    return contains_secret_like_text(value)
+
+
+def _redact_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Redact persisted content/source before returning a memory record."""
+    result = dict(record)
+    for field in ("content", "source"):
+        if isinstance(result.get(field), str):
+            result[field] = redact(result[field])
+    return result
 
 
 def _clean_text(value: str, limit: int, field: str) -> str:
@@ -339,7 +335,7 @@ class ProjectMemoryStore:
             data = self._read_unlocked()
             for existing in data["entries"]:
                 if existing["fingerprint"] == fingerprint:
-                    return dict(existing), False
+                    return _redact_record(dict(existing)), False
             if len(data["entries"]) >= MAX_ENTRIES:
                 raise ProjectMemoryError(f"Достигнут лимит записей проекта: {MAX_ENTRIES}.")
             stamp = _now()
@@ -358,7 +354,7 @@ class ProjectMemoryStore:
             data["entries"].append(record)
             self._commit(data)
             self._index_unlocked(data)
-            return dict(record), True
+            return _redact_record(dict(record)), True
 
     def _transition(self, entry_id: str, target_status: str) -> dict[str, Any]:
         if not isinstance(entry_id, str) or not ID_RE.fullmatch(entry_id):
@@ -481,11 +477,14 @@ class ProjectMemoryStore:
             return [dict(item) for item in self._read_unlocked()["entries"]]
 
     def list_pending(self) -> list[dict[str, Any]]:
-        return sorted(
-            (item for item in self._snapshot() if item["status"] == "pending"),
-            key=lambda item: (item["created_at"], item["id"]),
-            reverse=True,
-        )
+        return [
+            _redact_record(item)
+            for item in sorted(
+                (entry for entry in self._snapshot() if entry["status"] == "pending"),
+                key=lambda entry: (entry["created_at"], entry["id"]),
+                reverse=True,
+            )
+        ]
 
     def list_entries(
         self, *, statuses: Iterable[str] = ("approved",), category: str | None = None
@@ -502,7 +501,14 @@ class ProjectMemoryStore:
             item for item in self._snapshot()
             if item["status"] in allowed_statuses and (category is None or item["category"] == category)
         ]
-        return sorted(selected, key=lambda item: (item["updated_at"], item["id"]), reverse=True)
+        return [
+            _redact_record(item)
+            for item in sorted(
+                selected,
+                key=lambda item: (item["updated_at"], item["id"]),
+                reverse=True,
+            )
+        ]
 
     @staticmethod
     def _tokens(value: str) -> set[str]:
@@ -578,7 +584,7 @@ class ProjectMemoryStore:
             record["stale"] = stale
             scored.append((score, record))
         scored.sort(key=lambda pair: (pair[0], pair[1]["updated_at"], pair[1]["id"]), reverse=True)
-        return [item for _, item in scored[:limit]]
+        return [_redact_record(item) for _, item in scored[:limit]]
 
     def get_context(
         self,
@@ -616,8 +622,8 @@ class ProjectMemoryStore:
             lines.append(line)
         result = "\n".join(lines)
         if len(result) > max_chars:
-            return result[:max_chars - 32] + "\n[Project Memory truncated]"
-        return result
+            return redact(result[:max_chars - 32] + "\n[Project Memory truncated]")
+        return redact(result)
 
     def cleanup_stale(self, *, older_than_days: int | None = None) -> list[str]:
         """Archive stale approved records; never delete records or touch pending ones."""
@@ -692,11 +698,12 @@ def extract_memory_proposals(report: str, *, limit: int = 5) -> list[dict[str, A
 
 
 def _format_entry(item: dict[str, Any]) -> str:
+    safe = _redact_record(item)
     return (
-        f"{item['id']}  [{item['status']}]  [{item['category']}] "
-        f"confidence={item['confidence']:.2f}\n"
-        f"  {item['content']}\n"
-        f"  source={item['source']} · updated={item['updated_at']}"
+        f"{safe['id']}  [{safe['status']}]  [{safe['category']}] "
+        f"confidence={safe['confidence']:.2f}\n"
+        f"  {safe['content']}\n"
+        f"  source={safe['source']} · updated={safe['updated_at']}"
     )
 
 

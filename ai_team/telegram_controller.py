@@ -2223,7 +2223,14 @@ class Controller:
                 self._show_dashboard(chat_id)
             elif command == "/progress":
                 parts = text.split()
-                if len(parts) >= 2 and TASK_ID_RE.fullmatch(parts[1]):
+                if len(parts) >= 2:
+                    if not TASK_ID_RE.fullmatch(parts[1]):
+                        self.api.send(
+                            chat_id,
+                            "Некорректный ID задачи. Используйте /progress без "
+                            "аргумента (обзор) или /progress <10-символьный id>.",
+                        )
+                        return
                     section = parts[2] if len(parts) > 2 and parts[2] in {"stages", "agents", "result"} else "card"
                     if self.progress is None:
                         self.api.send(chat_id, "Прогресс-дашборд недоступен: ошибка инициализации.")

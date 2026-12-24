@@ -832,7 +832,7 @@ def collect(
         report = _build_report(
             root_path, project_path, config_path, state_path, current,
             checks, errors, warnings, ready=False, running=False,
-            unavailable=True,
+            unavailable=True, disk_limit=disk_limit,
         )
         return report
 
@@ -904,7 +904,7 @@ def collect(
     return _build_report(
         root_path, project_path, config_path, state_path, current,
         checks, errors, warnings, ready=ready, running=runtime_running,
-        unavailable=False,
+        unavailable=False, disk_limit=disk_limit,
     )
 
 
@@ -944,6 +944,7 @@ def _build_report(
     ready: bool,
     running: bool,
     unavailable: bool,
+    disk_limit: float = DEFAULT_DISK_LIMIT,
 ) -> dict[str, Any]:
     errors_list = list(errors)
     warnings_list = list(warnings)
@@ -971,9 +972,17 @@ def _build_report(
             "free_bytes": int(usage.free),
             "used_percent": round(100.0 * usage.used / usage.total, 2)
             if usage.total else None,
+            "limit_percent": float(disk_limit),
         }
     except OSError:
         disk = None
+
+    missing = [relative for relative in REQUIRED_FILES if not (root / relative).exists()]
+    if (root / "tests").is_dir():
+        missing.extend(
+            relative for relative in FULL_CHECKOUT_FILES
+            if not (root / relative).exists() and relative not in missing
+        )
 
     return {
         "root": str(root),
@@ -983,6 +992,7 @@ def _build_report(
         "python": f"{sys.version_info.major}.{sys.version_info.minor}",
         "now": datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds"),
         "disk": disk,
+        "missing": missing,
         "state": state,
         "ok": ok,
         "ready": ready,
@@ -1099,6 +1109,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ).expanduser() / "ai-team",
             time.time(), [], [f"internal error: {type(exc).__name__}: {exc}"], [],
             ready=False, running=False, unavailable=False,
+            disk_limit=args.disk_limit,
         )
 
     if args.json:

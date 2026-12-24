@@ -40,6 +40,62 @@ SEARCH_SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__",
                     ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
                     ".next", ".nuxt", ".output", "dist", "build", "coverage"}
 
+# Keep measurement keys (TOKEN_COUNT etc.) but drop credentials whose names
+# end in a secret marker, including generic *_KEY names such as
+# AZURE_STORAGE_ACCOUNT_KEY that the old token/secret regex missed.
+_SENSITIVE_ENV_SUFFIX = re.compile(
+    r"(?:_TOKEN|_SECRET|_PASSWORD|_PASSWD|_CREDENTIAL|_API_KEY|_APIKEY|"
+    r"_ACCESS_KEY|_PRIVATE_KEY|_AUTH_TOKEN|_CLIENT_SECRET|_SESSION_COOKIE|"
+    r"_ACCOUNT_KEY|_STORAGE_KEY|_KEY)$",
+    re.IGNORECASE,
+)
+_SENSITIVE_ENV_EXACT = frozenset({
+    "TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY",
+    "ACCESS_KEY", "PRIVATE_KEY", "AUTH_TOKEN", "CLIENT_SECRET",
+    "SESSION_COOKIE", "CREDENTIAL",
+})
+_SAFE_ENV_KEYS = frozenset({
+    "TOKEN_COUNT", "TOKENS", "INPUT_TOKENS", "OUTPUT_TOKENS", "TOTAL_TOKENS",
+    "TOKEN_USAGE", "TOKEN_BUDGET", "MAX_TOKENS", "MAX_OUTPUT_TOKENS",
+})
+_URL_ENV_KEYS = frozenset({
+    "DATABASE_URL", "DATABASE_URI", "POSTGRES_URL", "POSTGRES_URI",
+    "MYSQL_URL", "MARIADB_URL", "REDIS_URL", "REDIS_URI", "MONGO_URL",
+    "MONGO_URI", "MONGODB_URI", "ELASTICSEARCH_URL", "CONNECTION_STRING",
+    "S3_URL",
+})
+_USERINFO_IN_URL = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+_STRONG_VALUE_SECRET = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{25,}|"
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{15,}|"
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY|"
+    r"Bearer\s+[A-Za-z0-9._~+/=-]{20,}|"
+    r"://[^/\s:@]+:[^/\s@]+@)"
+)
+
+
+def _sanitize_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Remove credentials from the child environment, preserving measurements."""
+    clean: dict[str, str] = {}
+    for key, value in env.items():
+        upper = key.upper()
+        if upper in _SAFE_ENV_KEYS:
+            clean[key] = value
+            continue
+        # Any credentialed URL in the environment is sensitive regardless of
+        # the variable name; keep only explicitly safe measurement keys above.
+        if _USERINFO_IN_URL.search(value):
+            continue
+        if _STRONG_VALUE_SECRET.search(value):
+            continue
+        if upper in _URL_ENV_KEYS and _USERINFO_IN_URL.search(value):
+            continue
+        if upper in _SENSITIVE_ENV_EXACT or _SENSITIVE_ENV_SUFFIX.search(key):
+            continue
+        clean[key] = value
+    return clean
+
 
 def _install_root() -> Path:
     return Path(__file__).resolve().parents[1]
@@ -63,10 +119,7 @@ def _safe_resolve(root: Path, relative: str) -> Path:
 
 def _run_controlled(argv: Sequence[str], cwd: Path, timeout: int) -> tuple[int, str]:
     """Allowlisted argv execution: no shell, sanitized env, capped output."""
-    env = {
-        key: value for key, value in os.environ.items()
-        if not re.search(r"(TOKEN|SECRET|PASSWORD|API_?KEY|CREDENTIAL)", key, re.I)
-    }
+    env = _sanitize_env(os.environ)
     env.setdefault("PYTHONUNBUFFERED", "1")
     install_root = str(_install_root())
     existing = env.get("PYTHONPATH")

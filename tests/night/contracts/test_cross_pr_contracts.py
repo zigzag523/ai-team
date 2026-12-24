@@ -21,7 +21,16 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
+# Optional historical merge; resolved dynamically below when the clone does not
+# contain that local-only SHA.
 STACK_MERGE = "9e61e4097c67d0400b4d8bef29fcb3f26815989c"
+STACK_MARKERS = (
+    "ai_team/skills_v2.py",
+    "ai_team/project_intelligence.py",
+    "ai_team/progress_dashboard.py",
+    "ai_team/team_coordinator.py",
+    "ai_team/model_catalog.py",
+)
 PYTHON = sys.executable
 
 
@@ -29,13 +38,32 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
 
 
+def _resolve_stack_ref(repo: Path) -> str | None:
+    candidates = [STACK_MERGE, "HEAD"]
+    for ref in candidates:
+        if _git(repo, "cat-file", "-t", ref).returncode != 0:
+            continue
+        if ref != STACK_MERGE:
+            if not all(
+                _git(repo, "cat-file", "-e", f"{ref}:{marker}").returncode == 0
+                for marker in STACK_MARKERS
+            ):
+                continue
+        return ref
+    return None
+
+
 @pytest.fixture(scope="module")
 def stack_worktree(tmp_path_factory) -> Path:
-    if _git(REPO, "cat-file", "-t", STACK_MERGE).returncode != 0:
-        pytest.fail(f"stack merge {STACK_MERGE} is missing from the audit clone")
+    stack_ref = _resolve_stack_ref(REPO)
+    if stack_ref is None:
+        pytest.fail(
+            "no integrated stack commit available (neither the pinned merge nor "
+            "a HEAD containing all five PR modules)"
+        )
     root = tmp_path_factory.mktemp("cross-pr")
     worktree = root / "stack"
-    added = _git(REPO, "worktree", "add", "--detach", str(worktree), STACK_MERGE)
+    added = _git(REPO, "worktree", "add", "--detach", str(worktree), stack_ref)
     if added.returncode != 0:
         pytest.fail(f"could not create stack work tree: {added.stderr}")
     try:

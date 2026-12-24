@@ -34,18 +34,7 @@ NOT_TESTED = "NOT_TESTED"
 
 STATUS_ORDER = (PASS, WARNING, NOT_CONFIGURED, NOT_TESTED, FAIL)
 
-# Secrets must never enter the report or the ZIP (C4).
-_SECRET_PATTERNS = (
-    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
-    re.compile(r"ghp_[A-Za-z0-9]{20,}"),
-    re.compile(r"gho_[A-Za-z0-9]{20,}"),
-    re.compile(r"AIza[0-9A-Za-z_-]{30,}"),
-    re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
-    re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b"),  # Telegram bot token
-    re.compile(r"(?i)\b(authorization|bearer)\s+[A-Za-z0-9._-]{20,}"),
-    re.compile(r"(?i)\b(api[_-]?key|token|secret|password)\s*[=:]\s*"
-               r"[\"']?[A-Za-z0-9_./+-]{16,}"),
-)
+from ai_team.secret_scan import SECRET_PATTERNS, redact
 
 
 def _utc_now() -> str:
@@ -53,11 +42,8 @@ def _utc_now() -> str:
 
 
 def _redact(text: str) -> str:
-    """Best-effort scrub of anything key-shaped from report details."""
-    value = str(text)
-    for pattern in _SECRET_PATTERNS:
-        value = pattern.sub("[REDACTED]", value)
-    return value[:1200]
+    """Scrub anything key-shaped from report details using the canonical rules."""
+    return redact(str(text))[:1200]
 
 
 def _run(cmd: list[str], *, cwd: Path | None = None, timeout: int = 60,
@@ -584,7 +570,7 @@ def _env_facts(root: Path) -> dict[str, Any]:
 
 
 def _find_secret(text: str) -> str | None:
-    for pattern in _SECRET_PATTERNS:
+    for pattern in SECRET_PATTERNS:
         match = pattern.search(text)
         if match:
             return match.group(0)[:12] + "…"

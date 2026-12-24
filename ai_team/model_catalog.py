@@ -1828,7 +1828,15 @@ class ModelCatalog:
             data["last_seen_at"] = now
             data["last_checked_at"] = now
             cleared_missing = False
-            if success:
+            if uncertain:
+                # An uncertain execution is always counted, even if a caller
+                # passed success=True; it cannot be treated as verified proof.
+                data["uncertain_results"] = int(data.get("uncertain_results", 0)) + 1
+                data["availability"] = "unknown"
+                data["last_error"] = _safe_text(error, 300) or "uncertain_result"
+                data["last_error_at"] = now
+                cleared_missing = False
+            elif success:
                 data["success_calls"] = int(data.get("success_calls", 0)) + 1
                 data["last_success_at"] = now
                 data["availability"] = "available"
@@ -1839,13 +1847,9 @@ class ModelCatalog:
                 cleared_missing = True
             else:
                 data["error_calls"] = int(data.get("error_calls", 0)) + 1
-                data["uncertain_results"] = int(data.get("uncertain_results", 0)) + (1 if uncertain else 0)
                 data["last_error"] = _safe_text(error, 300)
                 data["last_error_at"] = now
-                if uncertain:
-                    # Do not claim the model is broken; the outcome is unknown.
-                    data["availability"] = "unknown"
-                elif str(error or "").startswith("auth:"):
+                if str(error or "").startswith("auth:"):
                     data["availability"] = "auth_error"
                 elif str(error or "").startswith("billing:"):
                     data["availability"] = "billing_error"

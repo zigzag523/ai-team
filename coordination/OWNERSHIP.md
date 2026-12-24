@@ -143,6 +143,7 @@ This mirror exists so the human-readable OWNERSHIP.md remains complete for valid
 | `tests/test_universal_router.py` | GPT-4 | true | review_only |
 | `tests/test_llm_router_usage.py` | GPT-4 | true | review_only |
 | `tests/test_router_reliability.py` | GPT-4 | true | reserved |
+| `tests/test_router_night_gpt3_regressions.py` | GPT-3 | true | active |
 | `scripts/termux/**` | GPT-6 | true | review_only |
 | `scripts/health_check.py` | GPT-6 | true | review_only |
 | `tests/test_completion_regressions.py` | GPT-6 | true | review_only |

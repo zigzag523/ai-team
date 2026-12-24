@@ -15,7 +15,9 @@ persistence via ``history_sink`` (restart recovery reads the durable sink).
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -246,6 +248,11 @@ class ToolAudit:
             except (TypeError, ValueError):
                 text = str(args)
             payload["arguments"] = redact(text)[:MAX_AUDIT_ARGS_CHARS]
+        # Redact the whole record, not only "arguments": callers/auxiliary
+        # fields (note, error, output metadata) must not bypass the audit
+        # control.  The key-aware redactor also removes credential-shaped
+        # values that are not obvious from the arguments alone.
+        payload = redact(payload)
         payload.setdefault(
             "at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
         line = json.dumps(payload, ensure_ascii=False, default=str)
@@ -259,9 +266,27 @@ class ToolAudit:
 
 
 def os_open_append(path: Path) -> int:
-    import os
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    path = Path(path)
+    if path.is_symlink():
+        raise ToolRuntimeError("Audit log path must not be a symlink.")
+    parent = path.parent
+    if parent.is_symlink() or not parent.is_dir():
+        raise ToolRuntimeError("Audit log directory must be a real directory.")
+    if path.exists():
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ToolRuntimeError("Audit log path must be a regular file.")
+        if info.st_mode & 0o077:
+            os.chmod(path, 0o600)
+    else:
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
+    os.fchmod(fd, 0o600)
     return fd
 
 

@@ -58,6 +58,7 @@ class MockProviderServer:
                             "prompt_tokens": 7,
                             "completion_tokens": 3,
                             "total_tokens": 10,
+                            "prompt_tokens_details": {"cached_tokens": 2},
                         },
                     }) if method == "POST" else (200, {}, {
                         "data": [{"id": "mock-chat-model"}, {"id": "mock-reasoner"}],
@@ -196,6 +197,7 @@ class ProviderPlatformTests(unittest.TestCase):
             self.assertEqual(response.input_tokens, 7)
             self.assertEqual(response.output_tokens, 3)
             self.assertEqual(response.total_tokens, 10)
+            self.assertEqual(response.cached_tokens, 2)
             post = [item for item in server.requests if item["method"] == "POST"][-1]
             self.assertEqual(post["authorization"], "Bearer local-secret")
             self.assertEqual(post["body"]["model"], "mock-chat-model")

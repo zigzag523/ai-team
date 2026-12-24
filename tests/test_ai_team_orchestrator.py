@@ -588,7 +588,7 @@ class OrchestratorTests(unittest.TestCase):
                 with patch("ai_team.router_policy.approved_routes", return_value=[]) as routes, \
                      patch("ai_team.router_cooldowns.route_retry_at") as cooldown, \
                      patch.object(team, "resume_task") as resume, \
-                     patch.object(team.time, "sleep") as sleep:
+                     patch.object(team, "_sleep") as sleep:
                     self.assertEqual(team.watch_task(args), 2)
                     routes.assert_called_once_with(role)
                     cooldown.assert_not_called()
@@ -643,7 +643,7 @@ class OrchestratorTests(unittest.TestCase):
             with patch("ai_team.router_policy.approved_routes", return_value=[route]), \
                  patch("ai_team.router_cooldowns.route_retry_at", side_effect=[1060, None]), \
                  patch.object(team.time, "time", return_value=1000), \
-                 patch.object(team.time, "sleep") as sleep, \
+                 patch.object(team, "_sleep") as sleep, \
                  patch.object(team, "resume_task", side_effect=finish) as resume:
                 self.assertEqual(team.watch_task(args), 0)
                 sleep.assert_called_once_with(62.0)
@@ -1290,7 +1290,7 @@ class OrchestratorTests(unittest.TestCase):
                 root=str(root), poll_seconds=15, max_wait_hours=0,
                 workers=2, codex_bin="codex", timeout=10,
             )
-            with patch.object(team.time, "sleep", side_effect=KeyboardInterrupt):
+            with patch.object(team, "_sleep", side_effect=KeyboardInterrupt):
                 result = team.watch_all_task(args)
             self.assertEqual(130, result)
             store = team.TaskStore(root)

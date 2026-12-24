@@ -64,3 +64,60 @@ class SkillsV2Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def _write_skill(root: Path, name: str, *, body: str = "Body\n", extra_meta: str = "") -> Path:
+    directory = root / name
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text(
+        f"---\nid: {name}\nname: {name}\ndescription: test skill\nversion: 1.0.0\n"
+        f'roles: ["coder"]\ntriggers: ["{name}"]\n{extra_meta}---\n{body}',
+        encoding="utf-8",
+    )
+    return directory
+
+
+def test_duplicate_skill_id_across_roots_is_rejected(tmp_path: Path):
+    import pytest
+
+    first = tmp_path / "a"
+    second = tmp_path / "b"
+    _write_skill(first, "dup-skill")
+    _write_skill(second, "dup-skill")
+    with pytest.raises(SkillError, match="Duplicate skill id"):
+        SkillRegistryV2([first, second]).discover()
+
+
+def test_selected_render_never_exceeds_max_chars_and_is_truncated(tmp_path: Path):
+    root = tmp_path / "skills"
+    _write_skill(root, "long-skill", body="A" * 5000 + "\n")
+    registry = SkillRegistryV2([root])
+    selected = registry.select("long-skill task", "coder", limit=1, max_chars=512)
+    assert selected
+    rendered = registry.render(selected)
+    assert len(rendered) <= 512
+    assert "обрезано" in selected[0].body
+
+
+def test_oversized_or_invalid_evals_are_rejected(tmp_path: Path):
+    import json
+    import pytest
+
+    root = tmp_path / "skills"
+    directory = _write_skill(root, "eval-skill")
+    (directory / "evals.json").write_text(
+        json.dumps([{"input": "x", "expect_all": ["y"] * 100}]),
+        encoding="utf-8",
+    )
+    with pytest.raises(SkillError, match="expect_all"):
+        SkillRegistryV2([root]).discover()
+
+
+def test_non_regular_file_in_skill_is_rejected(tmp_path: Path):
+    import os
+    import pytest
+
+    root = tmp_path / "skills"
+    directory = _write_skill(root, "fifo-skill")
+    os.mkfifo(directory / "pipe.txt")
+    with pytest.raises(SkillError, match="non-regular"):
+        SkillRegistryV2([root]).discover()

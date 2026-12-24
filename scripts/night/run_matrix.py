@@ -38,6 +38,26 @@ def _sha(repo: Path, ref: str) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+def _stack_markers_present(repo: Path, ref: str) -> bool:
+    """True when the commit already contains all five PR implementations."""
+    markers = (
+        "ai_team/skills_v2.py",
+        "ai_team/project_intelligence.py",
+        "ai_team/progress_dashboard.py",
+        "ai_team/team_coordinator.py",
+        "ai_team/model_catalog.py",
+    )
+    if not _sha(repo, ref):
+        return False
+    return all(
+        subprocess.run(
+            ["git", "-C", str(repo), "cat-file", "-e", f"{ref}:{marker}"],
+            capture_output=True, check=False,
+        ).returncode == 0
+        for marker in markers
+    )
+
+
 def build_stack(repo: Path, refs: list[str], work_root: Path) -> str:
     """Merge the PR heads in a throw-away work tree and return the merge commit."""
     work_root.mkdir(parents=True, exist_ok=True)
@@ -140,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
                                                 "14f8391a47a9278a1ebfd20d54084badbd8d5d61,"
                                                 "ceed9bd644c87066a8c844f43ea492d64967b5ff,"
                                                 "214f4ac13475d30483c1886dbb8c6a66517c255b,"
-                                                "ab6bb28f18c80a6c8767c9c471054dd74c1dc171")
+                                                "2ae2f4cb017010a6bc933ee77c4cfd3c2ddd2307")
     parser.add_argument("--json", action="store_true", help="print the aggregate JSON to stdout")
     args = parser.parse_args(argv)
 
@@ -152,12 +172,19 @@ def main(argv: list[str] | None = None) -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import profiles as profiles_module  # noqa: E402
 
-    # Ensure the stack ref exists; build it when asked or when auto and missing.
-    stack_ref = profiles_module.STACK_REF
+    # Ensure the stack ref exists; use an integrated commit when available,
+    # otherwise build the merge from the pinned PR refs.
+    stack_ref = getattr(profiles_module, "STACK_REF", "") or ""
     if "stack" in requested and args.stack != "skip":
-        if args.stack == "build" or not _sha(repo, stack_ref):
+        if args.stack == "build":
             stack_ref = build_stack(repo, args.stack_refs.split(","), Path(tempfile.gettempdir()) / "night-qa-stack")
             print(f"stack built: {stack_ref}", file=sys.stderr)
+        elif not (stack_ref and _sha(repo, stack_ref)):
+            if _stack_markers_present(repo, "HEAD"):
+                stack_ref = "HEAD"
+            else:
+                stack_ref = build_stack(repo, args.stack_refs.split(","), Path(tempfile.gettempdir()) / "night-qa-stack")
+                print(f"stack built: {stack_ref}", file=sys.stderr)
 
     results: list[dict[str, Any]] = []
     for profile_id in requested:

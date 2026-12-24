@@ -217,6 +217,7 @@ class AdapterError(ProviderPlatformError):
         generation_id: str | None = None,
         rate_limits: dict[str, Any] | None = None,
         finish_reason: str | None = None,
+        not_sent: bool = False,
     ) -> None:
         # A custom adapter must never leak a credential-shaped message: replace
         # it wholesale instead of trying to redact parts of it.
@@ -235,6 +236,9 @@ class AdapterError(ProviderPlatformError):
         self.generation_id = _safe_diag_text(generation_id, 80)
         self.rate_limits = _safe_rate_limits(rate_limits)
         self.finish_reason = _safe_diag_text(finish_reason, 80)
+        # Positive proof that no provider request bytes were transmitted.
+        # Adapter-supplied errors default to False; category alone is not proof.
+        self.not_sent = not_sent is True
 
     @property
     def request_id(self) -> str | None:
@@ -303,6 +307,7 @@ class ProviderResponse:
     tool_calls: tuple[Mapping[str, Any], ...] = ()
     # Original provider message fragment, preserved for debugging (capped).
     raw: Mapping[str, Any] | None = None
+    cached_tokens: int | None = None
 
 
 class SecretResolver(ABC):
@@ -560,7 +565,10 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         body: dict[str, Any] | None, timeout: int, *, sent: bool,
     ) -> dict[str, Any]:
         if body is not None and contains_secret_in_payload(body):
-            raise AdapterError("Request payload looks like it contains a secret.", category="secret_guard")
+            raise AdapterError(
+                "Request payload looks like it contains a secret.",
+                category="secret_guard", not_sent=True,
+            )
         data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
@@ -624,6 +632,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 "Provider request timed out; remote completion may be unknown."
                 if category == "timeout_uncertain" else "Provider network request failed.",
                 category=category, transient=True, uncertain_result=uncertain,
+                not_sent=(category == "network" and uncertain is False),
                 error_type=type(transport_cause).__name__,
             ) from None
         except UnicodeDecodeError:
@@ -667,16 +676,25 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         opener: Callable, model: ModelSpec, *, dispatch_guard: Callable[[], bool] | None = None,
     ) -> ProviderResponse:
         if "chat" not in model.capabilities:
-            raise AdapterError("Selected model is not declared as chat-capable.", category="incompatible_model")
+            raise AdapterError(
+                "Selected model is not declared as chat-capable.",
+                category="incompatible_model", not_sent=True,
+            )
         if dispatch_guard is not None:
             # Final owner/provider/role revalidation immediately before the
             # network send; a denial stops the request before any HTTP call.
             try:
                 allowed = dispatch_guard()
             except Exception:
-                raise AdapterError("Paid dispatch guard failed; request blocked.", category="dispatch_denied") from None
+                raise AdapterError(
+                    "Paid dispatch guard failed; request blocked.",
+                    category="dispatch_denied", not_sent=True,
+                ) from None
             if allowed is False:
-                raise AdapterError("Dispatch guard denied the request.", category="dispatch_denied")
+                raise AdapterError(
+                    "Dispatch guard denied the request.",
+                    category="dispatch_denied", not_sent=True,
+                )
         messages: list[dict[str, Any]] = []
         has_images = False
         if request.messages:
@@ -784,6 +802,13 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         def token_count(value: Any) -> int | None:
             return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
+        details = usage.get("prompt_tokens_details")
+        cached_tokens = (
+            token_count(details.get("cached_tokens")) if isinstance(details, dict) else None
+        )
+        inp_count = token_count(inp)
+        if cached_tokens is not None and inp_count is not None and cached_tokens > inp_count:
+            cached_tokens = None
         request_id = response.get("id")
         if not isinstance(request_id, str) or len(request_id) > 160:
             request_id = None
@@ -798,6 +823,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         return ProviderResponse(
             content, token_count(inp), token_count(out), token_count(total),
             finish, request_id, tool_calls=tool_calls, raw=raw_message,
+            cached_tokens=cached_tokens,
         )
 
     @staticmethod
@@ -1557,6 +1583,7 @@ class ProviderRegistry:
                 "Provider adapter failed without a safe diagnostic.",
                 category=category, transient=uncertain or category == "network",
                 uncertain_result=uncertain, error_type=type(exc).__name__,
+                not_sent=(category == "network" and uncertain is False),
             )
             wrapped.provider = provider_id
             wrapped.model = request.model

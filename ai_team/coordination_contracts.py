@@ -26,6 +26,7 @@ import re
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from pathlib import PurePosixPath
 from typing import Any, Iterable, Mapping, Sequence
 
 SCHEMA_VERSION = 1
@@ -50,13 +51,19 @@ EVENT_TYPES = frozenset(
         "task.planned",
         "task.plan_validated",
         "task.queued",
+        "task.started",
         "task.dispatched",
         "task.blocked",
         "task.retrying",
         "task.recovered",
         "task.completed",
         "task.partially_completed",
+        "task.failed",
         "task.cancelled",
+        "task.stage_started",
+        "task.stage_completed",
+        "task.stage_skipped",
+        "task.stage_failed",
         "agent.started",
         "agent.progress",
         "agent.waiting",
@@ -89,6 +96,78 @@ SECRET_MARKERS = (
     "xoxb-", "xoxp-", "BEGIN PRIVATE KEY", "BEGIN RSA PRIVATE KEY",
     "AI_KEY=", "api_key=", "apikey=", "token=", "password=",
 )
+
+# Conservative write-protection for plan scopes.  These are paths a coordinator
+# must never hand to an executor as writable scope, even if a caller asks for
+# them.  Read-only analysis tasks carry no paths, so they are unaffected.
+PROTECTED_PATH_PARTS = frozenset({
+    ".ssh", ".gnupg", ".aws", ".kube", "secret_store", "cookies",
+    "sessions", "private_logs", "logs",
+})
+PROTECTED_PATH_PATTERNS = frozenset({
+    ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks",
+    "id_rsa*", "id_ed25519*", "*.ppk", "*.sqlite", "*.sqlite3", "*.db",
+    "*.log", "*.secret", "*secret*", "*credential*", "*token*",
+    "llm_router.py", "AGENTS.md",
+    "ai_team/dispatcher.py", "ai_team/task_store.py", "ai_team/supervisor.py",
+    "ai_team/provider_platform.py", "ai_team/agent_result.py",
+    "ai_team/skills.py", "ai_team/telegram_controller.py",
+    "ai_team/router_policy.py", "ai_team/router_budget.py",
+    "ai_team/router_cooldowns.py", "ai_team/model_catalog.py",
+    "ai_team/quota_ledger.py", "ai_team/smart_model_manager.py",
+    "ai_team/router_adapter.py", "ai_team/model_events.py",
+    "ai_team/model_report.py", "ai_team/model_cli.py",
+    "ai_team/telegram_model_bridge.py", "ai_team/progress_dashboard.py",
+    "ai_team/project_intelligence.py", "ai_team/runtime_monitor.py",
+    "ai_team/tool_runtime.py", "ai_team/tool_checkpoint.py",
+    "ai_team/project_memory.py", "ai_team/worktree_result.py",
+    "ai_team/admission.py", "ai_team/research_brief.py",
+    "ai_team/skills_v2.py", "ai_team/worktree_lifecycle.py",
+    ".codex/tools/**", "coordination/**", "skills/**",
+})
+
+
+def _path_matches_pattern(path: str, pattern: str) -> bool:
+    if pattern.endswith("/**"):
+        prefix = pattern[:-3].rstrip("/")
+        return path == prefix or path.startswith(prefix + "/")
+    if "*" in pattern or "?" in pattern:
+        import fnmatch
+
+        return fnmatch.fnmatchcase(path, pattern)
+    return path == pattern
+
+
+def is_protected_path(path: str) -> bool:
+    """True when *path* must not be writable coordinator scope."""
+    if not isinstance(path, str) or not path.strip():
+        return False
+    normalized = path.strip()
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    normalized = normalized.lstrip("/")
+    parts = PurePosixPath(normalized).parts
+    if any(part in PROTECTED_PATH_PARTS for part in parts):
+        return True
+    return any(_path_matches_pattern(normalized, pattern) for pattern in PROTECTED_PATH_PATTERNS)
+
+
+SECRET_TEXT_RE = re.compile(
+    r"(?i)(?:\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AKIA[0-9A-Z]{16}|xox[bap]-[A-Za-z0-9-]{10,}|BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY\b)"
+    r"|(?:\b(?:API[_-]?KEY|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|SECRET|PASSWORD|PRIVATE[_-]?KEY)"
+    r"\b\s*[:=]\s*['\"]?[^\s'\"]{12,}))"
+)
+
+
+def contains_secret_like_text(value: str) -> bool:
+    """Fail-closed check for secrets/secret-looking values in plan text."""
+    if not isinstance(value, str):
+        return False
+    lowered = value.casefold()
+    if any(marker.casefold() in lowered for marker in SECRET_MARKERS):
+        return True
+    return SECRET_TEXT_RE.search(value) is not None
 
 MAX_MESSAGE_CHARS = 600
 MAX_SUMMARY_CHARS = 2400
@@ -469,6 +548,10 @@ class Plan:
             errors.append(("goal", "не может быть пустым"))
         if not isinstance(self.expected_result, str) or not self.expected_result.strip():
             errors.append(("expected_result", "не может быть пустым"))
+        if contains_secret_like_text(self.goal):
+            errors.append(("goal", "секретные данные в цели плана запрещены"))
+        if contains_secret_like_text(self.expected_result):
+            errors.append(("expected_result", "секретные данные в ожидаемом результате запрещены"))
         if not self.subtasks:
             errors.append(("subtasks", "план не содержит подзадач"))
             return errors
@@ -506,6 +589,17 @@ class Plan:
                 errors.append((f"{prefix}.description", "не может быть пустым"))
             if not subtask.expected_result.strip():
                 errors.append((f"{prefix}.expected_result", "не может быть пустым"))
+            for field_name, value in (
+                (f"{prefix}.title", subtask.title),
+                (f"{prefix}.description", subtask.description),
+                (f"{prefix}.expected_result", subtask.expected_result),
+            ):
+                if contains_secret_like_text(value):
+                    errors.append((field_name, "секретные данные в подзадаче запрещены"))
+            for criterion_index, criterion in enumerate(subtask.acceptance_criteria):
+                if contains_secret_like_text(criterion.description):
+                    errors.append((f"{prefix}.acceptance_criteria[{criterion_index}].description",
+                                   "секретные данные в критерии приёмки запрещены"))
             if not subtask.acceptance_criteria:
                 errors.append((f"{prefix}.acceptance_criteria", "нужен критерий приёмки"))
             if not 0 <= subtask.max_repair_cycles <= self.constraints.max_repair_cycles:
@@ -907,6 +1001,8 @@ class EventEnvelope:
             errors.append(("message", "должна быть строкой"))
         if len(self.message) > MAX_MESSAGE_CHARS:
             errors.append(("message", f"слишком длинное (максимум {MAX_MESSAGE_CHARS})"))
+        if contains_secret_like_text(self.message):
+            errors.append(("message", "секретные данные в сообщении запрещены (используйте publish_safe/redact_text)"))
         if self.prev_event_id is not None and not isinstance(self.prev_event_id, str):
             errors.append(("prev_event_id", "должен быть строкой или null"))
         if self.model is not None and (not isinstance(self.model, str) or len(self.model) > 200):
@@ -928,7 +1024,7 @@ def redact_text(text: str, *, limit: int = 2000) -> str:
     """Best-effort redaction for free-form text embedded in logs/events."""
     if not isinstance(text, str):
         return ""
-    redacted = text
+    redacted = SECRET_TEXT_RE.sub("[REDACTED]", text)
     for marker in ("sk-", "ghp_", "github_pat_", "AKIA"):
         if marker in redacted:
             redacted = redacted.replace(marker, "[REDACTED]")

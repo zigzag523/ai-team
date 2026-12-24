@@ -459,9 +459,17 @@ class TaskSupervisor:
         *,
         now: float | None = None,
     ) -> list[RecoveryPlan]:
-        """Rebuild recovery plans from a batch of observations (restart-safe)."""
+        """Rebuild recovery plans from a batch of observations (restart-safe).
+
+        Observations may be duplicated (re-read heartbeat journal, retried
+        batch).  Exactly one plan is emitted per task; when duplicate
+        observations disagree, the least-permissive plan wins so a duplicate
+        can never weaken a manual-review requirement or double-execute work.
+        """
         now = self._clock() if now is None else float(now)
-        plans: list[RecoveryPlan] = []
+        priority = {"none": 0, "resume": 1, "retry": 2, "manual": 3, "reassign": 2}
+        plans: dict[str, RecoveryPlan] = {}
+        order: list[str] = []
         for item in observations:
             task_id = str(item.get("task_id", ""))
             if not task_id:
@@ -477,12 +485,18 @@ class TaskSupervisor:
                 now=now,
                 attempt=int(item.get("attempt", 0)),
             )
-            plans.append(self.recovery_plan(
+            plan = self.recovery_plan(
                 task_id,
                 view=view,
                 attempt=int(item.get("attempt", 0)),
                 max_attempts=int(item.get("max_attempts", self.config.max_attempts)),
                 error=str(item.get("error", "")),
                 checkpoint_available=bool(item.get("checkpoint_available", False)),
-            ))
-        return plans
+            )
+            existing = plans.get(task_id)
+            if existing is None:
+                plans[task_id] = plan
+                order.append(task_id)
+            elif priority.get(plan.action, 0) > priority.get(existing.action, 0):
+                plans[task_id] = plan
+        return [plans[task_id] for task_id in order]

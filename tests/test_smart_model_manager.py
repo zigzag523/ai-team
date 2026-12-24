@@ -58,6 +58,17 @@ class ScriptedRunner:
                 model=route.model_id,
                 retry_after=300,
             )
+        if behavior == "router429":
+            # Simulate the production adapter: ModelRouter already marked the
+            # cooldown before the exception reaches the manager.
+            from ai_team.router_cooldowns import mark_route_failed
+
+            mark_route_failed(route.provider_id, route.model_id, 429, 300)
+            raise RouterRateLimitError(
+                provider=route.provider_id,
+                model=route.model_id,
+                retry_after=300,
+            )
         if behavior == "auth":
             raise RouterAuthError("bad credentials")
         if behavior == "uncertain":
@@ -790,3 +801,19 @@ def test_completion_event_bridge_redaction_idempotency_and_bounds(tmp_path: Path
     assert len(bounded_status) <= 10
     from ai_team.model_report import render_catalog_summary
     assert len(render_catalog_summary(catalog, limit=5)) <= 5
+
+
+def test_router_already_marked_cooldown_is_not_double_counted(tmp_path: Path) -> None:
+    import json
+    import os
+    from ai_team.router_cooldowns import route_key
+
+    catalog, ledger, manager, runner = build_env(tmp_path)
+    runner.behaviors = {("free-a", "m-a1"): "router429", ("free-a", "m-a2"): "ok"}
+    result = manager.complete(request(), runner)
+    assert result.route.key == ("free-a", "m-a2")
+    cooldown_path = Path(os.environ["XDG_STATE_HOME"]) / "ai-team" / "router-cooldowns.json"
+    data = json.loads(cooldown_path.read_text(encoding="utf-8"))
+    entry = data["routes"][route_key("free-a", "m-a1")]
+    # A single 429 (even marked by Router) must not advance backoff twice.
+    assert entry["failures"] == 1

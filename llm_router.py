@@ -504,7 +504,8 @@ class BudgetLedger:
 
     def settle(self, reservation: str, actual_tokens: int | None, status: str,
                finish_reason: str | None = None, *, actual_cost_usd: float | None = None,
-               error_category: str | None = None, error_status: int | None = None) -> None:
+               error_category: str | None = None, error_status: int | None = None,
+               cached_tokens: int | None = None) -> None:
         if not isinstance(reservation, str) or not reservation or len(reservation) > 120:
             raise ValueError("reservation id must be a non-empty string up to 120 characters.")
         if not isinstance(status, str) or not re.fullmatch(r"[a-z_]{1,40}", status):
@@ -531,6 +532,12 @@ class BudgetLedger:
                 return
             event["status"] = status
             event["tokens"] = None if actual_tokens is None else max(0, int(actual_tokens))
+            if (
+                isinstance(cached_tokens, int)
+                and not isinstance(cached_tokens, bool)
+                and 0 <= cached_tokens <= MAX_LEDGER_TOKENS
+            ):
+                event["cached_tokens"] = cached_tokens
             if isinstance(error_category, str) and re.fullmatch(r"[a-z_]{1,40}", error_category):
                 event["error_category"] = error_category
             if isinstance(error_status, int) and not isinstance(error_status, bool) and 100 <= error_status <= 599:
@@ -761,9 +768,13 @@ class ProviderError(Exception):
     generation_id: str | None = None
     rate_limits: dict = field(default_factory=dict)
     model: str | None = None
+    # Positive proof that the provider request was not transmitted. Absence
+    # of uncertainty alone is never sufficient to release a reservation.
+    not_sent: bool = False
 
     def __post_init__(self):
         self.uncertain_result = self.uncertain_result is True
+        self.not_sent = self.not_sent is True
         self.retry_after = _safe_retry_after_seconds(self.retry_after)
         self.status = self.status if isinstance(self.status, int) and not isinstance(self.status, bool) else None
         self.provider_name = _safe_diag_value(self.provider_name, 80)
@@ -932,6 +943,8 @@ class Result:
     attempts: int
     # Normalized tool calls requested by the model (empty in text mode).
     tool_calls: tuple = ()
+    # Provider-reported cached prompt tokens (None when not reported).
+    cached_tokens: int | None = None
 
 
 def _content_to_text(value) -> str:
@@ -1089,7 +1102,8 @@ class ModelRouter:
     def _post_json(self, url: str, headers: dict, payload: dict, timeout: int, provider: str) -> dict:
         if contains_secret_in_payload(payload):
             raise ProviderError(
-                provider, "сериализуемый payload содержит текст, похожий на секрет; запрос не отправлен"
+                provider, "сериализуемый payload содержит текст, похожий на секрет; запрос не отправлен",
+                not_sent=True,
             )
         request = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
         try:
@@ -1173,6 +1187,7 @@ class ModelRouter:
             raise ProviderError(
                 provider, message, True,
                 category=category, uncertain_result=uncertain,
+                not_sent=(category == "network" and uncertain is False),
                 error_type=error_type,
             ) from None
         except (TimeoutError, OSError, http.client.HTTPException) as exc:
@@ -1187,6 +1202,7 @@ class ModelRouter:
             raise ProviderError(
                 provider, message, True,
                 category=category, uncertain_result=uncertain,
+                not_sent=(category == "network" and uncertain is False),
                 error_type=error_type,
             ) from None
         except UnicodeDecodeError:
@@ -1203,13 +1219,13 @@ class ModelRouter:
             ) from None
 
     def _call_legacy(self, provider: str, model: str, prompt: str, system: str, max_output: int, timeout: int,
-                     messages: Sequence[Mapping[str, Any]] | None = None) -> tuple[str, int | None, int | None, int | None]:
+                     messages: Sequence[Mapping[str, Any]] | None = None) -> tuple[str, int | None, int | None, int | None, int | None]:
         meta = PROVIDERS[provider]
         key = self.keys.get(meta["key"])
         if not key:
             raise ProviderError(
                 provider, "API-ключ не настроен", category="provider_configuration",
-                error_type="MissingCredentials",
+                error_type="MissingCredentials", not_sent=True,
             )
         if meta["kind"] == "gemini":
             if messages:
@@ -1236,6 +1252,8 @@ class ModelRouter:
             inp = _usage_count(usage.get("promptTokenCount"))
             out = _usage_count(usage.get("candidatesTokenCount"))
             total = _usage_count(usage.get("totalTokenCount"))
+            cached = _usage_count(usage.get("cachedContentTokenCount"))
+            cached = cached if cached is not None and (inp is None or cached <= inp) else None
 
             for candidate in candidates:
                 if not isinstance(candidate, dict):
@@ -1245,7 +1263,7 @@ class ModelRouter:
                     continue
                 candidate_text = _content_to_text(candidate_content.get("parts", []))
                 if candidate_text.strip():
-                    return candidate_text, inp, out, total
+                    return candidate_text, inp, out, total, cached
 
             reasons = [
                 reason
@@ -1296,6 +1314,9 @@ class ModelRouter:
         inp = _usage_count(usage.get("prompt_tokens"))
         out = _usage_count(usage.get("completion_tokens"))
         total = _usage_count(usage.get("total_tokens"))
+        details = usage.get("prompt_tokens_details")
+        cached = _usage_count(details.get("cached_tokens")) if isinstance(details, dict) else None
+        cached = cached if cached is not None and (inp is None or cached <= inp) else None
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
             raise ProviderError(
@@ -1318,7 +1339,7 @@ class ModelRouter:
                 input_tokens=inp, output_tokens=out, total_tokens=total,
                 finish_reason=finish_reason,
             )
-        return text, inp, out, total
+        return text, inp, out, total, cached
 
     def _paid_authorize_paid(self, role: str | None, allow_paid: bool) -> Callable[[], bool]:
         """Build the final paid-authorization callback for one dynamic route.
@@ -1377,7 +1398,7 @@ class ModelRouter:
             dynamic_ids = set()
         if provider not in dynamic_ids:
             try:
-                text, inp, out, total = self._call_legacy(
+                text, inp, out, total, cached = self._call_legacy(
                     provider, model, prompt, system, max_output, timeout,
                     messages=messages)
             except ProviderError as exc:
@@ -1388,7 +1409,7 @@ class ModelRouter:
                 raise
             # Legacy providers never receive tools (routing rejects them
             # earlier); no hidden text-model fallback exists.
-            return text, inp, out, total, ()
+            return text, inp, out, total, (), cached
         # Dynamic-provider dispatch (PR #26): re-validate the live provider
         # definition and, for paid routes, the persisted role authorization
         # at the final boundary. A Registry whose complete() does not expose
@@ -1407,20 +1428,21 @@ class ModelRouter:
             if isinstance(definition, Mapping):
                 if definition.get("enabled") is not True:
                     raise ProviderError(
-                        provider, "provider is disabled", category="provider_configuration"
+                        provider, "provider is disabled",
+                        category="provider_configuration", not_sent=True,
                     )
                 billing = definition.get("billing_type", "unknown")
                 if billing == "paid" and definition.get("allow_paid") is not True:
                     raise ProviderError(
                         provider,
                         "paid provider approval is not currently enabled",
-                        category="permission_denied",
+                        category="permission_denied", not_sent=True,
                     )
                 if billing not in {"free", "paid"}:
                     raise ProviderError(
                         provider,
                         "billing type is unknown or unsupported",
-                        category="provider_configuration",
+                        category="provider_configuration", not_sent=True,
                     )
                 _model_fn = getattr(self.provider_registry, "model", None)
                 if callable(_model_fn):
@@ -1449,7 +1471,7 @@ class ModelRouter:
                     raise ProviderError(
                         provider,
                         "ProviderRegistry lacks final paid authorization callback support",
-                        category="permission_denied",
+                        category="permission_denied", not_sent=True,
                     )
                 if effective_authorize is None:
                     if authorize_paid is None and role is not None:
@@ -1461,7 +1483,7 @@ class ModelRouter:
             raise
         except ProviderPlatformError as exc:
             raise ProviderError(
-                provider, str(exc), False, category="provider_configuration"
+                provider, str(exc), False, category="provider_configuration", not_sent=True
             ) from None
         try:
             result = self.provider_registry.complete(
@@ -1476,11 +1498,13 @@ class ModelRouter:
                 authorize_paid=effective_authorize,
             )
             return (result.text, result.input_tokens, result.output_tokens,
-                    result.total_tokens, tuple(getattr(result, "tool_calls", ()) or ()))
+                    result.total_tokens, tuple(getattr(result, "tool_calls", ()) or ()),
+                    getattr(result, "cached_tokens", None))
         except AdapterError as exc:
             raise ProviderError(
                 provider, str(exc), exc.transient, exc.status, exc.retry_after,
                 exc.category, uncertain_result=exc.uncertain_result,
+                not_sent=exc.not_sent is True,
                 provider_name=getattr(exc, "provider_name", None),
                 provider_code=getattr(exc, "provider_code", None),
                 error_type=getattr(exc, "error_type", None),
@@ -1675,6 +1699,11 @@ class ModelRouter:
                     rejection_reasons.append(f"{provider}: paid route requires provider approval and allow_paid=True")
                     continue
                 spec = self.provider_registry.model(provider, model)
+                if getattr(spec, "connection_state", "configured") == "unavailable":
+                    rejection_reasons.append(
+                        f"{provider}/{model}: provider connection is unavailable"
+                    )
+                    continue
                 missing = required - set(spec.capabilities)
                 if missing:
                     rejection_reasons.append(
@@ -1767,8 +1796,21 @@ class ModelRouter:
             if provider in dynamic_ids:
                 try:
                     definition = self.provider_registry.provider(provider)
-                    # Pre-dispatch key availability check (secret resolution).
+                    # Resolve credentials, then re-read provider/model state.
+                    # Health can change while a SecretResolver is running; an
+                    # unavailable route must stop before budget reservation or
+                    # transport dispatch.
                     self.provider_registry._api_key(definition)
+                    definition = self.provider_registry.provider(provider)
+                    spec = self.provider_registry.model(provider, model)
+                    if (
+                        definition.get("connection_state") == "unavailable"
+                        or getattr(spec, "connection_state", "configured") == "unavailable"
+                    ):
+                        failures.append(
+                            f"{provider}/{model}: provider connection became unavailable before dispatch"
+                        )
+                        continue
                 except ProviderPlatformError as exc:
                     # Configuration/key resolution failure is recorded without
                     # forwarding the exception text or any secret-shaped value.
@@ -1852,13 +1894,18 @@ class ModelRouter:
                     break
                 attempts += 1
                 try:
-                    text, inp, out, total, tool_calls = self._call(
+                    call_result = self._call(
                         provider, model, prompt, system, route_output, timeout, required,
                         allow_paid=(billing == "paid"),
                         authorize_paid=authorize_paid,
                         messages=messages,
                         tools=tools,
                     )
+                    if len(call_result) >= 6:
+                        text, inp, out, total, tool_calls, cached = call_result[:6]
+                    else:
+                        text, inp, out, total, tool_calls = call_result[:5]
+                        cached = None
                     if not text.strip() and not tool_calls:
                         raise ProviderError(
                             PROVIDERS.get(provider, {}).get("label", provider),
@@ -1877,7 +1924,8 @@ class ModelRouter:
                         )
                     actual_cost = spec.cost_usd(inp, out) if spec is not None else None
                     self.ledger.settle(
-                        reservation, actual, "success", actual_cost_usd=actual_cost
+                        reservation, actual, "success", actual_cost_usd=actual_cost,
+                        cached_tokens=cached,
                     )
                     if callable(mark_route_success):
                         try:
@@ -1885,7 +1933,7 @@ class ModelRouter:
                         except Exception:
                             pass
                     return Result(text, provider, model, inp, out, total, attempts,
-                                  tool_calls=tool_calls)
+                                  tool_calls=tool_calls, cached_tokens=cached)
                 except ProviderError as exc:
                     if getattr(exc, "model", None) is None:
                         exc.model = _safe_diag_value(model, 120)
@@ -1901,10 +1949,18 @@ class ModelRouter:
                     actual = _reported_usage_total(
                         exc.input_tokens, exc.output_tokens, exc.total_tokens
                     )
-                    self.ledger.settle(
-                        reservation, actual, "failed", finish_reason=exc.finish_reason,
-                        error_category=exc.category, error_status=exc.status,
-                    )
+                    if (
+                        exc.not_sent is True
+                        and exc.status is None
+                        and exc.uncertain_result is not True
+                        and not is_uncertain_router_error(exc)
+                    ):
+                        self.ledger.release(reservation, reason="not_sent")
+                    else:
+                        self.ledger.settle(
+                            reservation, actual, "failed", finish_reason=exc.finish_reason,
+                            error_category=exc.category, error_status=exc.status,
+                        )
                     failures.append(f"{provider}: {exc}")
                     last_provider_error = exc
                     classified = classify_router_error(exc)

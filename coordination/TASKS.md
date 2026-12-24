@@ -465,3 +465,26 @@ These records are canonical in `state.json`; this page is the human-readable boa
 - PR #69 (`integration/audit-fixes`, head `6546ff5aaf2680968b70c2756e62e88644e63e05`) has 29 commits and 34 files; it aggregates the P0/P1/P2 component PRs #57–68 and is an integration snapshot, not a second implementation of them.
 - PRs #70–73 are separate one-commit branches from main `7c800d5a...`; none is merged and none is part of main. They are frozen for GPT-2 review; TRACK-PR-070/071/072 and NIGHT-GPT5-MODELS-001 record their ownership/status.
 - Safe order and dependency map: `INTEGRATION_ORDER.md`.
+
+
+## 2026-12-24 board reconciliation (supersedes earlier rows where they conflict)
+
+- **NIGHT-GPT1-COORD-001:** `done`; PR #46 merged as `9594b4ee3d703aa985d88e29113932154a413682` (2026-12-23T17:39:01Z); lock released.
+- **COORD-001:** remains `review` (umbrella record); PR #46 is merged.
+- **NIGHT-GPT2-ARCH-001:** `review`, PR #86 at `6ec54450cea29bdda34411812f020b1cfef42d8c`.
+- **NIGHT-GPT3-ROUTER-001:** `review`, PR #91 at `7b8ba5961a7ac6fdf31ede9397fbface65d5b1e4`; `tests/test_router_night_gpt3_regressions.py` added to allowed scope and GPT-3 ownership.
+- **NIGHT-GPT4-QA-001:** `review`, PR #93 at `0836e08bec608c10a59b21afb5139412b616e32d`; allowed scope expanded to the PR's 14 files.
+- **NIGHT-GPT5-MODELS-001:** `review`, PR #73 live head `2ae2f4cb017010a6bc933ee77c4cfd3c2ddd2307` (3 commits, 16 files).
+- **NIGHT-GPT6-TERMUX-001:** `review`, PR #92 at `db7735a4b49cc06bc4bae9cfa203cd69fa3aea0b`.
+- **TRACK-PR-070/071/072:** remain open/frozen tracking records; PRs #70/#71/#72 are unchanged on their branches.
+
+### AUDIT-INTEGRATION-001 — Independent integration audit of open PRs and main
+
+- **Priority / assignee / status:** P1 / GPT-1 / `review`
+- **Expected result:** Audit the current main and all open night PRs without creating or expecting GitHub Actions; fix verified P0-P2 defects with regression tests and submit one integration PR.
+- **Allowed scope:** `coordination/**` (PR diff spans existing owners' scopes because it integrates their open PRs; ownership disposition is deferred to GPT-2 as documented in STATUS.md).
+- **Forbidden scope:** `llm_router.py`, `.codex/tools/ai_team_orchestrator.py`, `.github/workflows/**` (the branch contains no workflow changes).
+- **Dependencies:** none.
+- **Branch / commit / PR:** [`audit/integration-fixes-2026-12-24`](https://github.com/zigzag523/ai-team/tree/audit/integration-fixes-2026-12-24) / pending final audit commit / PR link recorded in the audit report and PR_INVENTORY.md.
+- **Last updated:** 2026-12-24T01:50:00Z.
+- **Notes:** Merges #69-#73/#86/#91-#93 into the audit branch, applies the audit fixes and regression tests; does not modify contributors' branches/PRs, does not merge to main and does not touch `.github/workflows/`.

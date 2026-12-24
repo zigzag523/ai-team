@@ -270,4 +270,5 @@ class _ModelRouterRunner:
             headers=getattr(result, "headers", None) or {},
             request_id=getattr(result, "request_id", None),
             finish_reason=getattr(result, "finish_reason", None),
+            cached_tokens=getattr(result, "cached_tokens", None),
         )

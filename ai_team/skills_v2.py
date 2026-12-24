@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field
+import stat
+import unicodedata
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -99,18 +101,36 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
 def _load_evals(path: Path) -> tuple[dict[str, Any], ...]:
     if not path.exists():
         return ()
+    if path.is_symlink() or not path.is_file():
+        raise SkillError(f"Evals for {path.name} must be a regular file.")
     try:
+        if path.stat().st_size > MAX_SKILL_FILE_BYTES:
+            raise SkillError(f"Evals for {path.name} exceed {MAX_SKILL_FILE_BYTES} bytes.")
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except SkillError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SkillError(f"Invalid evals for {path.name}: {exc}") from exc
-    if not isinstance(data, list):
-        raise SkillError(f"Evals for {path.name} must be a JSON array.")
+    if not isinstance(data, list) or len(data) > 200:
+        raise SkillError(f"Evals for {path.name} must be a JSON array of at most 200 cases.")
     cleaned: list[dict[str, Any]] = []
     for case in data:
         if not isinstance(case, dict):
             raise SkillError(f"Eval case in {path.name} must be an object.")
         if not isinstance(case.get("input"), str) or not case["input"].strip():
             raise SkillError(f"Eval case in {path.name} missing input.")
+        if len(case["input"]) > 2000:
+            raise SkillError(f"Eval case input in {path.name} exceeds 2000 chars.")
+        for key in ("expect_all", "forbid"):
+            value = case.get(key)
+            if value is None:
+                continue
+            if (
+                not isinstance(value, list)
+                or len(value) > 50
+                or any(not isinstance(item, str) or not item or len(item) > 500 for item in value)
+            ):
+                raise SkillError(f"Eval case {key} in {path.name} is invalid.")
         cleaned.append(case)
     return tuple(cleaned)
 
@@ -152,21 +172,34 @@ class SkillRegistryV2:
                         f"{MAX_SKILL_FILE_BYTES} bytes"
                     )
                 for path in directory.rglob("*"):
-                    if path.is_symlink() or (path.is_file() and path.suffix.lower() in EXECUTABLE_SUFFIXES):
-                        raise SkillError(f"Skill '{directory.name}' contains disallowed executable or symlink: {path.name}")
-                raw = instruction.read_text(encoding="utf-8")
+                    if path.is_symlink():
+                        raise SkillError(f"Skill '{directory.name}' contains disallowed symlink: {path.name}")
+                    try:
+                        mode = path.lstat().st_mode
+                    except OSError as exc:
+                        raise SkillError(f"Skill '{directory.name}' path is unreadable: {exc}") from exc
+                    if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                        raise SkillError(f"Skill '{directory.name}' contains a non-regular file: {path.name}")
+                    if stat.S_ISREG(mode) and path.suffix.lower() in EXECUTABLE_SUFFIXES:
+                        raise SkillError(f"Skill '{directory.name}' contains disallowed executable: {path.name}")
+                try:
+                    raw = instruction.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise SkillError(f"Skill '{directory.name}' SKILL.md is not valid UTF-8: {exc}") from exc
                 metadata, body = _parse_frontmatter(raw)
                 if not body:
                     raise SkillError(f"Skill '{directory.name}' has empty SKILL.md")
                 if not metadata:
-                    if not meta.is_file():
+                    if not meta.is_file() or meta.is_symlink():
                         raise SkillError(f"Skill '{directory.name}' requires SKILL.md frontmatter or skill.json")
                     if meta.stat().st_size > MAX_SKILL_FILE_BYTES:
                         raise SkillError(f"Skill '{directory.name}' skill.json is too large")
                     try:
                         metadata = json.loads(meta.read_text(encoding="utf-8"))
-                    except (OSError, json.JSONDecodeError) as exc:
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                         raise SkillError(f"Invalid metadata for '{directory.name}': {exc}") from exc
+                if not isinstance(metadata, dict):
+                    raise SkillError(f"Skill '{directory.name}' metadata must be an object")
                 warnings: list[str] = []
                 ident = metadata.get("id")
                 if not isinstance(ident, str) or not SKILL_ID.fullmatch(ident) or ident != directory.name:
@@ -192,6 +225,10 @@ class SkillRegistryV2:
                 evals = _load_evals(evals_path) if evals_path.exists() else ()
                 if evals and not metadata.get("eval"):
                     warnings.append("evals.json present but metadata.eval is false; evals still available for smoke checks")
+                if ident in loaded:
+                    raise SkillError(
+                        f"Duplicate skill id '{ident}' in {loaded[ident].source} and {directory}"
+                    )
                 loaded[ident] = SkillV2(
                     ident, name, description, version, tuple(roles), tuple(triggers), body,
                     directory, metadata.get("metadata") if isinstance(metadata.get("metadata"), dict) else {},
@@ -207,8 +244,9 @@ class SkillRegistryV2:
         by_id = {item.id: item for item in items}
         by_name: dict[str, list[str]] = {}
         for item in items:
-            by_name.setdefault(item.name.casefold(), []).append(item.id)
-        for name, ids in by_name.items():
+            normalized_name = unicodedata.normalize("NFKC", item.name).casefold()
+            by_name.setdefault(normalized_name, []).append(item.id)
+        for name, ids in sorted(by_name.items()):
             if len(ids) > 1:
                 result.append({"type": "duplicate_name", "name": name, "skill_ids": sorted(ids)})
         for i, left in enumerate(items):
@@ -266,18 +304,23 @@ class SkillRegistryV2:
                 scored.append((score, len(skill.triggers), skill.id, skill))
         scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
         selected: list[SkillV2] = []
-        used = 0
         for _, _, _, skill in scored[: max(limit * 3, limit)]:
             if len(selected) >= limit:
                 break
-            remaining = max_chars - used
-            if remaining < 256:
-                break
-            body = skill.body if len(skill.body) <= remaining else skill.body[: max(0, remaining - 32)]
-            if not body.strip():
+            candidate = skill
+            rendered = self.render([*selected, candidate])
+            if len(rendered) > max_chars:
+                excess = len(rendered) - max_chars
+                marker = "\n[...обрезано]"
+                keep = max(0, len(skill.body) - excess - len(marker))
+                candidate = replace(skill, body=skill.body[:keep] + marker if keep else "")
+                rendered = self.render([*selected, candidate])
+            if len(rendered) > max_chars:
+                # Not enough budget for this skill; try the next narrower one.
                 continue
-            selected.append(skill)
-            used += len(body) + 64
+            if not candidate.body.strip():
+                continue
+            selected.append(candidate)
         return selected
 
     @staticmethod

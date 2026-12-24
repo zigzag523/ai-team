@@ -89,6 +89,65 @@ class TestRouterUsageAccounting(unittest.TestCase):
             self.assertEqual(summary["reserved_tokens"], 0)
             self.assertEqual(summary["events"][0]["status"], "success")
 
+
+    def test_openai_cached_tokens_are_reported_and_recorded_in_ledger(self):
+        with tempfile.TemporaryDirectory() as directory:
+            router, ledger = self._make_router("openrouter", {
+                "choices": [{
+                    "message": {"content": "hello"},
+                    "finish_reason": "stop",
+                }],
+                "usage": {
+                    "prompt_tokens": 11,
+                    "completion_tokens": 3,
+                    "total_tokens": 14,
+                    "prompt_tokens_details": {"cached_tokens": 4},
+                },
+            }, directory)
+
+            result = router.generate("general", "test")
+            event = ledger.summary()["events"][0]
+            self.assertEqual(result.cached_tokens, 4)
+            self.assertEqual(event["cached_tokens"], 4)
+
+    def test_gemini_cached_tokens_are_reported_and_invalid_values_ignored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            router, ledger = self._make_router("gemini", {
+                "candidates": [{
+                    "content": {"parts": [{"text": "hello"}]},
+                    "finishReason": "STOP",
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 10,
+                    "candidatesTokenCount": 2,
+                    "totalTokenCount": 12,
+                    "cachedContentTokenCount": 3,
+                },
+            }, directory)
+
+            result = router.generate("general", "test")
+            event = ledger.summary()["events"][0]
+            self.assertEqual(result.cached_tokens, 3)
+            self.assertEqual(event["cached_tokens"], 3)
+
+        with tempfile.TemporaryDirectory() as directory:
+            router, ledger = self._make_router("openrouter", {
+                "choices": [{
+                    "message": {"content": "hello"},
+                    "finish_reason": "stop",
+                }],
+                "usage": {
+                    "prompt_tokens": 11,
+                    "completion_tokens": 3,
+                    "total_tokens": 14,
+                    "prompt_tokens_details": {"cached_tokens": 99},
+                },
+            }, directory)
+            result = router.generate("general", "test")
+            self.assertIsNone(result.cached_tokens)
+            self.assertNotIn("cached_tokens", ledger.summary()["events"][0])
+
+
     def test_empty_openai_response_records_usage_and_finish_reason_as_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             router, ledger = self._make_router("openrouter", {
@@ -268,6 +327,170 @@ class TestRouterUsageAccounting(unittest.TestCase):
             self.assertEqual(events[known]["finish_reason"], "length")
             self.assertEqual(events[unknown]["status"], "failed")
             self.assertTrue(events[unknown]["reservation_retained"])
+
+
+    def test_settlement_rejects_all_invalid_usd_boundaries_without_mutating_reservation(self):
+        invalid_values = (
+            True,
+            -0.01,
+            float("nan"),
+            float("inf"),
+            MODULE.MAX_USD_VALUE + 0.01,
+        )
+        limits = MODULE.default_config()["limits"]
+        for value in invalid_values:
+            with self.subTest(actual_cost_usd=value):
+                with tempfile.TemporaryDirectory() as directory:
+                    ledger = MODULE.BudgetLedger(Path(directory) / "usage.json")
+                    ticket = ledger.reserve(
+                        8, limits, provider="openrouter", model="openrouter/free",
+                        cost_estimate_usd=0.25, daily_budget_usd=1.0,
+                    )
+
+                    with self.assertRaises(ValueError):
+                        ledger.settle(ticket, 3, "success", actual_cost_usd=value)
+
+                    summary = ledger.summary()
+                    event = summary["events"][0]
+                    self.assertEqual(event["status"], "reserved")
+                    self.assertEqual(summary["requests"], 1)
+                    self.assertEqual(summary["reserved_tokens"], 8)
+                    self.assertEqual(summary["used_tokens"], 0)
+                    self.assertEqual(summary["reserved_cost_usd"], 0.25)
+                    self.assertEqual(summary["used_cost_usd"], 0.0)
+
+
+    def test_settlement_accepts_zero_and_maximum_supported_usd_values(self):
+        accepted_values = (0.0, MODULE.MAX_USD_VALUE)
+        for value in accepted_values:
+            with self.subTest(actual_cost_usd=value), tempfile.TemporaryDirectory() as directory:
+                ledger = MODULE.BudgetLedger(Path(directory) / "usage.json")
+                ticket = ledger.reserve(
+                    4, MODULE.default_config()["limits"], provider="openrouter",
+                    model="openrouter/free", cost_estimate_usd=0.10,
+                    daily_budget_usd=MODULE.MAX_USD_VALUE,
+                )
+
+                ledger.settle(ticket, 2, "success", actual_cost_usd=value)
+
+                summary = ledger.summary()
+                self.assertEqual(summary["requests"], 1)
+                self.assertEqual(summary["used_tokens"], 2)
+                self.assertEqual(summary["reserved_tokens"], 0)
+                self.assertEqual(summary["reserved_cost_usd"], 0.0)
+                self.assertEqual(summary["used_cost_usd"], value)
+                self.assertEqual(summary["events"][0]["status"], "success")
+
+
+    def test_ledger_release_is_idempotent_and_restores_tokens_money_and_request_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = MODULE.BudgetLedger(Path(directory) / "usage.json")
+            limits = MODULE.default_config()["limits"]
+            ticket = ledger.reserve(
+                15, limits, provider="openrouter", model="openrouter/free",
+                cost_estimate_usd=0.35, daily_budget_usd=1.0,
+            )
+
+            before = ledger.summary()
+            self.assertEqual(before["requests"], 1)
+            self.assertEqual(before["reserved_tokens"], 15)
+            self.assertEqual(before["reserved_cost_usd"], 0.35)
+
+            ledger.release(ticket, reason="not_sent")
+            ledger.release(ticket, reason="not_sent")
+
+            after = ledger.summary()
+            event = after["events"][0]
+            self.assertEqual(after["requests"], 0)
+            self.assertEqual(after["reserved_tokens"], 0)
+            self.assertEqual(after["used_tokens"], 0)
+            self.assertEqual(after["reserved_cost_usd"], 0.0)
+            self.assertEqual(after["used_cost_usd"], 0.0)
+            self.assertEqual(event["status"], "released")
+            self.assertEqual(event["release_reason"], "not_sent")
+
+    def test_router_releases_only_explicit_not_sent_failure_exactly_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = MODULE.default_config()
+            config["roles"]["general"] = [
+                {"provider": "openrouter", "model": "openrouter/free"},
+            ]
+            config["limits"].update({
+                "max_output_tokens": 16,
+                "retry_attempts": 0,
+                "max_fallbacks": 0,
+            })
+            ledger = MODULE.BudgetLedger(Path(directory) / "usage.json")
+            router = MODULE.ModelRouter(
+                config=config,
+                keys={"OPENROUTER_API_KEY": "unit-test-key"},
+                ledger=ledger,
+            )
+            error = MODULE.ProviderError(
+                "OpenRouter", "synthetic failure before any request bytes were sent",
+                category="connection_not_sent", uncertain_result=False,
+            )
+            # This positive signal is deliberately distinct from
+            # uncertain_result=False. The Router must release only when it is
+            # explicitly true; a false/absent uncertainty flag is not proof.
+            error.not_sent = True
+            release_calls = []
+            original_release = ledger.release
+
+            def record_release(*args, **kwargs):
+                release_calls.append((args, kwargs))
+                return original_release(*args, **kwargs)
+
+            ledger.release = record_release
+            with patch.object(router, "_call", side_effect=error):
+                with self.assertRaises((RuntimeError, MODULE.ProviderError)):
+                    router.generate("general", "Synthetic pre-send failure")
+
+            summary = ledger.summary()
+            self.assertEqual(len(release_calls), 1, "one not-sent request must release exactly once")
+            self.assertEqual(summary["requests"], 0)
+            self.assertEqual(summary["reserved_tokens"], 0)
+            self.assertEqual(summary["used_tokens"], 0)
+            self.assertEqual(summary["events"][0]["status"], "released")
+
+    def test_router_retains_reservations_without_explicit_not_sent_proof(self):
+        cases = (
+            ("uncertain", True),
+            ("possibly_sent_without_marker", False),
+        )
+        for name, uncertain in cases:
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory() as directory:
+                    with patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(directory) / "state")}):
+                        config = MODULE.default_config()
+                        config["roles"]["general"] = [
+                            {"provider": "openrouter", "model": "openrouter/free"},
+                        ]
+                        config["limits"].update({
+                            "max_output_tokens": 16,
+                            "retry_attempts": 0,
+                            "max_fallbacks": 0,
+                        })
+                        ledger = MODULE.BudgetLedger(Path(directory) / "usage.json")
+                        router = MODULE.ModelRouter(
+                            config=config,
+                            keys={"OPENROUTER_API_KEY": "unit-test-key"},
+                            ledger=ledger,
+                        )
+                        error = MODULE.ProviderError(
+                            "OpenRouter", "synthetic request may have reached provider",
+                            category="network_uncertain" if uncertain else "provider_error",
+                            uncertain_result=uncertain,
+                        )
+                        with patch.object(router, "_call", side_effect=error):
+                            with self.assertRaises((RuntimeError, MODULE.ProviderError)):
+                                router.generate("general", "Synthetic possibly-sent failure")
+
+                    summary = ledger.summary()
+                    self.assertEqual(summary["requests"], 1)
+                    self.assertGreater(summary["reserved_tokens"], 0)
+                    self.assertEqual(summary["used_tokens"], 0)
+                    self.assertTrue(summary["events"][0]["reservation_retained"])
 
 
 if __name__ == "__main__":

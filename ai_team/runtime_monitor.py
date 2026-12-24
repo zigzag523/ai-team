@@ -26,45 +26,11 @@ CANDIDATE_STATUSES = frozenset({
 # Канонические паттерны (ai_team.secret_scan): единый источник вместо
 # локальной копии, которая разошлась (здесь отсутствовали PEM/AKIA).
 from ai_team.secret_scan import SECRET_PATTERNS as _SECRET_PATTERNS
+from ai_team.secret_scan import redact
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def redact(value: Any, key: str = "") -> Any:
-    normalized_key = key.casefold().replace("-", "_")
-    safe_measurement_keys = {
-        "pid_start_token", "total_tokens", "tokens", "token_count", "token_usage",
-    }
-    secret_key = (
-        normalized_key not in safe_measurement_keys
-        and (
-            normalized_key == "token"
-            or normalized_key.endswith("_token")
-            or any(
-                marker in normalized_key
-                for marker in (
-                    "api_key", "secret", "password", "authorization",
-                    "private_key", "cookie", "bot_token",
-                )
-            )
-        )
-    )
-    if secret_key:
-        return "[секрет скрыт]"
-    if isinstance(value, dict):
-        return {str(k): redact(v, str(k)) for k, v in value.items()}
-    if isinstance(value, list):
-        return [redact(v, key) for v in value[:100]]
-    if isinstance(value, str):
-        result = value[:4000]
-        for pattern in _SECRET_PATTERNS:
-            result = pattern.sub("[секрет скрыт]", result)
-        return result
-    if value is None or isinstance(value, (bool, int, float)):
-        return value
-    return str(value)[:500]
 
 
 def _ensure_directory(directory: Path) -> Path:
@@ -450,7 +416,7 @@ class RuntimeMonitor:
             else:
                 item["status"] = "working"
             item["key"] = key
-            result.append(item)
+            result.append(redact(item))
         return result
 
     def note_dispatcher_stall(self, *, stale_after_seconds: int = 60,
@@ -563,7 +529,7 @@ class RuntimeMonitor:
                     "age_seconds": int(updated_age) if updated_age is not None else None,
                 })
         workers_detail = self.read_workers()
-        return {
+        snapshot = {
             "workers_detail": workers_detail,
             "pending_recovery": pending_recovery,
             "hung_tasks": hung_tasks,
@@ -578,7 +544,7 @@ class RuntimeMonitor:
             "external_active_task_ids": sorted(external_active_ids),
             "configured_workers": control["workers"],
             "queued": queued_count,
-            "active_tasks": active,
+            "active_tasks": [redact(item) for item in active],
             "active_task_ids": runtime.get("active_task_ids", []),
             "candidate_count": len(candidates),
             "stale_tasks": stale_tasks,
@@ -587,6 +553,9 @@ class RuntimeMonitor:
             "last_error": str(runtime.get("last_error") or "")[:500],
             "started_at": runtime.get("started_at"),
         }
+        # Fail closed for every diagnostic surface: last_error/recovery/worker
+        # metadata can also carry credential-shaped text.
+        return redact(snapshot)
 
 
 def _age_seconds(value: Any) -> float | None:

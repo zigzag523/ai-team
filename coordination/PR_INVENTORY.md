@@ -45,3 +45,10 @@ This is the full PR ledger for the night task scope. `state.json` contains the t
 ## Refresh rule
 
 Re-fetch each PR head/base and changed-file list before any review or merge decision. The stored SHAs are observations, not guarantees; an open PR can advance at any time.
+
+
+## Live refresh — 2026-12-24T01:50:00Z
+
+- **main:** `9594b4ee3d703aa985d88e29113932154a413682` (PR #46 merged at 2026-12-23T17:39:01Z; last PR #46 head `f91a54ff158c65f7354044a9359858e846606564`).
+- **Open PRs live at refresh:** #69 `6546ff5aaf26`, #70 `14f8391a47a9`, #71 `ceed9bd644c8`, #72 `214f4ac13475`, #73 `2ae2f4cb0170` (3 commits, 16 files), #86 `6ec54450cea2`, #91 `7b8ba5961a7a`, #92 `db7735a4b49c`, #93 `0836e08bec60`, #94 `5dc95668c6d7` (GitHub Actions QA harness, owned by the parallel CI executor; not touched by the audit branch). Earlier PRs #4-#18, #25/#26, #41, #44, #47, #49, #50, #52-#54, #57-#68 remain open per the live PR list; #94 is new and intentionally excluded from this audit.
+- **Audit integration branch:** `audit/integration-fixes-2026-12-24` merges #69-#73, #86, #91-#93, applies the independent audit fixes and regression tests, and contains no `.github/workflows/` changes. PR opened from this branch is listed in the audit report; it is not merged and is not part of main.

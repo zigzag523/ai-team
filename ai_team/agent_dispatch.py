@@ -29,10 +29,12 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 from . import leases as leases_mod
+from .supervision import pid_is_alive, process_matches
 from .task_store import TaskStore, TaskStoreError
 
 ORCHESTRATOR_RELATIVE = Path(".codex/tools/ai_team_orchestrator.py")
@@ -373,12 +375,107 @@ class UnavailableHarnessChild:
     """
 
     name = "harness-child-agent"
+    is_mock = False
 
     def __init__(self, reason: str = "harness child-agent API not wired"):
         self.reason = reason
 
     def spawn(self, *args: Any, **kwargs: Any) -> Any:
         raise DispatchError(self.reason)
+
+    def cancel(self, handle: Any) -> None:
+        raise DispatchError(self.reason)
+
+    def heartbeat(self, handle: Any) -> bool:
+        return False
+
+    def collect(self, handle: Any) -> Any:
+        raise DispatchError(self.reason)
+
+    def status(self, handle: Any) -> str:
+        return "unavailable"
+
+
+@dataclass(frozen=True)
+class ChildSpawnSpec:
+    """Explicit contract for a role-level harness child agent (P-09).
+
+    A real implementation must bind every field to a lease/claim and refuse to
+    spawn without it.  The current repository has no such harness, so this is
+    the interface only -- it is not a fake executor.
+    """
+
+    role: str
+    model: str
+    prompt: str
+    context_budget: int
+    allowed_tools: tuple[str, ...] = ()
+    allowed_paths: tuple[str, ...] = ()
+    lease_id: str | None = None
+    parent_task_id: str | None = None
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ChildResult:
+    """Structured result envelope required from a role-level child agent."""
+
+    delegated: bool
+    status: str
+    summary: str
+    detail: str = ""
+    files: tuple[str, ...] = ()
+    tests: tuple[str, ...] = ()
+    findings: tuple[str, ...] = ()
+    decisions: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+@runtime_checkable
+class HarnessChildAgent(Protocol):
+    """Role-level child-agent capability required by P-09.
+
+    ``spawn``/``cancel``/``heartbeat``/``collect`` must be backed by a real
+    harness process.  ``UnavailableHarnessChild`` implements this surface and
+    refuses every call until a real API exists.
+    """
+
+    name: str
+    is_mock: bool
+
+    def spawn(self, spec: ChildSpawnSpec) -> Any: ...
+
+    def cancel(self, handle: Any) -> None: ...
+
+    def heartbeat(self, handle: Any) -> bool: ...
+
+    def collect(self, handle: Any) -> ChildResult: ...
+
+
+def probe_harness_child() -> dict[str, Any]:
+    """Report whether role-level child agents are actually available.
+
+    The answer is derived from the real interface, not from a canned
+    ``open`` string.  A mock is never substituted for a missing harness.
+    """
+
+    child = UnavailableHarnessChild()
+    return {
+        "available": False,
+        "status": "UNAVAILABLE",
+        "real": False,
+        "mock_used": False,
+        "interface": "HarnessChildAgent",
+        "reason": child.reason,
+        "required": (
+            "spawn(role, model/route policy, prompt/context budget, allowed tools/paths, lease/claim)",
+            "cancel(handle)",
+            "heartbeat(handle) with stale policy",
+            "collect(handle) -> structured ChildResult envelope",
+            "explicit not-sent/uncertainty reporting",
+        ),
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 class OrchestratorWatchBackend:
@@ -413,7 +510,11 @@ class OrchestratorWatchBackend:
         self.timeout_seconds = max(60, int(timeout_seconds))
         self.poll_seconds = max(5, int(poll_seconds))
         self.max_wait_hours = max(0, int(max_wait_hours))
-        self.state_dir = Path(state_dir).expanduser().resolve() if state_dir else self.root / ".ai-team-coordinator"
+        self.state_dir = (
+            Path(state_dir).expanduser().resolve()
+            if state_dir
+            else leases_mod.orchestrator_state_dir(self.root) / "coordinator"
+        )
         self.logs_dir = self.state_dir / "logs"
         self.logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._runner = runner or subprocess.Popen
@@ -666,7 +767,11 @@ class TaskDispatcher:
         self.root = Path(root).expanduser().resolve()
         self.pool = pool or default_agent_pool()
         self.backend = backend or OrchestratorWatchBackend(self.root)
-        self.state_dir = Path(state_dir).expanduser().resolve() if state_dir else self.root / ".ai-team-coordinator"
+        self.state_dir = (
+            Path(state_dir).expanduser().resolve()
+            if state_dir
+            else leases_mod.orchestrator_state_dir(self.root) / "coordinator"
+        )
         self.claims = TaskClaims(self.state_dir)
         self.max_parallel = max(1, int(max_parallel))
         self._clock = clock
@@ -724,6 +829,13 @@ class TaskDispatcher:
                     self.claims.release(task_id)
                     return "queued", None, "agent concurrency limit reached"
                 handle = self.backend.dispatch(task_id, agent)
+                try:
+                    _remember_executor(self.root, task_id, handle)
+                except Exception as exc:
+                    leases_mod.release_lease(self.root, task_id, pid=os.getpid())
+                    self.claims.release(task_id)
+                    self.pool.release(agent.agent_id)
+                    return "queued", None, f"cannot record executor: {type(exc).__name__}: {exc}"
             except Exception as exc:
                 leases_mod.release_lease(self.root, task_id, pid=os.getpid())
                 self.claims.release(task_id)
@@ -772,9 +884,6 @@ class TaskDispatcher:
                 agent = selection.agent
                 if agent is None:
                     return "queued", None, selection.reason
-            agent = selection.agent
-            if agent is None:
-                return "queued", None, selection.reason
             if not self.claims.try_acquire(task_id, owner):
                 return "queued", None, "coordinator claim held by another process"
             try:
@@ -791,6 +900,13 @@ class TaskDispatcher:
                     self.claims.release(task_id)
                     return "queued", None, "agent concurrency limit reached"
                 handle = self.backend.retry(task_id, agent)
+                try:
+                    _remember_executor(self.root, task_id, handle)
+                except Exception as exc:
+                    leases_mod.release_lease(self.root, task_id, pid=os.getpid())
+                    self.claims.release(task_id)
+                    self.pool.release(agent.agent_id)
+                    return "queued", None, f"retry start failed: cannot record executor: {type(exc).__name__}: {exc}"
             except Exception as exc:
                 leases_mod.release_lease(self.root, task_id, pid=os.getpid())
                 self.claims.release(task_id)
@@ -834,6 +950,13 @@ class TaskDispatcher:
                     self.claims.release(task_id)
                     return "queued", None, "agent concurrency limit reached"
                 handle = self.backend.resume(task_id, agent)
+                try:
+                    _remember_executor(self.root, task_id, handle)
+                except Exception as exc:
+                    leases_mod.release_lease(self.root, task_id, pid=os.getpid())
+                    self.claims.release(task_id)
+                    self.pool.release(agent.agent_id)
+                    return "queued", None, f"resume start failed: cannot record executor: {type(exc).__name__}: {exc}"
             except Exception as exc:
                 leases_mod.release_lease(self.root, task_id, pid=os.getpid())
                 self.claims.release(task_id)
@@ -891,6 +1014,24 @@ class TaskDispatcher:
             return True
 
 
+def _remember_executor(root: Path, task_id: str, handle: ExecutionHandle | None) -> None:
+    """Record the executor child PID/identity next to the coordinator lease.
+
+    The lease owner is the coordinator (it holds the claim); the actual
+    ``watch``/executor process is a child.  Cancellation must kill the child,
+    not the coordinator, so the child PID/identity is persisted in the lease.
+    """
+    if handle is None or not handle.pid:
+        return
+    lease = leases_mod.read_lease(root, task_id)
+    if not lease or int(lease.get("pid", -1)) != os.getpid():
+        return  # not our lease; never overwrite another owner's record
+    lease["executor_pid"] = int(handle.pid)
+    lease["executor_identity"] = leases_mod.pid_identity(int(handle.pid))
+    lease["executor_process_group"] = True
+    leases_mod.write_json_file(leases_mod.lease_path(root, task_id), lease)
+
+
 def task_lock_busy(root: Path, task_id: str) -> bool:
     """Existing orchestrator task lock (authoritative execution mutex)."""
     from .leases import task_lock_busy as _busy
@@ -900,3 +1041,122 @@ def task_lock_busy(root: Path, task_id: str) -> bool:
     except Exception:
         # Fail closed: if the lock cannot be inspected, do not start a second executor.
         return True
+
+
+def _terminate_process(pid: int, identity: Any = None, grace_seconds: float = 5.0) -> bool:
+    """Terminate a recorded lease owner, verifying identity before each signal."""
+    deadline = time.monotonic() + max(0.0, grace_seconds)
+
+    def alive() -> bool:
+        if identity is None:
+            return pid_is_alive(pid)
+        return process_matches(pid, identity)
+
+    while time.monotonic() < deadline:
+        if not alive():
+            return True
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                return not alive()
+        time.sleep(0.1)
+    if alive():
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        time.sleep(0.2)
+    return not alive()
+
+
+TERMINAL_LEAF_STATUSES = {
+    "completed", "failed", "cancelled", "reviewed",
+    "changes_required", "review_incomplete",
+    "plan_failed", "execution_failed", "review_failed",
+}
+
+
+def abort_task(root: Path, task_id: str, *, executor_pid: int | None = None,
+               executor_identity: Any = None) -> tuple[bool, str]:
+    """Abort a leaf that may live outside this coordinator's active handles.
+
+    Safety rules:
+      * a live lease owner is terminated only after its PID/start-time identity
+        matches the lease, then the lease is released;
+      * a task lock held without a lease is never guessed at -- return False so
+        a human/supervisor resolves it instead of killing an unknown owner;
+      * the leaf is marked ``cancelled`` only after the executor/lease is gone.
+
+    ``executor_pid`` may be supplied by the caller that owns the active handle
+    (e.g. the coordinator cancelling its own child); this lets cancellation not
+    depend on a stale/incomplete lease record while still requiring the PID to
+    be killed before the leaf is marked cancelled.
+    """
+    root = Path(root)
+    store = TaskStore(root)
+    try:
+        leaf = store.load(task_id)
+    except Exception:
+        leaf = None
+    if leaf is not None and str(leaf.get("status", "")) in TERMINAL_LEAF_STATUSES:
+        try:
+            leases_mod.release_lease(root, task_id)
+        except Exception:
+            pass
+        return True, "already terminal; lease cleaned"
+
+    lease = leases_mod.read_lease(root, task_id)
+    if executor_pid is None:
+        executor_pid = lease.get("executor_pid") if isinstance(lease, dict) else None
+        executor_identity = lease.get("executor_identity") if isinstance(lease, dict) else None
+    elif executor_identity is None:
+        try:
+            executor_identity = leases_mod.pid_identity(int(executor_pid))
+        except Exception:
+            executor_identity = None
+    lease_live = bool(lease) and leases_mod.lease_owner_alive(lease)
+    if executor_pid:
+        if not _terminate_process(int(executor_pid), executor_identity):
+            return False, "executor could not be terminated"
+        # The lease owner may be a coordinator that is still alive; release the
+        # lease by its recorded owner after the executor is gone.
+        try:
+            leases_mod.release_lease(root, task_id, pid=int(lease.get("pid", os.getpid())))
+        except Exception:
+            pass
+    elif lease_live:
+        return False, ("lease owner is alive but executor PID is not recorded; refusing to kill "
+                      "the lease owner (it may be a coordinator); manual termination required")
+    elif task_lock_busy(root, task_id):
+        return False, ("task lock is held by an executor without a lease; "
+                      "manual termination required (not guessing at an unknown owner)")
+    elif lease is not None:
+        return False, ("lease exists without executor PID; manual termination required "
+                      "(refusing to guess at an unknown executor)")
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and task_lock_busy(root, task_id):
+        time.sleep(0.1)
+    if task_lock_busy(root, task_id):
+        return False, "task lock is still held after abort attempt"
+
+    try:
+        leaf = store.load(task_id)
+    except Exception:
+        return False, "leaf disappeared while aborting"
+    if str(leaf.get("status", "")) in TERMINAL_LEAF_STATUSES:
+        return True, "already terminal"
+    leaf["status"] = "cancelled"
+    leaf["error"] = "cancelled by coordinator after aborting executor"
+    leaf["updated_at"] = datetime.now(timezone.utc).isoformat()
+    try:
+        store.save(leaf)
+    except Exception as exc:
+        return False, f"could not mark leaf cancelled: {exc}"
+    return True, "executor aborted and leaf cancelled"

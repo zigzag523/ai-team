@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 
 from . import coordination_adapter as governance
+from . import leases as leases_mod
 from .agent_dispatch import (
     AgentSpec,
     AgentPool,
@@ -41,8 +42,11 @@ from .agent_dispatch import (
     ExecutionHandle,
     ExecutionResult,
     OrchestratorWatchBackend,
+    TERMINAL_LEAF_STATUSES,
     TaskDispatcher,
+    abort_task,
     default_agent_pool,
+    task_lock_busy,
 )
 from .coordination_adapter import CoordinationAdapter
 from .coordination_contracts import (
@@ -72,6 +76,7 @@ from .task_graph import (
     WAITING,
     RuntimeTask,
     TaskGraph,
+    paths_overlap,
     human_waiting_reasons,
 )
 from .team_supervisor import (
@@ -375,7 +380,11 @@ class TeamCoordinator:
     ):
         self.root = Path(root).expanduser().resolve()
         self.config = config or CoordinatorConfig()
-        self.state_dir = Path(state_dir).expanduser().resolve() if state_dir else self.root / ".ai-team-coordinator"
+        self.state_dir = (
+            Path(state_dir).expanduser().resolve()
+            if state_dir
+            else leases_mod.orchestrator_state_dir(self.root) / "coordinator"
+        )
         self.plans_dir = self.state_dir / "plans"
         self.runs_dir = self.state_dir / "runs"
         self.dispatch_dir = self.state_dir / "dispatch"
@@ -401,7 +410,9 @@ class TeamCoordinator:
         )
         self.governance = governance or CoordinationAdapter(self.root)
         self.emit_events = self.config.emit_events if emit_events is None else bool(emit_events)
-        self.events = EventPublisher(self.root, directory=self.state_dir / "runtime") if self.emit_events else None
+        self.events = (
+            EventPublisher(self.root) if self.emit_events else None
+        )
         self._clock = clock
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -482,9 +493,19 @@ class TeamCoordinator:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         stream = os.fdopen(descriptor, "a+", encoding="utf-8")
+        deadline = time.monotonic() + 30.0
         try:
             os.fchmod(stream.fileno(), 0o600)
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            while True:
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise CoordinatorError(
+                            f"plan {plan_id} is locked by another coordinator for more than 30s"
+                        )
+                    time.sleep(0.05)
             yield
         finally:
             try:
@@ -813,6 +834,7 @@ class TeamCoordinator:
         item["coordinator_role"] = subtask.role
         item["coordinator_workflow"] = subtask.workflow
         item["coordinator_parent_plan"] = plan.root_task_id
+        item["parent_task_id"] = plan.root_task_id
         store.save(item)
         return str(item["id"])
 
@@ -1047,6 +1069,10 @@ class TeamCoordinator:
             leaf_id = state.get("leaf_task_id")
             if not leaf_id:
                 continue
+            if leaf_id in self.dispatcher.active:
+                # The collect loop below finishes this handle; retrying now
+                # would be a double dispatch.
+                continue
             try:
                 leaf = TaskStore(self.root).load(leaf_id)
             except Exception:
@@ -1162,7 +1188,8 @@ class TeamCoordinator:
         active_paths = {
             sid: states[sid].allowed_paths
             for sid, state in states.items()
-            if state.status == RUNNING and sid in runtime["subtasks"]
+            if state.status in {RUNNING, RETRYING, RECOVERING, PAUSED}
+            and sid in runtime["subtasks"]
         }
         available_roles = {role: self._role_available(role) for role in {"planner", "coder", "reviewer", "tester", "general"}}
         selected = graph.select_ready(
@@ -1172,6 +1199,7 @@ class TeamCoordinator:
             available_roles=available_roles,
             now=now,
         )
+        claimed_paths = dict(active_paths)
         for subtask_id in selected:
             subtask = plan.subtask(subtask_id)
             if subtask is None:
@@ -1179,11 +1207,31 @@ class TeamCoordinator:
             state = runtime["subtasks"][subtask_id]
             if state.get("status") not in {"pending", "ready", "retrying", "recovering"}:
                 continue
+            # Retry/resume decisions are owned by the retry/recovery loops above;
+            # re-dispatching them here would be a double dispatch.
+            if state.get("status") in {RETRYING, RECOVERING}:
+                continue
+            # Path claims are batch-scoped: a subtask selected in the same
+            # ready batch must not overlap a subtask already claimed by this
+            # coordinator (including the case where both were selected before
+            # either executor started).
+            conflict = next(
+                (other for other, paths in claimed_paths.items()
+                 if other != subtask_id and paths_overlap(subtask.allowed_paths, paths)),
+                None,
+            )
+            if conflict is not None:
+                state["status"] = BLOCKED
+                state["last_reason"] = f"конфликт файлов с {conflict} (в этом прогоне)"
+                self._emit("task.blocked", task_id=plan.root_task_id, parent_task_id=plan.id,
+                           status="blocked", message=state["last_reason"],
+                           data={"subtask_id": subtask.id, "conflict_with": conflict})
+                continue
             governance_problem = self._governance_problem(subtask)
             if governance_problem:
                 state["status"] = BLOCKED
                 state["last_reason"] = governance_problem
-                self._emit("task.blocked", task_id=subtask_id, parent_task_id=plan.id,
+                self._emit("task.blocked", task_id=plan.root_task_id, parent_task_id=plan.id,
                            status="blocked", message=governance_problem,
                            data={"subtask_id": subtask_id, "reason": governance_problem[:300]})
                 continue
@@ -1192,7 +1240,7 @@ class TeamCoordinator:
             except Exception as exc:
                 state["status"] = BLOCKED
                 state["last_reason"] = f"cannot create leaf: {type(exc).__name__}: {exc}"
-                self._emit("task.blocked", task_id=subtask_id, parent_task_id=plan.id,
+                self._emit("task.blocked", task_id=plan.root_task_id, parent_task_id=plan.id,
                            status="blocked", message=f"Не удалось создать исполнение: {exc}",
                            data={"subtask_id": subtask_id})
                 continue
@@ -1217,6 +1265,7 @@ class TeamCoordinator:
                            agent_id=agent.agent_id, role=subtask.role,
                            data={"subtask_id": subtask_id})
                 dispatched += 1
+                claimed_paths[subtask_id] = subtask.allowed_paths
             else:
                 state["status"] = WAITING if self._is_waiting_reason(reason) else BLOCKED
                 state["last_reason"] = reason
@@ -1418,6 +1467,56 @@ class TeamCoordinator:
             state["optional"] = bool(subtask.optional)
             state["read_only"] = bool(subtask.read_only)
 
+    def _reconcile_running_leaves(
+        self,
+        plan: Plan,
+        runtime: dict[str, Any],
+        states: dict[str, RuntimeTask],
+        now: float,
+    ) -> None:
+        """Never trust a RUNNING leaf without a live executor handle/lease/lock.
+
+        A previous coordinator may have died; a leaf can still say ``executing``
+        after its process exited.  Without an active handle (this coordinator),
+        a live lease/lock (the executor is alive elsewhere) is evidence to adopt
+        and wait.  With neither, the state is unknown/blocked and is not
+        resurrected or re-dispatched blindly.
+        """
+        for subtask in plan.subtasks:
+            state = runtime["subtasks"][subtask.id]
+            if state.get("status") != RUNNING:
+                continue
+            leaf_id = state.get("leaf_task_id")
+            if not leaf_id or leaf_id in self.dispatcher.active:
+                continue
+            try:
+                leaf = TaskStore(self.root).load(leaf_id)
+            except Exception:
+                if state.get("status") != "unknown":
+                    state["status"] = "unknown"
+                    state["last_reason"] = "leaf task record missing during reconciliation"
+                    self._emit("task.blocked", task_id=str(leaf_id), parent_task_id=plan.id,
+                               status="blocked", message="Leaf record missing; marked unknown.",
+                               data={"subtask_id": subtask.id})
+                continue
+            leaf_status = str(leaf.get("status", ""))
+            if leaf_status == "reviewed":
+                continue  # _sync_from_leaves will mark it completed
+            lease = leases_mod.read_lease(self.root, str(leaf_id))
+            lease_live = bool(lease) and leases_mod.lease_owner_alive(lease)
+            lock_busy = task_lock_busy(self.root, str(leaf_id))
+            if lease_live or lock_busy:
+                state["last_reason"] = "adopted: executor lease/lock active outside this coordinator"
+                continue
+            if state.get("status") != "unknown":
+                state["status"] = "unknown"
+                state["last_reason"] = ("executor is not active and no lease/lock evidence; "
+                                       "leaf state is not trusted, manual review required")
+                self._emit("task.blocked", task_id=str(leaf_id), parent_task_id=plan.id,
+                           status="blocked",
+                           message="Subtask has no live executor evidence; marked unknown.",
+                           data={"subtask_id": subtask.id, "leaf_status": leaf_status})
+
     def _emit_synced_transition(
         self,
         plan: Plan,
@@ -1602,22 +1701,35 @@ class TeamCoordinator:
                 return self._snapshot(plan, runtime)
             self._ensure_baseline(plan, runtime)
             states = self._runtime_states(runtime)
+            # Collect any active handle before retry decisions.  A leaf can be
+            # in RETRYING while its previous process is still finishing; retrying
+            # it now would be a double dispatch.
+            for subtask in plan.subtasks:
+                state = runtime["subtasks"][subtask.id]
+                leaf_id = state.get("leaf_task_id")
+                if not leaf_id or leaf_id not in self.dispatcher.active:
+                    continue
+                result, _error = self.dispatcher.collect(leaf_id)
+                if result is not None and result.status != "running":
+                    self._apply_result(plan, runtime, subtask, state, result)
             self._sync_from_leaves(plan, runtime, states, self._clock())
+            self._reconcile_running_leaves(plan, runtime, states, self._clock())
             graph = TaskGraph(plan)
             now = self._clock()
-            # Retry timers that came due become runnable again.
+            # Retry/pause timers that came due keep their state so _dispatch_ready
+            # uses the safe retry/resume path; clear only the deadline.
             for subtask in plan.subtasks:
                 state = runtime["subtasks"][subtask.id]
                 current = states.get(subtask.id)
-                if current is not None and current.status == RETRYING and current.next_retry_at is not None:
+                if current is None:
+                    continue
+                if current.status == RETRYING and current.next_retry_at is not None:
                     if float(current.next_retry_at) <= now:
-                        state["status"] = "pending"
-                        current.status = "pending"
-                if current is not None and current.status == PAUSED:
+                        state["next_retry_at"] = None
+                if current.status == PAUSED:
                     next_retry = (runtime.get("subtasks") or {}).get(subtask.id, {}).get("next_retry_at")
                     if next_retry and float(next_retry) <= now:
-                        state["status"] = "pending"
-                        current.status = "pending"
+                        state["next_retry_at"] = None
             dispatched = self._dispatch_ready(plan, runtime, states, graph, max_parallel=limit, now=now)
             # Collect active executions.
             for subtask in plan.subtasks:
@@ -1632,6 +1744,7 @@ class TeamCoordinator:
                     self._apply_result(plan, runtime, subtask, state, result)
             # Dispatch again after completions/free capacity and due retries.
             self._sync_from_leaves(plan, runtime, states, self._clock())
+            self._reconcile_running_leaves(plan, runtime, states, self._clock())
             self._dispatch_ready(plan, runtime, states, graph, max_parallel=limit, now=self._clock())
             self._save_runtime(runtime)
             return self._snapshot(plan, runtime)
@@ -1665,15 +1778,57 @@ class TeamCoordinator:
             runtime["cancelled"] = True
             runtime["paused"] = False
             self._save_runtime(runtime)
-            if terminate_running:
-                for subtask in plan.subtasks:
-                    state = runtime["subtasks"][subtask.id]
-                    if state.get("status") == RUNNING and state.get("leaf_task_id"):
-                        self.dispatcher.abort(str(state["leaf_task_id"]))
+            leaf_to_subtask = {
+                str(state.get("leaf_task_id")): subtask_id
+                for subtask_id, state in runtime["subtasks"].items()
+                if state.get("leaf_task_id")
+            }
+            leaf_ids = set(leaf_to_subtask)
+            # Also catch leaves created before/outside this runtime entry (for
+            # example by an older coordinator or an interrupted process).
+            for leaf in TaskStore(self.root).list():
+                if (str(leaf.get("coordinator_plan_id", "")) == plan.id
+                        and str(leaf.get("status", "")) not in TERMINAL_LEAF_STATUSES):
+                    leaf_ids.add(str(leaf["id"]))
+            incomplete: list[dict[str, str]] = []
+            terminated = 0
+            for leaf_id in sorted(leaf_ids):
+                if leaf_id in self.dispatcher.active:
+                    handle = self.dispatcher.active[leaf_id]
+                    pid = getattr(handle, "pid", None)
+                    ok, reason = abort_task(
+                        self.root, leaf_id,
+                        executor_pid=int(pid) if pid else None,
+                    )
+                    if not ok:
+                        ok = bool(self.dispatcher.abort(leaf_id))
+                        reason = "active handle aborted" if ok else "active handle abort failed"
+                else:
+                    ok, reason = abort_task(self.root, leaf_id)
+                subtask_id = leaf_to_subtask.get(leaf_id)
+                if subtask_id is None:
+                    runtime.setdefault("orphan_cancellations", []).append(
+                        {"leaf_task_id": leaf_id, "status": "cancelled" if ok else "blocked",
+                         "reason": reason}
+                    )
+                else:
+                    state = runtime["subtasks"][subtask_id]
+                    state["status"] = "cancelled" if ok else "blocked"
+                    state["last_reason"] = reason
+                if ok:
+                    terminated += 1
+                else:
+                    incomplete.append({"leaf_task_id": leaf_id, "reason": reason})
             self._emit("task.cancelled", task_id=plan.id, parent_task_id=None,
                        status="cancelled", message="План отменён координатором.",
-                       data={"plan_id": plan.id, "terminate_running": bool(terminate_running)})
-            return self._snapshot(plan, runtime)
+                       data={"plan_id": plan.id, "terminate_running": bool(terminate_running),
+                             "leaves": len(leaf_ids), "terminated": terminated,
+                             "incomplete": len(incomplete)})
+            snapshot = self._snapshot(plan, runtime)
+            if incomplete:
+                snapshot["cancel_incomplete"] = incomplete
+            snapshot["cancel_terminated"] = terminated
+            return snapshot
 
     def retry_subtask(self, plan_id: str, subtask_id: str, *, reassign: bool = False) -> dict[str, Any]:
         with self._plan_lock(plan_id):
@@ -1820,11 +1975,19 @@ class TeamCoordinator:
         }
 
     def delegation(self) -> dict[str, Any]:
+        status = self.governance.delegation_status()
+        p09 = asdict(status)
         return {
-            "p09": self.governance.delegation_status().to_dict() if hasattr(self.governance.delegation_status(), "to_dict") else asdict(self.governance.delegation_status()),
-            "real_subtask_execution": "orchestrator watch process per subtask (task lock + worktree + Router + Tester/Reviewer + bounded repair)",
-            "role_level_child_agents": "not wired; HarnessChildAgent/UnavailableHarnessChild is the adapter interface",
+            "p09": p09,
+            "p09_status": p09["p09_status"],
+            "real_subtask_execution": status.real_subtask_execution,
+            "role_level_child_agents": status.role_level_child_agents,
             "false_delegation": False,
+            "false_delegation_removed": status.false_delegation_removed,
+            "false_delegation_risk": not status.false_delegation_removed,
+            "executor_backend": getattr(self.backend, "name", type(self.backend).__name__),
+            "executor_is_mock": bool(getattr(self.backend, "is_mock", False)),
+            "role_level_capability_probe": status.capability_probe,
         }
 
     def request_stop(self) -> None:

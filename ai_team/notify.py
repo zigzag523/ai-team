@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from ai_team.secret_scan import redact
 from ai_team.supervision import SupervisionError, should_notify, time_now
 
 Sender = Callable[[str, str], None]  # (event, text)
@@ -61,10 +62,10 @@ class Notifier:
             pass
         sender = self._resolve_sender()
         if sender is None:
-            print(f"[уведомление:{event}] {text}", file=sys.stderr)
+            print(f"[уведомление:{event}] {redact(text)}", file=sys.stderr)
             return False
         try:
-            sender(event, text)
+            sender(event, redact(text))
             return True
         except Exception as exc:  # noqa: BLE001
             print(f"[уведомление:{event}] не доставлено: {type(exc).__name__}",

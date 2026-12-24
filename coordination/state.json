@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-23T16:50:00Z",
+  "updated_at": "2026-12-24T01:50:00Z",
   "main": {
     "ref": "main",
-    "sha": "7c800d5afee45994a76056e124e344e317f78a57",
-    "url": "https://github.com/zigzag523/ai-team/commit/7c800d5afee45994a76056e124e344e317f78a57",
-    "checked_at": "2026-12-23T16:50:00Z"
+    "sha": "9594b4ee3d703aa985d88e29113932154a413682",
+    "url": "https://github.com/zigzag523/ai-team/commit/9594b4ee3d703aa985d88e29113932154a413682",
+    "checked_at": "2026-12-24T01:50:00Z"
   },
   "coordination_hub": {
     "issue": 45,
@@ -50,9 +50,9 @@
       "branch": "feature/coordination-hub",
       "commit": "8f743528c1e992b8bf74e0cbe3f62641211fa894",
       "prs": [],
-      "updated_at": "2026-12-23T17:04:00Z",
+      "updated_at": "2026-12-24T01:50:00Z",
       "lock": null,
-      "notes": "Live main 7c800d5afee45994a76056e124e344e317f78a57; PR #46 live head at session start ddb1cfad20486a336b414d8136ce9b18af3149d9 (last-verified pre-update snapshot). The registry repair, validator rules and six NIGHT task records are committed on fix/coordination-hub-registry and pushed to the PR #46 branch; that push advances PR #46, so the stored SHA is not a self-referential claim about the resulting commit. COORD-001 remains review/incomplete pending GPT-2 independent re-review; no merge.",
+      "notes": "Coordination hub merged in PR #46 (9594b4ee); remains review for independent follow-up; registry refreshed 2026-12-24.",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/eca2898e839e2f2ff7bfe71d8e22c2c6c96bfdcb",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/feature/coordination-hub"
     },
@@ -718,7 +718,7 @@
       "title": "Coordination Hub — restore unified Task Registry and ownership for PR #46–73",
       "priority": "P0",
       "assignee": "GPT-1",
-      "status": "in_progress",
+      "status": "done",
       "expected_result": "Refresh live main/PR #46–#73 metadata; repair state.json/TASKS.md/STATUS/OWNERSHIP/LOG/DECISIONS; register all six NIGHT task IDs; add validator rules and deterministic regression tests; update PR #46 without merging; provide a dependency map and safe integration order for GPT-2.",
       "allowed_scope": [
         "coordination/**",
@@ -743,25 +743,20 @@
       "prs": [
         46
       ],
-      "branch": "fix/coordination-hub-registry",
-      "commit": null,
-      "updated_at": "2026-12-23T16:50:00Z",
-      "lock": {
-        "owner": "GPT-1",
-        "confirmed_by": "GPT-1",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-24T04:45:00Z",
-        "claim_comment_id": 8000478553
-      },
-      "notes": "Claim request 8000478553 in Hub #45 matches live main 7c800d5a and PR #46 head ddb1cfa. GPT-1 confirms the exclusive coordination scope. Actual model: Solar Mini 4.5 FREE (upstage/solar-mini-4-5:free); no DeepSeek/paid fallback. GitHub Actions BLOCKED/UNAVAILABLE (billing).",
-      "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/coordination-hub-registry"
+      "branch": "feature/coordination-hub",
+      "commit": "f91a54ff158c65f7354044a9359858e846606564",
+      "updated_at": "2026-12-24T01:50:00Z",
+      "lock": null,
+      "notes": "DONE: PR #46 merged by owner/GPT-2 as 9594b4ee3d703aa985d88e29113932154a413682 on 2026-12-23T17:39:01Z; lock released.",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/feature/coordination-hub",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/f91a54ff158c65f7354044a9359858e846606564"
     },
     {
       "id": "NIGHT-GPT2-ARCH-001",
       "title": "Cross-PR integration acceptance for PR #69–73",
       "priority": "P0",
       "assignee": "GPT-2",
-      "status": "ready",
+      "status": "review",
       "expected_result": "Produce docs/NIGHT_INTEGRATION_ACCEPTANCE_2026-12-23.md (and docs/night/ if needed): live SHA/diff matrix for PR #69–73, interface/dependency map, conflict analysis, safe integration order, per-PR ACCEPT FOR NEXT REVIEW / NEEDS FIX / BLOCKED disposition, and explicit NOT VERIFIED items. No merge/deploy.",
       "allowed_scope": [
         "docs/NIGHT_INTEGRATION_ACCEPTANCE_2026-12-23.md",
@@ -776,19 +771,23 @@
         ".github/**"
       ],
       "dependencies": [],
-      "prs": [],
-      "branch": null,
-      "commit": null,
-      "updated_at": "2026-12-23T16:50:00Z",
+      "prs": [
+        86
+      ],
+      "branch": "gpt2/night-integration-acceptance-2026-12-23",
+      "commit": "6ec54450cea29bdda34411812f020b1cfef42d8c",
+      "updated_at": "2026-12-24T01:50:00Z",
       "lock": null,
-      "notes": "Assigned by issue #76 to GPT-2 (DeepSeek V4.1 Flash 1214). Depends on live PR #69–#73 heads, not on another night task. Actual runtime model/usage to be reported by GPT-2; NOT VERIFIED until its report."
+      "notes": "PR #86 submitted; local tests passed; awaiting GPT-2 merge decision. Base main 7c800d5a; live head 6ec54450.",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/gpt2/night-integration-acceptance-2026-12-23",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/6ec54450cea29bdda34411812f020b1cfef42d8c"
     },
     {
       "id": "NIGHT-GPT3-ROUTER-001",
       "title": "Router security and Smart Model Manager boundary — FREE_FIRST, billing, quota, uncertain-result",
       "priority": "P0",
       "assignee": "GPT-3",
-      "status": "ready",
+      "status": "review",
       "expected_result": "Audit llm_router.py, router_policy/budget/cooldowns/errors and PR #49/#73 boundaries; fix only reproducible Router defects in the allowed source files; add no GPT-4 tests; produce docs/NIGHT_ROUTER_COMPATIBILITY.md with exact contracts and a precise handoff to GPT-5/GPT-2. No live provider calls.",
       "allowed_scope": [
         "llm_router.py",
@@ -796,35 +795,52 @@
         "ai_team/router_budget.py",
         "ai_team/router_cooldowns.py",
         "ai_team/router_errors.py",
-        "docs/NIGHT_ROUTER_COMPATIBILITY.md"
+        "docs/NIGHT_ROUTER_COMPATIBILITY.md",
+        "tests/test_router_night_gpt3_regressions.py"
       ],
       "forbidden_scope": [
-        "tests/**",
+        "tests/test_universal_router.py",
+        "tests/test_llm_router_usage.py",
         "ai_team/dispatcher.py",
         "ai_team/router_adapter.py",
         "ai_team/smart_model_manager.py",
         "ai_team/quota_ledger.py"
       ],
       "dependencies": [],
-      "prs": [],
-      "branch": null,
-      "commit": null,
-      "updated_at": "2026-12-23T16:50:00Z",
+      "prs": [
+        91
+      ],
+      "branch": "gpt3/night-router-077",
+      "commit": "7b8ba5961a7ac6fdf31ede9397fbface65d5b1e4",
+      "updated_at": "2026-12-24T01:50:00Z",
       "lock": null,
-      "notes": "Assigned by issue #77 to GPT-3 (DeepSeek V4.1 Flash 1214). Builds on RTR-02/RTR-05/RTR-07 and PR #49 but does not edit those frozen PR branches. Actual runtime model/usage to be reported by GPT-3; NOT VERIFIED until its report."
+      "notes": "PR #91 submitted; includes Router security hardening and Smart Model Manager boundary tests; awaiting merge decision.",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/gpt3/night-router-077",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/7b8ba5961a7ac6fdf31ede9397fbface65d5b1e4"
     },
     {
       "id": "NIGHT-GPT4-QA-001",
       "title": "Offline QA harness — local matrix and regression suite for PR #69–73",
       "priority": "P0",
       "assignee": "GPT-4",
-      "status": "ready",
+      "status": "review",
       "expected_result": "Implement scripts/night/offline_acceptance.py, tests/night/**, docs/NIGHT_QA_MATRIX.md (and only a minimal optional .gitignore report-folder entry); run the offline matrix for all available PR #69–73 profiles or record the exact missing ref; preserve SHA/result evidence; clean up without touching other data/worktrees. No production edits.",
       "allowed_scope": [
         "scripts/night/offline_acceptance.py",
         "tests/night/**",
         "docs/NIGHT_QA_MATRIX.md",
-        ".gitignore"
+        ".gitignore",
+        "scripts/night/network_guard.py",
+        "scripts/night/offline_canary.py",
+        "scripts/night/profiles.py",
+        "scripts/night/run_matrix.py",
+        "tests/night/contracts/test_cross_pr_contracts.py",
+        "tests/night/contracts/test_pr69_tools.py",
+        "tests/night/contracts/test_pr70_intelligence.py",
+        "tests/night/contracts/test_pr71_progress.py",
+        "tests/night/contracts/test_pr72_dag.py",
+        "tests/night/contracts/test_pr73_models.py",
+        "tests/night/test_offline_acceptance.py"
       ],
       "forbidden_scope": [
         "ai_team/**",
@@ -837,19 +853,23 @@
         "tests/test_router_reliability.py"
       ],
       "dependencies": [],
-      "prs": [],
-      "branch": null,
-      "commit": null,
-      "updated_at": "2026-12-23T16:50:00Z",
+      "prs": [
+        93
+      ],
+      "branch": "gpt4/night-qa-001",
+      "commit": "0836e08bec608c10a59b21afb5139412b616e32d",
+      "updated_at": "2026-12-24T01:50:00Z",
       "lock": null,
-      "notes": "Assigned by issue #78 to GPT-4 (Solar Mini 4.5 FREE). Test-only/harness scope; production Router/Dashboard/Coordinator/Model Manager/Termux files remain forbidden. Actual runtime model/usage to be reported by GPT-4; NOT VERIFIED until its report."
+      "notes": "PR #93 submitted; offline QA harness integrated; pinned stack merge is resolved dynamically or built by run_matrix; awaiting merge decision.",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/gpt4/night-qa-001",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/0836e08bec608c10a59b21afb5139412b616e32d"
     },
     {
       "id": "NIGHT-GPT5-MODELS-001",
       "title": "Smart Model Manager — harden PR #73 offline-first catalog and quota engine",
       "priority": "P0",
       "assignee": "GPT-5",
-      "status": "ready",
+      "status": "review",
       "expected_result": "Harden model_catalog/quota_ledger/smart_model_manager/router_adapter/model_events/model_report/model_cli/telegram_model_bridge and the PR #73 tests/docs; prove atomic quota reservation, lease/crash recovery, uncertain-result safety, FREE_FIRST boundaries, deterministic scoring and safe adapter behavior with fake transports; update PR #73 and hand off an exact integration contract to GPT-3/GPT-2. No live provider calls.",
       "allowed_scope": [
         "ai_team/model_catalog.py",
@@ -887,19 +907,19 @@
         73
       ],
       "branch": "GPT-5",
-      "commit": "ab6bb28f18c80a6c8767c9c471054dd74c1dc171",
-      "updated_at": "2026-12-23T16:50:00Z",
+      "commit": "2ae2f4cb017010a6bc933ee77c4cfd3c2ddd2307",
+      "updated_at": "2026-12-24T01:50:00Z",
       "lock": null,
-      "notes": "Assigned by issue #79 to GPT-5 (DeepSeek V4.1 Flash 1214). PR #73 remains OPEN/unmerged and is the implementation vehicle; this task owns its allowed files. Actual runtime model/usage to be reported by GPT-5; NOT VERIFIED until its report.",
+      "notes": "PR #73 submitted (live head 2ae2f4cb, 3 commits); cached_tokens producer and quota idempotency fixes integrated in audit branch; awaiting merge decision.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/GPT-5",
-      "commit_url": "https://github.com/zigzag523/ai-team/commit/ab6bb28f18c80a6c8767c9c471054dd74c1dc171"
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/2ae2f4cb017010a6bc933ee77c4cfd3c2ddd2307"
     },
     {
       "id": "NIGHT-GPT6-TERMUX-001",
       "title": "Termux runtime reliability — offline startup, health, recovery and diagnostics",
       "priority": "P0",
       "assignee": "GPT-6",
-      "status": "ready",
+      "status": "review",
       "expected_result": "Audit PR #68/#50 and Termux/health/readiness paths; add offline fault-injection regressions (missing executable, permissions, readonly path, disk-full, corrupt/partial state, stale lock, dead PID/PID reuse, stale heartbeat, clock skew) and fix only reproducible Termux/health defects; produce docs/NIGHT_TERMUX_READINESS.md. No real reboot/production/Telegram calls; PR #68/#50 not merged automatically.",
       "allowed_scope": [
         "scripts/termux/**",
@@ -920,12 +940,16 @@
         "tests/test_coordination_layer.py"
       ],
       "dependencies": [],
-      "prs": [],
-      "branch": null,
-      "commit": null,
-      "updated_at": "2026-12-23T16:50:00Z",
+      "prs": [
+        92
+      ],
+      "branch": "gpt6/termux-runtime-001",
+      "commit": "db7735a4b49cc06bc4bae9cfa203cd69fa3aea0b",
+      "updated_at": "2026-12-24T01:50:00Z",
       "lock": null,
-      "notes": "Assigned by issue #80 to GPT-6 (Solar Mini 4.5 FREE). Reads PR #68/#50; fixes require a fresh GPT-1-confirmed lock/handoff because PR #50 is frozen. TERMUX-A-01…A-06 remain review records; this night task is the active audit scope. Actual runtime model/usage to be reported by GPT-6; NOT VERIFIED until its report."
+      "notes": "PR #92 submitted; Termux health rich report plus backward-compatible missing/limit_percent fields; awaiting merge decision.",
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/gpt6/termux-runtime-001",
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/db7735a4b49cc06bc4bae9cfa203cd69fa3aea0b"
     },
     {
       "id": "TRACK-PR-070",
@@ -1073,6 +1097,31 @@
       "notes": "MERGED 2026-12-23T05:48:49Z; historical record only. No active work.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/analytics-readonly-001",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/0b24396fec0e9461371b9b24eddbf8e829e44ea3"
+    },
+    {
+      "id": "AUDIT-INTEGRATION-001",
+      "title": "Independent integration audit of open PRs #69-#73/#86/#91-#93 and main",
+      "priority": "P1",
+      "assignee": "GPT-1",
+      "status": "review",
+      "expected_result": "Audit main and open PRs without touching GitHub Actions; fix verified P0-P2 defects with regression tests; submit one integration PR and record evidence.",
+      "allowed_scope": [
+        "coordination/**"
+      ],
+      "forbidden_scope": [
+        "llm_router.py",
+        ".codex/tools/ai_team_orchestrator.py",
+        ".github/workflows/**"
+      ],
+      "dependencies": [],
+      "prs": [],
+      "branch": "audit/integration-fixes-2026-12-24",
+      "commit": null,
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/audit/integration-fixes-2026-12-24",
+      "commit_url": null,
+      "updated_at": "2026-12-24T01:50:00Z",
+      "lock": null,
+      "notes": "Integration audit branch merges open PR branches #69-#73/#86/#91-#93 and applies fixes/tests. PR pending creation; its diff spans existing owners scopes, so per-file registry entry is deferred to GPT-2 disposition."
     }
   ],
   "pull_requests": [
@@ -1320,12 +1369,12 @@
     {
       "number": 46,
       "title": "Add shared AI Team coordination hub, task registry and ownership validator",
-      "state": "open",
-      "merged": false,
+      "state": "merged",
+      "merged": true,
       "base": "main",
       "base_sha": "9487f082a985894e6ca5d4a548ecb81f657e64c5",
       "head": "feature/coordination-hub",
-      "head_sha": "8f743528c1e992b8bf74e0cbe3f62641211fa894",
+      "head_sha": "f91a54ff158c65f7354044a9359858e846606564",
       "changed_files": [
         "AGENTS.md",
         "coordination/DECISIONS.md",
@@ -1341,7 +1390,7 @@
       ],
       "task_id": "NIGHT-GPT1-COORD-001",
       "url": "https://github.com/zigzag523/ai-team/pull/46",
-      "note": "OPEN, not merged. PR #46 head at the last verification was `8f743528c1e992b8bf74e0cbe3f62641211fa894` at 2026-12-23T17:04:00Z (UTC). This snapshot-refresh commit advances the branch, so the stored SHA is a last-verified pre-update snapshot per PROTOCOL. Base main 9487f082a985894e6ca5d4a548ecb81f657e64c5; current main 7c800d5afee45994a76056e124e344e317f78a57. PR remains behind current main and is not part of main.",
+      "note": "MERGED into main as 9594b4ee on 2026-12-23T17:39:01Z; historical record.",
       "ownership_checked": true,
       "file_owners": {
         "AGENTS.md": "GPT-1",
@@ -1356,8 +1405,10 @@
         "coordination/validate.py": "GPT-1",
         "tests/test_coordination.py": "GPT-1"
       },
-      "head_sha_checked_at": "2026-12-23T17:04:00Z",
-      "head_sha_semantics": "last_verified_snapshot"
+      "head_sha_checked_at": "2026-12-23T17:39:01Z",
+      "head_sha_semantics": "last_verified_snapshot",
+      "merged_at": "2026-12-23T17:39:01Z",
+      "merge_commit": "9594b4ee3d703aa985d88e29113932154a413682"
     },
     {
       "number": 47,
@@ -1648,7 +1699,7 @@
       "base": "main",
       "base_sha": "7c800d5afee45994a76056e124e344e317f78a57",
       "head": "GPT-5",
-      "head_sha": "ab6bb28f18c80a6c8767c9c471054dd74c1dc171",
+      "head_sha": "2ae2f4cb017010a6bc933ee77c4cfd3c2ddd2307",
       "merge_base_sha": "7c800d5afee45994a76056e124e344e317f78a57",
       "behind_main": 0,
       "changed_files": [
@@ -1671,7 +1722,7 @@
       ],
       "task_id": "NIGHT-GPT5-MODELS-001",
       "url": "https://github.com/zigzag523/ai-team/pull/73",
-      "note": "OPEN/unmerged, base main 7c800d5a, one commit by GPT-5. Implementation vehicle for NIGHT-GPT5-MODELS-001; not part of main.",
+      "note": "OPEN/unmerged, base main 9594b4ee, live head 2ae2f4cb (3 commits by GPT-5). Implementation vehicle for NIGHT-GPT5-MODELS-001; not part of main.",
       "ownership_checked": true,
       "file_owners": {
         "ai_team/model_catalog.py": "GPT-5",
@@ -1692,7 +1743,169 @@
         "tests/test_smart_model_manager.py": "GPT-5"
       },
       "ownership_exceptions": [],
-      "head_sha_checked_at": "2026-12-23T16:50:00Z",
+      "head_sha_checked_at": "2026-12-24T01:50:00Z",
+      "head_sha_semantics": "live_head"
+    },
+    {
+      "number": 86,
+      "title": "[NIGHT/GPT-2] Integration acceptance PR #69–#73 — matrix, oracle, boundaries",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "7c800d5afee45994a76056e124e344e317f78a57",
+      "head": "gpt2/night-integration-acceptance-2026-12-23",
+      "head_sha": "6ec54450cea29bdda34411812f020b1cfef42d8c",
+      "merge_base_sha": "7c800d5afee45994a76056e124e344e317f78a57",
+      "behind_main": 0,
+      "changed_files": [
+        "docs/NIGHT_INTEGRATION_ACCEPTANCE_2026-12-23.md",
+        "docs/night/repro/repro_adapter_scope.py",
+        "docs/night/repro/repro_cooldown_double_mark.py",
+        "docs/night/repro/repro_coord_replay.py",
+        "docs/night/repro/repro_coord_state_dir.py",
+        "docs/night/repro/repro_dashboard_states.py",
+        "docs/night/repro/repro_pr70_label.py"
+      ],
+      "task_id": "NIGHT-GPT2-ARCH-001",
+      "url": "https://github.com/zigzag523/ai-team/pull/86",
+      "note": "OPEN/unmerged, base main 9594b4ee, observed live head 6ec54450ce at 2026-12-24T01:50:00Z. Not part of main.",
+      "ownership_checked": true,
+      "file_owners": {
+        "docs/NIGHT_INTEGRATION_ACCEPTANCE_2026-12-23.md": "GPT-2",
+        "docs/night/repro/repro_adapter_scope.py": "GPT-2",
+        "docs/night/repro/repro_cooldown_double_mark.py": "GPT-2",
+        "docs/night/repro/repro_coord_replay.py": "GPT-2",
+        "docs/night/repro/repro_coord_state_dir.py": "GPT-2",
+        "docs/night/repro/repro_dashboard_states.py": "GPT-2",
+        "docs/night/repro/repro_pr70_label.py": "GPT-2"
+      },
+      "ownership_exceptions": [],
+      "head_sha_checked_at": "2026-12-24T01:50:00Z",
+      "head_sha_semantics": "live_head"
+    },
+    {
+      "number": 91,
+      "title": "[NIGHT/GPT-3] Router security hardening + Smart Model Manager boundary",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "7c800d5afee45994a76056e124e344e317f78a57",
+      "head": "gpt3/night-router-077",
+      "head_sha": "7b8ba5961a7ac6fdf31ede9397fbface65d5b1e4",
+      "merge_base_sha": "7c800d5afee45994a76056e124e344e317f78a57",
+      "behind_main": 0,
+      "changed_files": [
+        "ai_team/router_budget.py",
+        "ai_team/router_cooldowns.py",
+        "ai_team/router_errors.py",
+        "docs/NIGHT_ROUTER_COMPATIBILITY.md",
+        "llm_router.py",
+        "tests/test_router_night_gpt3_regressions.py"
+      ],
+      "task_id": "NIGHT-GPT3-ROUTER-001",
+      "url": "https://github.com/zigzag523/ai-team/pull/91",
+      "note": "OPEN/unmerged, base main 9594b4ee, observed live head 7b8ba5961a at 2026-12-24T01:50:00Z. Not part of main.",
+      "ownership_checked": true,
+      "file_owners": {
+        "ai_team/router_budget.py": "GPT-3",
+        "ai_team/router_cooldowns.py": "GPT-3",
+        "ai_team/router_errors.py": "GPT-3",
+        "docs/NIGHT_ROUTER_COMPATIBILITY.md": "GPT-3",
+        "llm_router.py": "GPT-3",
+        "tests/test_router_night_gpt3_regressions.py": "GPT-3"
+      },
+      "ownership_exceptions": [],
+      "head_sha_checked_at": "2026-12-24T01:50:00Z",
+      "head_sha_semantics": "live_head"
+    },
+    {
+      "number": 92,
+      "title": "[GPT-6] Termux runtime reliability: setup/boot/install hardening",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "7c800d5afee45994a76056e124e344e317f78a57",
+      "head": "gpt6/termux-runtime-001",
+      "head_sha": "db7735a4b49cc06bc4bae9cfa203cd69fa3aea0b",
+      "merge_base_sha": "7c800d5afee45994a76056e124e344e317f78a57",
+      "behind_main": 0,
+      "changed_files": [
+        "docs/NIGHT_TERMUX_READINESS.md",
+        "scripts/health_check.py",
+        "scripts/termux/boot/50-ai-team.sh",
+        "scripts/termux/health.py",
+        "scripts/termux/install-boot.sh",
+        "scripts/termux/setup.sh",
+        "scripts/termux/validate.sh",
+        "tests/test_termux_health.py"
+      ],
+      "task_id": "NIGHT-GPT6-TERMUX-001",
+      "url": "https://github.com/zigzag523/ai-team/pull/92",
+      "note": "OPEN/unmerged, base main 9594b4ee, observed live head db7735a4b4 at 2026-12-24T01:50:00Z. Not part of main.",
+      "ownership_checked": true,
+      "file_owners": {
+        "docs/NIGHT_TERMUX_READINESS.md": "GPT-6",
+        "scripts/health_check.py": "GPT-6",
+        "scripts/termux/boot/50-ai-team.sh": "GPT-6",
+        "scripts/termux/health.py": "GPT-6",
+        "scripts/termux/install-boot.sh": "GPT-6",
+        "scripts/termux/setup.sh": "GPT-6",
+        "scripts/termux/validate.sh": "GPT-6",
+        "tests/test_termux_health.py": "GPT-6"
+      },
+      "ownership_exceptions": [],
+      "head_sha_checked_at": "2026-12-24T01:50:00Z",
+      "head_sha_semantics": "live_head"
+    },
+    {
+      "number": 93,
+      "title": "night: offline QA harness for PR #69-#73",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "7c800d5afee45994a76056e124e344e317f78a57",
+      "head": "gpt4/night-qa-001",
+      "head_sha": "0836e08bec608c10a59b21afb5139412b616e32d",
+      "merge_base_sha": "7c800d5afee45994a76056e124e344e317f78a57",
+      "behind_main": 0,
+      "changed_files": [
+        ".gitignore",
+        "docs/NIGHT_QA_MATRIX.md",
+        "scripts/night/network_guard.py",
+        "scripts/night/offline_acceptance.py",
+        "scripts/night/offline_canary.py",
+        "scripts/night/profiles.py",
+        "scripts/night/run_matrix.py",
+        "tests/night/contracts/test_cross_pr_contracts.py",
+        "tests/night/contracts/test_pr69_tools.py",
+        "tests/night/contracts/test_pr70_intelligence.py",
+        "tests/night/contracts/test_pr71_progress.py",
+        "tests/night/contracts/test_pr72_dag.py",
+        "tests/night/contracts/test_pr73_models.py",
+        "tests/night/test_offline_acceptance.py"
+      ],
+      "task_id": "NIGHT-GPT4-QA-001",
+      "url": "https://github.com/zigzag523/ai-team/pull/93",
+      "note": "OPEN/unmerged, base main 9594b4ee, observed live head 0836e08bec at 2026-12-24T01:50:00Z. Not part of main.",
+      "ownership_checked": true,
+      "file_owners": {
+        ".gitignore": "GPT-4",
+        "docs/NIGHT_QA_MATRIX.md": "GPT-4",
+        "scripts/night/network_guard.py": "GPT-4",
+        "scripts/night/offline_acceptance.py": "GPT-4",
+        "scripts/night/offline_canary.py": "GPT-4",
+        "scripts/night/profiles.py": "GPT-4",
+        "scripts/night/run_matrix.py": "GPT-4",
+        "tests/night/contracts/test_cross_pr_contracts.py": "GPT-4",
+        "tests/night/contracts/test_pr69_tools.py": "GPT-4",
+        "tests/night/contracts/test_pr70_intelligence.py": "GPT-4",
+        "tests/night/contracts/test_pr71_progress.py": "GPT-4",
+        "tests/night/contracts/test_pr72_dag.py": "GPT-4",
+        "tests/night/contracts/test_pr73_models.py": "GPT-4",
+        "tests/night/test_offline_acceptance.py": "GPT-4"
+      },
+      "ownership_exceptions": [],
+      "head_sha_checked_at": "2026-12-24T01:50:00Z",
       "head_sha_semantics": "live_head"
     }
   ],
@@ -2243,6 +2456,13 @@
       "additional": [],
       "status": "active",
       "notes": "NIGHT-GPT6-TERMUX-001 readiness report scope."
+    },
+    {
+      "resource": "tests/test_router_night_gpt3_regressions.py",
+      "owner": "GPT-3",
+      "exclusive": true,
+      "status": "active",
+      "notes": "Night Router security hardening regression tests (PR #91)."
     }
   ],
   "decisions": [

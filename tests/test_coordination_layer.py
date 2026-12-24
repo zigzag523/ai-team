@@ -13,12 +13,21 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from ai_team.agent_dispatch import OrchestratorWatchBackend, TaskDispatcher
+from ai_team.agent_dispatch import (
+    AgentSpec,
+    ConfigurableAgentPool,
+    ExecutionHandle,
+    ExecutionResult,
+    OrchestratorWatchBackend,
+    TaskDispatcher,
+)
 from ai_team.coordination_adapter import CoordinationAdapter
 from ai_team.coordination_contracts import (
     AcceptanceCriterion,
@@ -32,6 +41,7 @@ from ai_team.coordination_events import EventPublisher
 from ai_team.task_graph import RuntimeTask, build_graph, paths_overlap
 from ai_team.team_coordinator import (
     CoordinatorConfig,
+    PlanRejected,
     TeamCoordinator,
 )
 from ai_team.team_supervisor import (
@@ -123,14 +133,39 @@ def write_fake_executor(repo: Path, *, mode: str = "ok") -> Path:
     script = repo / "fake_executor.py"
     script.write_text(
         """
-import os, re, sys
+import os, re, sys, time
 from pathlib import Path
 sys.path.insert(0, os.environ["AI_TEAM_CODE_ROOT"])
 from ai_team.task_store import TaskStore
 argv = sys.argv[1:]
-leaf = argv[argv.index("watch") + 1] if "watch" in argv else argv[0]
+command = argv[0] if argv else ""
+leaf = argv[1] if command in {"watch", "retry", "resume"} and len(argv) > 1 else (argv[argv.index("watch") + 1] if "watch" in argv else argv[0])
 item = TaskStore(Path.cwd()).load(leaf)
 plan = item.get("plan", "")
+mode = os.environ.get("FAKE_MODE", "")
+counter_path = Path(os.environ.get("FAKE_COUNTER", "/tmp/gpt9-counter"))
+if mode == "executing_exit0":
+    item.update(status="executing", active_stage="execute")
+    TaskStore(Path.cwd()).save(item)
+    print("executing then exit 0", leaf)
+    sys.exit(0)
+if mode == "long":
+    subtask_id = item.get("coordinator_subtask_id") or item.get("subtask_id", "")
+    long_ids = {x for x in os.environ.get("FAKE_LONG_IDS", "").split(",") if x}
+    if not long_ids or subtask_id in long_ids:
+        item.update(status="executing", active_stage="execute")
+        TaskStore(Path.cwd()).save(item)
+        print("long running", leaf)
+        sys.stdout.flush()
+        time.sleep(float(os.environ.get("FAKE_LONG_SECONDS", "5")))
+if mode == "fail_once":
+    n = int(counter_path.read_text()) if counter_path.exists() else 0
+    if n < 1:
+        counter_path.write_text(str(n + 1))
+        item.update(status="execution_failed", error="temporary timeout")
+        TaskStore(Path.cwd()).save(item)
+        print("forced failure", leaf)
+        sys.exit(1)
 fail_id = os.environ.get("FAKE_FAIL_ID", "")
 changes = os.environ.get("FAKE_CHANGES_REQUIRED", "") == "1"
 if fail_id and f"Подзадача: {fail_id}" in plan:
@@ -177,16 +212,12 @@ def coordinator(repo: Path, planner, fake: Path, **config):
     backend = OrchestratorWatchBackend(
         repo, orchestrator_path=fake, timeout_seconds=30, poll_seconds=0.05
     )
+    config = {"max_attempts": 1, "poll_interval_seconds": 0.05, "max_runtime_seconds": 60, **config}
     return TeamCoordinator(
         repo,
         planner=planner,
         backend=backend,
-        config=CoordinatorConfig(
-            max_attempts=1,
-            poll_interval_seconds=0.05,
-            max_runtime_seconds=60,
-            **config,
-        ),
+        config=CoordinatorConfig(**config),
         emit_events=True,
     )
 
@@ -421,7 +452,7 @@ def test_coordinator_runs_independent_and_dependent_subtasks_with_handoff(repo: 
     a_leaf = TaskStore(repo).load(statuses["a"]["leaf_task_id"])
     assert a_leaf["status"] == "reviewed"
 
-    publisher = EventPublisher(repo, directory=coord.state_dir / "runtime")
+    publisher = EventPublisher(repo)
     events = publisher.replay()
     types = [item["envelope"]["event_type"] for item in events]
     assert "task.dispatched" in types and "task.completed" in types
@@ -505,9 +536,383 @@ def test_coordination_adapter_reads_pr46_without_writing_and_reports_p09(repo: P
     adapter = CoordinationAdapter(repo, actor="GPT-6")
     report = adapter.report()
     assert report["registry_available"] is False
-    assert "open" in report["delegation"]["p09_status"]
+    assert report["delegation"]["p09_status"] == "UNAVAILABLE"
+    assert report["delegation"]["capability_probe"]["available"] is False
+    assert report["delegation"]["capability_probe"]["mock_used"] is False
     protected = adapter.check_write(".codex/tools/ai_team_orchestrator.py")
     assert protected.allowed is False
+    assert adapter.check_write(".env").allowed is False
     new_module = adapter.check_write("ai_team/task_graph.py")
     assert new_module.allowed is True
-    assert adapter.delegation_status().role_level_child_agents.startswith("Not available")
+    assert adapter.delegation_status().role_level_child_agents.startswith("UNAVAILABLE")
+
+
+def test_retry_prefers_explicit_agent(tmp_path: Path) -> None:
+    repo = git_repo(tmp_path)
+    store = TaskStore(repo)
+    leaf = store.create("retry test", "retry test", [], auto_pipeline=True, isolate=True)
+    leaf["status"] = "execution_failed"
+    leaf["error"] = "temporary timeout"
+    leaf["execution_report"] = "forced failure"
+    store.save(leaf)
+
+    class RecordingBackend:
+        is_mock = False
+        name = "recording"
+
+        def __init__(self) -> None:
+            self.calls = []
+
+        def dispatch(self, task_id, agent):
+            self.calls.append(("dispatch", task_id, agent.agent_id))
+            return ExecutionHandle("recording", agent.agent_id, task_id, None, 0.0, Path("<x>"), repo)
+
+        def collect(self, handle):
+            return ExecutionResult(True, "completed", 0, "reviewed", handle.agent_id, handle.task_id)
+
+        def retry(self, task_id, agent):
+            self.calls.append(("retry", task_id, agent.agent_id))
+            return ExecutionHandle("recording:retry", agent.agent_id, task_id, None, 0.0, Path("<x>"), repo)
+
+        def resume(self, task_id, agent):
+            self.calls.append(("resume", task_id, agent.agent_id))
+            return ExecutionHandle("recording:resume", agent.agent_id, task_id, None, 0.0, Path("<x>"), repo)
+
+    pool = ConfigurableAgentPool([
+        AgentSpec("coder-01", "coder", ("code", "tests"), success_rate=0.2),
+        AgentSpec("coder-02", "coder", ("code", "tests"), success_rate=1.0),
+        AgentSpec("reviewer-01", "reviewer", ("review", "tests"), success_rate=1.0),
+    ])
+    dispatcher = TaskDispatcher(repo, pool=pool, backend=RecordingBackend())
+    ok, agent, reason = dispatcher.retry(
+        leaf["id"], role="coder", preferred_agent_id="coder-01",
+    )
+    assert ok == "running", (ok, agent, reason)
+    assert agent is not None and agent.agent_id == "coder-01"
+
+
+def test_auto_retry_after_transient_failure(repo: Path, monkeypatch) -> None:
+    monkeypatch.setenv("AI_TEAM_CODE_ROOT", str(CODE_ROOT))
+    monkeypatch.setenv("FAKE_MODE", "fail_once")
+    monkeypatch.setenv("FAKE_COUNTER", str(repo / "counter"))
+    fake = write_fake_executor(repo, mode="fail_once")
+    plan = make_plan(subtask("a", paths=("a.txt",)))
+    coord = coordinator(repo, StaticPlanner(plan), fake, max_attempts=3, max_runtime_seconds=3)
+    plan = coord.register_plan(plan)
+    result = coord.start(plan.id, max_parallel=1)
+    statuses = {s["id"]: s for s in result["subtasks"]}
+    assert statuses["a"]["status"] == "completed", statuses["a"]
+    assert result["status"] == "completed"
+    assert int(statuses["a"]["attempt"]) >= 2
+
+
+def test_cancel_aborts_orphan_leaf_and_releases_lease(repo: Path, monkeypatch) -> None:
+    monkeypatch.setenv("AI_TEAM_CODE_ROOT", str(CODE_ROOT))
+    monkeypatch.setenv("FAKE_MODE", "long")
+    fake = write_fake_executor(repo, mode="long")
+    plan = make_plan(subtask("a", paths=("a.txt",)))
+    first = coordinator(repo, StaticPlanner(plan), fake)
+    plan = first.register_plan(plan)
+    first.step(plan.id)  # dispatch a long-running leaf; the first coordinator owns the handle
+    snap0 = first.status(plan.id)
+    leaf_id = snap0["subtasks"][0]["leaf_task_id"]
+    assert leaf_id, snap0
+    # A second coordinator has no active handle but the lease/lock are live:
+    # cancel must abort the executor, not resurrect it or kill the coordinator.
+    second = coordinator(repo, StaticPlanner(plan), fake)
+    snap = second.cancel(plan.id)
+    assert not snap.get("cancel_incomplete"), snap.get("cancel_incomplete")
+    assert TaskStore(repo).load(leaf_id)["status"] == "cancelled"
+    assert snap["status"] == "cancelled"
+
+
+def test_running_leaf_without_evidence_is_not_resurrected(repo: Path, monkeypatch) -> None:
+    monkeypatch.setenv("AI_TEAM_CODE_ROOT", str(CODE_ROOT))
+    monkeypatch.setenv("FAKE_MODE", "executing_exit0")
+    fake = write_fake_executor(repo, mode="executing_exit0")
+    plan = make_plan(subtask("a", paths=("a.txt",)))
+    coord = coordinator(repo, StaticPlanner(plan), fake)
+    plan = coord.register_plan(plan)
+    result = coord.start(plan.id, max_parallel=1)
+    statuses = {s["id"]: s for s in result["subtasks"]}
+    assert statuses["a"]["status"] != "running", statuses["a"]
+    assert result["status"] in {"blocked", "failed", "unknown", "partially_completed"}
+
+
+def test_protected_paths_blocked_before_execution(repo: Path, monkeypatch) -> None:
+    monkeypatch.setenv("AI_TEAM_CODE_ROOT", str(CODE_ROOT))
+    fake = write_fake_executor(repo)
+    plan = make_plan(
+        subtask("env", paths=(".env",)),
+        subtask("router", paths=("llm_router.py",), role="tester"),
+    )
+    coord = coordinator(repo, StaticPlanner(plan), fake)
+    plan = coord.register_plan(plan)
+    result = coord.start(plan.id, max_parallel=2)
+    statuses = {s["id"]: s for s in result["subtasks"]}
+    assert all(v["status"] != "completed" for v in statuses.values())
+    assert all(v["leaf_task_id"] is None for v in statuses.values())
+    assert all("protected" in (v.get("last_reason") or "").lower() for v in statuses.values())
+
+
+def test_path_scope_claims_block_conflicting_writes_and_allow_read_only(repo: Path, monkeypatch) -> None:
+    monkeypatch.setenv("AI_TEAM_CODE_ROOT", str(CODE_ROOT))
+    monkeypatch.setenv("FAKE_MODE", "long")
+    monkeypatch.setenv("FAKE_LONG_IDS", "writer")
+    monkeypatch.setenv("FAKE_LONG_SECONDS", "15")
+    fake = write_fake_executor(repo, mode="long")
+    plan = make_plan(
+        replace(subtask("writer", paths=("src/a.txt",), role="coder"), priority="critical"),
+        subtask("reader", read_only=True, role="tester"),
+        subtask("conflict", paths=("src/a.txt",), role="coder"),
+    )
+    coord = coordinator(repo, StaticPlanner(plan), fake, max_attempts=1, max_runtime_seconds=30)
+    plan = coord.register_plan(plan)
+    statuses: dict[str, dict] = {}
+    for _ in range(300):
+        coord.step(plan.id, max_parallel=3)
+        snap = coord.status(plan.id)
+        statuses = {s["id"]: s for s in snap["subtasks"]}
+        if (statuses["writer"]["status"] == "running"
+                and statuses["reader"]["status"] == "completed"
+                and statuses["conflict"]["status"] not in {"running", "retrying", "recovering"}
+                and statuses["conflict"].get("leaf_task_id") is None):
+            break
+        if statuses["writer"]["status"] in {"completed", "failed", "cancelled"}:
+            break
+        time.sleep(0.02)
+    assert statuses["writer"]["status"] == "running", statuses
+    assert statuses["reader"]["status"] == "completed", statuses["reader"]
+    # The conflicting subtask must not have received a leaf/executor while the
+    # writer holds the path: it stays pending/blocked/waiting, never running.
+    assert statuses["conflict"]["status"] not in {"running", "retrying", "recovering"}, statuses["conflict"]
+    assert statuses["conflict"].get("leaf_task_id") is None, statuses["conflict"]
+    snap = coord.cancel(plan.id)
+    assert not snap.get("cancel_incomplete"), snap.get("cancel_incomplete")
+    writer_leaf = statuses["writer"]["leaf_task_id"]
+    for _ in range(100):
+        if TaskStore(repo).load(writer_leaf)["status"] == "cancelled":
+            break
+        coord.step(plan.id)
+        time.sleep(0.05)
+    assert TaskStore(repo).load(writer_leaf)["status"] == "cancelled"
+
+
+def test_secret_plan_rejected_before_execution(repo: Path, fake: Path) -> None:
+    plan = replace(make_plan(subtask("a", paths=("a.txt",))),
+                   goal="Use sk-live-abcdefghijklmnop123456 in the task")
+    assert any("секрет" in message.lower() for _, message in plan.validate())
+    coord = coordinator(repo, StaticPlanner(plan), fake)
+    with pytest.raises(PlanRejected):
+        coord.register_plan(plan)
+
+
+def test_event_secret_in_message_rejected_and_redacted(tmp_path: Path) -> None:
+    publisher = EventPublisher(tmp_path)
+    envelope = EventEnvelope.create(
+        "task.created", task_id="t1", status="created",
+        message="token sk-live-abcdefghijklmnop123456",
+    )
+    with pytest.raises(Exception):
+        publisher.publish(envelope)
+    safe = publisher.publish_safe(
+        "task.created", task_id="t1", status="created",
+        message="token sk-live-abcdefghijklmnop123456",
+    )
+    assert "sk-live" not in json.dumps(safe["event"], ensure_ascii=False)
+    assert "[REDACTED]" in safe["event"]["message"]
+
+
+def test_verify_chain_detects_tampering(tmp_path: Path) -> None:
+    publisher = EventPublisher(tmp_path)
+    e1 = EventEnvelope.create("task.created", task_id="t1", status="created", message="one")
+    e2 = EventEnvelope.create("task.queued", task_id="t1", status="queued", message="two")
+    e3 = EventEnvelope.create("task.completed", task_id="t1", status="completed", message="three")
+    publisher.publish(e1)
+    publisher.publish(e2)
+    publisher.publish(e3)
+    assert publisher.verify_chain("t1") == []
+    journal = TaskStore(tmp_path).directory / "runtime" / "events.jsonl"
+    objs = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+    target = [o for o in objs if o["payload"]["event_id"] == e2.event_id][0]
+    target["payload"]["prev_event_id"] = e3.event_id
+    journal.write_text("".join(json.dumps(o, ensure_ascii=False) + "\n" for o in objs),
+                       encoding="utf-8")
+    assert publisher.verify_chain("t1"), "verify_chain missed a broken predecessor link"
+
+
+def test_concurrent_plan_start_does_not_crash_or_double_dispatch(repo: Path, fake: Path, monkeypatch) -> None:
+    monkeypatch.setenv("AI_TEAM_CODE_ROOT", str(CODE_ROOT))
+    plan = make_plan(
+        subtask("a", paths=("a.txt",)),
+        subtask("b", paths=("b.txt",), role="tester"),
+    )
+    coord = coordinator(repo, StaticPlanner(plan), fake, max_attempts=3, max_runtime_seconds=3)
+    plan = coord.register_plan(plan)
+    results: list[dict] = []
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            results.append(coord.start(plan.id, max_parallel=2))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+    assert not errors, errors
+    assert len(results) == 2
+    assert all(r.get("status") in {"completed", "partially_completed"} for r in results), results
+
+
+def test_harness_child_capability_is_unavailable_without_mock() -> None:
+    from ai_team.agent_dispatch import (
+        HarnessChildAgent,
+        UnavailableHarnessChild,
+        probe_harness_child,
+    )
+
+    probe = probe_harness_child()
+    assert probe["available"] is False
+    assert probe["status"] == "UNAVAILABLE"
+    assert probe["mock_used"] is False
+    child = UnavailableHarnessChild()
+    assert isinstance(child, HarnessChildAgent)
+    with pytest.raises(Exception):
+        child.spawn(object())
+
+# ---------------------------------------------------------------------------
+# Senior audit regressions (2026-12-24)
+# ---------------------------------------------------------------------------
+
+
+def test_event_replay_and_chain_work_beyond_1000_journal_records(tmp_path: Path) -> None:
+    publisher = EventPublisher(tmp_path, directory=tmp_path / "rt")
+    first = publisher.publish(
+        EventEnvelope.create("task.created", task_id="t1", status="created", message="first")
+    )
+    for index in range(1200):
+        publisher.journal.emit("worker.heartbeat", task_id="worker", payload={"i": index})
+    last = publisher.publish(
+        EventEnvelope.create("task.completed", task_id="t1", status="completed", message="last")
+    )
+    assert last["journal_id"] > 1000
+    replayed = publisher.replay(limit=1000)
+    assert {item["envelope"]["event_type"] for item in replayed} == {"task.created", "task.completed"}
+    assert max(item["id"] for item in replayed) == last["journal_id"]
+    events = publisher.events_for_task("t1")
+    assert [item["envelope"]["event_type"] for item in events] == ["task.created", "task.completed"]
+    assert publisher.verify_chain("t1") == []
+    assert first["journal_id"] == 1
+
+
+def test_coordinator_default_state_is_xdg_not_inside_repo(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    repo = git_repo(tmp_path)
+    coord = TeamCoordinator(repo, planner=StaticPlanner(make_plan(subtask("a"))), emit_events=True)
+    assert not str(coord.state_dir).startswith(str(repo))
+    assert str(coord.state_dir).startswith(str(tmp_path / "xdg-state"))
+    assert not (repo / ".ai-team-coordinator").exists()
+    # Coordinator journal and TaskStore journal share one canonical runtime.
+    assert coord.events is not None
+    assert Path(coord.events.journal.path).parent == TaskStore(repo).directory / "runtime"
+
+
+def test_adapter_done_scope_never_overrides_active_scope(tmp_path: Path) -> None:
+    (tmp_path / "coordination").mkdir()
+    fixture_b = [
+        {"id": "OLD-1", "assignee": "GPT-1", "status": "done",
+         "allowed_scope": ["ai_team/**"], "forbidden_scope": []},
+        {"id": "ACTIVE-2", "assignee": "GPT-3", "status": "in_progress",
+         "allowed_scope": ["ai_team/foo.py"], "forbidden_scope": []},
+    ]
+    (tmp_path / "coordination" / "state.json").write_text(
+        json.dumps({"schema_version": 1, "tasks": fixture_b, "ownership": []}),
+        encoding="utf-8",
+    )
+    adapter = CoordinationAdapter(tmp_path, actor="GPT-2")
+    report = adapter.check_write("ai_team/foo.py")
+    assert report.allowed is False
+    assert report.task_id == "ACTIVE-2"
+    assert "active" in report.basis
+
+
+def test_adapter_exact_path_outranks_directory_wildcard(tmp_path: Path) -> None:
+    (tmp_path / "coordination").mkdir()
+    tasks = [
+        {"id": "BROAD", "assignee": "GPT-2", "status": "in_progress",
+         "allowed_scope": ["ai_team/**"], "forbidden_scope": []},
+        {"id": "EXACT", "assignee": "GPT-2", "status": "in_progress",
+         "allowed_scope": ["ai_team/foo.py"], "forbidden_scope": []},
+    ]
+    (tmp_path / "coordination" / "state.json").write_text(
+        json.dumps({"schema_version": 1, "tasks": tasks, "ownership": []}),
+        encoding="utf-8",
+    )
+    adapter = CoordinationAdapter(tmp_path, actor="GPT-2")
+    chosen = adapter.task_for_path("ai_team/foo.py")
+    assert chosen is not None and chosen["id"] == "EXACT"
+    report = adapter.check_write("ai_team/foo.py")
+    assert report.allowed is True and report.task_id == "EXACT"
+
+
+def test_adapter_done_scope_is_archived_when_no_active_task_covers(tmp_path: Path) -> None:
+    (tmp_path / "coordination").mkdir()
+    tasks = [
+        {"id": "OLD-1", "assignee": "GPT-1", "status": "done",
+         "allowed_scope": ["ai_team/foo.py"], "forbidden_scope": []},
+    ]
+    (tmp_path / "coordination" / "state.json").write_text(
+        json.dumps({"schema_version": 1, "tasks": tasks, "ownership": []}),
+        encoding="utf-8",
+    )
+    adapter = CoordinationAdapter(tmp_path, actor="GPT-2")
+    report = adapter.check_write("ai_team/foo.py")
+    assert report.allowed is True
+    assert "archived" in report.basis
+
+
+def test_coordinator_writes_parent_task_id_and_shares_taskstore_journal(
+    repo: Path, fake: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("AI_TEAM_CODE_ROOT", str(CODE_ROOT))
+    plan = make_plan(subtask("a", paths=("a.txt",)))
+    coord = coordinator(repo, StaticPlanner(plan), fake)
+    registered = coord.register_plan(plan)
+    result = coord.start(registered.id, max_parallel=1)
+    assert result["status"] == "completed", result
+    leaf_id = result["subtasks"][0]["leaf_task_id"]
+    leaf = TaskStore(repo).load(leaf_id)
+    assert leaf["parent_task_id"] == registered.root_task_id
+    # Coordinator events and TaskStore transitions are in one journal.
+    from ai_team.runtime_monitor import EventStore
+
+    events = EventStore(TaskStore(repo).directory / "runtime").tail(500)
+    top_types = {str(event.get("type")) for event in events}
+    assert "task.started" in top_types or "task.completed" in top_types
+    envelope_types = {
+        (event.get("payload") or {}).get("event_type")
+        for event in events if isinstance(event.get("payload"), dict)
+    }
+    assert "task.dispatched" in envelope_types
+    assert "task.completed" in envelope_types
+
+
+def test_coordinator_blocked_event_uses_plan_task_id_not_subtask_id(
+    repo: Path, fake: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("AI_TEAM_CODE_ROOT", str(CODE_ROOT))
+    plan = make_plan(subtask("a", paths=(".env",)))
+    coord = coordinator(repo, StaticPlanner(plan), fake)
+    registered = coord.register_plan(plan)
+    result = coord.start(registered.id, max_parallel=1)
+    assert result["subtasks"][0]["status"] == "blocked"
+    publisher = EventPublisher(repo)
+    events = publisher.events_for_task(registered.root_task_id)
+    blocked = [item for item in events if item["envelope"]["event_type"] == "task.blocked"]
+    assert blocked, events
+    assert blocked[0]["envelope"]["task_id"] == registered.root_task_id
+    assert blocked[0]["envelope"]["data"].get("subtask_id") == "a"

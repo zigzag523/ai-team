@@ -376,6 +376,37 @@ def _usage_for_task(events: Iterable[Mapping[str, Any]], task_id: str) -> list[d
     ]
 
 
+_COORDINATOR_ACTIVITY = {
+    "task.queued": "Задача в очереди исполнителей",
+    "task.dispatched": "Задача передана исполнителю",
+    "task.blocked": "Задача заблокирована",
+    "task.retrying": "Выполняется повторная попытка",
+    "task.recovered": "Задача восстановлена после сбоя",
+    "task.partially_completed": "Задача выполнена частично",
+    "task.cancelled": "Задача отменена",
+    "agent.started": "Агент начал работу",
+    "agent.completed": "Агент завершил работу",
+    "agent.failed": "Агент завершился с ошибкой",
+    "agent.stopped": "Агент остановлен",
+}
+
+
+def _safe_event_id(event: Mapping[str, Any]) -> int:
+    """Return a numeric journal id or 0 for malformed/foreign values.
+
+    The journal is an append-only JSONL file that can be edited or produced by
+    older tools; a non-integer id must not crash progress collection.
+    """
+    raw = event.get("id")
+    if isinstance(raw, bool) or raw is None:
+        return 0
+    try:
+        value = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return value if value > 0 else 0
+
+
 def _event_data(event: Mapping[str, Any]) -> dict[str, Any]:
     """Flatten a journal event's payload for field access (payload wins)."""
     data = dict(event)
@@ -468,37 +499,125 @@ def _tool_events_for_task(
     ]
 
 
+def _role_for_tool_stage(stage: str) -> str:
+    """Map orchestrator stage names to the role that ran the tool loop."""
+    return {
+        "plan_research": "planner",
+        "execute_research": "coder",
+        "planning": "planner",
+        "executing": "coder",
+        "review": "reviewer",
+        "testing": "tester",
+    }.get(stage, "general")
+
+
+def _has_nested_tool_events(events: Sequence[Mapping[str, Any]]) -> bool:
+    """True when the feed uses Tool Runtime's nested ``tool_calls`` entries."""
+    for raw in events:
+        event = _event_data(raw)
+        if (str(event.get("event") or event.get("type") or "") == "tool_calls"
+                and isinstance(event.get("calls"), list)):
+            if any(
+                isinstance(call, dict)
+                and (call.get("tool") or call.get("name"))
+                for call in event["calls"]
+            ):
+                return True
+    return False
+
+
+def _tool_call_rows(
+    event: Mapping[str, Any],
+) -> Iterable[tuple[str, bool, str, str]]:
+    """Yield (tool, ok, error_kind, role) from a flat or nested event.
+
+    Tool Runtime persists one iteration as ``{"event": "tool_calls",
+    "calls": [{"tool": ..., "ok": ..., "error_kind": ..., "duration_ms": ...}]``
+    tagged with ``task_id``/``stage``.  Older feeds use flat ``tool.call``/
+    ``tool_result`` events.  Both shapes must count each *call* once; treating a
+    nested iteration as one call would hide most of the activity.
+    """
+    data = _event_data(event)
+    nested = data.get("calls")
+    if str(data.get("event") or data.get("type") or "") == "tool_calls" and isinstance(nested, list):
+        role = str(data.get("role") or data.get("agent") or "").strip()
+        if not role:
+            role = _role_for_tool_stage(str(data.get("stage") or ""))
+        for call in nested:
+            if not isinstance(call, dict):
+                continue
+            tool = str(call.get("tool") or call.get("name") or "").strip()
+            if not tool:
+                continue
+            ok = call.get("ok")
+            if ok is None:
+                ok = call.get("status")
+            ok = _ok_flag(ok)
+            error_kind = str(call.get("error_kind") or call.get("error") or "")
+            yield tool, bool(ok), error_kind[:200], role
+        return
+
+    tool = str(data.get("tool") or data.get("name") or "").strip()
+    if not tool:
+        return
+    ok = data.get("ok", data.get("status", ""))
+    ok = _ok_flag(ok)
+    error_kind = str(data.get("error_kind") or data.get("error") or "")
+    role = str(data.get("role") or data.get("agent") or "general")
+    yield tool, bool(ok), error_kind[:200], role
+
+
+_FALSE_OK_STRINGS = {"false", "0", "no", "error", "failed", "failure"}
+
+
+def _ok_flag(value: Any) -> bool:
+    """Interpret boolean/string tool results without treating "false" as success."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in _FALSE_OK_STRINGS
+    return bool(value)
+
+
 def _aggregate_tools(
     events: Sequence[Mapping[str, Any]],
 ) -> tuple[dict[str, int], dict[str, dict[str, Any]], list[str]]:
     """Aggregate per-tool call counts and per-role totals from tool events.
 
-    Accepted event shapes (adapter contract): ``tool.call``/``tool_result`` with
-    ``tool``, ``ok``/``status``, optional ``duration_ms``, ``role``/``agent`` and
-    ``task_id``.  Only names, counts, success flags and durations are used.
+    Accepted shapes: flat ``tool.call``/``tool_result`` events with ``tool``,
+    ``ok``/``status``, optional ``duration_ms``, ``role``/``agent`` and
+    ``task_id``; and Tool Runtime's nested ``tool_calls`` entries with a
+    ``calls`` list.  Only names, counts, success flags and durations are used;
+    arguments and outputs are never read.
     """
     counts: dict[str, int] = {}
     by_role: dict[str, dict[str, Any]] = {}
     changes: list[str] = []
     for raw in events:
         event = _event_data(raw)
-        tool = str(event.get("tool") or event.get("name") or "").strip()
-        if not tool:
-            continue
-        counts[tool] = counts.get(tool, 0) + 1
-        role = str(event.get("role") or event.get("agent") or "general")
-        item = by_role.setdefault(role, {"calls": 0, "tools": {}, "first_at": None, "last_at": None})
-        item["calls"] += 1
-        item["tools"][tool] = item["tools"].get(tool, 0) + 1
         at = ts_epoch(event.get("at"))
-        if at is not None:
-            if item["first_at"] is None or at < item["first_at"]:
-                item["first_at"] = at
-            if item["last_at"] is None or at > item["last_at"]:
-                item["last_at"] = at
-        if str(event.get("ok", event.get("status", ""))).lower() in {"error", "failed", "failure"}:
-            changes.append(f"{role}: ошибка инструмента {tool}")
-    return counts, by_role, changes
+        for tool, ok, error_kind, role in _tool_call_rows(event):
+            counts[tool] = counts.get(tool, 0) + 1
+            item = by_role.setdefault(role, {"calls": 0, "tools": {}, "first_at": None, "last_at": None})
+            item["calls"] += 1
+            item["tools"][tool] = item["tools"].get(tool, 0) + 1
+            if at is not None:
+                if item["first_at"] is None or at < item["first_at"]:
+                    item["first_at"] = at
+                if item["last_at"] is None or at > item["last_at"]:
+                    item["last_at"] = at
+            if not ok:
+                label = f"{_agent_label(role)}: ошибка инструмента {tool}"
+                if error_kind:
+                    label += f" ({redact_text(error_kind, 120)})"
+                changes.append(truncate(label, 300))
+    seen: set[str] = set()
+    unique: list[str] = []
+    for note in changes:
+        if note not in seen:
+            seen.add(note)
+            unique.append(note)
+    return counts, by_role, unique
 
 
 def _research_metrics(task: Mapping[str, Any]) -> tuple[dict[str, int], dict[str, dict[str, Any]], list[str]]:
@@ -599,6 +718,14 @@ class TaskProgress:
     parent_id: str | None
     child_ids: tuple[str, ...]
     is_final: bool
+    tool_errors: tuple[str, ...] = ()
+    elapsed_at: float | None = None
+    paused_at: float | None = None
+    ignored_late_events: int = 0
+    pause_events: int = 0
+    resume_events: int = 0
+    last_paused_at: float | None = None
+    last_resumed_at: float | None = None
 
 
 def _stage_description(key: str, task: Mapping[str, Any], activity: str) -> str:
@@ -653,7 +780,7 @@ def _derive_stages(
     # Event-driven transitions.  ids keep late/out-of-order journal entries safe.
     transitions: list[tuple[int, float, str, str]] = []
     for event in events:
-        event_id = int(event.get("id") or 0)
+        event_id = _safe_event_id(event)
         at = ts_epoch(event.get("at"))
         if at is None:
             continue
@@ -872,8 +999,9 @@ def _derive_stages(
         states["result"].completed_at = updated_at
         states["result"].duration_seconds = max(0.0, updated_at - (started_at or created_at or updated_at))
 
-    # Terminal statuses.
-    if status == "completed" or status == "reviewed" and task.get("auto_pipeline_complete") is True:
+    # Terminal statuses.  Manual-pipeline "reviewed" is terminal even without
+    # auto_pipeline_complete; otherwise the UI shows a final card at 86%/6 of 7.
+    if status in {"completed", "reviewed"}:
         for key in STAGE_ORDER:
             if states[key].status in {"pending", "skipped"}:
                 states[key].status = "completed"
@@ -940,7 +1068,7 @@ def _derive_stages(
             visible.append(key)
         elif key == "result" and result_evidence:
             visible.append(key)
-        elif key == "implementation" and status in ACTIVE_STATUSES | PARTIAL_STATUSES | TERMINAL_STATUSES:
+        elif key == "implementation" and status in ACTIVE_STATUSES | PARTIAL_STATUSES | TERMINAL_STATUSES | {"planned"}:
             visible.append(key)
         elif key == "verification" and status in ACTIVE_STATUSES | PARTIAL_STATUSES | TERMINAL_STATUSES:
             visible.append(key)
@@ -956,6 +1084,14 @@ def _derive_stages(
         ordered_visible.append(key)
         if states[key].status != "pending":
             seen_active = True
+    if (
+        status == "planned"
+        and "implementation" in visible
+        and "implementation" not in ordered_visible
+    ):
+        # A planned task is waiting for execution: show the next stage instead
+        # of hiding it behind the completed planning stages.
+        ordered_visible.append("implementation")
     if not ordered_visible:
         ordered_visible = ["intake"]
     visible_tuple = tuple(ordered_visible)
@@ -967,6 +1103,18 @@ def _derive_stages(
             current = alias
     if current is None:
         current = next((key for key in reversed(STAGE_ORDER) if states[key].status == "active"), None)
+    if current is None and str(task.get("status") or "") not in TERMINAL_STATUSES:
+        # For a non-terminal task with no active stage (e.g. planned), point at
+        # the next pending visible stage instead of falling back to "intake".
+        current = next(
+            (key for key in visible_tuple if states[key].status == "pending"),
+            None,
+        )
+    if current is None:
+        current = next(
+            (key for key in reversed(visible_tuple) if states[key].status == "completed"),
+            None,
+        )
     if current is None:
         current = "intake"
     return [states[key] for key in visible_tuple], visible_tuple, current
@@ -986,7 +1134,12 @@ def _compute_progress(
     active = sum(1 for stage in stages if stage.status == "active")
     errors = sum(1 for stage in stages if stage.status == "error")
     if total and completed == total:
-        return 100, "Все этапы завершены", False
+        if status in {"completed", "reviewed", "cancelled"} or status in ERROR_STATUSES:
+            return 100, "Все этапы завершены", False
+        # Non-terminal tasks must never report a fabricated 100% completion.
+        return min(99, int(round(completed / total * 100))), (
+            "Этапы ожидают продолжения: задача ещё не завершена"
+        ), False
     if status == "created" and not any(stage.status != "pending" for stage in stages):
         return 0, "Задание создано, исполнитель ещё не запущен", False
     if active == 0 and completed == 0:
@@ -1132,6 +1285,75 @@ def _staleness(
     return "working", "Агент работает; свежие события/lock подтверждают активность."
 
 
+def _last_event_time(
+    events: Sequence[Mapping[str, Any]],
+    event_types: set[str],
+) -> float | None:
+    latest: float | None = None
+    for raw in events:
+        event = _event_data(raw)
+        if str(event.get("type") or event.get("event") or "") not in event_types:
+            continue
+        at = ts_epoch(event.get("at"))
+        if at is not None and (latest is None or at > latest):
+            latest = at
+    return latest
+
+
+TERMINAL_STATUSES = frozenset(
+    {"completed", "reviewed", "cancelled", *ERROR_STATUSES, *PAUSED_STATUSES}
+)
+
+
+def _terminal_event_types(status: str) -> frozenset[str]:
+    """Terminal event types that match the task's current status.
+
+    Using the status-specific set prevents a late duplicate of a different
+    terminal event (e.g. a stale pause after completion) from becoming the new
+    terminal boundary.
+    """
+    if status in PAUSED_STATUSES:
+        return frozenset({"task.paused", "task.pause_requested"})
+    if status in ERROR_STATUSES:
+        return frozenset({"task.failed"})
+    if status in {"completed", "reviewed"}:
+        return frozenset({"task.completed"})
+    if status == "cancelled":
+        return frozenset({"task.completed", "task.failed"})
+    return frozenset()
+
+
+def _elapsed_end(
+    now: float,
+    last_activity_at: float,
+    task: Mapping[str, Any],
+    runtime: Mapping[str, Any] | None,
+    lock_held: bool | None,
+    *,
+    freeze_at: float | None = None,
+) -> float:
+    """Wall-clock point used for elapsed and active-stage calculations.
+
+    Paused/terminal tasks and a task whose runtime is stopped/dead (or whose
+    lock disappeared longer than the stale threshold) must not accumulate time
+    while nothing is running.  Unknown lock state does not freeze: the process
+    may still be alive, and elapsed wall-clock is a fact, not a progress claim.
+    """
+    status = str(task.get("status") or "")
+    if status in PAUSED_STATUSES or task.get("pause_requested") is True:
+        return freeze_at or last_activity_at
+    if status in TERMINAL_STATUSES:
+        return freeze_at or last_activity_at
+    if status in ERROR_STATUSES or status == "cancelled":
+        return last_activity_at
+    if runtime and str(runtime.get("state") or "") in {"stopped", "dead"}:
+        return last_activity_at
+    updated = ts_epoch(task.get("updated_at")) or now
+    if lock_held is False and max(0.0, now - updated) > STALE_AFTER_SECONDS:
+        return last_activity_at
+    return now
+
+
 def collect_task_progress(
     task: Mapping[str, Any],
     events: Sequence[Mapping[str, Any]],
@@ -1147,7 +1369,7 @@ def collect_task_progress(
     now = time.time() if now is None else float(now)
     task_id = str(task.get("id") or "")
     task_events = [event for event in events if str(event.get("task_id") or "") == task_id]
-    task_events.sort(key=lambda event: (int(event.get("id") or 0), str(event.get("at") or "")))
+    task_events.sort(key=lambda event: (_safe_event_id(event), str(event.get("at") or "")))
     usage_events = [event for event in usage_events if str(event.get("task_id") or "") == task_id]
     tool_events = [event for event in tool_events if str(event.get("task_id") or "") == task_id]
     created_at = ts_epoch(task.get("created_at"))
@@ -1166,8 +1388,46 @@ def collect_task_progress(
         default=now,
     )
 
-    stages, visible, current = _derive_stages(task, task_events, now=now)
-    status = str(task.get("status") or "")
+    task_status = str(task.get("status") or "")
+    terminal_types = _terminal_event_types(task_status)
+    terminal_at = _last_event_time(task_events, terminal_types) if terminal_types else None
+    if task_status in TERMINAL_STATUSES and terminal_at is not None:
+        # A late/duplicate stage transition after the terminal event must not
+        # reopen a completed stage or extend the task's activity/time.
+        display_events = [
+            event for event in task_events
+            if (ts_epoch(event.get("at")) or 0) <= terminal_at
+        ]
+        late_events = [
+            event for event in task_events
+            if (ts_epoch(event.get("at")) or 0) > terminal_at
+        ]
+        last_activity_at = max(
+            [value for value in (
+                started_at,
+                terminal_at,
+                *(ts_epoch(e.get("at")) for e in display_events[-20:]),
+            ) if value is not None],
+            default=terminal_at,
+        )
+    else:
+        display_events = task_events
+        late_events = []
+
+    pause_events = [
+        event for event in display_events
+        if str(event.get("type")) in {"task.paused", "task.pause_requested"}
+    ]
+    resume_events = [
+        event for event in display_events if str(event.get("type")) == "task.resumed"
+    ]
+    last_paused_at = _last_event_time(
+        display_events, {"task.paused", "task.pause_requested"}
+    )
+    last_resumed_at = _last_event_time(display_events, {"task.resumed"})
+
+    stages, visible, current = _derive_stages(task, display_events, now=now)
+    status = task_status
     active_stage = str(task.get("active_stage") or "")
     if (
         status in ACTIVE_STATUSES
@@ -1183,25 +1443,36 @@ def collect_task_progress(
         )
 
     usage_agents, changes = _aggregate_usage(_usage_for_task(usage_events, task_id))
-    tool_counts, tool_agents, tool_notes = _aggregate_tools(tool_events)
-    research_counts, research_agents, research_notes = _research_metrics(task)
-    # Persisted research counts are stage evidence, not live tool events.
-    all_tool_counts = dict(tool_counts)
-    for name, count in research_counts.items():
-        all_tool_counts[name] = all_tool_counts.get(name, 0) + count
-    all_tool_agents = dict(tool_agents)
-    for role, item in research_agents.items():
-        merged = dict(all_tool_agents.get(role, {"calls": 0, "tools": {}, "first_at": None, "last_at": None}))
-        merged["calls"] = int(merged.get("calls") or 0) + int(item.get("calls") or 0)
-        merged["tools"] = {**merged.get("tools", {}), **item.get("tools", {})}
-        all_tool_agents[role] = merged
-    tool_agents = all_tool_agents
-    tool_counts_value = all_tool_counts or None
-    tool_note = (
-        "по событиям инструментов"
-        if tool_counts
-        else ("по сохранённым данным этапов" if research_counts else "Нет данных")
-    )
+    flat_counts, flat_agents, flat_errors = _aggregate_tools(tool_events)
+    research_counts, research_agents, _research_notes = _research_metrics(task)
+    # Tool Runtime persists one event per model iteration with a nested
+    # ``calls`` list.  Such entries are the live call ledger; the persisted
+    # plan/execution research summary describes the same preflight calls, so it
+    # must not be added on top (that would double-count).  Flat journal events
+    # without nested entries keep the old combine-with-research behaviour.
+    if _has_nested_tool_events(tool_events):
+        tool_counts = flat_counts
+        tool_agents = flat_agents
+        tool_errors = tuple(flat_errors[:8])
+        tool_counts_value = tool_counts or None
+        tool_note = "по истории инструментов" if tool_counts else "Нет данных"
+    else:
+        tool_counts = dict(flat_counts)
+        tool_agents = dict(flat_agents)
+        for name, count in research_counts.items():
+            tool_counts[name] = tool_counts.get(name, 0) + count
+        for role, item in research_agents.items():
+            merged = dict(tool_agents.get(role, {"calls": 0, "tools": {}, "first_at": None, "last_at": None}))
+            merged["calls"] = int(merged.get("calls") or 0) + int(item.get("calls") or 0)
+            merged["tools"] = {**merged.get("tools", {}), **item.get("tools", {})}
+            tool_agents[role] = merged
+        tool_errors = tuple(flat_errors[:8])
+        tool_counts_value = tool_counts or None
+        tool_note = (
+            "по событиям инструментов"
+            if flat_counts
+            else ("по сохранённым данным этапов" if research_counts else "Нет данных")
+        )
 
     agents = _build_agents(
         usage_agents, tool_agents, task, now=now, started_at=started_at,
@@ -1210,7 +1481,7 @@ def collect_task_progress(
     # Activity: safe, allowlisted descriptions from the newest relevant events.
     activity = ""
     activity_at: float | None = None
-    for event in reversed(task_events[-40:]):
+    for event in reversed(display_events[-40:]):
         payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
         kind = str(event.get("type") or "")
         if kind.startswith("tool."):
@@ -1249,21 +1520,30 @@ def collect_task_progress(
             activity = "Задача возобновлена"
             activity_at = ts_epoch(event.get("at"))
             break
+        if kind in _COORDINATOR_ACTIVITY:
+            activity = _COORDINATOR_ACTIVITY[kind]
+            activity_at = ts_epoch(event.get("at"))
+            break
     if not activity:
         active_stage = str(task.get("active_stage") or task.get("status") or "")
         activity = f"Работаю: {active_stage}" if active_stage else "Ожидаю событий выполнения"
         activity_at = updated_at
     activity = truncate(redact_text(activity, MAX_ACTIVITY_CHARS), MAX_ACTIVITY_CHARS)
 
-    total_seconds: float | None
-    if started_at is not None and str(task.get("status") or "") in {
-        "reviewed", "completed", "cancelled", "plan_failed", "execution_failed",
-        "review_failed",
-    }:
-        end = last_activity_at
-        total_seconds = max(0.0, end - started_at)
-    else:
-        total_seconds = max(0.0, now - (started_at or now))
+    freeze_at = last_activity_at
+    paused_at: float | None = None
+    status_for_time = str(task.get("status") or "")
+    if status_for_time in PAUSED_STATUSES or task.get("pause_requested") is True:
+        paused_event = _last_event_time(task_events, {"task.paused", "task.pause_requested"})
+        if paused_event is not None:
+            freeze_at = paused_event
+            paused_at = paused_event
+        else:
+            paused_at = freeze_at
+    elapsed_end = _elapsed_end(
+        now, last_activity_at, task, runtime, lock_held, freeze_at=freeze_at,
+    )
+    total_seconds = max(0.0, elapsed_end - (started_at or elapsed_end))
     queue_seconds: float | None
     created_epoch = created_at if created_at is not None else started_at
     if created_epoch is not None and started_at is not None and started_at > created_epoch:
@@ -1331,14 +1611,25 @@ def collect_task_progress(
         model_changes=changes,
         tool_counts=tool_counts_value,
         tool_note=tool_note,
+        tool_errors=tool_errors,
         parent_id=_parent_id(task),
         child_ids=tuple(str(x) for x in (task.get("child_task_ids") or task.get("subtask_ids") or ()) if str(x)),
         is_final=outcome in {"completed", "cancelled", "error", "paused"},
+        elapsed_at=elapsed_end,
+        paused_at=paused_at,
+        ignored_late_events=len(late_events),
+        pause_events=len(pause_events),
+        resume_events=len(resume_events),
+        last_paused_at=last_paused_at,
+        last_resumed_at=last_resumed_at,
     )
 
 
 def _parent_id(task: Mapping[str, Any]) -> str | None:
-    for key in ("parent_task_id", "parent_id", "parentTaskId"):
+    for key in (
+        "parent_task_id", "parent_id", "parentTaskId",
+        "coordinator_parent_plan",
+    ):
         value = task.get(key)
         if isinstance(value, str) and value:
             return value
@@ -1393,6 +1684,7 @@ def _format_pr(task: Mapping[str, Any]) -> str:
 
 def _format_problems(task: Mapping[str, Any], outcome: str) -> list[str]:
     problems: list[str] = []
+    status = str(task.get("status") or "")
     error = task.get("error")
     if isinstance(error, str) and error.strip():
         problems.append(truncate(redact_text(error, MAX_ERROR_CHARS), MAX_ERROR_CHARS))
@@ -1406,7 +1698,8 @@ def _format_problems(task: Mapping[str, Any], outcome: str) -> list[str]:
     if isinstance(review, str) and re.search(r"\b(FAIL|Finding|findings)\b", review, re.IGNORECASE):
         problems.append("В отчёте ревью есть замечания/ошибки.")
     if outcome == "paused":
-        problems.append("Задача приостановлена; продолжение требует контрольной точки.")
+        reason = _STATUS_LABELS.get(status, ("", "Приостановлена"))[1]
+        problems.append(f"Причина: {reason}; продолжение требует контрольной точки.")
     if outcome == "cancelled":
         problems.append("Задача отменена владельцем; файлы не откатывались.")
     if not problems:
@@ -1444,7 +1737,7 @@ _STATUS_LABELS: dict[str, tuple[str, str]] = {
     "review_incomplete": ("🟠", "Ревью не завершено"),
     "interrupted": ("🟠", "Приостановлена"),
     "quota_paused": ("🟠", "Пауза квоты"),
-    "router_paused": ("🟠", "Пауза Router"),
+    "router_paused": ("🟠", "Пауза маршрутизатора"),
     "plan_failed": ("🔴", "Ошибка планирования"),
     "execution_failed": ("🔴", "Ошибка исполнения"),
     "review_failed": ("🔴", "Ошибка ревью"),
@@ -1496,10 +1789,11 @@ def _agent_for_stage(progress: TaskProgress, stage: str) -> AgentMetrics | None:
     return None
 
 
-def _stage_compact(stage: StageState, now: float) -> str:
+def _stage_compact(stage: StageState, now: float, elapsed_now: float | None = None) -> str:
     if stage.status == "active":
         started = format_clock(stage.started_at)
-        elapsed = format_duration(max(0.0, now - stage.started_at)) if stage.started_at else "—"
+        clock = elapsed_now if elapsed_now is not None else now
+        elapsed = format_duration(max(0.0, clock - stage.started_at)) if stage.started_at else "—"
         note = f" · {stage.note}" if stage.note else ""
         return f"{stage.icon} {stage.title} · {started} · идёт {elapsed}{note}"
     if stage.status == "completed":
@@ -1575,6 +1869,13 @@ def _render_live_card(progress: TaskProgress, *, now: float) -> str:
     current = next((stage for stage in progress.stages if stage.status == "active"), None)
     if current is None:
         current = next((stage for stage in progress.stages if stage.key == "done"), None)
+    if current is None and str(task.get("status") or "") not in TERMINAL_STATUSES:
+        current = next((stage for stage in progress.stages if stage.status == "pending"), None)
+    if current is None:
+        current = next(
+            (stage for stage in reversed(progress.stages) if stage.status == "completed"),
+            None,
+        )
     if current is None:
         current = progress.stages[0] if progress.stages else None
     agent = _agent_for_stage(progress, current.key) if current else None
@@ -1619,6 +1920,10 @@ def _render_live_card(progress: TaskProgress, *, now: float) -> str:
         "",
         "🛠 Используемые инструменты:",
         *_tool_lines(progress),
+    ])
+    if progress.tool_errors:
+        lines.append("⚠️ Ошибки инструментов: " + "; ".join(progress.tool_errors[:3]))
+    lines.extend([
         "",
         "📊 Прогресс:",
         f"{_bar(progress.percent / 100 if progress.percent is not None else None, indeterminate=progress.percent is None)} "
@@ -1627,18 +1932,34 @@ def _render_live_card(progress: TaskProgress, *, now: float) -> str:
         "",
         "🗂 Этапы:",
     ])
-    lines.extend(_stage_compact(stage, now) for stage in progress.stages[:10])
+    elapsed_now = progress.elapsed_at or now
+    lines.extend(_stage_compact(stage, now, elapsed_now) for stage in progress.stages[:10])
     lines.extend([
         "",
         f"⏳ Последняя активность: {format_clock(progress.last_activity_at)}"
         f" ({_relative(progress.last_activity_at, now)})",
     ])
+    if progress.staleness == "paused":
+        lines.append(
+            f"⏸ Пауза с: {format_clock(progress.paused_at or progress.last_activity_at)} · "
+            "продолжение после контрольной точки."
+        )
     if progress.staleness not in {"working", "completed"}:
         icon = {"paused": "⏸", "recovering": "🔄", "slow": "⚠️", "waiting_tool": "⏳",
                 "error": "🔴", "cancelled": "⚫", "unknown": "❓"}.get(progress.staleness, "•")
         lines.append(f"{icon} {progress.staleness_detail}")
     else:
         lines.append("✅ Агент работает; активность подтверждена.")
+    if progress.ignored_late_events:
+        lines.append(
+            f"ℹ️ Поздние события после завершения игнорированы: "
+            f"{progress.ignored_late_events}."
+        )
+    if progress.pause_events or progress.resume_events:
+        lines.append(
+            f"⏸ Было пауз: {progress.pause_events} · "
+            f"🔄 Восстановлено: {progress.resume_events}"
+        )
     return "\n".join(lines)
 
 
@@ -1690,6 +2011,8 @@ def _render_final_card(progress: TaskProgress, *, now: float) -> str:
         "",
         "🤖 Модели: " + (", ".join(models[:6]) if models else "Нет данных"),
         tools_line,
+        *(["⚠️ Ошибки инструментов: " + "; ".join(progress.tool_errors[:3])]
+          if progress.tool_errors else []),
         f"🧪 Тесты: {progress.tests_text}",
         f"📄 PR: {progress.pr_text}",
         "",
@@ -1701,6 +2024,42 @@ def _render_final_card(progress: TaskProgress, *, now: float) -> str:
         "",
         f"⏳ Последняя активность: {format_clock(progress.last_activity_at)}",
     ]
+    if progress.outcome == "paused":
+        current = next((stage for stage in progress.stages if stage.status == "active"), None)
+        lines.append("")
+        lines.append("📍 Пауза на этапе:")
+        if current is not None:
+            duration = (
+                format_duration(max(0.0, (progress.elapsed_at or now) - current.started_at))
+                if current.started_at else "—"
+            )
+            lines.append(
+                f"{current.title} · запущен {format_clock(current.started_at)} · "
+                f"длительность {duration}"
+            )
+        if progress.paused_at is not None:
+            lines.append(
+                f"⏸ Пауза с: {format_clock(progress.paused_at)} · "
+                "продолжение после контрольной точки."
+            )
+    if progress.ignored_late_events:
+        lines.append(
+            f"ℹ️ Поздние события после завершения игнорированы: "
+            f"{progress.ignored_late_events}."
+        )
+    if progress.pause_events or progress.resume_events:
+        lines.append("")
+        lines.append("⏸/🔄 Пауза и восстановление:")
+        lines.append(
+            f"пауз: {progress.pause_events} · "
+            f"восстановлений: {progress.resume_events}"
+        )
+        if progress.last_paused_at is not None:
+            lines.append(f"последняя пауза: {format_clock(progress.last_paused_at)}")
+        if progress.last_resumed_at is not None:
+            lines.append(
+                f"последнее восстановление: {format_clock(progress.last_resumed_at)}"
+            )
     return "\n".join(lines)
 
 
@@ -1727,6 +2086,18 @@ def _render_stages(progress: TaskProgress, *, now: float) -> str:
         + f" · {progress.progress_note}",
         "",
     ]
+    if progress.ignored_late_events:
+        lines.append(
+            f"ℹ️ Поздние события после завершения игнорированы: "
+            f"{progress.ignored_late_events}."
+        )
+        lines.append("")
+    if progress.pause_events or progress.resume_events:
+        lines.append(
+            f"⏸ Было пауз: {progress.pause_events} · "
+            f"🔄 Восстановлено: {progress.resume_events}"
+        )
+        lines.append("")
     for stage in progress.stages:
         if stage.status == "completed":
             head = f"✅ Завершён · {stage.title}"
@@ -1759,7 +2130,7 @@ def _render_stages(progress: TaskProgress, *, now: float) -> str:
         lines.extend([
             "📝 Текущий этап:",
             f"{current.title}: {current.description or STAGE_META.get(current.key, {}).get('hint', '')}",
-            f"Запущен {format_clock(current.started_at)}; длительность {format_duration(max(0.0, now - current.started_at)) if current.started_at else '—'}.",
+            f"Запущен {format_clock(current.started_at)}; длительность {format_duration(max(0.0, (progress.elapsed_at or now) - current.started_at)) if current.started_at else '—'}.",
         ])
     else:
         lines.append("📝 Активный этап сейчас не отображается.")
@@ -1829,6 +2200,8 @@ def _render_result(progress: TaskProgress, *, now: float) -> str:
         f"📄 PR: {progress.pr_text}",
         f"🛠 Инструменты: {_human_count(sum(progress.tool_counts.values()) if progress.tool_counts else None)}"
         f" ({progress.tool_note})",
+        *(["⚠️ Ошибки инструментов: " + "; ".join(progress.tool_errors[:3])]
+          if progress.tool_errors else []),
         "",
         "⚠️ Остатки / проблемы:",
         *progress.problems[:8],
@@ -1857,6 +2230,18 @@ def render_task_card(progress: TaskProgress, *, section: str = "card", now: floa
     if len(text) > MAX_CARD_CHARS:
         text = text[:MAX_CARD_CHARS - 1] + "…"
     return text
+
+
+_OVERVIEW_STALENESS = {
+    "paused": "⏸ пауза",
+    "error": "🔴 ошибка",
+    "cancelled": "⚫ отменена",
+    "recovering": "🔄 восстановление",
+    "slow": "⚠️ долго",
+    "waiting_tool": "⏳ ожидание инструмента",
+    "waiting_agent": "⏳ ожидание агента",
+    "unknown": "❓ статус неизвестен",
+}
 
 
 def render_overview(
@@ -1889,6 +2274,7 @@ def render_overview(
     ]
     if not visible:
         lines.append("Сейчас нет активных задач.")
+    by_id = {str(item.task.get("id")): item for item in progresses}
     for item in visible:
         icon = {"completed": "✅", "error": "🔴", "paused": "🟠", "cancelled": "⚫"}.get(
             item.outcome, "🟢"
@@ -1902,7 +2288,19 @@ def render_overview(
         if item.parent_id:
             relation = " ↳ дочерняя"
         elif item.child_ids:
-            relation = f" ↳ дочерних: {len(item.child_ids)}"
+            known = [by_id.get(str(child_id)) for child_id in item.child_ids]
+            known = [child for child in known if child is not None]
+            done = sum(1 for child in known if child.outcome == "completed")
+            relation = (
+                f" ↳ дочерних: {len(item.child_ids)} · "
+                f"выполнено: {done}/{len(item.child_ids)}"
+            )
+            missing = len(item.child_ids) - len(known)
+            if missing:
+                relation += f" · неизвестно: {missing}"
+        marker = _OVERVIEW_STALENESS.get(item.staleness)
+        if marker:
+            relation = f"{relation} {marker}" if relation else f" {marker}"
         lines.append(
             f"{icon} {truncate(redact_text(item.task.get('title') or 'Без названия', 70), 70)}{relation}"
         )
@@ -2275,6 +2673,7 @@ class ProgressBoard:
         self._lock = threading.RLock()
         self._cursor = 0
         self._events_by_task: dict[str, list[dict[str, Any]]] = {}
+        self._seen_ids: dict[str, set[int]] = {}
         self._pending: dict[tuple[int, str], float] = {}
         self._retry: dict[tuple[int, str], tuple[float, int]] = {}
         self._last_render: dict[tuple[int, str], float] = {}
@@ -2297,25 +2696,27 @@ class ProgressBoard:
         for event in events:
             self._add_event(event)
         if events:
-            self._cursor = max(int(event.get("id") or 0) for event in events)
+            self._cursor = max((_safe_event_id(event) for event in events), default=0)
 
     def _add_event(self, event: Mapping[str, Any]) -> None:
-        try:
-            event_id = int(event.get("id") or 0)
-        except (TypeError, ValueError):
-            return
+        event_id = _safe_event_id(event)
         if event_id <= 0:
             return
         task_id = str(event.get("task_id") or "")
         if task_id:
             bucket = self._events_by_task.setdefault(task_id, [])
-            if any(existing.get("id") == event_id for existing in bucket[-20:]):
-                pass
-            else:
-                bucket.append(dict(event))
-                bucket.sort(key=lambda item: (int(item.get("id") or 0), str(item.get("at") or "")))
-                if len(bucket) > 2000:
-                    del bucket[:-2000]
+            seen = self._seen_ids.setdefault(task_id, set())
+            if event_id in seen:
+                return
+            bucket.append(dict(event))
+            seen.add(event_id)
+            bucket.sort(key=lambda item: (_safe_event_id(item), str(item.get("at") or "")))
+            if len(bucket) > 2000:
+                del bucket[:-2000]
+                # Keep the dedupe set bounded with the retained window.
+                self._seen_ids[task_id] = {
+                    _safe_event_id(item) for item in bucket
+                }
         if event_id > self._cursor:
             self._cursor = event_id
 
@@ -2428,10 +2829,10 @@ class ProgressBoard:
             event for event in self._events_by_task.get(task_id, [])
             if str(event.get("type") or "").startswith(("tool.", "tool_"))
         ]
-        seen_tool_ids = {int(event.get("id") or 0) for event in journal_tools}
+        seen_tool_ids = {_safe_event_id(event) for event in journal_tools}
         merged_tools = list(journal_tools)
         for event in tools:
-            event_id = int(event.get("id") or 0)
+            event_id = _safe_event_id(event)
             if event_id and event_id in seen_tool_ids:
                 continue
             merged_tools.append(event)
@@ -2541,8 +2942,9 @@ class ProgressBoard:
                         force: bool = False) -> str:
         now = self.clock()
         tasks = self._tasks()
+        runtime, locks = self._runtime_snapshot()
         progresses = [
-            self._progress(task_id, now=now, runtime=None, lock_held=None)
+            self._progress(task_id, now=now, runtime=runtime, lock_held=locks.get(task_id))
             for task_id in tasks
         ]
         progresses = [item for item in progresses if item is not None]
@@ -2555,6 +2957,8 @@ class ProgressBoard:
             progresses, now=now, scope="active",
             limit=self.max_overview_tasks,
         )
+        if len(text) > MAX_OVERVIEW_CHARS:
+            text = text[:MAX_OVERVIEW_CHARS - 1] + "…"
         keyboard = progress_overview_keyboard(visible, limit=self.max_overview_tasks)
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         target = message_id or self.store.overview_message_id(chat_id)
@@ -2587,14 +2991,17 @@ class ProgressBoard:
                          message_id: int | None = None, force: bool = False) -> str:
         now = self.clock()
         tasks = self._tasks()
+        runtime, locks = self._runtime_snapshot()
         progresses = [
-            self._progress(task_id, now=now, runtime=None, lock_held=None)
+            self._progress(task_id, now=now, runtime=runtime, lock_held=locks.get(task_id))
             for task_id in tasks
         ]
         progresses = [item for item in progresses if item is not None]
         text = render_task_list(
             progresses, now=now, scope=scope, limit=self.max_task_list,
         )
+        if len(text) > MAX_OVERVIEW_CHARS:
+            text = text[:MAX_OVERVIEW_CHARS - 1] + "…"
         keyboard = progress_task_list_keyboard(
             [item for item in progresses if item is not None], limit=self.max_task_list,
         )
@@ -2630,6 +3037,14 @@ class ProgressBoard:
         if not self.enabled:
             return "disabled"
         if task_id not in self._tasks():
+            text = "Задача не найдена. Проверьте ID или используйте /progress."
+            if message_id is not None:
+                try:
+                    self.api.edit(chat_id, message_id, text)
+                    return "missing"
+                except RuntimeError:
+                    pass
+            self.api.send(chat_id, text)
             return "missing"
         with self._lock:
             # Replacing the overview/list message with a task card: remember that

@@ -471,20 +471,15 @@ def test_skills_v2_conflicting_triggers_and_empty_role(tmp_path):
     assert len(SkillRegistryV2([empty_root]).select("anything", "coder")) == 0
 
 
-def test_skills_v2_duplicate_ids_across_roots_last_wins_characterisation(tmp_path):
-    """Characterisation, not a guarantee: the current index is a dict keyed by id.
-
-    Two roots providing the same skill id silently collapse to one entry.  This
-    is recorded as a QA gap (ambiguous overrides should be an explicit conflict)
-    so the behaviour is visible instead of accidental.
-    """
+def test_skills_v2_duplicate_ids_across_roots_are_rejected(tmp_path):
+    """Ambiguous overrides are a hard error, not a silent last-wins merge."""
     root_a = tmp_path / "skills-a"
     root_b = tmp_path / "skills-b"
     _skill_tree(root_a, "dup", "first")
     _skill_tree(root_b, "dup", "second")
     registry = SkillRegistryV2([root_a, root_b])
-    assert [skill.id for skill in registry.discover()].count("dup") == 1
-    assert registry.conflicts() == []
+    with pytest.raises(SkillError, match="Duplicate skill id"):
+        registry.discover()
 
 
 def test_skills_v2_missing_root_is_skipped_and_executable_is_rejected(tmp_path):

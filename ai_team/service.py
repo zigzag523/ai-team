@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ai_team.runtime_monitor import RuntimeMonitor, _pid_alive, _process_start_token
+from ai_team.secret_scan import redact
 
 APP = "ai-team"
 STOP_WAIT_SECONDS = 45
@@ -98,6 +100,44 @@ def _mkstemp(directory: Path, prefix: str) -> tuple[int, str]:
     return tempfile.mkstemp(prefix=prefix, dir=str(directory))
 
 
+def _ensure_private_dir(path: Path) -> Path:
+    """Create/lock down a private state or log directory (no symlink)."""
+    if path.is_symlink():
+        raise RuntimeError("AI Team state/log directory must not be a symlink.")
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.is_symlink() or not path.is_dir():
+        raise RuntimeError("AI Team state/log path is not a real directory.")
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+def _open_log(path: Path):
+    """Open a component log append-only with owner-only permissions."""
+    if path.is_symlink():
+        raise RuntimeError("AI Team log file must not be a symlink.")
+    parent = path.parent
+    if parent.is_symlink() or not parent.is_dir():
+        raise RuntimeError("AI Team log directory must be a real directory.")
+    if path.exists():
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("AI Team log path must be a regular file.")
+        os.chmod(path, 0o600)
+    else:
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "ab", buffering=0)
+
+
 def component_pid(component: str) -> int | None:
     record = _read_json(pid_path(component))
     pid = record.get("pid")
@@ -125,6 +165,7 @@ def _rotate_log(path: Path) -> None:
         if path.is_file() and path.stat().st_size > LOG_ROTATE_BYTES:
             rotated = path.with_suffix(path.suffix + ".1")
             os.replace(path, rotated)
+            os.chmod(rotated, 0o600)
     except OSError:
         pass
 
@@ -135,6 +176,8 @@ def start(project_root: Path, components: tuple[str, ...] = COMPONENTS,
     spawn = subprocess.Popen if spawn is None else spawn
     service_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
     logs_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+    _ensure_private_dir(service_dir())
+    _ensure_private_dir(logs_dir())
     rc = 0
     for component in components:
         running = component_pid(component)
@@ -157,7 +200,7 @@ def start(project_root: Path, components: tuple[str, ...] = COMPONENTS,
         env["PYTHONPATH"] = str(install_root()) + (
             os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
         )
-        with open(log_path, "ab", buffering=0) as log_stream:
+        with _open_log(log_path) as log_stream:
             process = spawn(
                 command,
                 cwd=str(project_root),
@@ -274,11 +317,14 @@ def logs(component: str, lines: int = 80) -> int:
         print(f"Лог {path} ещё не создан.")
         return 0
     try:
-        content = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        content = path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         print(f"Не удалось прочитать лог: {exc}", file=sys.stderr)
         return 1
-    for line in content[-max(1, min(lines, 2000)):]:
+    # Redact before printing: logs may contain provider errors, tokens or
+    # multiline PEM blocks that must not reach the terminal/diagnostics.
+    safe = redact(content, max_chars=None)
+    for line in safe.splitlines()[-max(1, min(lines, 2000)):]:
         print(line)
     return 0
 

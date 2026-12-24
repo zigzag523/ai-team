@@ -33,6 +33,11 @@ _SCRIPT_ROOT = Path(__file__).resolve().parents[2]
 if str(_SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_ROOT))
 
+
+def _sleep(seconds: float) -> None:
+    """Indirection so waiting is testable without patching the global time.sleep."""
+    time.sleep(seconds)
+
 from ai_team.codex_usage import (
     CodexUsageError, format_usage, quota_decision, read_codex_usage,
 )
@@ -480,7 +485,7 @@ class FileLock:
                         except BlockingIOError:
                             if time.monotonic() >= deadline:
                                 raise LockBusyError(self.message) from None
-                            time.sleep(0.1)
+                            _sleep(0.1)
                 else:
                     fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except LockBusyError:
@@ -965,6 +970,10 @@ def _router_generate_ex(
                 model=str(result.model),
                 attempts=attempts,
                 total_tokens=result.total_tokens if isinstance(result.total_tokens, int) else None,
+                cached_tokens=(result.cached_tokens
+                               if isinstance(getattr(result, "cached_tokens", None), int)
+                               and not isinstance(getattr(result, "cached_tokens", None), bool)
+                               and result.cached_tokens >= 0 else None),
             )
             in_tokens = getattr(result, "input_tokens", None)
             out_tokens = getattr(result, "output_tokens", None)
@@ -3813,7 +3822,7 @@ def watch_task(args: argparse.Namespace) -> int:
                             status = "interrupted"
                 except LockBusyError:
                     # A live task owns the lock; do not classify it as a crash.
-                    time.sleep(poll_seconds)
+                    _sleep(poll_seconds)
                     continue
             if status in terminal:
                 print(f"Watcher остановлен: задача {args.id} завершилась со статусом {status}.")
@@ -3836,7 +3845,7 @@ def watch_task(args: argparse.Namespace) -> int:
                     return 2
                 if delay > 0:
                     print(f"Задача {args.id}: {reason} Ожидание {int(delay)} сек.")
-                    time.sleep(delay)
+                    _sleep(delay)
                     continue
 
             try:
@@ -3855,7 +3864,7 @@ def watch_task(args: argparse.Namespace) -> int:
                 if latest.get("status") not in {"quota_paused", "router_paused"}:
                     print("Автоматические повторы остановлены: требуется ручная проверка причины.")
                     return 2
-                time.sleep(poll_seconds)
+                _sleep(poll_seconds)
     except KeyboardInterrupt:
         print(f"Watcher остановлен пользователем. Задача {args.id} сохранена; повтори watch {args.id} для продолжения.")
         return 130
@@ -4147,7 +4156,7 @@ def watch_all_task(args: argparse.Namespace) -> int:
                         if futures:
                             wait(tuple(futures), timeout=5, return_when=FIRST_COMPLETED)
                         else:
-                            time.sleep(5)
+                            _sleep(5)
                 return 0
             finally:
                 try:

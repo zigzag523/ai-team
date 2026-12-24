@@ -24,9 +24,11 @@ PR69 = "6546ff5aaf2680968b70c2756e62e88644e63e05"
 PR70 = "14f8391a47a9278a1ebfd20d54084badbd8d5d61"
 PR71 = "ceed9bd644c87066a8c844f43ea492d64967b5ff"
 PR72 = "214f4ac13475d30483c1886dbb8c6a66517c255b"
-PR73 = "ab6bb28f18c80a6c8767c9c471054dd74c1dc171"
+PR73 = "2ae2f4cb017010a6bc933ee77c4cfd3c2ddd2307"
 
-STACK_REF = "9e61e4097c67d0400b4d8bef29fcb3f26815989c"  # merge of PR #69-#73 (built by run_matrix --stack)
+# No hard-coded local-only merge commit: run_matrix resolves the stack from an
+# existing merge (or the current integrated commit) and otherwise builds it.
+STACK_REF = ""
 
 CONTRACTS = Path("tests") / "night" / "contracts"
 

@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from ai_team.progress_dashboard import (
+    STAGE_ORDER,
     ProgressBoard,
     ProgressStateStore,
     collect_task_progress,
@@ -23,6 +24,7 @@ from ai_team.progress_dashboard import (
 )
 from ai_team.runtime_monitor import EventStore
 from ai_team.task_store import TaskStore
+from ai_team.telegram_controller import Controller
 
 
 def iso(delta_seconds: float = 0, *, base: datetime | None = None) -> str:
@@ -50,12 +52,14 @@ def make_task(root: Path, title: str = "Тестовая задача", *, statu
 
 
 class FakeAPI:
-    def __init__(self, *, fail_edit: bool = False, retry_after: float = 30.0):
+    def __init__(self, *, fail_edit: bool = False, retry_after: float = 30.0,
+                 not_found_ids: set[int] | None = None):
         self.sends: list[str] = []
         self.edits: list[tuple[int, str]] = []
         self.messages = 100
         self.fail_edit = fail_edit
         self.retry_after = retry_after
+        self.not_found_ids = set(not_found_ids or ())
 
     def send(self, chat_id: int, text: str, keyboard=None) -> dict:
         self.messages += 1
@@ -63,6 +67,8 @@ class FakeAPI:
         return {"message_id": self.messages}
 
     def edit(self, chat_id: int, message_id: int, text: str, keyboard=None) -> None:
+        if message_id in self.not_found_ids:
+            raise RuntimeError("message to edit not found")
         if self.fail_edit:
             error = RuntimeError("telegram retry after")
             error.retry_after = self.retry_after  # type: ignore[attr-defined]
@@ -122,6 +128,12 @@ def stages_progress(task: dict, events, *, usage=(), tools=(), now: float,
         task, events, usage_events=list(usage), tool_events=list(tools), now=now,
         previous_high_water=previous_high_water,
     )
+
+
+def latest_text(api: FakeAPI) -> str:
+    if api.edits:
+        return api.edits[-1][1]
+    return api.sends[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -600,3 +612,451 @@ def test_out_of_order_stage_completion_is_clamped(tmp_path):
     assert planning.duration_seconds is None or planning.duration_seconds >= 0
     assert "повторно" in (planning.note or "").lower()
     assert progress.percent is not None
+
+
+def test_late_stage_start_after_completion_is_ignored(tmp_path):
+    root = tmp_path / "project"
+    task_id = make_task(root, "Поздний старт", status="reviewed", active_stage="executing")
+    events = EventStore(TaskStore(root).directory)
+    specs = [("task.created", None, 0), ("task.started", None, 1)]
+    for index, key in enumerate(STAGE_ORDER):
+        specs.append(("task.stage_started", key, 2 + index * 2))
+        specs.append(("task.stage_completed", key, 3 + index * 2))
+    specs.append(("task.completed", None, 100))
+    specs.append(("task.stage_started", "intake", 101))
+    specs.append(("task.paused", None, 102))
+    emit_sequence(events, task_id, specs)
+    base = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc).timestamp()
+    task = task_by_id(root, task_id)
+    progress = stages_progress(task, events.tail(100), now=base + 1000)
+    assert progress.outcome == "completed"
+    assert progress.ignored_late_events == 2
+    assert progress.paused_at is None
+    assert all(stage.status != "active" for stage in progress.stages)
+    assert progress.percent == 100
+    # Поздние события не продлевают время завершённой задачи.
+    assert progress.total_seconds is not None
+    assert 95 <= progress.total_seconds <= 101, progress.total_seconds
+    card = render_task_card(progress, section="stages", now=base + 1000)
+    assert "Поздние события после завершения игнорированы: 2" in card
+    assert "Выполняется · Получение задания" not in card
+
+
+def test_final_card_shows_pause_and_recovery_history(tmp_path):
+    root = tmp_path / "project"
+    task_id = make_task(
+        root, "Пауза и восстановление", status="reviewed", active_stage="executing"
+    )
+    events = EventStore(TaskStore(root).directory)
+    specs = [("task.created", None, 0), ("task.started", None, 1)]
+    for index, key in enumerate(("intake", "planning")):
+        specs.append(("task.stage_started", key, 2 + index * 2))
+        specs.append(("task.stage_completed", key, 3 + index * 2))
+    specs.append(("task.paused", None, 50))
+    specs.append(("task.resumed", None, 60))
+    specs.append(("task.completed", None, 100))
+    emit_sequence(events, task_id, specs)
+    base = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc).timestamp()
+    task = task_by_id(root, task_id)
+    progress = stages_progress(task, events.tail(100), now=base + 1000)
+    assert progress.pause_events == 1
+    assert progress.resume_events == 1
+    assert progress.last_paused_at == base + 50
+    assert progress.last_resumed_at == base + 60
+    stages_card = render_task_card(progress, section="stages", now=base + 1000)
+    assert "⏸ Было пауз: 1" in stages_card
+    assert "🔄 Восстановлено: 1" in stages_card
+    final = render_task_card(progress, section="card", now=base + 1000)
+    assert "⏸/🔄 Пауза и восстановление:" in final
+    assert "пауз: 1 · восстановлений: 1" in final
+    assert "последняя пауза: 12:00:50" in final
+    assert "последнее восстановление: 12:01:00" in final
+
+
+# ---------------------------------------------------------------------------
+# 12. Реальные метрики: паузы, вложенные tool_calls, родитель/дети
+# ---------------------------------------------------------------------------
+
+def test_paused_task_does_not_count_pause_as_work(tmp_path):
+    root = tmp_path / "project"
+    task_id = make_task(root, "Пауза", status="interrupted", active_stage="executing",
+                        pause_requested=True)
+    events = EventStore(TaskStore(root).directory)
+    base = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+    emit_sequence(events, task_id, [
+        ("task.created", None, 0), ("task.started", None, 10),
+        ("task.stage_started", "executing", 20), ("task.paused", None, 30),
+    ])
+    now = base.timestamp() + 3600
+    progress = stages_progress(task_by_id(root, task_id), events.tail(100), now=now)
+    assert progress.total_seconds is not None
+    assert progress.total_seconds < 120, progress.total_seconds
+    assert progress.elapsed_at <= base.timestamp() + 31
+    card = render_task_card(progress, section="card", now=now)
+    assert "00:20" in card
+    assert "01:00:00" not in card
+    assert "📍 Пауза на этапе:" in card
+    assert "Пауза с: 12:00:30" in card
+    assert "Выполнение изменений" in card
+    assert "00:10" in card
+
+
+def test_nested_tool_history_counts_each_call_and_errors(tmp_path):
+    root = tmp_path / "project"
+    task_id = make_task(root, "Инструменты", status="executing", active_stage="executing")
+    events = EventStore(TaskStore(root).directory)
+    emit_sequence(events, task_id, [("task.created", None, 0), ("task.started", None, 1)])
+    nested = [
+        {"id": 1, "type": "tool_calls", "task_id": task_id, "at": iso(2),
+         "event": "tool_calls",
+         "calls": [
+             {"id": "a", "tool": "read_file", "ok": True, "duration_ms": 10},
+             {"id": "b", "tool": "read_file", "ok": True, "duration_ms": 20},
+         ]},
+        {"id": 2, "type": "tool_calls", "task_id": task_id, "at": iso(3),
+         "event": "tool_calls",
+         "calls": [{"id": "c", "tool": "run_tests", "ok": False,
+                    "error_kind": "exit", "duration_ms": 30}]},
+        {"id": 3, "type": "tool_calls", "task_id": task_id, "at": iso(4),
+         "event": "tool_calls",
+         "calls": [{"id": "d", "tool": "grep", "ok": "false",
+                    "error_kind": "exit", "duration_ms": 5}]},
+    ]
+    base = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc).timestamp()
+    task = task_by_id(root, task_id)
+    progress = stages_progress(task, events.tail(100), tools=nested, now=base + 100)
+    assert progress.tool_counts == {"read_file": 2, "run_tests": 1, "grep": 1}
+    assert any("run_tests" in note and "ошибка" in note for note in progress.tool_errors)
+    assert any("grep" in note and "ошибка" in note for note in progress.tool_errors)
+    card = render_task_card(progress, section="card", now=base + 100)
+    assert "Ошибки инструментов" in card
+    assert "run_tests" in card
+
+
+def test_tool_error_is_redacted(tmp_path):
+    root = tmp_path / "project"
+    task_id = make_task(root, "Утечка", status="executing", active_stage="executing")
+    events = EventStore(TaskStore(root).directory)
+    emit_sequence(events, task_id, [("task.created", None, 0), ("task.started", None, 1)])
+    nested = [{
+        "id": 1, "type": "tool_calls", "task_id": task_id, "at": iso(2),
+        "event": "tool_calls",
+        "calls": [{"tool": "deploy", "ok": False,
+                   "error_kind": "Authorization: Bearer supersecretvalue12345"}],
+    }]
+    base = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc).timestamp()
+    task = task_by_id(root, task_id)
+    progress = stages_progress(task, events.tail(100), tools=nested, now=base + 100)
+    card = render_task_card(progress, section="card", now=base + 100)
+    assert "ошибка инструмента deploy" in card
+    assert "supersecretvalue12345" not in card
+
+
+def test_malformed_nested_tool_event_is_ignored(tmp_path):
+    root = tmp_path / "project"
+    task_id = make_task(root, "Битый инструмент", status="executing",
+                        active_stage="executing")
+    events = EventStore(TaskStore(root).directory)
+    emit_sequence(events, task_id, [("task.created", None, 0), ("task.started", None, 1)])
+    nested = [
+        {"id": 1, "type": "tool_calls", "task_id": task_id, "at": iso(2),
+         "event": "tool_calls",
+         "calls": ["not-a-dict", {"tool": "", "ok": True},
+                   {"tool": "read_file", "ok": True}]},
+        {"id": 2, "type": "tool_calls", "task_id": task_id, "at": iso(3),
+         "event": "tool_calls",
+         "calls": [{"ok": True}]},
+    ]
+    base = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc).timestamp()
+    task = task_by_id(root, task_id)
+    progress = stages_progress(task, events.tail(100), tools=nested, now=base + 100)
+    assert progress.tool_counts == {"read_file": 1}
+
+
+def test_nested_tool_history_does_not_double_count_research_summary(tmp_path):
+    root = tmp_path / "project"
+    task_id = make_task(root, "Исследование", status="executing", active_stage="executing")
+    events = EventStore(TaskStore(root).directory)
+    emit_sequence(events, task_id, [("task.created", None, 0), ("task.started", None, 1)])
+    task = task_by_id(root, task_id)
+    task["execution_research"] = {
+        "status": "final", "at": iso(2), "iterations": 1, "calls": 2,
+        "tools_used": ["read_file"], "text": "ok",
+        "identity": {"provider": "fake", "model": "fake-model"},
+    }
+    TaskStore(root).save(task)
+    nested = [{
+        "id": 1, "type": "tool_calls", "task_id": task_id, "at": iso(2),
+        "event": "tool_calls",
+        "calls": [
+            {"id": "a", "tool": "read_file", "ok": True, "duration_ms": 10},
+            {"id": "b", "tool": "read_file", "ok": True, "duration_ms": 20},
+        ],
+    }]
+    task = task_by_id(root, task_id)
+    base = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc).timestamp()
+    progress = stages_progress(task, events.tail(100), tools=nested, now=base + 100)
+    # Сохранённый research summary описывает те же 2 вызова, что и вложенный
+    # tool_calls; они не должны складываться в 4.
+    assert progress.tool_counts == {"read_file": 2}
+
+
+# ---------------------------------------------------------------------------
+# 13. Родитель/дети в обзоре и дубли событий
+# ---------------------------------------------------------------------------
+
+def test_overview_shows_parent_child_completion(tmp_path):
+    root = tmp_path / "project"
+    parent = make_task(root, "Родитель", status="executing", active_stage="executing")
+    child = make_task(root, "Внук", status="executing", active_stage="executing")
+    store = TaskStore(root)
+    parent_task = task_by_id(root, parent)
+    parent_task["child_task_ids"] = [child]
+    store.save(parent_task)
+    events = EventStore(TaskStore(root).directory)
+    for tid, specs in (
+        (parent, [("task.created", None, 0), ("task.started", None, 1),
+                  ("task.stage_started", "executing", 2)]),
+        (child, [("task.created", None, 0), ("task.started", None, 1),
+                 ("task.stage_started", "executing", 2)]),
+    ):
+        emit_sequence(events, tid, specs)
+    api = FakeAPI()
+    board, _, _ = make_env(root, api, usage=(), tools=())
+    board.show_overview(123)
+    assert "0/1" in api.sends[-1]
+    child_task = task_by_id(root, child)
+    child_task["status"] = "reviewed"
+    store.save(child_task)
+    board._task_cache = None
+    board.show_overview(123)
+    text = latest_text(api)
+    assert "1/1" in text
+
+
+def test_duplicate_old_event_id_is_ignored(tmp_path):
+    root = tmp_path / "project"
+    task_id = make_task(root, "Дубли", status="executing", active_stage="executing")
+    events = EventStore(TaskStore(root).directory)
+    base = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+    specs = [
+        ("task.created", None, 0), ("task.started", None, 1),
+        ("task.stage_started", "intake", 2), ("task.stage_completed", "intake", 3),
+        ("task.stage_started", "executing", 4), ("task.stage_completed", "executing", 5),
+    ]
+    for offset in range(6, 30):
+        specs.append(("task.stage_started", "executing", offset))
+    emit_sequence(events, task_id, specs)
+    api = FakeAPI()
+    fixed_now = base.timestamp() + 1000
+    board, _, state = make_env(root, api, usage=(), tools=(), clock=lambda: fixed_now)
+    board.show_task(123, None, task_id)
+    message_id = state.task_message(123, task_id)
+    # Событие старше последних 20 записей: старая реализация снова добавило
+    # бы его и отредактировало карточку; новое должно его проигнорировать.
+    old = next(event for event in events.tail(1000) if event.get("id") == 3)
+    board.observe([old])
+    assert board.show_task(123, message_id, task_id, force=False) == "unchanged"
+    assert api.edits == []
+
+
+def test_deleted_task_message_is_replaced(tmp_path):
+    root = tmp_path / "project"
+    task_id = make_task(root, "Удалённое сообщение", status="executing",
+                        active_stage="executing")
+    api = FakeAPI(not_found_ids={101})
+    board, _, state = make_env(root, api, usage=(), tools=())
+    board.show_task(123, None, task_id)
+    assert state.task_message(123, task_id) == 101
+    api.not_found_ids.add(101)
+    api.sends.clear()
+    api.edits.clear()
+    assert board.show_task(123, 101, task_id, force=True) == "sent"
+    assert len(api.sends) == 1
+    assert api.edits == []
+    assert state.task_message(123, task_id) == 102
+    assert "Удалённое сообщение" in api.sends[-1]
+
+
+def test_missing_task_shows_actionable_message(tmp_path):
+    root = tmp_path / "project"
+    make_task(root, "Есть задача", status="executing")
+    api = FakeAPI()
+    board, _, _ = make_env(root, api, usage=(), tools=())
+    assert board.show_task(123, None, "does-not-exist") == "missing"
+    assert "Задача не найдена" in api.sends[-1]
+
+
+def test_missing_task_with_message_is_edited(tmp_path):
+    root = tmp_path / "project"
+    make_task(root, "Есть задача", status="executing")
+    api = FakeAPI()
+    board, _, _ = make_env(root, api, usage=(), tools=())
+    assert board.show_task(123, 500, "does-not-exist") == "missing"
+    assert api.edits == [(500, "Задача не найдена. Проверьте ID или используйте /progress.")]
+    assert api.sends == []
+
+
+def test_missing_task_deleted_message_is_replaced(tmp_path):
+    root = tmp_path / "project"
+    make_task(root, "Есть задача", status="executing")
+    api = FakeAPI(not_found_ids={500})
+    board, _, _ = make_env(root, api, usage=(), tools=())
+    assert board.show_task(123, 500, "does-not-exist") == "missing"
+    assert len(api.sends) == 1
+    assert "Задача не найдена" in api.sends[-1]
+
+
+# ---------------------------------------------------------------------------
+# 14. Авторизация и лимиты Telegram
+# ---------------------------------------------------------------------------
+
+def test_progress_callbacks_require_owner_and_private_chat():
+    controller = object.__new__(Controller)
+    controller.owner_id = 123
+    ok, chat = controller.authorized({
+        "callback_query": {"from": {"id": 999},
+                           "message": {"chat": {"id": 123, "type": "private"}}},
+    })
+    assert not ok and chat is None
+    ok, chat = controller.authorized({
+        "message": {"from": {"id": 123}, "chat": {"id": -100, "type": "supergroup"}},
+    })
+    assert not ok and chat is None
+    ok, chat = controller.authorized({
+        "message": {"from": {"id": 123}, "chat": {"id": 123, "type": "private"}},
+    })
+    assert ok and chat == 123
+    ok, chat = controller.authorized({
+        "callback_query": {"from": {"id": 123},
+                           "message": {"chat": {"id": 123, "type": "private"}}},
+    })
+    assert ok and chat == 123
+
+
+def test_task_card_and_lists_are_within_telegram_limit(tmp_path):
+    root = tmp_path / "project"
+    task_id = make_task(root, "Длинная задача", status="executing",
+                        active_stage="executing", execution_report="x" * 5000)
+    events = EventStore(TaskStore(root).directory)
+    emit_sequence(events, task_id, [("task.created", None, 0), ("task.started", None, 1)])
+    api = FakeAPI()
+    board, _, _ = make_env(root, api, usage=(), tools=())
+    board.show_task(123, None, task_id)
+    assert len(latest_text(api)) <= 3800
+    for index in range(20):
+        make_task(root, f"Длинная задача {index} " + "y" * 120, status="executing")
+    board.show_task_list(123, None, "all")
+    assert len(latest_text(api)) <= 3800
+    for index in range(8):
+        make_task(root, f"Очень длинная задача {index} " + "z" * 150, status="executing")
+    board.show_overview(123)
+    assert len(latest_text(api)) <= 3800
+
+
+@pytest.mark.parametrize("status,label", [
+    ("quota_paused", "Пауза квоты"),
+    ("router_paused", "Пауза маршрутизатора"),
+])
+def test_pause_reason_is_shown(tmp_path, status, label):
+    root = tmp_path / "project"
+    task_id = make_task(root, "Пауза", status=status, active_stage="executing",
+                        pause_requested=True)
+    events = EventStore(TaskStore(root).directory)
+    emit_sequence(events, task_id, [
+        ("task.created", None, 0), ("task.started", None, 1),
+        ("task.paused", None, 2),
+    ])
+    api = FakeAPI()
+    board, _, _ = make_env(root, api, usage=(), tools=())
+    board.show_task(123, None, task_id)
+    text = api.sends[-1]
+    assert label in text
+    assert "продолжение требует контрольной точки" in text
+
+
+def test_usage_model_and_tokens_are_shown(tmp_path):
+    root = tmp_path / "project"
+    task_id = make_task(root, "Модель", status="executing", active_stage="executing")
+    events = EventStore(TaskStore(root).directory)
+    emit_sequence(events, task_id, [("task.created", None, 0), ("task.started", None, 1)])
+    usage = [{
+        "id": "1", "status": "success", "at": iso(2), "task_id": task_id,
+        "role": "coder", "provider": "fake-provider", "model": "fake-model",
+        "tokens": 1234, "cached_tokens": 100,
+    }]
+    base = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc).timestamp()
+    task = task_by_id(root, task_id)
+    progress = stages_progress(task, events.tail(100), usage=usage, now=base + 100)
+    agents = render_task_card(progress, section="agents", now=base + 100)
+    assert "fake-model" in agents
+    assert "fake-provider" in agents
+    assert "1 234" in agents or "1234" in agents
+    card = render_task_card(progress, section="card", now=base + 100)
+    assert "fake-model" in card
+
+
+def test_manual_reviewed_without_auto_pipeline_complete_is_final_100(tmp_path):
+    root = tmp_path / "project"
+    task_id = make_task(root, "Ручная задача", status="reviewed")
+    events = EventStore(TaskStore(root).directory)
+    progress = stages_progress(task_by_id(root, task_id), events.tail(100), now=1766501200)
+    assert progress.outcome == "completed"
+    assert progress.is_final is True
+    assert progress.percent == 100
+    assert "Все этапы завершены" in progress.progress_note
+    done = next(stage for stage in progress.stages if stage.key == "done")
+    assert done.status == "completed"
+
+
+def test_planned_auto_task_does_not_claim_100_percent_or_intake(tmp_path):
+    root = tmp_path / "project"
+    task_id = make_task(
+        root, "Запланированная задача", status="planned",
+        auto_pipeline=True, plan="## План\n- шаг 1\n",
+    )
+    events = EventStore(TaskStore(root).directory)
+    progress = stages_progress(task_by_id(root, task_id), events.tail(100), now=1766501200)
+    assert progress.percent is None or progress.percent < 100
+    assert "Все этапы завершены" not in progress.progress_note
+    assert progress.outcome != "completed"
+    card = render_task_card(progress, section="card", now=1766501200)
+    assert "📍 Текущий этап: Получение задания" not in card
+    assert "Выполнение изменений" in card
+
+
+def test_malformed_event_id_does_not_crash_dashboard(tmp_path):
+    root = tmp_path / "project"
+    task_id = make_task(root, "Битый журнал", status="executing", active_stage="execute")
+    events = EventStore(TaskStore(root).directory)
+    events.emit("task.started", task_id=task_id, payload={})
+    with events.path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({
+            "id": "not-an-int", "type": "task.stage_completed",
+            "task_id": task_id, "at": iso(10), "payload": {"stage": "execute"},
+        }, ensure_ascii=False) + "\n")
+    progress = stages_progress(task_by_id(root, task_id), events.tail(100), now=1766501200)
+    assert progress is not None
+    assert task_id in render_task_card(progress, section="card", now=1766501200)
+
+
+def test_progress_command_with_invalid_id_reports_error_not_overview(tmp_path):
+    from ai_team.telegram_controller import Controller
+
+    root = tmp_path / "project"
+    root.mkdir()
+    api = FakeAPI()
+    board, _events, _state = make_env(root, api)
+    controller = object.__new__(Controller)
+    controller.api = api
+    controller.progress = board
+    controller.owner_id = 123
+    controller.root = root
+    controller.pending_new_task = False
+    controller.pending_task_search = False
+    controller.pending_repo_add = False
+    controller.pending_github_token = False
+    controller.pending_images = []
+    controller.handle_message({"text": "/progress not-a-valid-id"}, 123)
+    assert api.sends
+    assert "Некорректный ID задачи" in api.sends[-1]

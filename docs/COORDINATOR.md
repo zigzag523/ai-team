@@ -97,8 +97,10 @@ python -m ai_team.team_coordinator --root /path/to/repo delegation
 python -m ai_team.team_coordinator --root /path/to/repo adapter
 ```
 
-State (plans, runtime states, event ledger) lives under
-`.ai-team-coordinator/` in the target project; leaf tasks remain in the existing
+State (plans, runtime states, coordination event ledger) lives under
+`${XDG_STATE_HOME:-~/.local/state}/ai-team/orchestrator/<project-digest>/coordinator`
+(never inside the project tree); the coordination journal itself is the canonical
+`<TaskStore.directory>/runtime/events.jsonl`. Leaf tasks remain in the existing
 `TaskStore` state. The coordinator is idempotent on restart: leaves are reconciled
 from their authoritative `TaskStore` records and live process/lock evidence.
 

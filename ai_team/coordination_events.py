@@ -24,18 +24,19 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
+from . import leases as leases_mod
 from .coordination_contracts import (
     EVENT_TYPES,
     SCHEMA_VERSION,
+    SECRET_TEXT_RE,
     ContractError,
     EventEnvelope,
     PlanValidationError,
     redact_text,
 )
 from .runtime_monitor import EventStore
-
 
 LEDGER_VERSION = 1
 MAX_LEDGER_EVENTS = 20000
@@ -48,6 +49,7 @@ class EventPublicationError(RuntimeError):
 def _redact_markers(text: str) -> str:
     if not isinstance(text, str):
         return text
+    text = SECRET_TEXT_RE.sub("[REDACTED]", text)
     for marker in ("sk-", "sk-proj-", "ghp_", "gho_", "github_pat_", "AKIA",
                    "xoxb-", "xoxp-", "BEGIN PRIVATE KEY"):
         if marker in text:
@@ -149,7 +151,13 @@ class EventPublisher:
 
     def __init__(self, root: Path, *, directory: Path | None = None):
         self.root = Path(root).expanduser().resolve()
-        runtime = Path(directory).expanduser().resolve() if directory else self.root / ".ai-team-coordinator" / "runtime"
+        # Default to the canonical TaskStore runtime journal in XDG state, not
+        # inside the project tree (AGENTS.md) and shared with TaskStore events.
+        runtime = (
+            Path(directory).expanduser().resolve()
+            if directory
+            else leases_mod.orchestrator_state_dir(self.root) / "runtime"
+        )
         runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.journal = EventStore(runtime)
         self.ledger = _Ledger(runtime / "coordination_events.ledger.json")
@@ -194,19 +202,43 @@ class EventPublisher:
         )
         return self.publish(envelope)
 
-    def replay(self, *, after_id: int = 0, limit: int = 500) -> list[dict[str, Any]]:
-        limit = max(1, min(int(limit), 1000))
-        events = self.journal.read_events(after_id=max(0, int(after_id)), limit=limit * 3)
-        seen: set[str] = set()
-        result: list[dict[str, Any]] = []
-        for event in events:
+    def _iter_journal(self, *, after_id: int = 0) -> Iterator[dict[str, Any]]:
+        """Page through the journal beyond EventStore's 1000-row read cap."""
+        cursor = max(0, int(after_id))
+        while True:
+            batch = self.journal.read_events(after_id=cursor, limit=1000)
+            if not batch:
+                return
+            next_cursor = cursor
+            for event in batch:
+                raw_id = event.get("id")
+                if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+                    continue
+                if raw_id > next_cursor:
+                    next_cursor = raw_id
+                yield event
+            if next_cursor <= cursor:
+                return
+            cursor = next_cursor
+            if len(batch) < 1000:
+                return
+
+    def _iter_envelopes(self, *, after_id: int = 0) -> Iterator[tuple[dict[str, Any], EventEnvelope]]:
+        for event in self._iter_journal(after_id=after_id):
             payload = event.get("payload")
             if not isinstance(payload, dict):
                 continue
             envelope = _envelope_from_payload(payload)
-            if envelope is None or envelope.event_id in seen:
+            if envelope is None or envelope.validate():
                 continue
-            if envelope.validate():
+            yield event, envelope
+
+    def replay(self, *, after_id: int = 0, limit: int = 500) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 1000))
+        seen: set[str] = set()
+        result: list[dict[str, Any]] = []
+        for event, envelope in self._iter_envelopes(after_id=after_id):
+            if envelope.event_id in seen:
                 continue
             seen.add(envelope.event_id)
             result.append({**event, "envelope": envelope.to_dict()})
@@ -215,18 +247,39 @@ class EventPublisher:
         return result
 
     def events_for_task(self, task_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
-        return [event for event in self.replay(limit=max(1000, int(limit) * 3)) if event.get("task_id") == task_id][:limit]
+        limit = max(1, min(int(limit), 1_000_000))
+        seen: set[str] = set()
+        result: list[dict[str, Any]] = []
+        for event, envelope in self._iter_envelopes():
+            if event.get("task_id") != task_id and envelope.task_id != task_id:
+                continue
+            if envelope.event_id in seen:
+                continue
+            seen.add(envelope.event_id)
+            result.append({**event, "envelope": envelope.to_dict()})
+            if len(result) >= limit:
+                break
+        return result
 
     def verify_chain(self, task_id: str) -> list[str]:
-        """Return broken prev_event_id links for a task (empty means intact)."""
-        events = self.events_for_task(task_id, limit=1000)
-        by_id = {event["envelope"]["event_id"]: event for event in events}
+        """Return broken prev_event_id links/order for a task (empty = intact)."""
+        events = self.events_for_task(task_id, limit=1_000_000)
         problems: list[str] = []
+        seen: set[str] = set()
+        previous_id: str | None = None
         for event in events:
-            expected = event["envelope"].get("prev_event_id")
-            actual = event.get("prev_event_id") or (event.get("envelope") or {}).get("prev_event_id")
-            if expected and expected not in by_id:
-                problems.append(f"missing predecessor {expected} for {event['envelope']['event_id']}")
+            envelope = event["envelope"]
+            event_id = envelope["event_id"]
+            actual = envelope.get("prev_event_id")
+            if event_id in seen:
+                problems.append(f"duplicate event id {event_id}")
+                continue
+            seen.add(event_id)
+            if actual != previous_id:
+                problems.append(
+                    f"broken chain at {event_id}: expected prev={previous_id}, got {actual}"
+                )
+            previous_id = event_id
         return problems
 
 

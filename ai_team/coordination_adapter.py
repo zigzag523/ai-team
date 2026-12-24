@@ -26,6 +26,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
+from .coordination_contracts import is_protected_path
+
 
 # Paths that are frozen by the mission/owner even if the governance snapshot is
 # unavailable.  This is a safety floor, not a replacement for OWNERSHIP.md.
@@ -80,11 +82,12 @@ class ScopeReport:
 
 @dataclass(frozen=True)
 class DelegationStatus:
-    p09_status: str
+    p09_status: str  # REAL | UNAVAILABLE | NOT_CONFIGURED
     real_subtask_execution: str
     role_level_child_agents: str
     false_delegation_removed: bool
     required_integration: tuple[str, ...]
+    capability_probe: Mapping[str, Any] = field(default_factory=dict)
 
 
 def _matches(pattern: str, path: str) -> bool:
@@ -129,7 +132,7 @@ def datetime_from_iso(value: str) -> "Any":  # noqa: ANN201 - keep import lazy-f
 @dataclass(frozen=True)
 class CoordinationAdapter:
     root: Path
-    actor: str = "GPT-6"
+    actor: str = "coordinator"
     now: float = field(default_factory=time.time)
 
     def __post_init__(self) -> None:
@@ -172,20 +175,40 @@ class CoordinationAdapter:
                     owners.add(owner)
         return next(iter(owners)) if len(owners) == 1 else None
 
-    def task_for_path(self, path: str) -> dict[str, Any] | None:
-        candidates: list[tuple[int, dict[str, Any]]] = []
+    def _covering_tasks(self, path: str) -> list[tuple[int, dict[str, Any]]]:
+        covering: list[tuple[int, dict[str, Any]]] = []
         for index, task in enumerate(self.tasks()):
             allowed = task.get("allowed_scope") or []
             forbidden = task.get("forbidden_scope") or []
             if _any_match(allowed, path) and not _any_match(forbidden, path):
-                candidates.append((index, task))
-        if not candidates:
+                covering.append((index, task))
+        return covering
+
+    @staticmethod
+    def _specificity(task: dict[str, Any], path: str) -> int:
+        """Exact path match outranks any directory ``/**`` pattern."""
+        best = -1
+        for pattern in task.get("allowed_scope") or []:
+            if not isinstance(pattern, str) or not _matches(pattern, path):
+                continue
+            if pattern.endswith("/**"):
+                score = len(pattern) - 3
+            else:
+                score = len(pattern) + 10_000
+            best = max(best, score)
+        return best
+
+    def task_for_path(self, path: str) -> dict[str, Any] | None:
+        covering = self._covering_tasks(path)
+        if not covering:
             return None
-        # Prefer the narrowest allowed scope (exact path over directory /**).
-        def width(item: tuple[int, dict[str, Any]]) -> int:
-            patterns = [p for p in (item[1].get("allowed_scope") or []) if isinstance(p, str)]
-            return min((len(p) for p in patterns), default=0)
-        return min(candidates, key=lambda item: (width(item), item[0]))[1]
+        active = [(i, t) for i, t in covering if t.get("status") not in STATUS_DONE]
+        candidates = active or covering
+        # Narrowest (most specific) scope wins; active tasks outrank archived.
+        return max(
+            candidates,
+            key=lambda item: (self._specificity(item[1], path), -item[0]),
+        )[1]
 
     def check_write(self, path: str, *, actor: str | None = None) -> ScopeReport:
         actor = actor or self.actor
@@ -193,6 +216,14 @@ class CoordinationAdapter:
         while normalized.startswith("./"):
             normalized = normalized[2:]
         normalized = normalized.lstrip("/")
+        if is_protected_path(normalized):
+            task = self.task_for_path(normalized)
+            owner = self.owner_for(normalized)
+            return ScopeReport(
+                normalized, False, "protected path policy",
+                owner=owner, task_id=task.get("id") if task else None,
+                reason="path is protected from executor writes (secrets, core/router/telegram/termux or governance scope)",
+            )
         if normalized.startswith("coordination/"):
             return ScopeReport(normalized, False, "governance registry is read-only for GPT-6",
                               owner="GPT-1", task_id="COORD-001",
@@ -204,28 +235,67 @@ class CoordinationAdapter:
             return ScopeReport(normalized, False, "protected floor",
                               owner=owner, task_id=task.get("id") if task else None,
                               reason="path is frozen by mission/owner or another workstream")
-        task = self.task_for_path(normalized)
-        if task is not None:
-            task_owner = task.get("assignee")
-            lock = task.get("lock")
-            active_lock = _lock_active(lock, self.now) if isinstance(lock, dict) else False
-            if task_owner and task_owner != actor and (active_lock or task.get("status") not in STATUS_DONE):
-                return ScopeReport(
-                    normalized, False, "task allowed scope owned by another active worker",
-                    owner=str(task_owner), task_id=str(task.get("id") or ""),
-                    lock=lock if isinstance(lock, dict) else None,
-                    reason=f"task {task.get('id')} is owned by {task_owner} and is not done",
-                )
-            if task.get("status") in STATUS_DONE:
-                return ScopeReport(normalized, True, "task done; scope archived", owner=str(task_owner),
-                                  task_id=str(task.get("id") or ""))
-        # Forbidden scope of any task wins.
+        # Forbidden scope of any task wins, before considering done scopes.
         for candidate in self.tasks():
             if _any_match(candidate.get("forbidden_scope") or [], normalized):
                 return ScopeReport(normalized, False, "forbidden scope",
                                   owner=str(candidate.get("assignee") or "") or None,
                                   task_id=str(candidate.get("id") or ""),
                                   reason=f"path matches forbidden_scope of {candidate.get('id')}")
+        covering = self._covering_tasks(normalized)
+        active = [(i, t) for i, t in covering if t.get("status") not in STATUS_DONE]
+        if active:
+            # Every active task covering the path must be compatible with the
+            # actor; a done task can never authorize over an active scope.
+            conflicts: list[tuple[int, dict[str, Any]]] = []
+            for index, task in active:
+                task_owner = task.get("assignee")
+                lock = task.get("lock")
+                active_lock = _lock_active(lock, self.now) if isinstance(lock, dict) else False
+                lock_owner = (
+                    str(lock.get("owner") or lock.get("locked_by") or "")
+                    if isinstance(lock, dict) else ""
+                )
+                owner_conflict = bool(task_owner) and task_owner != actor
+                lock_conflict = active_lock and bool(lock_owner) and lock_owner != actor
+                if owner_conflict or lock_conflict:
+                    conflicts.append((index, task))
+            if conflicts:
+                _index, task = max(
+                    conflicts,
+                    key=lambda item: (self._specificity(item[1], normalized), -item[0]),
+                )
+                task_owner = task.get("assignee")
+                lock = task.get("lock")
+                return ScopeReport(
+                    normalized, False, "task allowed scope owned by another active worker",
+                    owner=str(task_owner) if task_owner else None,
+                    task_id=str(task.get("id") or ""),
+                    lock=lock if isinstance(lock, dict) else None,
+                    reason=(
+                        f"task {task.get('id')} is owned by {task_owner or 'another worker'} "
+                        "and is not done"
+                    ),
+                )
+            _index, task = max(
+                active,
+                key=lambda item: (self._specificity(item[1], normalized), -item[0]),
+            )
+            return ScopeReport(
+                normalized, True, "task active scope", owner=str(task.get("assignee") or "") or None,
+                task_id=str(task.get("id") or ""),
+                lock=task.get("lock") if isinstance(task.get("lock"), dict) else None,
+            )
+        if covering:
+            _index, task = max(
+                covering,
+                key=lambda item: (self._specificity(item[1], normalized), -item[0]),
+            )
+            return ScopeReport(
+                normalized, True, "task done; scope archived",
+                owner=str(task.get("assignee") or "") or None,
+                task_id=str(task.get("id") or ""),
+            )
         owner = self.owner_for(normalized)
         if owner and owner != actor:
             return ScopeReport(normalized, False, "ownership registry", owner=owner,
@@ -237,18 +307,25 @@ class CoordinationAdapter:
         return ScopeReport(normalized, True, "governance registry allows", owner=owner)
 
     def delegation_status(self) -> DelegationStatus:
+        from .agent_dispatch import probe_harness_child
+
+        probe = probe_harness_child()
+        status = "UNAVAILABLE" if not probe.get("available") else "NOT_CONFIGURED"
+        role_level = (
+            "REAL: harness child agent is available through HarnessChildAgent."
+            if probe.get("real") else
+            "UNAVAILABLE: HarnessChildAgent interface is defined, but no production harness "
+            "spawn/cancel/heartbeat/result API is wired. UnavailableHarnessChild refuses "
+            "to run; no mock is substituted."
+        )
         return DelegationStatus(
-            p09_status="open: dormant subagent profiles are not wired; false delegation is not removed",
+            p09_status=status,
             real_subtask_execution=(
                 "Each subtask is executed by a real separate orchestrator process "
                 "(watch: task lock + worktree + Router policy + Tester/Reviewer + bounded repair). "
                 "This is task-level delegation, not role-level child agents."
             ),
-            role_level_child_agents=(
-                "Not available in this repository. HarnessChildAgent/UnavailableHarnessChild "
-                "is the adapter interface; it refuses to run until a real spawn/cancel/"
-                "heartbeat/result API is wired."
-            ),
+            role_level_child_agents=role_level,
             false_delegation_removed=False,
             required_integration=(
                 "harness child-agent API: spawn(role, model/route policy, prompt/context budget, "
@@ -256,6 +333,7 @@ class CoordinationAdapter:
                 "result envelope (status/files/tests/findings/decisions/warnings), and explicit "
                 "not-sent/uncertainty reporting. Only then should dormant profiles be wired.",
             ),
+            capability_probe=probe,
         )
 
     def report(self) -> dict[str, Any]:

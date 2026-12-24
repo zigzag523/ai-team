@@ -1,8 +1,8 @@
 # AI Team — Current Status
 
-**Snapshot updated:** 2026-12-23T16:50:00Z (UTC)
+**Snapshot updated:** 2026-12-24T01:50:00Z (UTC)
 **Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)
-**Current main:** [`7c800d5afee45994a76056e124e344e317f78a57`](https://github.com/zigzag523/ai-team/commit/7c800d5afee45994a76056e124e344e317f78a57)
+**Current main:** [`9594b4ee3d703aa985d88e29113932154a413682`](https://github.com/zigzag523/ai-team/commit/9594b4ee3d703aa985d88e29113932154a413682)
 **Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45)
 
 > This snapshot distinguishes the merged main branch from open pull requests. An open PR is not part of main until it is merged.
@@ -146,3 +146,30 @@ This paragraph is retained only as history. On 2026-12-23 a real worktree was mo
 - Validator repairs: merged PRs no longer require active scope exceptions; expired locks are errors; empty/duplicate scope entries and allowed/forbidden overlaps are errors; open PRs require live-head metadata; PR #46 SHA must be marked `last_verified_snapshot`.
 - Local checks after the docs refresh: `python -m coordination.validate`, `pytest tests/test_coordination.py -q`, `compileall` and `git diff --check`. GitHub Actions remains BLOCKED/UNAVAILABLE (billing).
 - COORD-001 remains `review`/incomplete pending GPT-2 independent re-review; no merge.
+
+
+## AUDIT SNAPSHOT — 2026-12-24 (independent integration audit)
+
+**Snapshot:** 2026-12-24T01:50:00Z. **Current main:** `9594b4ee3d703aa985d88e29113932154a413682`. **Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45). **PR #46:** MERGED at 2026-12-23T17:39:01Z via merge commit `9594b4ee3d703aa985d88e29113932154a413682`; its last-verified head before merge was `f91a54ff158c65f7354044a9359858e846606564` at `2026-12-23T17:39:01Z` (a last-verified snapshot; the coordination files are now part of main).
+
+### Live open PRs observed 2026-12-24T01:45Z (none merged into main)
+
+| PR | Branch / live HEAD | Task | Disposition |
+|---|---|---|---|
+| #69 | `integration/audit-fixes` / `6546ff5aaf26` | INTEGRATION-001 (blocked) | Integration snapshot of PRs #57-#68; merged into the audit branch for verification, not into main. |
+| #70 | `feat/project-intelligence-v2` / `14f8391a47a9` | TRACK-PR-070 | Open; merged into audit branch and regression-tested. |
+| #71 | `feat/telegram-progress-dashboard-v2` / `ceed9bd644c8` | TRACK-PR-071 | Open; merged into audit branch and regression-tested. |
+| #72 | `feat/autonomous-team-coordinator` / `214f4ac13475` | TRACK-PR-072 | Open; merged into audit branch and regression-tested. |
+| #73 | `GPT-5` / `2ae2f4cb0170` | NIGHT-GPT5-MODELS-001 (review) | Open, 3 commits, 16 files; merged into audit branch and extended. |
+| #86 | `gpt2/night-integration-acceptance-2026-12-23` / `6ec54450cea2` | NIGHT-GPT2-ARCH-001 (review) | Open; merged into audit branch; QA profiles now resolve/build the stack dynamically. |
+| #91 | `gpt3/night-router-077` / `7b8ba5961a7a` | NIGHT-GPT3-ROUTER-001 (review) | Open; merged into audit branch; new regression test file added to ownership. |
+| #92 | `gpt6/termux-runtime-001` / `db7735a4b49c` | NIGHT-GPT6-TERMUX-001 (review) | Open; merged into audit branch; legacy `missing`/`limit_percent` compatibility restored. |
+| #93 | `gpt4/night-qa-001` / `0836e08bec60` | NIGHT-GPT4-QA-001 (review) | Open; merged into audit branch; dynamic stack resolution and stronger network guard. |
+| #94 | `ci/github-actions-qa-harness` / `5dc95668c6d7` | owned by the parallel CI executor | Not touched by this audit branch; no `.github/workflows/` files are included. |
+
+### Independent audit branch
+
+- Branch: `audit/integration-fixes-2026-12-24` (task `AUDIT-INTEGRATION-001`, status `review`). It merges #69, #70, #71, #72, #73, #86, #91, #92 and #93 above and adds verified fixes plus regression tests. It does not modify other contributors' branches/PRs, does not create GitHub Actions and contains no `.github/workflows/` changes.
+- Verified issues fixed in the audit branch include: NaN/Infinity ranking crash and legacy `format_profile` header in Project Intelligence; string event ids and live-card stage selection plus `/progress <bad-id>` handling in the dashboard; Quota Ledger idempotency/uncertain persisted tokens and `cached_tokens` producer chain (Router → ledger/event/orchestrator/dashboard); fail-open `CoordinationAdapter` scope selection; durable autonomous coordinator state/replay/lock handling; coordinator task cancellation durability; supervisor recovery/duplicate-plan handling; Skills v2 duplicate-id/regular-file/eval-bound/render-budget hardening; unified secret scanning/redaction in notifications/memory/service; dynamic QA stack resolution; network guard DNS/sendto coverage; AppSec redaction; Termux health backward compatibility.
+- Local verification: full `pytest -q` suite run under Python 3.11 (see final audit report for counts); `python -m coordination.validate`; `python scripts/health_check.py`; `compileall` and `git diff --check`.
+- Ownership note: the audit branch's diff spans files owned by GPT-2..GPT-6 under existing tasks because it integrates their open PRs and fixes cross-cutting defects. It is recorded as `AUDIT-INTEGRATION-001` (coordination scope) and awaits GPT-2 disposition; per-file PR ownership entry is intentionally not fabricated.
