@@ -778,6 +778,36 @@ class RouterConnectionAndNotSentTests(_EnvCase):
         self.assertFalse(timeout_error.exception.not_sent)
         self.assertTrue(timeout_error.exception.uncertain_result)
 
+    def test_adapter_pre_dispatch_guards_carry_positive_not_sent_proof(self):
+        from ai_team.provider_platform import (
+            AdapterError, ModelSpec, OpenAICompatibleAdapter, ProviderRequest,
+        )
+        adapter = OpenAICompatibleAdapter()
+        opener_calls = []
+        opener = lambda *_args, **_kwargs: opener_calls.append(True)
+        request = ProviderRequest(model="m1", prompt="hello")
+        provider = {"id": "p1", "base_url": "https://provider.invalid"}
+
+        incompatible = ModelSpec(
+            provider="p1", model_id="m1", display_name="m1",
+            protocol="openai-compatible", capabilities=frozenset(),
+        )
+        with self.assertRaises(AdapterError) as capability_error:
+            adapter.complete(provider, "unit-key", request, opener, incompatible)
+        self.assertTrue(capability_error.exception.not_sent)
+
+        compatible = ModelSpec(
+            provider="p1", model_id="m1", display_name="m1",
+            protocol="openai-compatible", capabilities=frozenset({"chat"}),
+        )
+        with self.assertRaises(AdapterError) as guard_error:
+            adapter.complete(
+                provider, "unit-key", request, opener, compatible,
+                dispatch_guard=lambda: False,
+            )
+        self.assertTrue(guard_error.exception.not_sent)
+        self.assertEqual(opener_calls, [])
+
     def test_adapter_error_network_category_does_not_imply_not_sent(self):
         from ai_team.provider_platform import AdapterError
         error = AdapterError("generic network failure", category="network")
