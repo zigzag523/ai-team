@@ -385,8 +385,9 @@ def _event_id(event: Mapping[str, Any]) -> int | None:
     A schema-drifted row can be a dict whose ``id`` is itself a dict, list,
     bool or a non-integral number.  ``int()`` on those truncates (3.5 -> 3)
     and can collide with a real id, so they are treated as unusable instead
-    of being coerced silently.  Integral floats (3.0) are accepted; NaN and
-    infinities are not.
+    of being coerced silently.  Integral floats (3.0) and numeric strings
+    ("3") are accepted (legacy journals); bool, non-integral floats, NaN,
+    infinities, containers and non-scalars are not.
     """
     raw = event.get("id")
     if isinstance(raw, bool):
@@ -489,16 +490,6 @@ def _aggregate_usage(
                 seen_notes.add(note)
                 unique_changes.append(note)
     return agents, unique_changes
-
-
-def _tool_events_for_task(
-    events: Iterable[Mapping[str, Any]], task_id: str,
-) -> list[dict[str, Any]]:
-    return [
-        event for event in _mapping_records(events)
-        if str(event.get("task_id") or "") == task_id
-        and str(event.get("type") or "").startswith(("tool.", "tool_"))
-    ]
 
 
 def _aggregate_tools(
@@ -2417,10 +2408,14 @@ class ProgressBoard:
             except Exception:  # noqa: BLE001
                 return
             events = _mapping_records(events)
-            if not events:
+            usable = [event for event in events if (_event_id(event) or 0) > 0]
+            if not usable:
+                # A fully malformed batch cannot be advanced past with an id
+                # cursor; production EventStore.read_events already filters
+                # non-dicts, so this path is defensive only.
                 return
             new_tasks: set[str] = set()
-            for event in events:
+            for event in usable:
                 self._add_event(event)
                 task_id = str(event.get("task_id") or "")
                 if task_id:
@@ -2438,8 +2433,6 @@ class ProgressBoard:
                 self._pending_overview[chat_id] = min(
                     self._pending_overview.get(chat_id, now), now
                 )
-            if not events:
-                return
 
     # -- task/task-list data ----------------------------------------------
     def _tasks(self, *, force: bool = False) -> dict[str, dict[str, Any]]:

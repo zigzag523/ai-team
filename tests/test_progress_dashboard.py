@@ -606,9 +606,6 @@ def test_out_of_order_stage_completion_is_clamped(tmp_path):
 # BH-03 / QA-71-01: non-dict journal records are skipped, never fatal
 # ---------------------------------------------------------------------------
 
-BAD_RECORDS = [None, 1, "x", []]
-
-
 def _journal_event(event_id, *, task_id="0123456789",
                    event_type="task.started", offset=0.0):
     return {"id": event_id, "task_id": task_id, "type": event_type, "at": iso(offset)}
@@ -661,6 +658,34 @@ def test_progress_board_observe_skips_non_dict_records(tmp_path):
     # A later batch containing only bad records must not drop the valid event.
     board.observe([None, "x", []])
     assert board._events_by_task.get("0123456789") == [valid]
+
+
+class _BatchEvents:
+    """Event-store double: fixed batches, then stops the drain loop."""
+
+    def __init__(self, board, batches):
+        self.board = board
+        self.batches = batches
+        self.calls = 0
+
+    def tail(self, limit=500):
+        return []
+
+    def read_events(self, cursor, limit=200):
+        batch = self.batches[min(self.calls, len(self.batches) - 1)]
+        self.calls += 1
+        if self.calls >= len(self.batches):
+            self.board._stop.set()
+        return batch
+
+
+def test_progress_board_drain_skips_non_dict_and_keeps_valid(tmp_path):
+    board, _events, _state = make_env(tmp_path, FakeAPI())
+    valid = _journal_event(9, offset=0)
+    board.events = _BatchEvents(board, [[None, 1, "x", [], valid], []])
+    board._drain()
+    assert board._cursor == 9
+    assert board._events_by_task["0123456789"] == [valid]
 
 
 BAD_JOURNAL_ENTRIES = [None, 1, "x", [], [1, 2], 3.5, True]
