@@ -809,3 +809,51 @@ def test_progress_board_rejects_non_integral_float_ids(tmp_path, bad_id):
     board, _events, _state = make_env(tmp_path, FakeAPI(), events=events)
     assert board._events_by_task.get(task_id) == [valid]
     assert board._cursor == 5
+
+
+# BH-12 edge cases: 0.5 and -1.5 truncate onto real ids (0 and -1), NaN and
+# inf are non-finite.  None of them may be coerced into the journal ids.
+EDGE_FLOAT_IDS = [0.5, -1.5, float("nan"), float("inf")]
+
+
+@pytest.mark.parametrize("bad_id", EDGE_FLOAT_IDS)
+def test_collect_task_progress_rejects_edge_float_ids(bad_id):
+    task = {"id": "0123456789", "status": "running"}
+    clean = [_journal_event(3, offset=0), _journal_event(4, offset=30)]
+    now = 1766558460.0
+    expected = collect_task_progress(task, clean, now=now)
+    malformed = {"id": bad_id, "task_id": "0123456789",
+                 "type": "task.completed", "at": iso(10)}
+    actual = collect_task_progress(task, [malformed, *clean], now=now)
+    assert actual == expected
+
+
+@pytest.mark.parametrize("bad_id", EDGE_FLOAT_IDS)
+def test_progress_board_observe_rejects_edge_float_ids(tmp_path, bad_id):
+    board, _events, _state = make_env(tmp_path, FakeAPI())
+    valid = _journal_event(7, offset=0)
+    malformed = {"id": bad_id, "task_id": "0123456789",
+                 "type": "task.started", "at": iso(0)}
+    board.observe([malformed, valid])
+    assert board._events_by_task.get("0123456789") == [valid]
+    assert board._cursor == 7
+
+
+@pytest.mark.parametrize("bad_id", EDGE_FLOAT_IDS)
+def test_progress_board_rejects_edge_float_ids(tmp_path, bad_id):
+    root = tmp_path / "proj"
+    root.mkdir()
+    store = TaskStore(root)
+    task = store.create("Тест", "x", baseline_paths=["."])
+    task_id = task["id"]
+    events = EventStore(TaskStore(root).directory)
+    malformed = {"id": bad_id, "task_id": task_id,
+                 "type": "task.started", "at": iso(0)}
+    valid = _journal_event(5, task_id=task_id, offset=0)
+    events.path.write_text(
+        json.dumps(malformed) + "\n" + json.dumps(valid) + "\n",
+        encoding="utf-8",
+    )
+    board, _events, _state = make_env(tmp_path, FakeAPI(), events=events)
+    assert board._events_by_task.get(task_id) == [valid]
+    assert board._cursor == 5
