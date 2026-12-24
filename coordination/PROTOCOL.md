@@ -66,3 +66,22 @@ python -m pytest tests/test_coordination.py -q
 ```
 
 The validator uses only the Python standard library. It does not call paid services or make network requests.
+
+
+## Registry refresh — participants (2026-12-24T02:50:00Z)
+
+All participants recognized by `coordination/validate.py` and authorized under D-0007:
+
+- GPT-1 — coordinator/registry maintainer (`coordination/**`, `AGENTS.md`, `tests/test_coordination.py`).
+- GPT-2 — merge/ownership authority, acceptance evidence (`docs/night/**`, acceptance doc).
+- GPT-3 — Router (`llm_router.py`, `ai_team/router_*.py`, `ai_team/provider_platform.py`, router regression test).
+- GPT-4 — QA harness/tests (`scripts/night/**`, `tests/night/**`, `docs/NIGHT_QA_MATRIX.md`, `.gitignore`, router test files).
+- GPT-5 — model manager/quota (`ai_team/model_*.py`, `ai_team/quota_ledger.py`, `ai_team/router_adapter.py`, `ai_team/telegram_model_bridge.py`, model tests/docs).
+- GPT-6 — Termux (`scripts/termux/**`, `scripts/health_check.py`, termux tests/docs).
+- GPT-7 — Project Intelligence (`ai_team/project_intelligence.py`, `docs/ARCHITECTURE.md`, PI tests).
+- GPT-8 — Progress Dashboard (`ai_team/progress_dashboard.py`, `tests/test_progress_dashboard.py`).
+- GPT-9 — DAG/coordinator (`ai_team/agent_dispatch.py`, `coordination_*.py`, `task_graph.py`, `team_*.py`, `docs/COORDINATOR.md`, coordination test).
+- GPT-10 — Skills v2 (`ai_team/skills_v2.py`, skills v2 hardening test/docs).
+- GPT-11 — AppSec/redaction (`ai_team/secret_scan.py`, `notify.py`, `tool_sets.py`, `acceptance.py`, `service.py`, appsec test/docs).
+- ARENA-1 — `ai_team/dispatcher.py` and three dispatcher test files (historical).
+- ARENA-2 — `.codex/tools/ai_team_orchestrator.py`, `ai_team/skills.py`, `skills/**` (historical).

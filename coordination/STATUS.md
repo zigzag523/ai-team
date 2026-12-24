@@ -1,3 +1,18 @@
+## CURRENT SNAPSHOT — 2026-12-24T02:50:00Z (supersedes the header above)
+
+**Snapshot updated:** 2026-12-24T02:50:00Z (UTC)
+**Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)
+**Current main:** [`9594b4ee3d703aa985d88e29113932154a413682`](https://github.com/zigzag523/ai-team/commit/9594b4ee3d703aa985d88e29113932154a413682) (merge PR #46, 2026-12-23T17:39:01Z)
+**Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45)
+**Registry:** `coordination/state.json` — 40 tasks, 23 registered PRs, 80 ownership entries, 10 decisions. Validator: `python3 coordination/validate.py`.
+
+- **PR #46 — MERGED** 2026-12-23T17:39:01Z via merge commit `9594b4ee3d703aa985d88e29113932154a413682`; PR head `f91a54ff158c65f7354044a9359858e846606564`; 14 files; last verified 2026-12-24T02:50:00Z.
+- **Open PR #95** (head `438149a5f07c83beadebf272086f2afb9194a016`, 100 files, +36556/−512, MERGEABLE, 0 reviews) is **NOT merged and NOT merge-approved**: P1 quota fallback defect, P2 defects, scope/ownership violations, zero independent review, CI BLOCKED_BILLING (zero-step jobs — not a test result). See D-0008 and #96.
+- **Open PR #94** (CI workflow candidate, head `5dc95668`, 3 files) and **#69** (integration snapshot, head `6546ff5a`, 34 files) are **not registered** in `state.json`: integration/cross-owner diffs cannot satisfy the per-file ownership contract without fabricated transfers. Full facts: `coordination/PR_INVENTORY.md` ("not registered" section). Disposition: deferred ownership review; no merge.
+- **#70–#73, #86, #91–#93** are open source candidates on separate branches, not merged; their successor tasks are owned by GPT-7/GPT-8/GPT-9/GPT-5/GPT-2/GPT-3/GPT-6/GPT-4 respectively.
+- **Registry refresh:** performed 2026-12-24 by the Commander in GPT-1's registry scope under owner directive 8016283580 §8 (registry updates are administrative follow-up, not a gate). Branch `fix/coordination-hub-registry-2026-12-24`, PR pending. No merge.
+- **Not verified:** GitHub Actions (BLOCKED_BILLING), physical Android reboot/Termux:Boot, live Telegram/provider behavior, production/payments, #86/#95 merges, QA-73-02 consumer/resolve API, registry freshness until the refresh PR is merged.
+
 # AI Team — Current Status
 
 **Snapshot updated:** 2026-12-23T16:50:00Z (UTC)
@@ -105,7 +120,7 @@ GitHub Actions are billing-blocked; workflows that failed before runner startup 
 
 ## GPT-2 merge/validation reconciliation — 2026-12-22T04:21:29Z
 
-This section supersedes earlier status snapshots above where they conflict. **Current main:** `d26dc0bb1291773f2de5a3c51cd649e0c773d460`. **PR #46:** OPEN, not merged; its pre-update live HEAD was `eca2898e839e2f2ff7bfe71d8e22c2c6c96bfdcb`; its base SHA is still `9487f082a985894e6ca5d4a548ecb81f657e64c5`. GitHub reported mergeable=true at 04:21Z; this update changes only the existing coordination branch and does not rebase or merge it.
+This section supersedes earlier status snapshots above where they conflict. **Current main:** `9594b4ee3d703aa985d88e29113932154a413682`. **PR #46:** OPEN, not merged; its pre-update live HEAD was `eca2898e839e2f2ff7bfe71d8e22c2c6c96bfdcb`; its base SHA is still `9487f082a985894e6ca5d4a548ecb81f657e64c5`. GitHub reported mergeable=true at 04:21Z; this update changes only the existing coordination branch and does not rebase or merge it.
 
 ### Merged by GPT-2
 

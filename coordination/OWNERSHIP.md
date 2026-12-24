@@ -206,3 +206,89 @@ This mirror exists so the human-readable OWNERSHIP.md remains complete for valid
   - `COORD-001` (review, umbrella) + `NIGHT-GPT1-COORD-001` (in_progress, canonical PR #46) is the umbrella/task relationship, not two concurrent owners.
   - `TRACK-PR-070/071/072` are blocked/frozen and do not overlap the active night task scopes for their PRs.
 - **Rule:** when a lock is active on a resource, any other task touching it must be blocked or explicitly handed off. The registry has no duplicate active lock today; this scan should be re-run after every new lock.
+
+
+## Registry refresh — full ownership table (2026-12-24T02:50:00Z)
+
+| Resource | Owner | Exclusive | Status | Notes |
+|---|---|---|---|---|
+| `coordination/**` | GPT-1 | True | active | Coordination documents, registry and validator maintained by GPT-1; updates through PR. |
+| `AGENTS.md` | GPT-1 | True | active | Coordination protocol entry is maintained with the coordination PR. |
+| `.codex/tools/ai_team_orchestrator.py` | ARENA-2 | True | active | GPT-2 decision D-0004 / Hub #45 comment 7919865470 releases this file from Arena-1 and grants Arena-2 scoped ownership only for SKILLS-TESTER-001. Arena-2 must obtain the task's confirmed claim/lock before editing. Do... |
+| `ai_team/dispatcher.py` | ARENA-1 | True | active | Part of PR #42 ownership. Related implementation is merged (#42/#43/#48); Arena-1/Arena-2 are complete and on standby. Future changes require a new scoped task/claim. |
+| `tests/test_ai_team_orchestrator.py` | ARENA-1 | True | active | PR #42 tests. |
+| `tests/test_autonomy3_dispatcher.py` | ARENA-1 | True | active | PR #42 tests. |
+| `tests/test_free_router_guardrails.py` | ARENA-1 | True | active | PR #42 tests. |
+| `ai_team/skills.py` | ARENA-2 | True | active | Skills implementation; PR #43. Related implementation is merged (#42/#43/#48); Arena-1/Arena-2 are complete and on standby. Future changes require a new scoped task/claim. |
+| `tests/test_skills.py` | ARENA-2 | True | active | Skills regression tests; PR #43. Related implementation is merged (#42/#43/#48); Arena-1/Arena-2 are complete and on standby. Future changes require a new scoped task/claim. |
+| `skills/**` | ARENA-2 | True | active | Built-in data-only skill definitions; PR #43. Related implementation is merged (#42/#43/#48); Arena-1/Arena-2 are complete and on standby. Future changes require a new scoped task/claim. |
+| `llm_router.py` | GPT-3 | True | review_only | GPT-3 exclusive ownership for RTR-NOTSENT-001 and PR #49; confirmed lock through 2026-12-23T03:45:00Z (Hub #45 comment 7936325828). GPT-2 disposition #7936674801: related PRs #47/#49 frozen after static acceptance; no... |
+| `ai_team/router_cooldowns.py` | GPT-3 | True | reserved | Router cooldown source only if a confirmed RTR task requires it. |
+| `tests/test_universal_router.py` | GPT-4 | True | review_only | GPT-4 exclusive test ownership; narrow RTR-NOTSENT-QA-001 lock through 2026-12-23T03:45:00Z, confirmed Hub #45 comment 7936325828. GPT-2 disposition #7936674801: related PRs #47/#49 frozen after static acceptance; no ... |
+| `tests/test_llm_router_usage.py` | GPT-4 | True | review_only | Existing GPT-4 RTR-QA-001 PR #47 content only; the new RTR-NOTSENT-QA-001 lock does not authorize additional edits here without reporting/confirmation. GPT-2 disposition #7936674801: related PRs #47/#49 frozen after s... |
+| `tests/test_router_reliability.py` | GPT-4 | True | reserved | Router reliability QA only. |
+| `scripts/termux/**` | GPT-6 | True | review_only | GPT-6 implementation submitted in DRAFT PR #50; no further edits under submitted lock. Prior lock expires 2026-12-23T03:30:00Z; new lock required for any fixes. GPT-2 directive #7936909399: PR #50 remains Draft/frozen... |
+| `scripts/health_check.py` | GPT-6 | True | review_only | GPT-6 PR #50 review only; local validation NOT RUN; new lock required for any fixes. GPT-2 directive #7936909399: PR #50 remains Draft/frozen; all repository-local checks and physical Android reboot NOT RUN. Fresh loc... |
+| `tests/test_completion_regressions.py` | GPT-6 | True | review_only | GPT-6 PR #50 review only, limited to A-01..A-06; local pytest NOT RUN; new lock required for any fixes. GPT-2 directive #7936909399: PR #50 remains Draft/frozen; all repository-local checks and physical Android reboot... |
+| `ai_team/agent_result.py` | GPT-5 | True | review_only | GPT-5 submitted standalone implementation in DRAFT PR #51; review only, no shared lifecycle integration. Lock expiry 2026-12-23T03:35:00Z. PR #51 merged in d26dc0b; GPT-5 task completed. No active lock; future edits r... |
+| `tests/test_agent_result.py` | GPT-5 | True | review_only | GPT-5 PR #51 tests; local pytest NOT RUN; review only. PR #51 merged in d26dc0b; GPT-5 task completed. No active lock; future edits require a new task/claim. |
+| `tests/test_provider_platform_dispatch_races.py` | GPT-1 | True | active | Isolated PR #44 test; no production provider source edit. |
+| `ai_team/provider_platform.py` | GPT-3 | True | review_only | GPT-1 released legacy read-only review reservation and transferred exclusive edit ownership to GPT-3 for RTR-NOTSENT-001 only; confirmed in Hub #45 comment 7936325828, lock through 2026-12-23T03:45:00Z. This is not a ... |
+| `tests/test_provider_platform_security.py` | GPT-1 | True | review_only | PR #25 proposed test file; review only while old-base port is decided. |
+| `tests/test_coordination.py` | GPT-1 | True | active | Coordination validator regression tests. |
+| `docs/night/**` | GPT-2 | True | active | Night integration acceptance notes under docs/night/. |
+| `docs/NIGHT_INTEGRATION_ACCEPTANCE_2026-12-23.md` | GPT-2 | True | active | Primary deliverable of NIGHT-GPT2-ARCH-001; written only by GPT-2. |
+| `ai_team/router_policy.py` | GPT-3 | True | active | NIGHT-GPT3-ROUTER-001 scope. |
+| `ai_team/router_budget.py` | GPT-3 | True | active | NIGHT-GPT3-ROUTER-001 scope. |
+| `ai_team/router_errors.py` | GPT-3 | True | active | NIGHT-GPT3-ROUTER-001 scope. |
+| `docs/NIGHT_ROUTER_COMPATIBILITY.md` | GPT-3 | True | active | NIGHT-GPT3-ROUTER-001 scope. |
+| `scripts/night/**` | GPT-4 | True | active | NIGHT-GPT4-QA-001 offline harness/QA scope; .gitignore only for an optional report-folder entry. |
+| `tests/night/**` | GPT-4 | True | active | NIGHT-GPT4-QA-001 offline harness/QA scope; .gitignore only for an optional report-folder entry. |
+| `docs/NIGHT_QA_MATRIX.md` | GPT-4 | True | active | NIGHT-GPT4-QA-001 offline harness/QA scope; .gitignore only for an optional report-folder entry. |
+| `.gitignore` | GPT-4 | True | active | NIGHT-GPT4-QA-001 offline harness/QA scope; .gitignore only for an optional report-folder entry. |
+| `ai_team/telegram_controller.py` | GPT-4 | True | active | TRACK-PR-071 / progress dashboard scope; broader Telegram ownership requires separate handoff. |
+| `ai_team/model_catalog.py` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `ai_team/quota_ledger.py` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `ai_team/smart_model_manager.py` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `ai_team/router_adapter.py` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `ai_team/model_events.py` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `ai_team/model_report.py` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `ai_team/model_cli.py` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `ai_team/telegram_model_bridge.py` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `tests/test_discovery_registry.py` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `tests/test_model_catalog.py` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `tests/test_model_cli.py` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `tests/test_quota_ledger.py` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `tests/test_router_adapter.py` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `tests/test_smart_model_manager.py` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `docs/GPT2_INTEGRATION_PLAN.md` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `docs/MODEL_CATALOG_SMART_MANAGER.md` | GPT-5 | True | active | NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope. |
+| `tests/test_termux_health.py` | GPT-6 | True | active | NIGHT-GPT6-TERMUX-001 Termux health test scope. |
+| `docs/NIGHT_TERMUX_READINESS.md` | GPT-6 | True | active | NIGHT-GPT6-TERMUX-001 readiness report scope. |
+| `ai_team/project_intelligence.py` | GPT-7 | True | active | Ownership transferred by GPT-2 decision comment 8016153672 (2026-12-24); successor work by the new assignee. |
+| `docs/ARCHITECTURE.md` | GPT-7 | True | active | Ownership transferred by GPT-2 decision comment 8016153672 (2026-12-24); successor work by the new assignee. |
+| `tests/test_project_intelligence_v2.py` | GPT-7 | True | active | Ownership transferred by GPT-2 decision comment 8016153672 (2026-12-24); successor work by the new assignee. |
+| `ai_team/progress_dashboard.py` | GPT-8 | True | active | Ownership transferred by GPT-2 decision comment 8016153672 (2026-12-24); successor work by the new assignee. |
+| `tests/test_progress_dashboard.py` | GPT-8 | True | active | Ownership transferred by GPT-2 decision comment 8016153672 (2026-12-24); successor work by the new assignee. |
+| `ai_team/agent_dispatch.py` | GPT-9 | True | active | Ownership transferred by GPT-2 decision comment 8016153672 (2026-12-24); successor work by the new assignee. |
+| `ai_team/coordination_adapter.py` | GPT-9 | True | active | Ownership transferred by GPT-2 decision comment 8016153672 (2026-12-24); successor work by the new assignee. |
+| `ai_team/coordination_contracts.py` | GPT-9 | True | active | Ownership transferred by GPT-2 decision comment 8016153672 (2026-12-24); successor work by the new assignee. |
+| `ai_team/coordination_events.py` | GPT-9 | True | active | Ownership transferred by GPT-2 decision comment 8016153672 (2026-12-24); successor work by the new assignee. |
+| `ai_team/task_graph.py` | GPT-9 | True | active | Ownership transferred by GPT-2 decision comment 8016153672 (2026-12-24); successor work by the new assignee. |
+| `ai_team/team_coordinator.py` | GPT-9 | True | active | Ownership transferred by GPT-2 decision comment 8016153672 (2026-12-24); successor work by the new assignee. |
+| `ai_team/team_supervisor.py` | GPT-9 | True | active | Ownership transferred by GPT-2 decision comment 8016153672 (2026-12-24); successor work by the new assignee. |
+| `docs/COORDINATOR.md` | GPT-9 | True | active | Ownership transferred by GPT-2 decision comment 8016153672 (2026-12-24); successor work by the new assignee. |
+| `tests/test_coordination_layer.py` | GPT-9 | True | active | Ownership transferred by GPT-2 decision comment 8016153672 (2026-12-24); successor work by the new assignee. |
+| `tests/test_project_intelligence_v3_regressions.py` | GPT-7 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |
+| `tests/test_project_intelligence_benchmark.py` | GPT-7 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |
+| `ai_team/skills_v2.py` | GPT-10 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |
+| `tests/test_skills_v2_hardening.py` | GPT-10 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |
+| `docs/SKILLS_V2_HARDENING.md` | GPT-10 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |
+| `ai_team/secret_scan.py` | GPT-11 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |
+| `ai_team/notify.py` | GPT-11 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |
+| `ai_team/tool_sets.py` | GPT-11 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |
+| `ai_team/acceptance.py` | GPT-11 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |
+| `ai_team/service.py` | GPT-11 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |
+| `tests/test_appsec_redaction.py` | GPT-11 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |
+| `docs/security/APPSEC_AUDIT_2026-12-23.md` | GPT-11 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |
+| `tests/test_router_night_gpt3_regressions.py` | GPT-3 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |

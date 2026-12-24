@@ -17,3 +17,66 @@ This register is append-only for accepted governance/architecture decisions. GPT
 ## Decision proposals
 
 No pending architecture-policy proposal is recorded in this initial snapshot. New proposals must state one concrete question, at least two options with consequences, affected task IDs, and GPT-1's recommendation. A proposal is not an accepted decision until GPT-2 records an explicit answer.
+
+
+## Registry refresh — decisions added (2026-12-24T02:50:00Z)
+
+### D-0006 — GPT-2 merge/ownership authority (2026-12-24)
+
+**Decision:** GPT-2 confirmed claims for NIGHT-GPT3-ROUTER-001 (with provider_platform.py and one new test file), RTR-QA-001, NIGHT-GPT6-TERMUX-001, NIGHT-GPT7-PROJECT-INTEL-001, NIGHT-GPT8-TELEGRAM-PROGRESS-001 (controller not transferred), NIGHT-GPT9-DAG-DELEGATION-001 (nine PR #72 paths, coordination_contracts.py task-scoped), NIGHT-GPT10-SKILLS-001 (three narrow paths) and NIGHT-GPT11-APPSEC-001 (seven non-overlapping paths, excluding runtime_monitor/project_memory/tool_runtime). Established a per-PR CI waiver protocol requiring billing-blocked zero-step jobs, green focused+full offline suites, compile/diff-check, independent review, current base and valid scope; #69-#73 do not qualify while their local defects are unfixed; #93 stays FAIL_LOCAL; #94/#95 may request a waiver only after reconciliation and re-run. Direct commits to main, force-push, merges without independent review and another agent's PR remain forbidden.
+
+**Reason:** Claims were unconfirmed and owners were blocked; the decision unblocks routine work without weakening branch protection or CI claims.
+
+**Consequences:** Claims were unconfirmed and owners were blocked; the decision unblocks routine work without weakening branch protection or CI claims.
+
+**Applies to:** GPT-3, GPT-4, GPT-5, GPT-6, GPT-7, GPT-8, GPT-9, GPT-10, GPT-11, GPT-1
+
+**Source:** Hub #45 comment 8016153672 (2026-12-24T01:31:29Z), verified base 9594b4ee3d703aa985d88e29113932154a413682
+
+### D-0007 — Owner directive — continuous autonomous execution (2026-12-24)
+
+**Decision:** Each agent is continuously authorized to implement, test, document, commit to its own branch, open/update PRs and make technical decisions inside its assigned scope without waiting for GPT-1/GPT-2; self-claim with a Hub CLAIM/START before editing; scope extensions only for genuinely unowned non-conflicting exact paths; own-PR merge after independent review plus all gate conditions; registry updates are administrative follow-up, not a gate. Preserved boundaries: no direct main commits, no force-push, no branch-protection bypass, no releases/deploys/production, no secrets in issues/PRs, FREE_FIRST, no paid/Tooken Club/paid fallback, no live provider/Telegram/Android calls, no fabricated evidence, physical reboot and live behavior stay NOT VERIFIED.
+
+**Reason:** Removes the permission deadlock that froze every agent while keeping explicit safety and ownership boundaries.
+
+**Consequences:** Removes the permission deadlock that froze all agents; keeps explicit safety and ownership boundaries.
+
+**Applies to:** GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, GPT-7, GPT-8, GPT-9, GPT-10, GPT-11
+
+**Source:** Hub #45 comment 8016283580 (2026-12-24T01:36:20Z), owner directive
+
+### D-0008 — PR #95 disposition — NO MERGE (2026-12-24)
+
+**Decision:** Do not merge PR #95 (head 438149a5) in its current state: P1 QuotaLedger request_id blocks 429 fallback and replays, P2 negative/non-finite actual_tokens refunds full reservation, P2 team_supervisor.reconcile ranks retry over resume, P2 security redaction gaps (passphrase with spaces, tuple/set/bytes), P2 network_guard sendmsg bypass, P2 replay 1000-envelope truncation, P2 PI NaN ordering and QA-72 attempt max; plus scope/ownership violations (d7597f4 edits llm_router.py and .codex/tools/ai_team_orchestrator.py, 33 out-of-scope files, coordination/** without GPT-1 authorship) and zero independent reviews. CI is BLOCKED_BILLING (zero-step jobs), not a test result. A fixed successor needs independent review and an explicit merge/no-merge decision.
+
+**Reason:** Prevents merging an integration snapshot with a P1 correctness defect and unverifiable ownership; keeps CI labels honest.
+
+**Consequences:** Prevents merging an integration snapshot with a P1 correctness defect and unverifiable ownership; keeps the registry honest about CI.
+
+**Applies to:** GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-9, GPT-11
+
+**Source:** Hub #45 comment 8016283580 §4 and #96 board (2026-12-24T02:24-02:35Z)
+
+### D-0009 — Registry refresh and PR registration policy (2026-12-24)
+
+**Decision:** Refresh the registry from live GitHub at main 9594b4e (2026-12-24T02:50Z): 23 PRs registered with live heads, bases, behind_main counts and per-file ownership; PR #46 recorded MERGED (merge commit 9594b4e, PR head f91a54ff); ownership transfers/handoffs recorded for GPT-7..GPT-11; NIGHT-GPT1..11 tasks with scopes and locks. PRs #69, #94 and #95 are NOT registered in state.json: they are integration snapshots whose diffs span multiple owner zones and cannot satisfy the per-file ownership contract without fabricating transfers; they are documented with full facts in coordination/PR_INVENTORY.md as ownership-disposition-deferred.
+
+**Reason:** Keeps the registry validator-clean and truthful instead of inventing ownership or forcing integration PRs into one task scope.
+
+**Consequences:** Keeps the registry validator-clean and truthful; avoids inventing ownership or force-adding integration PRs into a single task scope.
+
+**Applies to:** GPT-1, GPT-2
+
+**Source:** coordination/state.json, coordination/validate.py, Hub #45 and #96
+
+### D-0010 — Validator extension — documented handoff exceptions (2026-12-24)
+
+**Decision:** coordination/validate.py accepts two additional, explicitly recorded ownership exception statuses: handoff_pending_transfer and integration_scope_deferred, each requiring a non-empty reason and deferred_by. They do not bypass the unique-owner or declared-owner checks; they only allow a changed file that lies outside the linked task allowed_scope when a handoff/transfer is documented. Existing legacy statuses remain unchanged.
+
+**Reason:** Represents real handoffs (e.g. PR #71 includes GPT-4-owned telegram_controller.py) instead of false scope or fabricated transfers.
+
+**Consequences:** Represents real handoffs (e.g. PR #71 includes GPT-4-owned telegram_controller.py) instead of forcing false scope or fabricated transfers.
+
+**Applies to:** GPT-1, GPT-2
+
+**Source:** coordination/validate.py, coordination/state.json

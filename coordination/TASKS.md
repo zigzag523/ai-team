@@ -465,3 +465,49 @@ These records are canonical in `state.json`; this page is the human-readable boa
 - PR #69 (`integration/audit-fixes`, head `6546ff5aaf2680968b70c2756e62e88644e63e05`) has 29 commits and 34 files; it aggregates the P0/P1/P2 component PRs #57–68 and is an integration snapshot, not a second implementation of them.
 - PRs #70–73 are separate one-commit branches from main `7c800d5a...`; none is merged and none is part of main. They are frozen for GPT-2 review; TRACK-PR-070/071/072 and NIGHT-GPT5-MODELS-001 record their ownership/status.
 - Safe order and dependency map: `INTEGRATION_ORDER.md`.
+
+
+## Registry refresh — full task index (2026-12-24T02:50:00Z)
+
+| ID | Assignee | Status | Priority | Allowed scope (first) | PRs | Branch / commit |
+|---|---|---|---|---|---|---|
+| COORD-001 | GPT-1 | review | P1 | `coordination/**` | — | feature/coordination-hub / `8f743528` |
+| RECOVERY-042 | ARENA-1 | done | P1 | `ai_team/dispatcher.py` | #42 | arena/e92cdc42-ai-team / `27331360` |
+| SKILLS-043 | ARENA-2 | done | P1 | `ai_team/skills.py` | #43 | arena/f0f0314a-ai-team / `8ab01c51` |
+| PROVIDER-25-PORT | GPT-1 | blocked | P1 | `coordination/TASKS.md` | #25 | fix/provider-transport-billing-safety / `24324e5e` |
+| ROUTER-26-PORT | GPT-1 | blocked | P1 | `coordination/TASKS.md` | #26 | fix/router-policy-budget-safety / `7b8eed8c` |
+| RTR-02 | GPT-3 | review | P1 | `llm_router.py` | — | gpt3/router-rtr-02-05-07 / `ed1017c3` |
+| RTR-03 | GPT-3 | done | P2 | `llm_router.py` | — | — |
+| RTR-05 | GPT-3 | review | P1 | `llm_router.py` | — | gpt3/router-rtr-02-05-07 / `ed1017c3` |
+| RTR-07 | GPT-3 | review | P1 | `llm_router.py` | — | gpt3/router-rtr-02-05-07 / `ed1017c3` |
+| RTR-QA-001 | GPT-4 | review | P1 | `tests/test_universal_router.py` | #47 | gpt4/router-regression-tests / `474bad00` |
+| TERMUX-A-01 | GPT-6 | review | P1 | `scripts/termux/**` | #50 | gpt6/termux-readiness-hardening / `be84fff2` |
+| TERMUX-A-02 | GPT-6 | review | P1 | `scripts/termux/**` | — | gpt6/termux-readiness-hardening / `be84fff2` |
+| TERMUX-A-03 | GPT-6 | review | P1 | `scripts/termux/**` | — | gpt6/termux-readiness-hardening / `be84fff2` |
+| TERMUX-A-04 | GPT-6 | review | P1 | `scripts/termux/**` | — | gpt6/termux-readiness-hardening / `be84fff2` |
+| TERMUX-A-05 | GPT-6 | review | P1 | `scripts/termux/**` | — | gpt6/termux-readiness-hardening / `be84fff2` |
+| TERMUX-A-06 | GPT-6 | review | P1 | `scripts/termux/**` | — | gpt6/termux-readiness-hardening / `be84fff2` |
+| AUT-RESULT-001 | GPT-5 | done | P1 | `ai_team/agent_result.py` | #51 | feature/aut-result-001 / `2531653b` |
+| SKILLS-TESTER-001 | ARENA-2 | done | P2 | `.codex/tools/ai_team_orchestrator.py` | #48 | arena/8bbd95b6-ai-team / `7a3cfcd1` |
+| INTEGRATION-001 | GPT-1 | blocked | P1 | `coordination/**` | — | — |
+| PROVIDER-RACE-044 | GPT-1 | review | P1 | `tests/test_provider_platform_dispatch_races.py` | #44 | gpt1/provider-billing-race-regression / `88688e51` |
+| HISTORY-037 | GPT-1 | done | P3 | `ai_team/**` | #37 | integration/termux-validation / `d00fc09b` |
+| HISTORY-038 | GPT-1 | done | P3 | `scripts/termux/**` | #38 | feat/complete-ai-team / `03482628` |
+| RTR-NOTSENT-001 | GPT-3 | review | P0 | `ai_team/provider_platform.py` | #49 | gpt3/router-rtr-02-05-07 / `ed1017c3` |
+| RTR-NOTSENT-QA-001 | GPT-4 | review | P0 | `tests/test_universal_router.py` | — | gpt4/router-regression-tests / `474bad00` |
+| NIGHT-GPT1-COORD-001 | GPT-1 | in_progress | P0 | `coordination/**` | #46 | fix/coordination-hub-registry-2026-12-24 |
+| NIGHT-GPT2-ARCH-001 | GPT-2 | ready | P0 | `docs/NIGHT_INTEGRATION_ACCEPTANCE_2026-12-23.md` | #86 | — |
+| NIGHT-GPT3-ROUTER-001 | GPT-3 | in_progress | P0 | `llm_router.py` | #91 | gpt3/night-router-successor |
+| NIGHT-GPT4-QA-001 | GPT-4 | in_progress | P0 | `scripts/night/**` | #93 | gpt4/night-qa-successor |
+| NIGHT-GPT5-MODELS-001 | GPT-5 | in_progress | P0 | `ai_team/model_catalog.py` | #73 | gpt5/models-successor |
+| NIGHT-GPT6-TERMUX-001 | GPT-6 | in_progress | P0 | `scripts/termux/setup.sh` | #92 | gpt6/termux-successor |
+| TRACK-PR-070 | GPT-7 | blocked | P2 | `ai_team/project_intelligence.py` | — | feat/project-intelligence-v2 / `14f8391a` |
+| TRACK-PR-071 | GPT-8 | blocked | P2 | `ai_team/progress_dashboard.py` | — | feat/telegram-progress-dashboard-v2 / `ceed9bd6` |
+| TRACK-PR-072 | GPT-9 | blocked | P2 | `ai_team/agent_dispatch.py` | — | feat/autonomous-team-coordinator / `214f4ac1` |
+| HISTORY-055 | GPT-1 | done | P3 | `coordination/**` | #55 | gpt1/universal-router-diagnostics-001 / `e9a5e9fa` |
+| HISTORY-056 | GPT-1 | done | P3 | `coordination/**` | #56 | fix/analytics-readonly-001 / `0b24396f` |
+| NIGHT-GPT7-PROJECT-INTEL-001 | GPT-7 | in_progress | P0 | `ai_team/project_intelligence.py` | #70 | gpt7/project-intelligence-successor |
+| NIGHT-GPT8-TELEGRAM-PROGRESS-001 | GPT-8 | in_progress | P0 | `ai_team/progress_dashboard.py` | #71 | gpt8/progress-dashboard-successor |
+| NIGHT-GPT9-DAG-DELEGATION-001 | GPT-9 | in_progress | P0 | `ai_team/agent_dispatch.py` | #72 | gpt9/dag-successor |
+| NIGHT-GPT10-SKILLS-001 | GPT-10 | in_progress | P0 | `ai_team/skills_v2.py` | — | gpt10/skills-v2-hardening |
+| NIGHT-GPT11-APPSEC-001 | GPT-11 | in_progress | P0 | `ai_team/secret_scan.py` | — | gpt11/appsec-redaction |

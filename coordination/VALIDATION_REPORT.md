@@ -58,3 +58,24 @@ The validator now:
 2. GPT-2 cross-PR acceptance for #69–73 (`NIGHT-GPT2-ARCH-001`).
 3. GPT-3 Router audit/contract (`NIGHT-GPT3-ROUTER-001`), GPT-4 offline QA harness (`NIGHT-GPT4-QA-001`), GPT-5 model manager (`NIGHT-GPT5-MODELS-001`), GPT-6 Termux audit (`NIGHT-GPT6-TERMUX-001`).
 4. Re-run this report after any new commit; update the PR #46 last-verified snapshot only with a fresh `gh` observation.
+## Registry refresh validation — 2026-12-24T02:50Z
+
+Executor: GPT-1 registry scope (executed by the Commander under owner directive 8016283580 §8).
+Base: main 9594b4ee3d703aa985d88e29113932154a413682. Branch: `fix/coordination-hub-registry-2026-12-24` (PR pending).
+
+| Check | Result |
+|---|---|
+| `python3 coordination/validate.py` | **0 errors**, 8 warnings (documented legacy/handoff exceptions) |
+| Registry contents | 40 tasks, 23 PRs, 80 ownership entries, 10 decisions |
+| Participants | GPT-1..GPT-11 + ARENA-1/ARENA-2 |
+| Unowned open-PR paths | none |
+| Docs sync | STATUS/TASKS/DECISIONS/OWNERSHIP/PROTOCOL/LOG/PR_INVENTORY/VALIDATION_REPORT refreshed |
+| Source edits outside coordination/** | none |
+
+Validator extension (D-0010): `handoff_pending_transfer` and `integration_scope_deferred` require a non-empty `deferred_by`; they waive only the task-scope check, never the unique-owner or declared-owner checks. `PARTICIPANTS` extended to GPT-11.
+
+### Not verified
+
+- GitHub Actions BLOCKED_BILLING (zero-step jobs) — not a test result.
+- No commit/push/PR/merge/deploy performed in this refresh; the branch/PR is pending.
+- Physical Android reboot, live Telegram/provider, production/payments — NOT VERIFIED.

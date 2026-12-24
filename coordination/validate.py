@@ -13,7 +13,7 @@ REQUIRED_DOCS = ("STATUS.md", "TASKS.md", "DECISIONS.md", "OWNERSHIP.md", "PROTO
 STATUSES = {"backlog", "ready", "in_progress", "blocked", "review", "done"}
 PR_STATES = {"open", "merged", "closed"}
 PRIORITIES = {"P0", "P1", "P2", "P3"}
-PARTICIPANTS = {"GPT-1", "GPT-2", "GPT-3", "GPT-4", "GPT-5", "GPT-6", "ARENA-1", "ARENA-2"}
+PARTICIPANTS = {"GPT-1", "GPT-2", "GPT-3", "GPT-4", "GPT-5", "GPT-6", "GPT-7", "GPT-8", "GPT-9", "GPT-10", "GPT-11", "ARENA-1", "ARENA-2"}
 CONFIRMERS = {"GPT-1", "GPT-2"}
 SHA_RE = __import__("re").compile(r"^[0-9a-f]{40}$")
 
@@ -93,6 +93,10 @@ def _valid_pr_scope_exception(number: int, path: str, exception: object, task: d
             and task.get("status") == "review"
             and path == ".codex/tools/ai_team_orchestrator.py"
         )
+    if status in ("handoff_pending_transfer", "integration_scope_deferred"):
+        # Documented handoff/transfer: the file keeps its unique owner and the
+        # declared owner must still match; only the task-scope check is waived.
+        return bool(str(exception.get("deferred_by", "")).strip())
     return False
 
 

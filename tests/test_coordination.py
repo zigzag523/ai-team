@@ -381,6 +381,44 @@ class CoordinationValidationTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
 
+    def test_handoff_exception_requires_deferred_by_and_keeps_file_owner(self):
+        def build(with_deferred):
+            state = valid_state()
+            state["participants"] = ["GPT-1", "GPT-4", "GPT-8"]
+            task = state["tasks"][0]
+            task["id"] = "NIGHT-GPT8-TELEGRAM-PROGRESS-001"
+            task["assignee"] = "GPT-8"
+            task["allowed_scope"] = ["ai_team/progress_dashboard.py"]
+            task["forbidden_scope"] = []
+            state["ownership"].append({
+                "resource": "ai_team/progress_dashboard.py",
+                "owner": "GPT-8",
+                "exclusive": True,
+            })
+            state["ownership"].append({
+                "resource": "ai_team/telegram_controller.py",
+                "owner": "GPT-4",
+                "exclusive": True,
+            })
+            exception = {
+                "path": "ai_team/telegram_controller.py",
+                "status": "handoff_pending_transfer",
+                "reason": "Controller remains GPT-4-owned; GPT-8 must not edit it.",
+            }
+            if with_deferred:
+                exception["deferred_by"] = "GPT-1"
+            add_pr(state, 71, "ai_team/telegram_controller.py", "GPT-4", [exception])
+            return state
+
+        errors, _warnings = validate_state(build(True), now=NOW)
+        self.assertEqual(errors, [])
+
+        errors, _warnings = validate_state(build(False), now=NOW)
+        self.assertTrue(
+            any("invalid or out-of-date ownership exception" in error for error in errors),
+            errors,
+        )
+
     def test_duplicate_allowed_scope_entries_rejected(self):
         state = valid_state()
         state["tasks"][0]["allowed_scope"] = ["tests/test_example.py", "tests/test_example.py"]

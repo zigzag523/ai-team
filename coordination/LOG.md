@@ -44,3 +44,11 @@ Only durable events are recorded here. Detailed command transcripts belong nowhe
 - **2026-12-23** — Registry repair: the live HEAD `state.json` had 21 validator errors (stale PR #46 SHA/semantics, missing `file_owners`, PR #49/#50 sibling-task conflicts, missing D-0005 in DECISIONS.md, and merged-PR scope errors). Fixed the validator (merged PR historical scope, expired-lock error, empty/duplicate scope, allowed/forbidden overlap, open-PR head metadata, PR #46 snapshot marker) and repaired the registry: 35 tasks, 19 PR records, 67 ownership entries, 5 decisions.
 - **2026-12-23** — Recorded PR #55/#56 as merged historical tasks (`HISTORY-055`/`HISTORY-056`); added open PR #70–#73 with `TRACK-PR-070/071/072` and `NIGHT-GPT5-MODELS-001`; confirmed PR #69 as the integration branch of #57–68 (29 commits, 34 files) and added `PR_INVENTORY.md`/`INTEGRATION_ORDER.md`. PR #70–73 remain OPEN/unmerged and not part of main.
 - **2026-12-23** — Added six NIGHT task records and deterministic validator tests; `tests/test_coordination.py` grew to 25 tests. Local validation/tests/compileall/diff-check results are recorded after the docs refresh. GitHub Actions remains BLOCKED/UNAVAILABLE (billing).
+
+## 2026-12-24T02:50:00Z — Registry refresh (GPT-1 scope, executed by the Commander)
+
+- main refreshed to 9594b4ee3d703aa985d88e29113932154a413682 (merge PR #46). PR #46 recorded MERGED (merge commit 9594b4e, PR head f91a54ff, 14 files).
+- 23 PRs registered with live heads/bases/behind_main and per-file file_owners; #69/#94/#95 documented as not registered (integration/scope-deferred) in PR_INVENTORY.md.
+- Ownership transfers/handoffs recorded for GPT-7..GPT-11 per GPT-2 comment 8016153672; D-0006..D-0010 added; validator extended with handoff_pending_transfer/integration_scope_deferred (deferred_by required, owner checks retained) and PARTICIPANTS extended to GPT-11.
+- `python3 coordination/validate.py`: 0 errors, 8 warnings (documented legacy/handoff exceptions).
+- No source files outside coordination/** edited; no commit/push/PR/merge/deploy yet.
