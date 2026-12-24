@@ -661,3 +661,98 @@ def test_progress_board_observe_skips_non_dict_records(tmp_path):
     # A later batch containing only bad records must not drop the valid event.
     board.observe([None, "x", []])
     assert board._events_by_task.get("0123456789") == [valid]
+
+
+BAD_JOURNAL_ENTRIES = [None, 1, "x", [], [1, 2], 3.5, True]
+
+
+@pytest.mark.parametrize("bad", BAD_JOURNAL_ENTRIES)
+def test_collect_task_progress_skips_each_bad_journal_entry_type(bad):
+    task = {"id": "0123456789", "status": "running"}
+    valid = [_journal_event(1, offset=0), _journal_event(2, offset=30)]
+    now = 1766558460.0
+    expected = collect_task_progress(task, valid, now=now)
+    for journal in ([bad, *valid], [*valid, bad], [valid[0], bad, valid[1]]):
+        actual = collect_task_progress(task, journal, now=now)
+        assert actual == expected, f"bad entry of type {type(bad).__name__} changed the result"
+
+
+@pytest.mark.parametrize("bad", BAD_JOURNAL_ENTRIES)
+def test_collect_task_progress_counts_valid_after_bad_journal_rows(bad):
+    task = {"id": "0123456789", "status": "running"}
+    started = _journal_event(1, event_type="task.started", offset=0)
+    tool = _journal_event(2, event_type="tool.call", offset=10)
+    completed = _journal_event(3, event_type="task.completed", offset=20)
+    now = 1766558460.0
+    clean = collect_task_progress(task, [started, tool, completed], now=now)
+    dirty = collect_task_progress(
+        task, [bad, started, bad, tool, bad, completed], now=now,
+    )
+    # Valid records before, between and after the junk are counted identically.
+    assert dirty == clean
+
+
+def test_collect_task_progress_all_journal_entries_invalid_returns_valid_progress():
+    task = {"id": "0123456789", "status": "running"}
+    now = 1766558460.0
+    expected = collect_task_progress(task, [], now=now)
+    actual = collect_task_progress(task, BAD_JOURNAL_ENTRIES, now=now)
+    assert actual == expected
+
+
+def test_collect_task_progress_interleaved_non_dict_usage_and_tool_records():
+    task = {"id": "0123456789", "status": "running"}
+    usage_clean = [
+        {"task_id": "0123456789", "role": "coder", "provider": "p", "model": "m",
+         "tokens": 10, "at": iso(0)},
+        {"task_id": "0123456789", "role": "coder", "provider": "p", "model": "m",
+         "tokens": 5, "at": iso(5)},
+    ]
+    tool_clean = [
+        {"task_id": "0123456789", "role": "coder", "type": "tool.call",
+         "tool": "t1", "ok": True, "at": iso(1)},
+        {"task_id": "0123456789", "role": "coder", "type": "tool.call",
+         "tool": "t2", "ok": True, "at": iso(2)},
+    ]
+    now = 1766558460.0
+    expected = collect_task_progress(
+        task, [], usage_events=usage_clean, tool_events=tool_clean, now=now,
+    )
+    actual = collect_task_progress(
+        task, [],
+        usage_events=[None, usage_clean[0], "x", usage_clean[1], []],
+        tool_events=[1, tool_clean[0], [], tool_clean[1], "y"],
+        now=now,
+    )
+    assert actual == expected
+
+
+@pytest.mark.parametrize("bad_id", [{"a": 1}, [1], {"nested": [2]}, True])
+def test_collect_task_progress_skips_non_scalar_journal_ids(bad_id):
+    task = {"id": "0123456789", "status": "running"}
+    valid = [_journal_event(1, offset=0), _journal_event(2, offset=30)]
+    now = 1766558460.0
+    expected = collect_task_progress(task, valid, now=now)
+    malformed = {"id": bad_id, "task_id": "0123456789",
+                 "type": "task.started", "at": iso(15)}
+    actual = collect_task_progress(task, [malformed, *valid], now=now)
+    assert actual == expected
+
+
+def test_progress_board_load_initial_events_skips_non_scalar_journal_ids(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    store = TaskStore(root)
+    task = store.create("Тест", "x", baseline_paths=["."])
+    task_id = task["id"]
+    events = EventStore(TaskStore(root).directory)
+    malformed = {"id": {"a": 1}, "task_id": task_id,
+                 "type": "task.started", "at": iso(0)}
+    valid = _journal_event(5, task_id=task_id, offset=0)
+    events.path.write_text(
+        json.dumps(malformed) + "\n" + json.dumps(valid) + "\n",
+        encoding="utf-8",
+    )
+    board, _events, _state = make_env(tmp_path, FakeAPI(), events=events)
+    assert board._events_by_task.get(task_id) == [valid]
+    assert board._cursor == 5

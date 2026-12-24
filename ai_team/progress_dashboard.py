@@ -378,6 +378,22 @@ def _mapping_records(records: Iterable[Any]) -> list[dict[str, Any]]:
     return [record for record in records if isinstance(record, dict)]
 
 
+def _event_id(event: Mapping[str, Any]) -> int | None:
+    """Return a usable integer journal id, or None for a malformed row.
+
+    A schema-drifted row can be a dict whose ``id`` is itself a dict, list or
+    bool.  ``int()`` on those raises and aborts the whole task progress, so
+    they are treated as unusable instead of being coerced silently.
+    """
+    raw = event.get("id")
+    if isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def _usage_for_task(events: Iterable[Mapping[str, Any]], task_id: str) -> list[dict[str, Any]]:
     return [
         event for event in _mapping_records(events)
@@ -1160,8 +1176,11 @@ def collect_task_progress(
     usage_events = _mapping_records(usage_events)
     tool_events = _mapping_records(tool_events)
     task_id = str(task.get("id") or "")
-    task_events = [event for event in events if str(event.get("task_id") or "") == task_id]
-    task_events.sort(key=lambda event: (int(event.get("id") or 0), str(event.get("at") or "")))
+    task_events = [
+        event for event in events
+        if str(event.get("task_id") or "") == task_id and _event_id(event) is not None
+    ]
+    task_events.sort(key=lambda event: (_event_id(event) or 0, str(event.get("at") or "")))
     usage_events = [event for event in usage_events if str(event.get("task_id") or "") == task_id]
     tool_events = [event for event in tool_events if str(event.get("task_id") or "") == task_id]
     created_at = ts_epoch(task.get("created_at"))
@@ -2309,10 +2328,11 @@ class ProgressBoard:
         except Exception:  # noqa: BLE001
             return
         events = _mapping_records(events)
-        for event in events:
+        usable = [event for event in events if (_event_id(event) or 0) > 0]
+        for event in usable:
             self._add_event(event)
-        if events:
-            self._cursor = max(int(event.get("id") or 0) for event in events)
+        if usable:
+            self._cursor = max(_event_id(event) or 0 for event in usable)
 
     def _add_event(self, event: Mapping[str, Any]) -> None:
         if not isinstance(event, dict):
