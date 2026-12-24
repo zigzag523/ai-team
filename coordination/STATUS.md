@@ -1,10 +1,20 @@
-## CURRENT SNAPSHOT — 2026-12-24T02:50:00Z (supersedes the header above)
+## CURRENT SNAPSHOT — 2026-12-24T13:30:00Z (supersedes the header above)
+## Live reconciliation — 2026-12-24T13:30:00Z
 
-**Snapshot updated:** 2026-12-24T02:50:00Z (UTC)
+- main unchanged at 9594b4ee3d703aa985d88e29113932154a413682; no merge/main commit/force-push/deploy.
+- E1-2026-12-24-05 (EXECUTOR-1, read-only) completed PR #119 @ bfd74646aaf6: 5/5 repro on branch / 5/5 lost update on control, focused 110/22, full 1087/235 on 3.11/3.12/3.13 exit 0, compileall OK, ruff 0 new, CI green, no defect. PR not merged, 0 reviews, unregistered; formal claim/lock absent (roles not registered).
+- E2-2026-12-24-05 (EXECUTOR-2) completed PR #121 @ ada92347e1: new ai_team/router_request.py (488L) + tests/test_router_request.py (395L, 19 tests), 19/19 new and 78/19 router subtests, compileall OK, diff 2 files only, CI green 3.11–3.13 + Netlify; ruff not run, 3.11/3.12 local not run; 883 > 800 size-blocked, 0 reviews, unregistered; not merged.
+- T-2026-12-24-05 (#108 review) PUBLISHED but no claim/lock/report — NOT accepted; queued after this registry update. PLANNER-06/08 analysis in the 12:20Z report; PLANNER-07 queued after #108 merge.
+- PR #108 @ a6c1cd7 is the open registry refresh (11 files, +1823/−503, CI green, 0/8, 0 reviews, >800/coordination/** owner approval required; not merged). PR #107 @ 66f35a6 is base #71, 2 files +321/−15, 0 reviews, CI 5/6 (one 3.11 ENOTEMPTY flake); not a main merge candidate; E2-2026-12-24-06 ports it to main. PR #102 @ 84ad942 / #106 @ ab5b350 add tests/test_execution_guard.py (add/add), CI early red (not diagnosed, not billing), 0 reviews; E1-2026-12-24-06 resolves #102-first order. PR #104 @ 04e0d8e / #100 @ b227a70 / #101 @ a9558dc have early 6–8s CI red (not billing), local green per Bug Hunter; root cause not diagnosed; E1-2026-12-24-07 classifies/fixes only reproducible defects.
+- QA-71-01 fixed only on unmerged PR #107; QA-73-01 (#98, P1) residual only in unmerged #73/#95 with no claim/lock; QA-70-01/QA-72-01 historical unmerged #70/#72; QA-73-02 unverified. #120/BH-18 (P1) paid-consent bypass in .codex/tools/ai_team_orchestrator.py confirmed 12:34Z, not fixed, owner Arena-1/GPT-2 (inactive) — blocker.
+- GOVERNANCE GAP: the four roles are not registered participants/owners; published tasks are not formally accepted. No merge, no main commit, no force-push, no deploy/release; no paid/live API calls; no secrets.
+
+
+**Snapshot updated:** 2026-12-24T13:30:00Z (UTC)
 **Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)
 **Current main:** [`9594b4ee3d703aa985d88e29113932154a413682`](https://github.com/zigzag523/ai-team/commit/9594b4ee3d703aa985d88e29113932154a413682) (merge PR #46, 2026-12-23T17:39:01Z)
 **Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45)
-**Registry:** `coordination/state.json` — 42 tasks, 24 registered PRs, 80 ownership entries, 11 decisions. Validator: `python3 coordination/validate.py`.
+**Registry:** `coordination/state.json` — 44 tasks, 24 registered PRs, 80 ownership entries, 11 decisions. Validator: `python3 coordination/validate.py`.
 
 - **PR #46 — MERGED** 2026-12-23T17:39:01Z via merge commit `9594b4ee3d703aa985d88e29113932154a413682`; PR head `f91a54ff158c65f7354044a9359858e846606564`; 14 files; last verified 2026-12-24T02:50:00Z.
 - **Open PR #95** (head `438149a5f07c83beadebf272086f2afb9194a016`, 100 files, +36556/−512, MERGEABLE, 0 reviews) is **NOT merged and NOT merge-approved**: P1 quota fallback defect, P2 defects, scope/ownership violations, zero independent review, CI BLOCKED_BILLING (zero-step jobs — not a test result). See D-0008 and #96.

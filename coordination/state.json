@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-24T11:42:00Z",
+  "updated_at": "2026-12-24T13:30:00Z",
   "main": {
     "ref": "main",
     "sha": "9594b4ee3d703aa985d88e29113932154a413682",
     "url": "https://github.com/zigzag523/ai-team/commit/9594b4ee3d703aa985d88e29113932154a413682",
-    "checked_at": "2026-12-24T11:42:00Z"
+    "checked_at": "2026-12-24T13:30:00Z"
   },
   "coordination_hub": {
     "issue": 45,
@@ -1428,6 +1428,35 @@
       "updated_at": "2026-12-24T11:42:00Z",
       "lock": null,
       "notes": "Commander/PLANNER run 2026-12-24T1120Z; report comment 8030902563 in #45, board #96 comment 8030908679. Current main 9594b4ee3d703aa985d88e29113932154a413682 (unchanged); PR #99 head 83b11d193ce78627626171f815979f31cf5527b3 (open/unmerged). This refresh is PR #108, based on PR #99 head 83b11d1 and cumulative with it; #108 supersedes #99 for the registry when both are reviewed. GOVERNANCE GAP: state.json participants/ownership contain only GPT-1..GPT-11 and ARENA-1/2; PLANNER, EXECUTOR-1, EXECUTOR-2 and TESTER are not registered, so claims/locks for E1-2026-12-24-03, E2-2026-12-24-03 and T-2026-12-24-03 cannot be recorded without a GPT-2 ownership/participant decision. Those assignments remain PUBLISHED in #45/#96 and are not accepted. No merge, no main commit, no force-push.\n\nUPDATE 2026-12-24T1142Z (Commander/PLANNER run): PR #108 is OPEN, base main 9594b4e, head 201ffbb74812b6f80da5c13560fa369447341aba, MERGEABLE, 0 reviews; its own CI matrix 3.11/3.12/3.13 passed on 2026-12-24T11:12Z (plus Netlify deploy preview), so this refresh has real CI green on its head, not BLOCKED_BILLING. This run advanced the registry refresh with updated_at/main.checked_at = 2026-12-24T11:42:00Z and recorded: PR #107 head 142378e2a43f5b24111e0946ada136a7f3cd46a0 (E2 BH-12 fix, 2 files +76/-13 vs ec8335e; focused 53/53 on 3.11/3.12/3.13; full 1109 passed/236 subtests on 3.11, 3.12 and 3.13; pre-fix control fails the new cases); issue #109 opened 2026-12-24T11:18:36Z for the confirmed main leases.acquire_lease double-acquire (P1), reclaim_stale_leases TOCTOU (P2) and agent_registry lost update (P2), fixed on unmerged PR #100 b227a70348 and PR #101 a9558dc0e8, with reproductions against main; E1-2026-12-24-03 (PR #104 matrix) and T-2026-12-24-03 (read-only #100/#101 review + BH-12 spec) are PUBLISHED in #45/#96 but have no claims/locks; E2-2026-12-24-03 is COMPLETED with commit 142378e and full-suite evidence; E2-2026-12-24-04 (BH-12 edge-case hardening + PR #107 merge-readiness package) was published to EXECUTOR-2. GOVERNANCE GAP: PLANNER/EXECUTOR-1/EXECUTOR-2/TESTER are still not registered participants/owners, so no formal claim/lock can be recorded in state.json for them; the Hub claims are the record and GPT-2/owner registration is required. docs/routines-model branch 18f61cb8e2aac36fc1d037b880c648180ebad3ad is committed/pushed with GLOSSARY.md and docs/adr/0002-0004; no PR existed at 11:40Z, so this run opens it. No merge, no main commit, no force-push, no deploy/release.",
+      "commit_url": null,
+      "branch_url": "https://github.com/zigzag523/ai-team/tree/planner/registry-refresh-20261224"
+    },
+    {
+      "id": "COMMANDER-2026-12-24-09",
+      "title": "Registry refresh 2026-12-24T1320Z with run results and governance-gap record",
+      "priority": "P1",
+      "assignee": "GPT-1",
+      "status": "review",
+      "expected_result": "Refresh coordination/state.json/TASKS.md/STATUS.md/LOG.md with the 20261224T1320Z run: updated_at/main.checked_at = 2026-12-24T13:30:00Z; COMMANDER-2026-12-24-09 recorded; E1-2026-12-24-05 (PR #119/BH-17) and E2-2026-12-24-05 (PR #121/#111 slice 1) recorded as completed with evidence; T-2026-12-24-05 and the new PLANNER/E1/E2/T assignments recorded as PUBLISHED, not accepted; #119/#121/#107/#102/#106 PR facts recorded in the notes. Validate with coordination/validate.py (0 errors / 8 warnings) and pytest tests/test_coordination.py -q. Diff limited to coordination/**; no source edits, no main commit, no merge.",
+      "allowed_scope": [
+        "coordination/**"
+      ],
+      "forbidden_scope": [
+        "ai_team/**",
+        "tests/**",
+        "llm_router.py",
+        ".codex/**"
+      ],
+      "dependencies": [
+        "NIGHT-GPT1-COORD-001",
+        "COMMANDER-2026-12-24-03"
+      ],
+      "branch": "planner/registry-refresh-20261224",
+      "commit": null,
+      "prs": [],
+      "updated_at": "2026-12-24T13:30:00Z",
+      "lock": null,
+      "notes": "Commander/PLANNER run 20261224T1320Z; full report comment 8034338005 in #45, board comment 8034343662 in #96. Current main 9594b4ee3d703aa985d88e29113932154a413682 (unchanged this run). VERIFIED THIS RUN: E1-2026-12-24-05 (EXECUTOR-1, read-only) completed PR #119 @ bfd74646aaf67a4541ec732ef42fe4143a5ce0cc — 5/5 repro on branch / 5/5 lost update on control, focused 110 passed/22 subtests, full 1087/235 on 3.11/3.12/3.13 exit 0, compileall OK, ruff 0 new, CI green on both runs, no defect; PR not merged, 0 reviews, unregistered. E2-2026-12-24-05 (EXECUTOR-2) completed PR #121 @ ada92347e1cddeed08d4dfdf77ee27b478657d37 — new ai_team/router_request.py (488L) + tests/test_router_request.py (395L, 19 tests), 19/19 new and 78/19 router subtests, compileall OK, diff 2 files only, CI green 3.11–3.13 + Netlify; ruff not run (not installed), 3.11/3.12 local not run; 883 > 800 so size-blocked for auto-merge, 0 reviews, unregistered; not merged. T-2026-12-24-05 (#108 review) is PUBLISHED but has no claim/lock/report — NOT accepted; queued after this registry update. PLANNER-2026-12-24-06/08 analysis is in the 12:20Z report; PLANNER-07 is queued after #108 merge. PR #108 @ a6c1cd7367313a21a448191c69f3d2e4798a82ef is the open registry refresh (11 files, +1823/−503, CI green, 0/8, 0 reviews, >800/coordination/** → owner approval required; not merged). PR #107 @ 66f35a692322c7c2c58f151ad1dabef03dd096a8 is base #71 ceed9bd6, 2 files +321/−15, 0 reviews, CI 5/6 (one 3.11 ENOTEMPTY flake); not a main merge candidate; E2-2026-12-24-06 ports it to main. PR #102 @ 84ad942e8808c0ef8a8afcf27aa6f62a1e4e731f and PR #106 @ ab5b350981e9a6e5305531ace799e34282092df3 add tests/test_execution_guard.py (add/add), CI all red early (not diagnosed, not billing), 0 reviews; E1-2026-12-24-06 resolves #102-first order and rebases/adapts #106. PR #104 @ 04e0d8ea5c2b, #100 @ b227a70348e7ea0c8c702ae7fd7ef1a3b70bdc94 and #101 @ a9558dc0e8 have early 6–8s CI red (not billing), local green per Bug Hunter; root cause not diagnosed; E1-2026-12-24-07 classifies/fixes only reproducible defects. GOVERNANCE GAP: PLANNER/EXECUTOR-1/EXECUTOR-2/TESTER are not registered participants/owners, so no formal claim/lock can be recorded for the new tasks; they remain PUBLISHED in #45/#96 and are not accepted until a GPT-2 ownership/participant decision. QA-71-01 is fixed only on unmerged PR #107; QA-73-01 (#98, P1) is a residual only in unmerged #73/#95 with no claim/lock; QA-70-01/QA-72-01 are historical unmerged #70/#72; QA-73-02 is unverified. #120/BH-18 (P1) confirmed 2026-12-24T12:34Z: .codex/tools/ai_team_orchestrator.py:824/826/859-861 passes allow_paid=role_paid_enabled instead of explicit per-call consent; not fixed; owner Arena-1/GPT-2 (inactive) — blocker. No merge, no main commit, no force-push, no deploy/release; no paid/live API calls; no secrets. Acceptance: validate 0 errors / 8 documented warnings; pytest tests/test_coordination.py -q green; diff limited to coordination/**.",
       "commit_url": null,
       "branch_url": "https://github.com/zigzag523/ai-team/tree/planner/registry-refresh-20261224"
     }
