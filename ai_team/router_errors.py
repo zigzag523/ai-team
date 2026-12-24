@@ -149,6 +149,7 @@ class RouterSafetyError(RuntimeError):
         if not isinstance(status, int) or isinstance(status, bool):
             status = None
         diagnostics = _diagnostics_of(self)
+        uncertain = bool(getattr(self, "uncertain_result", False))
         return {
             "schema_version": 1,
             "type": type(self).__name__,
@@ -161,9 +162,11 @@ class RouterSafetyError(RuntimeError):
             "error_type": diagnostics["error_type"],
             "generation_id": diagnostics["generation_id"],
             "rate_limits": diagnostics["rate_limits"],
-            "retryable": bool(self.retryable),
+            # An uncertain transmitted request is never safely retryable, even
+            # for a transient error class: retry could execute/charge twice.
+            "retryable": bool(self.retryable) and not uncertain,
             "requires_user_action": bool(self.requires_user_action),
-            "uncertain_result": bool(getattr(self, "uncertain_result", False)),
+            "uncertain_result": uncertain,
             "retry_after": retry_after,
         }
 
@@ -354,7 +357,7 @@ def classify_router_error(exc: BaseException) -> RouterSafetyError | None:
             status=status, provider=provider, model=model,
             uncertain_result=uncertain, **diagnostics,
         )
-    if "rate_limit" in category and not uncertain:
+    if "rate_limit" in category and not uncertain and (status is None or status == 429):
         return RouterRateLimitError(
             provider or "router", retry_after,
             status=status if status is not None else 429,
