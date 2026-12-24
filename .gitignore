@@ -34,3 +34,6 @@ state/
 .DS_Store
 .idea/
 .vscode/
+
+# Night QA reports
+reports/
