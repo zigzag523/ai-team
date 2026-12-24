@@ -1,4 +1,21 @@
-"""Stage snapshots, stale-change detection and strictly bound review verdicts."""
+"""Stage snapshots, stale-change detection and strictly bound review verdicts.
+
+Public contract (S1 of #125 / PR #102):
+    parse_bound_verdict(report, *, task_id, snapshot_digest) -> str | None
+
+A report is accepted only if it contains exactly one ``VERDICT:`` binding line
+for the given task_id and snapshot_digest, and the bound digest matches in full
+(64 hex characters, case-insensitive). Zero, multiple/contradictory, duplicate,
+wrong-task, wrong-snapshot, prefix-bound or prose-only inputs return ``None``
+(fail closed). The public signature and the ``verdict_binding_line`` format are
+unchanged; only the acceptance rule is tightened.
+
+Intentionally unwired on main: this module has no importer here and S1 adds
+none (the live orchestrator uses its own strict ``parse_review_verdict``).
+Wiring and the S3 disposition belong to Quality Gate (#115) and later slices;
+the module stays a public, independently testable contract so its behavior can
+be characterized before any caller is introduced.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -11,6 +28,8 @@ VERDICT_PATTERN = re.compile(
     r"task=([a-f0-9]{10})\s+snapshot=([a-f0-9]{8,64})\s*$",
     flags=re.IGNORECASE | re.MULTILINE,
 )
+
+_FULL_SNAPSHOT_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
 
 
 def _canonical(value: Any) -> str:
@@ -67,7 +86,11 @@ def parse_bound_verdict(
     snapshot_digest: str,
 ) -> str | None:
     """Accept only a final verdict explicitly bound to this task and snapshot."""
-    if not isinstance(report, str) or not isinstance(snapshot_digest, str) or len(snapshot_digest) < 8:
+    if not isinstance(report, str) or not isinstance(snapshot_digest, str):
+        return None
+    if _FULL_SNAPSHOT_RE.fullmatch(snapshot_digest) is None:
+        # The contract binds a full 64-hex snapshot; short ids are not full
+        # digests, so they must fail closed too.
         return None
     matches = list(VERDICT_PATTERN.finditer(report))
     if len(matches) != 1:

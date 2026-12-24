@@ -41,6 +41,20 @@ def test_snapshot_prefix_is_not_accepted() -> None:
         assert parse_bound_verdict(report, task_id=TASK, snapshot_digest=DIGEST) is None
 
 
+def test_short_or_non_hex_expected_digest_is_rejected() -> None:
+    """The contract binds a full 64-hex snapshot; short ids fail closed."""
+    for digest in ("a" * 8, "a" * 16, "a" * 63):
+        report = _verdict("APPROVE", snapshot=digest)
+        assert parse_bound_verdict(report, task_id=TASK, snapshot_digest=digest) is None
+    assert parse_bound_verdict(_verdict("APPROVE", snapshot="g" * 64), task_id=TASK, snapshot_digest="g" * 64) is None
+
+
+def test_uppercase_hex_digest_is_accepted() -> None:
+    """Digest comparison is case-insensitive without weakening exactness."""
+    upper = DIGEST.upper()
+    assert parse_bound_verdict(_verdict("APPROVE", snapshot=upper), task_id=TASK, snapshot_digest=upper) == "APPROVE"
+
+
 def test_wrong_task_or_snapshot_is_rejected() -> None:
     assert parse_bound_verdict(_verdict("APPROVE", task="ffffffffffff"), task_id=TASK, snapshot_digest=DIGEST) is None
     assert parse_bound_verdict(_verdict("APPROVE", snapshot="b" * 64), task_id=TASK, snapshot_digest=DIGEST) is None
