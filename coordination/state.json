@@ -1116,12 +1116,12 @@
       "dependencies": [],
       "prs": [],
       "branch": "audit/integration-fixes-2026-12-24",
-      "commit": null,
+      "commit": "d7597f4840594a0383b43875552b407728f320d6",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/audit/integration-fixes-2026-12-24",
-      "commit_url": null,
+      "commit_url": "https://github.com/zigzag523/ai-team/commit/d7597f4840594a0383b43875552b407728f320d6",
       "updated_at": "2026-12-24T01:50:00Z",
       "lock": null,
-      "notes": "Integration audit branch merges open PR branches #69-#73/#86/#91-#93 and applies fixes/tests. PR pending creation; its diff spans existing owners scopes, so per-file registry entry is deferred to GPT-2 disposition."
+      "notes": "Integration audit branch merges open PR branches #69-#73/#86/#91-#93 and applies fixes/tests. PR #95 (https://github.com/zigzag523/ai-team/pull/95) submitted open/unmerged; its diff spans existing ownership scopes, so per-file registry entry is deferred to GPT-2 disposition."
     }
   ],
   "pull_requests": [

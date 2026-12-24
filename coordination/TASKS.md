@@ -485,6 +485,6 @@ These records are canonical in `state.json`; this page is the human-readable boa
 - **Allowed scope:** `coordination/**` (PR diff spans existing owners' scopes because it integrates their open PRs; ownership disposition is deferred to GPT-2 as documented in STATUS.md).
 - **Forbidden scope:** `llm_router.py`, `.codex/tools/ai_team_orchestrator.py`, `.github/workflows/**` (the branch contains no workflow changes).
 - **Dependencies:** none.
-- **Branch / commit / PR:** [`audit/integration-fixes-2026-12-24`](https://github.com/zigzag523/ai-team/tree/audit/integration-fixes-2026-12-24) / pending final audit commit / PR link recorded in the audit report and PR_INVENTORY.md.
+- **Branch / commit / PR:** [`audit/integration-fixes-2026-12-24`](https://github.com/zigzag523/ai-team/tree/audit/integration-fixes-2026-12-24) / `d7597f4840594a0383b43875552b407728f320d6` / PR [#95](https://github.com/zigzag523/ai-team/pull/95).
 - **Last updated:** 2026-12-24T01:50:00Z.
 - **Notes:** Merges #69-#73/#86/#91-#93 into the audit branch, applies the audit fixes and regression tests; does not modify contributors' branches/PRs, does not merge to main and does not touch `.github/workflows/`.
