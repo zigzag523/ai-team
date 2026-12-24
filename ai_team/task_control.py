@@ -676,6 +676,20 @@ def _envelope(
     return 0 if ok else exit_code
 
 
+def _revision_conflict(item: dict[str, Any], revision: int) -> int:
+    """Structured stale-revision conflict, identical for every state action."""
+
+    return _envelope(
+        False,
+        2,
+        task=item,
+        diagnostic=(
+            f"TaskConflictError: expected revision {revision}, "
+            f"found {item.get('revision')}"
+        ),
+    )
+
+
 def _module_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m ai_team.task_control")
     parser.add_argument("action", choices=("status", "pause", "cancel", "delete"))
@@ -735,6 +749,8 @@ def _module_main(argv: list[str] | None = None) -> int:
                 )
             try:
                 item = store.load(task_id)
+                if int(item.get("revision", 0)) != revision:
+                    return _revision_conflict(item, revision)
                 if args.action == "pause":
                     if (
                         item.get("status") not in PAUSABLE_STATUSES
@@ -767,16 +783,6 @@ def _module_main(argv: list[str] | None = None) -> int:
                     return _envelope(True, 0, task=updated)
 
                 if args.action == "cancel":
-                    if int(item.get("revision", 0)) != revision:
-                        return _envelope(
-                            False,
-                            2,
-                            task=item,
-                            diagnostic=(
-                                f"TaskConflictError: expected revision {revision}, "
-                                f"found {item.get('revision')}"
-                            ),
-                        )
                     if item.get("status") not in CANCELLABLE_STATUSES:
                         return _envelope(
                             False,

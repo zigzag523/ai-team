@@ -583,6 +583,42 @@ def test_default_subprocess_cancel_rejects_stale_revision(
     assert store.load(item["id"])["status"] == "planned"
 
 
+def test_default_subprocess_pause_rejects_stale_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, store = _isolated_project(tmp_path, monkeypatch)
+    item = _planned_task(root, store, auto_pipeline=True)
+    stale = item["revision"]
+
+    bumped = store.load(item["id"])
+    bumped["error"] = "externally updated"
+    store.save(bumped)
+
+    result = TaskControl(root=root).pause(item["id"], revision=stale)
+
+    assert not result.ok and result.exit_code == 2
+    assert "revision" in result.diagnostic.lower()
+    assert store.load(item["id"])["pause_requested"] is False
+
+
+def test_default_subprocess_delete_rejects_stale_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, store = _isolated_project(tmp_path, monkeypatch)
+    item = _planned_task(root, store, auto_pipeline=False)
+    stale = item["revision"]
+
+    bumped = store.load(item["id"])
+    bumped["error"] = "externally updated"
+    store.save(bumped)
+
+    result = TaskControl(root=root).delete(item["id"], revision=stale)
+
+    assert not result.ok and result.exit_code == 2
+    assert "revision" in result.diagnostic.lower()
+    assert store.task_path(item["id"]).exists()
+
+
 def test_default_subprocess_pause_allows_auto_pipeline_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
