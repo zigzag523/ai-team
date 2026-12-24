@@ -240,6 +240,10 @@ def capability_readiness(
             "запис(ей)); отказ, не READY"
         ]
         for entry in candidates:
+            entry["ready"] = False
+            entry["reasons"].append(
+                "каталог/реестр нечитаем; вердикт UNAVAILABLE")
+        for entry in candidates:
             for reason in entry["reasons"]:
                 label = f"{entry['provider']}/{entry['model']}: {reason}"
                 if label not in reasons:

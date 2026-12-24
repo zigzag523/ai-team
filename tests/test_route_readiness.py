@@ -8,6 +8,7 @@ must fail closed. No network traffic: the registry/policy/env seams are faked.
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -261,15 +262,19 @@ def test_partial_unreadable_catalog_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     good_provider, good_spec = _provider_and_model("good", "configured")
+    paid_provider, paid_spec = _provider_and_model("paid", "configured")
+    paid_provider["billing_type"] = "paid"
 
     class _PartialRegistry:
         @property
         def provider_ids(self) -> set[str]:
-            return {"good", "broken"}
+            return {"good", "paid", "broken"}
 
         def provider(self, provider_id: str) -> dict[str, Any]:
             if provider_id == "broken":
                 raise RuntimeError("unreadable provider broken")
+            if provider_id == "paid":
+                return paid_provider
             return good_provider
 
         def models(
@@ -277,6 +282,8 @@ def test_partial_unreadable_catalog_fails_closed(
         ) -> list[ModelSpec]:
             if provider_id == "broken":
                 raise RuntimeError("unreadable models broken")
+            if provider_id == "paid":
+                return [paid_spec]
             return [good_spec]
 
         def supports_request_capabilities(
@@ -291,6 +298,7 @@ def test_partial_unreadable_catalog_fails_closed(
         "ai_team.router_policy.load_policy",
         lambda *args, **kwargs: {"router_free_routes": {"planner": [
             {"provider": "good", "model": "vision-model"},
+            {"provider": "paid", "model": "vision-model"},
             {"provider": "broken", "model": "vision-model"},
         ]}},
     )
@@ -301,3 +309,55 @@ def test_partial_unreadable_catalog_fails_closed(
 
     assert report["verdict"] == VERDICT_UNAVAILABLE
     assert any("нечита" in reason for reason in report["reasons"])
+    assert any("(1 запис(ей))" in reason for reason in report["reasons"])
+    assert any(
+        "paid/vision-model: не бесплатный маршрут" in reason
+        for reason in report["reasons"]
+    )
+    assert all(entry["ready"] is False for entry in report["models"])
+
+
+def test_missing_connection_state_uses_schema_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, spec = _provider_and_model("fake", "configured")
+    provider.pop("connection_state")
+    _install(monkeypatch, {"fake": (provider, spec)})
+
+    report = _readiness()
+
+    assert report["verdict"] == VERDICT_READY
+    assert _model(report)["connection_state"] == "configured"
+
+
+def test_non_string_provider_connection_state_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, spec = _provider_and_model("fake", "configured")
+    provider["connection_state"] = 5
+    _install(monkeypatch, {"fake": (provider, spec)})
+
+    report = _readiness()
+
+    assert report["verdict"] == VERDICT_UNAVAILABLE
+    assert any(
+        "connection_state=invalid/missing" in reason
+        for reason in report["reasons"]
+    )
+
+
+def test_non_string_model_connection_state_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, spec = _provider_and_model("fake", "configured")
+    spec = replace(spec, connection_state=5)
+    _install(monkeypatch, {"fake": (provider, spec)})
+
+    report = _readiness()
+
+    assert report["verdict"] == VERDICT_UNAVAILABLE
+    assert any(
+        "connection_state=invalid/missing" in reason
+        for reason in report["reasons"]
+    )
+    assert _model(report)["connection_state"] == "invalid"
