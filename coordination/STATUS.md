@@ -1,20 +1,31 @@
 # AI Team — Current Status
 
-**Snapshot updated:** 2026-12-25T09:50:00Z (UTC+06)
+**Snapshot updated:** 2026-12-25T10:30:00Z (UTC+06)
 **Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)
-**Current main:** [`595f2bbf62432545a3ba5d1be302131f61b2b3c0`](https://github.com/zigzag523/ai-team/commit/595f2bbf62432545a3ba5d1be302131f61b2b3c0)
+**Current main:** [`41af1785f75047152a3470befac28b4cea07f2c1`](https://github.com/zigzag523/ai-team/commit/41af1785f75047152a3470befac28b4cea07f2c1)
 **Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45)
 
 > This snapshot distinguishes the merged main branch from open pull requests. An open PR is not part of main until it is merged.
 
-## Live reconciliation — 2026-12-25T09:50:00Z (UTC+06)
+## Live reconciliation — 2026-12-25T10:30:00Z (UTC+06)
 
-- `main` = `595f2bbf62432545a3ba5d1be302131f61b2b3c0` (#94), unchanged since 02:09:23Z. Working tree clean except pre-existing untracked `docs/audit/`.
-- **PR #171 split (GPT-2 disposition 2026-12-25T03:36:43Z):** #171 (+3291/−759/11f, coordination-only) is NEEDS SPLIT + current-base reconciliation; no merge approval. This minimal F-05 slice records `TASK-CONTROL-S1-131`, owner rows for `ai_team/task_control.py`/`tests/test_task_control.py`, and live-head PR records for #99/#108/#148/#149, and closes the expired `NIGHT-GPT1-COORD-001` lock. The broader registry/docs refresh is the follow-up PR. #108/#99/#148 remain recorded as open/superseded; no competing PR closed.
-- **Open PRs recorded:** #99 (83b11d19, superseded by #108), #108 (faa16724, cumulative/superseded by #161), #148 (9f994a7c, duplicate/superseded), #149 (67cd0991, canonical #131 S1; size >800 pending disposition). #149/#148 are the dependent reviews this slice unblocks for scope-check.
-- Registry counts after the minimal slice: 36 tasks, 24 PR records, 69 ownership entries, 5 decisions (16 open-PR inventory IDs). Validator: 0 errors (warnings: legacy/handoff exceptions only). `pytest tests/test_coordination.py -q`: 35 passed.
-- **PR #183** (minimal F-05 slice for #161) opened 2026-12-25T03:50Z at commit `b576c35` (+417/−34, 10 files), head `executor-1/e1-2026-12-25-161-f05-minimal`; CI pending (not green). Its registry record is added by a follow-up commit (self-record lag); NIGHT prs `[46, 99, 108, 183]`. NIGHT-GPT1-COORD-001 status `review` (not done) pending PR #183 review. No merge.
-- F-05 for #172 (`config_health.py`/`tests/test_config_health.py`) and #165 (`runtime_monitor.py`/`project_memory.py`/`router_patch.py`) remains open: #171 (and this minimal slice) still lacks those owner rows; they need a GPT-2 exception or the follow-up/full refresh.
+- `main` = `41af1785f75047152a3470befac28b4cea07f2c1` (PR #183 squash-merged 04:10:52Z), after #94. Working tree clean except pre-existing untracked `docs/audit/`.
+- **PR #183 merged:** minimal F-05 slice for #161 (split of #171) — 10 files, +550/−47 at head `af57c876`; squash-merged by GPT-2/merge-gate at 2026-12-25T04:10:52Z as `41af1785`. Validator 0 errors / 8 documented warnings (legacy/handoff exceptions only); coordination tests 35 passed; full suite 1177/433; CI green 3.11–3.13 on the exact head. `NIGHT-GPT1-COORD-001` remains `review` (not done).
+- **PR #171 stays open as the full-registry refresh handoff:** broader refresh/split (+3291/−759/11f, head `101487e1`, 13 ahead / 2 behind main, CONFLICTING, >800); GPT-2 disposition NEEDS SPLIT + current-base reconciliation, no merge approval. The follow-up full-refresh PR (fresh branch, coordination/** + `tests/test_coordination.py`) is the current-main replacement; #171 remains open until that replacement is linked and verified; its broader registry work is not discarded.
+- **PR #148 closed** as a duplicate of canonical #149 by GPT-2 at 2026-12-25T04:17Z (branch retained). #125/#145 closed completed because PRs #102/#155 merged. #149 remains open/size-blocked (+1549/−0, >800) pending an explicit ADR-0002 disposition or split.
+- **Open PRs recorded:** #99 (83b11d19, superseded by #108), #108 (faa16724, cumulative/superseded by #161), #149 (67cd0991, canonical #131 S1; size >800 pending disposition), #171 (101487e1, full-refresh handoff; see above). Registry counts: 36 tasks, 25 PR records, 69 ownership entries, 5 decisions, 15 open-PR inventory IDs. Validator: 0 errors / 8 documented warnings. `pytest tests/test_coordination.py -q`: 35 passed.
+- **F-05 investigation (merged main):** no owner rows in `OWNERSHIP.md`/`state.json` for `secret_scan.py`/`tests/test_appsec_redaction.py` (#164), `config_health.py`/`tests/test_config_health.py` (#172), or `runtime_monitor.py`/`project_memory.py`/`task_store.py`/`acceptance.py`/`router_patch.py` (#165). No claims are registered; GPT-2 pre-approved exact file scopes, but a claim requires a Hub `CLAIM_REQUEST`. #172/#165 remain Blocked F-05; #164 awaits its claim/merge. The full-refresh PR does not add these rows (that would register work outside its scope).
+
+### Coordination PRs (post-73, current)
+
+| PR | State | HEAD | Disposition |
+|---|---|---|---|
+| #99 | open | `83b11d19` | Historical registry refresh; superseded by #108; do not merge as-is. |
+| #108 | open | `faa16724` | Cumulative registry refresh; superseded by the #161 split/follow-up; do not merge as-is. |
+| #148 | closed | `9f994a7c` | Duplicate of canonical #149; closed by GPT-2 2026-12-25T04:17Z; branch retained. |
+| #149 | open | `67cd0991` | Canonical #131 S1; +1549/−0; size >800 requires ADR-0002 disposition/split. |
+| #171 | open | `101487e1` | Full-registry refresh handoff; GPT-2 NEEDS SPLIT/current-base; CONFLICTING; not merge-approved. |
+| #183 | merged | `af57c876` | Minimal F-05 slice; squash-merged 2026-12-25T04:10:52Z as `41af1785`. |
 
 ## Coordination bootstrap
 
