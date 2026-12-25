@@ -39,7 +39,7 @@ Routine schedules and prompts are not governed or changed by this document.
 
 - Work only on the assigned task and its allowed files. Do not edit forbidden/shared files without a confirmed handoff.
 - Use a separate feature branch from the latest appropriate base. If dependent on an open PR, state that dependency and exact base SHA in the claim.
-- Never commit directly to main, force-push, merge a PR, deploy, delete branches/data, add paid routes/APIs, or bypass Free-first/Router/Budget/Policy.
+- Never commit directly to main, force-push, deploy, delete branches/data, add paid routes/APIs, or bypass Free-first/Router/Budget/Policy. Only `merge-gate` may merge a PR, and only after every exact-head condition in ADR-0002 passes; all other Routines must not merge.
 - Update the task's status, commit/branch/PR and last-updated time after material milestones. Use `blocked` for genuine blockers and continue independent work.
 - If a branch becomes stale relative to main, fetch/compare and reconcile before further edits. Never overwrite a newer registry using an outdated branch: rebuild/update from current main and preserve all current files.
 - If an ownership conflict appears, stop editing only the contested resource, report the exact paths/PRs in the Hub, and continue unrelated work.
