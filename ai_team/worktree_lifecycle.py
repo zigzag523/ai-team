@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ai_team.task_store import TaskStore
-from ai_team.worktrees import WorktreeError, WorktreeManager
+from ai_team.worktrees import WorktreeError, WorktreeHeadMismatchError, WorktreeManager
 
 FULL_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
 WORKTREE_RECORD_VERSION = 1
@@ -39,6 +39,20 @@ def _current_head_commit(root: Path) -> str | None:
     return value if FULL_COMMIT_RE.fullmatch(value) else None
 
 
+def _source_has_uncommitted_changes(project_root: Path) -> bool:
+    """Mirror WorktreeManager's source cleanliness gate before writing intent."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(project_root), "status", "--porcelain=v1", "--untracked-files=all"],
+            text=True, capture_output=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise WorktreeLifecycleError("Не удалось проверить исходный Git checkout.") from None
+    if proc.returncode != 0:
+        raise WorktreeLifecycleError("Git не смог подтвердить состояние исходного checkout.")
+    return bool(proc.stdout.strip())
+
+
 def _has_uncommitted_files(worktree_path: Path) -> bool:
     """Include ignored files when deciding whether a newly-created tree is safe."""
     try:
@@ -57,12 +71,14 @@ def _has_uncommitted_files(worktree_path: Path) -> bool:
 
 
 class WorktreeLifecycle:
-    """Persist intent before Git side effects and reconcile only verified state.
+    """Persist intent and enforce the immutable task-worktree HEAD contract.
 
-    A task record in state creating is a durable intent. Recovery may promote
-    it to ready only when WorktreeManager metadata, Git identity, task state,
-    and a clean worktree all agree. Ambiguous states are retained as
-    needs_review; no filesystem cleanup is attempted.
+    This lifecycle allows file edits but no task-created commits: the worktree
+    HEAD must remain equal to TaskStore.baseline_commit. There is currently no
+    trusted commit-acceptance transition in the execution architecture.
+    Recovery may promote a creating record only when the task baseline, manager
+    metadata, actual Git HEAD, identity, and clean state agree. Ambiguities are
+    retained as needs_review; no filesystem cleanup is attempted.
     """
 
     def __init__(self, store: TaskStore, manager: WorktreeManager):
@@ -83,9 +99,15 @@ class WorktreeLifecycle:
 
     @staticmethod
     def _matches(record: dict, actual: dict) -> bool:
-        return all(actual.get(key) == record.get(key) for key in (
-            "task_id", "project_root", "path", "branch", "base_commit",
-        ))
+        return (
+            all(actual.get(key) == record.get(key) for key in (
+                "task_id", "project_root", "path", "branch", "base_commit",
+            ))
+            and (
+                "head_commit" not in actual
+                or actual.get("head_commit") == record.get("base_commit")
+            )
+        )
 
     def prepare(self, task_id: str, base_commit: str) -> dict:
         """Create a worktree for an approved planned task, recording intent first."""
@@ -103,6 +125,10 @@ class WorktreeLifecycle:
             raise WorktreeLifecycleError(
                 "Git HEAD изменился после планирования; создавать worktree от устаревшего состояния запрещено."
             )
+        if _source_has_uncommitted_changes(self.store.root):
+            raise WorktreeLifecycleError(
+                "Исходный checkout изменён. Сначала проверь/сохрани изменения владельца; worktree не создан."
+            )
         if item.get("worktree") is not None:
             raise WorktreeLifecycleError("У задачи уже есть состояние worktree; повторное создание запрещено.")
 
@@ -119,7 +145,7 @@ class WorktreeLifecycle:
         # in place so a later reconcile can inspect Git without deleting data.
         try:
             created = self.manager.create(task_id, base_commit)
-            inspected = self.manager.inspect(task_id)
+            inspected = self.manager.inspect(task_id, expected_commit=pinned_commit)
             if not self._matches(record, created) or not self._matches(record, inspected):
                 raise WorktreeLifecycleError("Git worktree не совпал с сохранённым намерением.")
             if inspected.get("dirty") or _has_uncommitted_files(Path(record["path"])):
@@ -166,11 +192,27 @@ class WorktreeLifecycle:
         if record["state"] == "needs_review":
             return record
 
+        trusted_commit = item.get("baseline_commit")
+        if (
+            not isinstance(trusted_commit, str)
+            or FULL_COMMIT_RE.fullmatch(trusted_commit) is None
+            or trusted_commit.lower() != record.get("base_commit")
+        ):
+            return self._needs_review(task_id, "identity_mismatch")
+
         try:
-            actual = self.manager.inspect(task_id)
+            # TaskStore's immutable baseline is the trust anchor. Never let a
+            # rewritten manager metadata file bless a reset to another commit.
+            actual = self.manager.inspect(
+                task_id, expected_commit=trusted_commit.lower()
+            )
+        except WorktreeHeadMismatchError:
+            return self._needs_review(task_id, "head_mismatch")
         except WorktreeError:
             return self._needs_review(task_id, "worktree_unverifiable")
 
+        if actual.get("head_commit") != trusted_commit.lower():
+            return self._needs_review(task_id, "head_mismatch")
         if not self._matches(record, actual):
             return self._needs_review(task_id, "identity_mismatch")
 
