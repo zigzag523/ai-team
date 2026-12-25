@@ -2701,14 +2701,12 @@
     {
       "number": 102,
       "title": "chore(execution_guard): strict single full-digest verdict",
-      "state": "open",
-      "merged": false,
+      "state": "merged",
+      "merged": true,
       "base": "main",
-      "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "base_sha": null,
       "head": "fix/verdict-binding",
       "head_sha": "083754adc70d6aefbb079cdfa450642978637ae4",
-      "head_sha_checked_at": "2026-12-25T00:55:00Z",
-      "head_sha_semantics": "live_head",
       "changed_files": [
         "ai_team/execution_guard.py",
         "tests/test_execution_guard.py"
@@ -2721,21 +2719,19 @@
       "ownership_checked": true,
       "task_id": "EXEC-GUARD-S1-125",
       "url": "https://github.com/zigzag523/ai-team/pull/102",
-      "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "merge_base_sha": null,
       "behind_main": 0,
-      "note": "Implements #125. Independently verified: 8/8 focused, 1097/235 full on head. Merge candidate."
+      "note": "Merged 2026-12-25T02:02:43Z as 30cfee8f (squash, #125). Independently verified: 8/8 focused, 1097/235 full on head."
     },
     {
       "number": 104,
       "title": "fix(task-store): baseline immutability",
-      "state": "open",
-      "merged": false,
+      "state": "merged",
+      "merged": true,
       "base": "main",
-      "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "base_sha": null,
       "head": "fix/task-store-baseline-immutability",
       "head_sha": "04e0d8ea5c2be6d75cc66bf17924f2c527c10f9d",
-      "head_sha_checked_at": "2026-12-25T00:55:00Z",
-      "head_sha_semantics": "live_head",
       "changed_files": [
         "ai_team/task_store.py",
         "tests/test_task_store.py"
@@ -2748,21 +2744,19 @@
       "ownership_checked": true,
       "task_id": "TASK-STORE-104",
       "url": "https://github.com/zigzag523/ai-team/pull/104",
-      "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "merge_base_sha": null,
       "behind_main": 0,
-      "note": "Merge-safe on main per three-way/squash simulation; concurrency tests preserved."
+      "note": "Merged 2026-12-25T02:03:51Z as fe4cb8af (squash). Merge-safe on main per three-way/squash simulation; concurrency tests preserved."
     },
     {
       "number": 118,
       "title": "docs: routines model cleanup",
-      "state": "open",
-      "merged": false,
+      "state": "merged",
+      "merged": true,
       "base": "main",
-      "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "base_sha": null,
       "head": "docs/routines-model-clean",
       "head_sha": "f17bf2d34be20787c60ca08efe815da427320bbf",
-      "head_sha_checked_at": "2026-12-25T00:55:00Z",
-      "head_sha_semantics": "live_head",
       "changed_files": [
         "GLOSSARY.md",
         "docs/adr/0002-merge-gate-policy.md",
@@ -2779,21 +2773,19 @@
       "ownership_checked": true,
       "task_id": "DOCS-MODEL-CLEAN-118",
       "url": "https://github.com/zigzag523/ai-team/pull/118",
-      "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "merge_base_sha": null,
       "behind_main": 0,
-      "note": "Docs-only; no source/ownership impact."
+      "note": "Merged 2026-12-25T02:06:32Z as 2b8222c4 (squash). Docs-only; no source/ownership impact."
     },
     {
       "number": 119,
       "title": "fix(project-registry): serialize cross-process updates",
-      "state": "open",
-      "merged": false,
+      "state": "merged",
+      "merged": true,
       "base": "main",
-      "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "base_sha": null,
       "head": "fix/project-registry-lock-20261224",
       "head_sha": "bfd74646aaf67a4541ec732ef42fe4143a5ce0cc",
-      "head_sha_checked_at": "2026-12-25T00:55:00Z",
-      "head_sha_semantics": "live_head",
       "changed_files": [
         "ai_team/project_registry.py",
         "tests/test_project_registry.py"
@@ -2806,21 +2798,19 @@
       "ownership_checked": true,
       "task_id": "PROJECT-REGISTRY-117",
       "url": "https://github.com/zigzag523/ai-team/pull/119",
-      "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "merge_base_sha": null,
       "behind_main": 0,
-      "note": "Implements #117; merge-safe; concurrency tests preserved."
+      "note": "Merged 2026-12-25T02:06:23Z as 6a5edc44 (squash). Implements #117; concurrency tests preserved."
     },
     {
       "number": 142,
       "title": "feat(task-status): single additive task status dictionary",
-      "state": "open",
-      "merged": false,
+      "state": "merged",
+      "merged": true,
       "base": "main",
-      "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "base_sha": null,
       "head": "executor-1/e1-2026-12-25-128-task-status",
       "head_sha": "f735c82104f8aaa4226d421514b0c5d472ca5e12",
-      "head_sha_checked_at": "2026-12-25T00:55:00Z",
-      "head_sha_semantics": "live_head",
       "changed_files": [
         "ai_team/task_status.py",
         "tests/test_task_status.py"
@@ -2833,9 +2823,9 @@
       "ownership_checked": true,
       "task_id": "TASK-STATUS-S1-128",
       "url": "https://github.com/zigzag523/ai-team/pull/142",
-      "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "merge_base_sha": null,
       "behind_main": 0,
-      "note": "Implements #128; independently verified; merge candidate."
+      "note": "Merged 2026-12-25T01:59:07Z as 2aa8b779 (squash, closes #128). Independently verified; merge candidate."
     },
     {
       "number": 148,
@@ -2894,14 +2884,12 @@
     {
       "number": 150,
       "title": "fix(supervisor): scoped teardown of hung children",
-      "state": "open",
-      "merged": false,
+      "state": "merged",
+      "merged": true,
       "base": "main",
-      "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "base_sha": null,
       "head": "executor-1/e1-2026-12-25-147-supervisor-hung-orphan",
       "head_sha": "b36da0c42e42a1fa7cbb821db3ade4ddb2d7ef7a",
-      "head_sha_checked_at": "2026-12-25T00:55:00Z",
-      "head_sha_semantics": "live_head",
       "changed_files": [
         "ai_team/supervisor.py",
         "tests/test_supervisor_hung_orphan.py"
@@ -2914,21 +2902,19 @@
       "ownership_checked": true,
       "task_id": "SUPERVISOR-HUNG-147",
       "url": "https://github.com/zigzag523/ai-team/pull/150",
-      "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "merge_base_sha": null,
       "behind_main": 0,
-      "note": "Implements #147 hang-only fix; SIGKILL/crash residual remains #158."
+      "note": "Merged 2026-12-25T01:58:57Z as a06b4537 (squash, #147). Implements hang-only fix; SIGKILL/crash residual remains #158."
     },
     {
       "number": 151,
       "title": "fix(route-readiness): reject connection_state=unavailable",
-      "state": "open",
-      "merged": false,
+      "state": "merged",
+      "merged": true,
       "base": "main",
-      "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "base_sha": null,
       "head": "executor-2/e2-2026-12-25-139-capability-readiness",
       "head_sha": "f03dce99aa56a139b7ee861b23b34a70436accd8",
-      "head_sha_checked_at": "2026-12-25T00:55:00Z",
-      "head_sha_semantics": "live_head",
       "changed_files": [
         "ai_team/route_readiness.py",
         "tests/test_route_readiness.py"
@@ -2941,9 +2927,9 @@
       "ownership_checked": true,
       "task_id": "ROUTE-READINESS-139",
       "url": "https://github.com/zigzag523/ai-team/pull/151",
-      "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "merge_base_sha": null,
       "behind_main": 0,
-      "note": "Implements #139; full 1101/235 clean on exact head."
+      "note": "Merged 2026-12-25T01:50:34Z as 567d1925 (squash, closes #139). Full 1101/235 clean on exact head."
     },
     {
       "number": 155,
@@ -2975,14 +2961,12 @@
     {
       "number": 156,
       "title": "fix(router): pre-dispatch safety and positive not_sent release",
-      "state": "open",
-      "merged": false,
+      "state": "merged",
+      "merged": true,
       "base": "main",
-      "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "base_sha": null,
       "head": "executor-1/e1-2026-12-25-144-route-dispatch-safety",
       "head_sha": "a4eb86c0066c341825da082abed649b5023a8c0e",
-      "head_sha_checked_at": "2026-12-25T00:55:00Z",
-      "head_sha_semantics": "live_head",
       "changed_files": [
         "ai_team/provider_platform.py",
         "ai_team/router_budget.py",
@@ -2999,21 +2983,19 @@
       "ownership_checked": true,
       "task_id": "PREDISPATCH-SAFETY-144",
       "url": "https://github.com/zigzag523/ai-team/pull/156",
-      "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "merge_base_sha": null,
       "behind_main": 0,
-      "note": "Implements #144; focused 13 passed, full 1100/232 with known #90 flakes deselected."
+      "note": "Merged 2026-12-25T01:48:42Z as c4817b6a (squash, closes #144). Focused 13 passed, full 1100/232 with known #90 flakes deselected."
     },
     {
       "number": 170,
       "title": "fix(router-policy): fail closed on invalid free policy",
-      "state": "open",
-      "merged": false,
+      "state": "merged",
+      "merged": true,
       "base": "main",
-      "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "base_sha": null,
       "head": "executor-2/e2-2026-12-25-168-router-policy",
       "head_sha": "84982b30abecc8460c30cdf632c3b538859695b6",
-      "head_sha_checked_at": "2026-12-25T00:55:00Z",
-      "head_sha_semantics": "live_head",
       "changed_files": [
         "ai_team/router_policy.py",
         "tests/test_router_policy_free_failclosed.py",
@@ -3035,9 +3017,9 @@
       "ownership_checked": true,
       "task_id": "FREE-FAILCLOSED-168",
       "url": "https://github.com/zigzag523/ai-team/pull/170",
-      "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "merge_base_sha": null,
       "behind_main": 0,
-      "note": "Implements #168; TOCTOU fix 84982b3 verified. GPT-4-owned test file included via documented exception."
+      "note": "Merged 2026-12-25T01:46:30Z as c59d7d53 (squash, closes #168). TOCTOU fix 84982b3 verified. GPT-4-owned test file included via documented exception."
     },
     {
       "number": 171,
@@ -4203,19 +4185,10 @@
     92,
     93,
     99,
-    102,
-    104,
     108,
-    118,
-    119,
-    142,
     148,
     149,
-    150,
-    151,
     155,
-    156,
-    170,
     171
   ]
 }
