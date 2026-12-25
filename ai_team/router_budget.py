@@ -183,8 +183,16 @@ def settle_router_budget(ticket: dict, actual_tokens: int | None, actual_attempt
         raise
 
 
-def release_router_budget(ticket: dict, reason: str = "not_sent") -> None:
-    """Release a reservation when no provider call was actually attempted."""
+def release_router_budget(ticket: dict, reason: str = "not_sent", *,
+                          not_sent: bool = False) -> None:
+    """Release a reservation only with explicit proof that nothing was sent.
+
+    ``not_sent=True`` is the caller's proof that no provider request was
+    attempted. Without it the call is rejected and the reservation remains
+    charged. Releasing the same ticket twice (or after settle) is a no-op.
+    """
+    if not_sent is not True:
+        raise ValueError("release допустим только при доказанном not-sent; передай not_sent=True.")
     if not isinstance(ticket, dict) or not isinstance(ticket.get("day"), str):
         raise ValueError("Некорректный ticket бюджета Router.")
     reserved = int(ticket.get("reserved_tokens", 0))
