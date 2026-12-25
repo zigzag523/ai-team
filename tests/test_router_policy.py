@@ -33,6 +33,28 @@ class RouterPolicyTests(unittest.TestCase):
             routes = approved_routes("planner", path)
             self.assertEqual(routes, [{"provider": "gemini", "model": "flash-free"}])
 
+    def test_automatic_free_policy_rejects_non_gemini_and_openrouter_providers(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "policy.json"
+            for provider in ("tookenclub", "groq", "cerebras", "mistral"):
+                path.write_text(json.dumps({
+                    "schema_version": 1,
+                    "router_free_routes": {"planner": [
+                        {"provider": provider, "model": "model-with-key"},
+                    ]},
+                }), encoding="utf-8")
+                with self.subTest(provider=provider), self.assertRaises(RouterPolicyError):
+                    load_policy(path)
+
+    def test_allowlist_itself_cannot_authorize_non_free_provider(self):
+        config = {"roles": {"planner": [
+            {"provider": "groq", "model": "has-api-key"},
+        ]}, "limits": {"max_output_tokens": 1000}}
+        with self.assertRaises(RouterPolicyError):
+            restrict_router_config(config, "planner", [
+                {"provider": "groq", "model": "has-api-key"},
+            ])
+
     def test_rejects_symlink_policy(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

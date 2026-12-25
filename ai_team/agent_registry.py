@@ -27,6 +27,7 @@ AGENT_DESCRIPTIONS = {
 AGENT_STAGE_MAP = {"plan": "planner", "execute": "coder", "review": "reviewer"}
 STATE_SCHEMA_VERSION = 1
 _MAX_STATE_BYTES = 128 * 1024
+_MAX_RESULT_COUNT = 1_000_000
 _LOCK = threading.RLock()
 
 
@@ -87,8 +88,8 @@ def load_agent_state() -> dict[str, Any]:
         if not isinstance(raw, dict):
             raise RuntimeError(f"Некорректное состояние агента {role}.")
         paused = raw.get("paused", False)
-        successes = raw.get("successes", 0)
-        failures = raw.get("failures", 0)
+        successes = min(raw.get("successes", 0), _MAX_RESULT_COUNT)
+        failures = min(raw.get("failures", 0), _MAX_RESULT_COUNT)
         if not isinstance(paused, bool):
             raise RuntimeError(f"Некорректный флаг паузы агента {role}.")
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 0
@@ -167,7 +168,7 @@ def record_agent_result(role: str, success: bool, error: str = "") -> dict[str, 
         state = load_agent_state()
         agent = state["agents"][role]
         key = "successes" if success else "failures"
-        agent[key] += 1
+        agent[key] = min(agent[key] + 1, _MAX_RESULT_COUNT)
         agent["last_result_at"] = datetime.now(timezone.utc).isoformat()
         agent["last_error"] = "" if success else str(error or "Операция завершилась с ошибкой.")[:500]
         save_agent_state(state)

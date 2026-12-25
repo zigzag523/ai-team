@@ -36,12 +36,23 @@ if str(_SCRIPT_ROOT) not in sys.path:
 from ai_team.codex_usage import (
     CodexUsageError, format_usage, quota_decision, read_codex_usage,
 )
+from ai_team.execution_guard import (
+    make_snapshot, parse_bound_verdict, plan_fingerprint, verdict_binding_line,
+    verify_snapshot,
+)
+from ai_team.router_errors import (
+    RouterSafetyError, classify_router_error, retry_after_of, safe_error_summary,
+)
+from ai_team.router_limits import cap_output_tokens, cap_timeout_seconds
 from ai_team.router_patch import (
     RouterPatchError, apply_router_patch, target_hashes, validate_and_stage_patch,
 )
+from ai_team.router_routes import free_route_decision, paid_route_decision
+from ai_team.secret_scan import contains_secret_like_text as _scan_secret
 from ai_team.task_store import TaskStore, TaskConflictError
 from ai_team.project_intelligence import analyze_project, format_profile, save_profile
 from ai_team.project_memory import ProjectMemoryStore, ProjectMemoryError, extract_memory_proposals
+from ai_team.project_paths import resolve_project_root
 
 SCHEMA_VERSION = 1
 CODEX_MIN_REMAINING_PERCENT = 20.0
@@ -50,6 +61,8 @@ MAX_TASK_CHARS = 50_000
 MAX_OUTPUT_CHARS = 80_000
 MAX_ROUTER_CONTEXT_CHARS = 55_000
 MAX_ROUTER_DIFF_CHARS = 35_000
+MAX_WATCH_HOURS = 24
+MAX_WATCH_SLEEP_SECONDS = 3600
 SAFE_REVIEW_SUFFIXES = {".py", ".md", ".toml", ".txt", ".json", ".yaml", ".yml", ".js", ".html", ".css", ".sql"}
 SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
@@ -68,21 +81,11 @@ def utc_now() -> str:
 
 
 def contains_secret_like_text(value: str) -> bool:
-    return any(pattern.search(value) for pattern in SECRET_PATTERNS)
+    return _scan_secret(value)
 
 
 def project_root(start: Path | None = None) -> Path:
-    cwd = (start or Path.cwd()).expanduser().resolve()
-    proc = subprocess.run(
-        ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
-        text=True, capture_output=True, timeout=10, check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError("Текущий каталог не находится внутри Git-репозитория.")
-    root = Path(proc.stdout.strip()).resolve()
-    if not root.is_dir():
-        raise RuntimeError("Корень Git-репозитория недоступен.")
-    return root
+    return resolve_project_root(start, require_git=True)
 
 
 def git_status_paths(root: Path) -> list[str]:
@@ -153,6 +156,64 @@ def hash_dirty_paths(root: Path, paths: list[str]) -> dict[str, str]:
             value = "unreadable"
         result[rel] = value
     return result
+
+
+def _state_snapshot(root: Path) -> dict:
+    paths = git_status_paths(root)
+    return make_snapshot(paths, hash_dirty_paths(root, paths))
+
+
+def _capture_plan_binding(root: Path, item: dict) -> None:
+    """Bind an approved plan to the exact visible state it was prepared for."""
+    item["plan_hash"] = plan_fingerprint(item.get("plan", ""))
+    item["execution_snapshot"] = _state_snapshot(root)
+
+
+def _check_plan_binding(root: Path, item: dict) -> None:
+    """Reject stale plans, changed user files and missing snapshots before execute."""
+    expected = item.get("plan_hash")
+    if not isinstance(expected, str):
+        # Legacy records get one explicit local capture; new plans are bound at planning time.
+        _capture_plan_binding(root, item)
+        return
+    if expected != plan_fingerprint(item.get("plan", "")):
+        raise RuntimeError("План изменился после утверждения; execute запрещён.")
+    snapshot = item.get("execution_snapshot")
+    if isinstance(snapshot, dict):
+        current = git_status_paths(root)
+        verify_snapshot(snapshot, current, hash_dirty_paths(root, current), label="подготовки плана")
+    baseline_hashes = item.get("baseline_hashes") or {}
+    if hash_dirty_paths(root, list(baseline_hashes)) != baseline_hashes:
+        raise RuntimeError("Пользовательские файлы, изменённые до задачи, поменялись; execute запрещён.")
+
+
+def _capture_recovery_snapshot(root: Path, item: dict, stage: str, status: str) -> None:
+    snapshot = _state_snapshot(root)
+    snapshot.update({"stage": stage, "status": status})
+    item["recovery_snapshot"] = snapshot
+    item["recovery_snapshot_id"] = snapshot["id"]
+
+
+def _check_resume_snapshot(root: Path, item: dict, stage: str) -> None:
+    """Verify the exact state saved at interruption and consume it only once."""
+    current = git_status_paths(root)
+    current_hashes = hash_dirty_paths(root, current)
+    recovery = item.get("recovery_snapshot")
+    if isinstance(recovery, dict):
+        verify_snapshot(recovery, current, current_hashes, label="прерывания")
+    elif item.get("status") == "interrupted":
+        if current != item.get("recovery_paths", []) or current_hashes != item.get("recovery_hashes", {}):
+            raise RuntimeError("После recover рабочее состояние изменилось. Автоматическое продолжение остановлено; сначала проверь git status и diff.")
+    if stage == "review":
+        if (item.get("after_paths", []) != current
+                or item.get("after_hashes", {}) != current_hashes):
+            raise RuntimeError("Рабочее состояние отличается от состояния после execute; ревью остановлено.")
+    previous = set(item.get("applied_recovery_ids", []))
+    record_id = item.get("recovery_snapshot_id")
+    if isinstance(record_id, str) and record_id in previous:
+        raise RuntimeError("Частичная запись уже была применена при предыдущем resume; повтор запрещён.")
+    if isinstance(record_id, str):
+        item["applied_recovery_ids"] = sorted(previous | {record_id})[-20:]
 
 
 def allowed_plan_paths(plan: str) -> list[str]:
@@ -280,6 +341,10 @@ class CodexQuotaBlocked(RuntimeError):
 class RouterPausedError(RuntimeError):
     """Router cannot safely continue; task stays resumable without Codex fallback."""
 
+    def __init__(self, message: str, router_error: dict | None = None):
+        super().__init__(message)
+        self.router_error = dict(router_error) if isinstance(router_error, dict) else None
+
 
 def codex_command(binary: str, sandbox: str, root: Path) -> list[str]:
     if sandbox not in ("read-only", "workspace-write"):
@@ -341,8 +406,9 @@ def run_codex(
 
 def _router_generate(root: Path, role: str, prompt: str, system: str, max_output_tokens: int) -> tuple[str, str]:
     """Use only owner-approved free routes, persistent cooldowns and a hard local budget."""
-    from ai_team.router_policy import approved_routes, restrict_router_config
-    from ai_team.router_budget import reserve_router_budget, settle_router_budget
+    from ai_team.router_budget import (
+        release_router_budget, reserve_router_budget, settle_router_budget,
+    )
     from ai_team.router_cooldowns import (
         RouterCooldownError, format_retry_time, mark_route_failed,
         mark_route_success, route_retry_at,
@@ -355,11 +421,15 @@ def _router_generate(root: Path, role: str, prompt: str, system: str, max_output
         sys.path.remove(team_root_text)
     sys.path.insert(0, team_root_text)
     try:
-        # Check the exact owner allow-list before importing/loading Router config.
+        # Check the exact owner allow-list before using Router config.
         # Missing free approval must fail closed without touching provider settings.
-        allowed = approved_routes(role)
-        from llm_router import ModelRouter, load_config  # type: ignore
-        config = restrict_router_config(load_config(), role, allowed)
+        import llm_router as router_module  # type: ignore
+        ModelRouter = router_module.ModelRouter  # type: ignore
+        load_config = router_module.load_config  # type: ignore
+        provider_meta = getattr(router_module, "PROVIDERS", {})
+        keys_reader = getattr(router_module, "available_keys", None)
+        decision = free_route_decision(role, "execution", config=load_config())
+        config = decision["config"]
         ready_routes = []
         waiting_routes = []
         for route in config["roles"][role]:
@@ -380,30 +450,56 @@ def _router_generate(root: Path, role: str, prompt: str, system: str, max_output
             raise RouterCooldownError("Нет доступного подтверждённого бесплатного маршрута.")
 
         limits = dict(config.get("limits", {}))
-        limits["max_output_tokens"] = min(int(limits.get("max_output_tokens", max_output_tokens)), max_output_tokens)
-        limits["timeout_seconds"] = min(int(limits.get("timeout_seconds", 60)), 60)
+        max_output = cap_output_tokens(
+            role, max_output_tokens, configured=limits.get("max_output_tokens")
+        )
+        timeout = cap_timeout_seconds(60, limits.get("timeout_seconds"))
+        limits["max_output_tokens"] = max_output
+        limits["timeout_seconds"] = timeout
         limits["retry_attempts"] = 0
         limits["max_fallbacks"] = 0
         config["limits"] = limits
         # Character count is a deliberately conservative upper estimate for mixed-language text.
         prompt_tokens = max(1, len(prompt) + len(system))
-        ticket = reserve_router_budget(prompt_tokens, max_output_tokens, len(selected))
+        ticket = reserve_router_budget(prompt_tokens, max_output, len(selected))
         attempts = 0
+        sent = False
         failures: list[str] = []
+        configured_keys = keys_reader() if callable(keys_reader) else None
         for route in selected:
             attempts += 1
+            meta = provider_meta.get(route["provider"])
+            if (configured_keys is not None
+                    and (not isinstance(meta, dict)
+                         or not configured_keys.get(meta.get("key", "")))):
+                failures.append(f"{route['provider']}/{route['model']}: ключ не настроен")
+                continue
             one_route_config = dict(config)
             one_route_config["roles"] = dict(config["roles"])
             one_route_config["roles"][role] = [route]
             try:
+                sent = True
                 result = ModelRouter(config=one_route_config).generate(
-                    role, prompt, system=system, max_output_tokens=max_output_tokens
+                    role, prompt, system=system, max_output_tokens=max_output
                 )
             except Exception as exc:
                 # llm_router intentionally returns a generic RuntimeError after a route fails.
                 diagnostic = str(exc)
+                classified = classify_router_error(exc)
+                if classified is not None and classified.code in {"auth_required", "billing_required"}:
+                    # Preserve HTTP classification across the Router/TaskStore boundary.
+                    # Do not rely on diagnostic text or a route cooldown.
+                    router_error = classified.to_record()
+                    router_error["provider"] = route["provider"]
+                    router_error["model"] = route["model"]
+                    raise RouterPausedError(
+                        safe_error_summary(classified),
+                        router_error=router_error,
+                    ) from None
                 status_match = re.search(r"HTTP\s+(400|401|402|403|404|408|409|413|425|429|500|502|503|504)\b", diagnostic, re.IGNORECASE)
                 status = int(status_match.group(1)) if status_match else None
+                if classified is not None and classified.__class__.__name__ == "RouterRateLimitError":
+                    status = 429
                 category_match = re.search(r"\[([a-z0-9_]+)\]", diagnostic, re.IGNORECASE)
                 category = category_match.group(1).lower() if category_match else ""
                 category_messages = {
@@ -431,7 +527,13 @@ def _router_generate(root: Path, role: str, prompt: str, system: str, max_output
                         f"{message}. Новый автоматический повтор этого маршрута запрещён."
                     ) from None
                 if status in {408, 409, 425, 429, 500, 502, 503, 504}:
-                    retry_at = mark_route_failed(route["provider"], route["model"], status)
+                    retry_after = retry_after_of(exc)
+                    header_match = re.search(r"Retry-After:\s*(\d+(?:\.\d+)?)", diagnostic, re.IGNORECASE)
+                    if retry_after is None and header_match:
+                        retry_after = min(float(header_match.group(1)), 24 * 60 * 60.0)
+                    retry_at = mark_route_failed(
+                        route["provider"], route["model"], status, retry_after=retry_after
+                    )
                     failures.append(
                         f"{route['provider']}/{route['model']}: HTTP {status}; пауза до {format_retry_time(retry_at)}"
                     )
@@ -451,12 +553,19 @@ def _router_generate(root: Path, role: str, prompt: str, system: str, max_output
             )
             identity = f"{result.provider}/{result.model}; попыток={actual_attempts}; токены={result.total_tokens if result.total_tokens is not None else 'n/a'}"
             return result.text.strip(), identity
+        if not sent:
+            release_router_budget(ticket, "no_provider_request")
         detail = "; ".join(failures) or "все маршруты недоступны"
         raise RouterCooldownError("Не удалось использовать подтверждённые бесплатные маршруты: " + detail)
     except Exception as exc:
+        # A typed terminal Router pause must reach the task boundary intact.
+        if isinstance(exc, RouterPausedError):
+            raise
         # Never expose exception text from provider/helper code beyond our own bounded status summaries.
         if exc.__class__.__name__ in {"RouterBudgetError", "RouterCooldownError", "RouterPolicyError"}:
             raise RouterPausedError(str(exc)) from None
+        if isinstance(exc, RouterSafetyError):
+            raise RouterPausedError(safe_error_summary(exc)) from None
         if isinstance(exc, RuntimeError) and str(exc).startswith(("Маршрут ", "Router вернул", "Ответ Router")):
             raise
         raise RuntimeError(f"Router не выполнил запрос роли {role} ({exc.__class__.__name__}).") from None
@@ -472,7 +581,6 @@ def _router_generate_paid(root: Path, role: str, prompt: str, system: str,
         raise RouterPausedError("В контексте платного Router найден текст, похожий на секрет; запрос не отправлен.")
 
     try:
-        from ai_team.router_policy import approved_paid_route
         from ai_team.router_budget import reserve_router_budget, settle_router_budget
         team_root_text = str(_SCRIPT_ROOT)
         if team_root_text in sys.path:
@@ -483,8 +591,7 @@ def _router_generate_paid(root: Path, role: str, prompt: str, system: str,
         # These are hard local caps, not a promise about the provider's monetary pricing.
         daily_request_limit = 2
         daily_token_limit = 8000
-        output_cap = 768 if role == "planner" else 512
-        max_output = min(max(1, int(max_output_tokens)), output_cap)
+        max_output = cap_output_tokens(role, max_output_tokens, paid=True)
         prompt_estimate = max(1, (len(prompt) + len(system) + 1) // 2)
         if prompt_estimate + max_output > daily_token_limit:
             raise RouterPausedError(
@@ -493,7 +600,7 @@ def _router_generate_paid(root: Path, role: str, prompt: str, system: str,
                 "Сократи входной контекст; запрос не отправлен."
             )
 
-        route = approved_paid_route(role)
+        route = paid_route_decision(role)["routes"][0]
         config = load_config()
         config["roles"] = dict(config.get("roles", {}))
         config["roles"][role] = [route]
@@ -872,6 +979,15 @@ DIFF / КОНТЕКСТ ИЗМЕНЕНИЙ:
 
 В конце добавь PROJECT_MEMORY_PROPOSALS_JSON: и JSON-массив не более чем из 3 подтверждённых долговечных фактов (category, text, evidence); допустимые категории: architecture, decision, api, issue, constraint, workflow, change, general. Не включай секреты, предположения, персональные данные или локальные пути. Если фактов нет, верни []. Предложения не попадут в контекст без подтверждения владельцем.
 """
+    binding = verdict_binding_line(
+        str(item.get("id", "")), str(item.get("review_snapshot_digest", ""))
+    )
+    prompt += (
+        "\n\nОБЯЗАТЕЛЬНАЯ ПРИВЯЗКА ВЕРДИКТА:\n"
+        f"Код задачи: {item.get('id', '')}\nSnapshot после execute: {item.get('review_snapshot_digest', '')}\n"
+        f"Последней строкой отчёта добавь ровно: {binding}\n"
+        "Orchestrator принимает verdict только с совпадающими task ID и snapshot."
+    )
     generator = _router_generate_paid if paid else _router_generate
     text, identity = generator(
         root, "reviewer", prompt,
@@ -1048,6 +1164,10 @@ def build_review_prompt(item: dict, current_paths: list[str]) -> str:
 - Вердикт: APPROVE / CHANGES_REQUIRED / INCOMPLETE.
 
 В конце добавь PROJECT_MEMORY_PROPOSALS_JSON: и JSON-массив не более чем из 3 объектов с полями category, text, evidence. Допустимые категории: architecture, decision, api, issue, constraint, workflow, change, general. Только долговечные факты, подтверждённые diff; никаких предположений, секретов, токенов, персональных данных или локальных путей пользователя. Если фактов нет, верни []. Предложения будут pending и не попадут в контекст до подтверждения владельцем.
+
+Последней строкой отчёта добавь отдельную строку ровно в формате:
+{verdict_binding_line(str(item.get('id', '')), str(item.get('review_snapshot_digest', '')))}
+Без совпадения task ID и snapshot вердикт не принимается.
 """
 
 
@@ -1105,7 +1225,12 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
         if item.get("status") != "reviewed":
             return 0
         report = item.get("review_report", "")
-        if re.search(r"\bCHANGES_REQUIRED\b", report, flags=re.IGNORECASE):
+        verdict = parse_bound_verdict(
+            report,
+            task_id=item_id,
+            snapshot_digest=str(item.get("review_snapshot_digest", "")),
+        )
+        if verdict == "CHANGES_REQUIRED":
             cycles = int(item.get("repair_cycles", 0))
             if cycles >= MAX_REPAIR_CYCLES:
                 item["status"] = "changes_required"
@@ -1116,12 +1241,15 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
             item["review_feedback"] = report[:20_000]
             item["repair_cycles"] = cycles + 1
             item["status"] = "planned"
+            _capture_plan_binding(root, item)
             item["error"] = "Запущен ограниченный цикл исправления по замечаниям ревью."
             store.save(item)
             continue
-        if re.search(r"\bINCOMPLETE\b", report, flags=re.IGNORECASE) or not re.search(r"\bAPPROVE\b", report, flags=re.IGNORECASE):
+        if verdict != "APPROVE":
             item["status"] = "review_incomplete"
-            item["error"] = "Ревью не подтвердило APPROVE; нужна ручная проверка."
+            item["error"] = (
+                "Ревью не дало APPROVE с привязкой к задаче и snapshot; нужна ручная проверка."
+            )
             store.save(item)
             return 1
         return 0
@@ -1153,6 +1281,7 @@ def run_full_task(args: argparse.Namespace) -> int:
             item["plan_source"] = source
             item["status"] = "planned"
             item["active_stage"] = ""
+            _capture_plan_binding(root, item)
             store.save(item)
             print(f"План составлен ({source}); разрешённые файлы проверены локально.")
             print("\n" + plan)
@@ -1167,6 +1296,8 @@ def run_full_task(args: argparse.Namespace) -> int:
             elif isinstance(exc, RouterPausedError):
                 current["status"] = "router_paused"
                 current["pause_stage"] = current.get("active_stage") or "plan"
+                if exc.router_error is not None:
+                    current["router_error"] = dict(exc.router_error)
             else:
                 current["status"] = "interrupted"
                 current["interrupted_stage"] = current.get("active_stage") or "plan"
@@ -1205,6 +1336,7 @@ def create_plan(args: argparse.Namespace) -> int:
             item["plan_source"] = source
             item["status"] = "planned"
             item["active_stage"] = ""
+            _capture_plan_binding(root, item)
             store.save(item)
             print(f"План готов. ID задачи: {item['id']} (источник: {source})")
             print("Репозиторий не изменялся на этапе планирования.")
@@ -1219,6 +1351,8 @@ def create_plan(args: argparse.Namespace) -> int:
         elif isinstance(exc, RouterPausedError):
             item["status"] = "router_paused"
             item["pause_stage"] = "plan"
+            if exc.router_error is not None:
+                item["router_error"] = dict(exc.router_error)
         elif isinstance(exc, subprocess.TimeoutExpired):
             item["status"] = "interrupted"
             item["interrupted_stage"] = "plan"
@@ -1243,6 +1377,8 @@ def execute_task(args: argparse.Namespace) -> int:
     allowed_paths = validate_execution_scope(item, root)
     if contains_secret_like_text(item["plan"] + item["request"]):
         raise RuntimeError("В задаче/плане обнаружен текст, похожий на секрет; запуск отменён.")
+    _check_plan_binding(root, item)
+    store.save(item)
     item["status"] = "executing"
     item["active_stage"] = "execute"
     item["allowed_paths"] = allowed_paths
@@ -1259,6 +1395,7 @@ def execute_task(args: argparse.Namespace) -> int:
         item["status"] = "executed"
         item["after_paths"] = git_status_paths(root)
         item["after_hashes"] = hash_dirty_paths(root, item["after_paths"])
+        item["after_snapshot"] = make_snapshot(item["after_paths"], item["after_hashes"])
         baseline = set(item.get("baseline_paths") or [])
         after = set(item["after_paths"])
         item["new_or_changed_paths"] = sorted(after - baseline)
@@ -1307,8 +1444,24 @@ def execute_task(args: argparse.Namespace) -> int:
         else:
             item["status"] = "execution_failed"
             item["pause_stage"] = ""
+        if item.get("status") in {"quota_paused", "router_paused", "interrupted"}:
+            _capture_recovery_snapshot(root, item, "execute", item["status"])
         store.save(item)
         raise
+
+
+def _store_review_memory_proposals(root: Path, item: dict, report: str) -> None:
+    """Persist reviewer suggestions as pending; only the owner can confirm them."""
+    proposals = extract_memory_proposals(report)
+    if not proposals:
+        return
+    try:
+        created = ProjectMemoryStore(root).add_pending_many(proposals, item["id"])
+    except ProjectMemoryError as exc:
+        item["project_memory_proposal_error"] = f"{exc.__class__.__name__}: {str(exc)[:200]}"
+        return
+    item["project_memory_proposals"] = [entry["id"] for entry in created]
+    item["project_memory_proposal_error"] = ""
 
 
 def review_task(args: argparse.Namespace) -> int:
@@ -1325,13 +1478,23 @@ def review_task(args: argparse.Namespace) -> int:
     try:
         current = git_status_paths(root)
         current_hashes = hash_dirty_paths(root, current)
-        if current != item.get("after_paths", []) or current_hashes != item.get("after_hashes", {}):
-            raise RuntimeError("Git status/файлы изменились после execute. Сначала проверь новые изменения; ревью остановлено, чтобы не смешать задачи.")
+        after_snapshot = item.get("after_snapshot")
+        if not isinstance(after_snapshot, dict):
+            after_snapshot = make_snapshot(
+                item.get("after_paths", []), item.get("after_hashes", {})
+            )
+        verify_snapshot(after_snapshot, current, current_hashes, label="execute")
+        item["review_snapshot"] = after_snapshot
+        item["review_snapshot_digest"] = after_snapshot["digest"]
         report, source = generate_review_for_item(root, item, current, reviewer_mode, args.codex_bin, args.timeout)
         item["review_source"] = source
         if contains_secret_like_text(report):
             raise RuntimeError("В ревью обнаружен текст, похожий на секрет; отчёт не сохранён.")
         item["review_report"] = report
+        item["review_verdict"] = parse_bound_verdict(
+            report, task_id=item["id"], snapshot_digest=item["review_snapshot_digest"]
+        ) or "UNBOUND"
+        _store_review_memory_proposals(root, item, report)
         item["status"] = "reviewed"
         item["active_stage"] = ""
         store.save(item)
@@ -1345,6 +1508,8 @@ def review_task(args: argparse.Namespace) -> int:
         elif isinstance(exc, RouterPausedError):
             item["status"] = "router_paused"
             item["pause_stage"] = "review"
+            if exc.router_error is not None:
+                item["router_error"] = dict(exc.router_error)
         elif isinstance(exc, subprocess.TimeoutExpired):
             item["status"] = "interrupted"
             item["interrupted_stage"] = "review"
@@ -1354,6 +1519,8 @@ def review_task(args: argparse.Namespace) -> int:
         else:
             item["status"] = "review_failed"
             item["pause_stage"] = ""
+        if item.get("status") in {"quota_paused", "router_paused", "interrupted"}:
+            _capture_recovery_snapshot(root, item, "review", item["status"])
         store.save(item)
         raise
 
@@ -1434,6 +1601,7 @@ def recover_tasks(args: argparse.Namespace) -> int:
                         item["interrupted_stage"] = stage
                         item["recovery_paths"] = current_paths
                         item["recovery_hashes"] = hash_dirty_paths(root, current_paths)
+                        _capture_recovery_snapshot(root, item, stage, "interrupted")
                         item["error"] = "Процесс был прерван. Перед resume проверяются частичные изменения и исходное состояние."
                         store.save(item)
                         recovered += 1
@@ -1458,10 +1626,10 @@ def resume_task(args: argparse.Namespace) -> int:
         raise RuntimeError("Не удалось определить этап для продолжения.")
 
     current_paths = git_status_paths(root)
-    current_hashes = hash_dirty_paths(root, current_paths)
-    if item.get("status") == "interrupted":
-        if current_paths != item.get("recovery_paths", []) or current_hashes != item.get("recovery_hashes", {}):
-            raise RuntimeError("После recover рабочее состояние изменилось. Автоматическое продолжение остановлено; сначала проверь git status и diff.")
+    _check_resume_snapshot(root, item, stage)
+    expected_plan_hash = item.get("plan_hash")
+    if isinstance(expected_plan_hash, str) and expected_plan_hash != plan_fingerprint(item.get("plan", "")):
+        raise RuntimeError("План изменился после утверждения; resume запрещён.")
     baseline_hashes = item.get("baseline_hashes") or {}
     current_baseline_hashes = hash_dirty_paths(root, list(baseline_hashes))
     changed_baseline = [p for p, digest in baseline_hashes.items() if current_baseline_hashes.get(p) != digest]
@@ -1480,6 +1648,7 @@ def resume_task(args: argparse.Namespace) -> int:
             item["plan_source"] = source
             item["status"] = "planned"
             item["pause_stage"] = ""
+            _capture_plan_binding(root, item)
         elif stage == "execute":
             allowed_paths = validate_execution_scope(item, root)
             baseline = set(item.get("baseline_paths") or [])
@@ -1494,6 +1663,7 @@ def resume_task(args: argparse.Namespace) -> int:
             item["status"] = "executed"
             item["after_paths"] = git_status_paths(root)
             item["after_hashes"] = hash_dirty_paths(root, item["after_paths"])
+            item["after_snapshot"] = make_snapshot(item["after_paths"], item["after_hashes"])
             after = set(item["after_paths"])
             item["new_or_changed_paths"] = sorted(after - baseline)
             item["unexpected_paths"] = sorted(set(item["new_or_changed_paths"]) - set(allowed_paths))
@@ -1504,13 +1674,20 @@ def resume_task(args: argparse.Namespace) -> int:
             item["disappeared_from_status_paths"] = sorted(baseline - after)
             item["pause_stage"] = ""
         else:
-            if item.get("after_paths", []) != current_paths or item.get("after_hashes", {}) != current_hashes:
-                raise RuntimeError("Рабочее состояние отличается от состояния после execute; ревью остановлено.")
             reviewer_mode = item.get("reviewer_mode", "auto")
+            after_snapshot = item.get("after_snapshot") or make_snapshot(
+                item.get("after_paths", []), item.get("after_hashes", {})
+            )
+            item["review_snapshot"] = after_snapshot
+            item["review_snapshot_digest"] = after_snapshot["digest"]
             report, source = generate_review_for_item(root, item, current_paths, reviewer_mode, args.codex_bin, args.timeout)
             if contains_secret_like_text(report):
                 raise RuntimeError("В ревью обнаружен текст, похожий на секрет; отчёт не сохранён.")
             item["review_report"] = report
+            item["review_verdict"] = parse_bound_verdict(
+                report, task_id=item["id"], snapshot_digest=item["review_snapshot_digest"]
+            ) or "UNBOUND"
+            _store_review_memory_proposals(root, item, report)
             item["review_source"] = source
             item["status"] = "reviewed"
             item["pause_stage"] = ""
@@ -1532,12 +1709,16 @@ def resume_task(args: argparse.Namespace) -> int:
             elif isinstance(exc, RouterPausedError):
                 latest["status"] = "router_paused"
                 latest["pause_stage"] = active_stage
+                if exc.router_error is not None:
+                    latest["router_error"] = dict(exc.router_error)
             else:
                 latest["status"] = "interrupted"
                 latest["interrupted_stage"] = active_stage
                 latest["recovery_paths"] = git_status_paths(root)
                 latest["recovery_hashes"] = hash_dirty_paths(root, latest["recovery_paths"])
             latest["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
+            if latest.get("status") in {"quota_paused", "router_paused", "interrupted"}:
+                _capture_recovery_snapshot(root, latest, active_stage, latest["status"])
             store.save(latest)
         raise
 
@@ -1574,21 +1755,35 @@ def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, time
         return float(poll_seconds), reason
 
     if status == "router_paused":
+        router_error = item.get("router_error")
+        if (
+            isinstance(router_error, dict)
+            and router_error.get("schema_version") == 1
+            and router_error.get("code") in {"auth_required", "billing_required"}
+            and router_error.get("retryable") is False
+            and router_error.get("requires_user_action") is True
+        ):
+            return None, (
+                "Router остановлен по HTTP "
+                + str(router_error.get("status"))
+                + "; требуется вмешательство владельца. Watcher не будет повторять запрос."
+            )
         stage = item.get("pause_stage") or item.get("interrupted_stage")
         role = "planner" if stage == "plan" else "reviewer" if stage == "review" else None
         if role is None:
             return None, "Не удалось определить роль Router для возобновления."
         error_text = str(item.get("error", "")).lower()
-        if "ключ не настроен" in error_text or "http 401" in error_text or "http 403" in error_text or "http 404" in error_text:
+        if ("ключ не настроен" in error_text or "http 401" in error_text
+                or "http 402" in error_text or "http 403" in error_text or "http 404" in error_text):
             return None, "Маршрут требует исправления ключа/доступа; watcher не будет повторять запрос автоматически."
         if "внутренний лимит ai team router" in error_text:
             now = datetime.now(timezone.utc)
             next_day = datetime.combine(now.date(), datetime.min.time(), timezone.utc).timestamp() + 86400 + 5
             return max(float(poll_seconds), next_day - time.time()), "Достигнут локальный дневной бюджет Router; ожидание следующего UTC-дня."
         try:
-            from ai_team.router_policy import approved_routes
             from ai_team.router_cooldowns import route_retry_at
-            routes = approved_routes(role)
+            # Same fail-closed route decision as ask/execution; watch never initiates a paid call.
+            routes = free_route_decision(role, "ask", config=None)["routes"]
         except Exception as exc:
             return None, f"Требуется настройка AI Team policy ({exc.__class__.__name__}); watcher остановлен."
         waiting = [
@@ -1609,7 +1804,8 @@ def watch_task(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
     poll_seconds = max(15, min(int(args.poll_seconds), 3600))
-    max_wait_hours = max(0, int(args.max_wait_hours))
+    requested_hours = max(0, int(args.max_wait_hours))
+    max_wait_hours = min(requested_hours or MAX_WATCH_HOURS, MAX_WATCH_HOURS)
     started = time.monotonic()
     terminal = {"reviewed", "changes_required", "review_incomplete", "execution_failed", "review_failed", "plan_failed"}
     try:
@@ -1624,6 +1820,7 @@ def watch_task(args: argparse.Namespace) -> int:
                 item["interrupted_stage"] = stage
                 item["recovery_paths"] = git_status_paths(root)
                 item["recovery_hashes"] = hash_dirty_paths(root, item["recovery_paths"])
+                _capture_recovery_snapshot(root, item, stage, "interrupted")
                 item["error"] = "Предыдущий процесс завершился во время активного этапа; watcher проверит состояние перед продолжением."
                 store.save(item)
                 status = "interrupted"
@@ -1646,6 +1843,11 @@ def watch_task(args: argparse.Namespace) -> int:
                 if delay is None:
                     print(reason)
                     return 2
+                remaining = max_wait_hours * 3600 - (time.monotonic() - started)
+                if remaining <= 0:
+                    print(f"Достигнут предел ожидания {max_wait_hours} ч. Задача сохранена со статусом {status}.")
+                    return 3
+                delay = min(delay, remaining, float(MAX_WATCH_SLEEP_SECONDS))
                 if delay > 0:
                     print(f"Задача {args.id}: {reason} Ожидание {int(delay)} сек.")
                     time.sleep(delay)
@@ -1872,7 +2074,7 @@ def build_parser() -> argparse.ArgumentParser:
     watch = sub.add_parser("watch", help="ждать сброса квот/cooldown и автоматически продолжать одну задачу")
     watch.add_argument("id", help="ID ранее сохранённой задачи")
     watch.add_argument("--poll-seconds", type=int, default=300, help="частота повторной проверки, 15–3600 секунд")
-    watch.add_argument("--max-wait-hours", type=int, default=0, help="максимум ожидания; 0 = без ограничения")
+    watch.add_argument("--max-wait-hours", type=int, default=MAX_WATCH_HOURS, help=f"максимум ожидания, 1–{MAX_WATCH_HOURS} ч; 0 = {MAX_WATCH_HOURS} ч")
     watch.add_argument("--codex-bin", default="codex")
     watch.add_argument("--timeout", type=int, default=3600)
     watch.set_defaults(func=watch_task)
