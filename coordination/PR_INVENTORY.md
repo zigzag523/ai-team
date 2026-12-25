@@ -1,6 +1,6 @@
-# PR Inventory — PRs #46–73 + post-73 records (live as of 2026-12-25T09:50:00Z)
+# PR Inventory — PRs #46–73 + post-73 records (live as of 2026-12-25T10:30:00Z)
 
-This is the full PR ledger for the night task scope plus the post-73 open PRs recorded by the minimal F-05 slice. `state.json` contains the task/ownership records; it does not assert ownership for every historical proposal. All SHAs are live GitHub heads at the time of writing; re-fetch before any action. Open PRs are not part of `main`.
+This is the full PR ledger for the night task scope plus the post-73 coordination PRs. `state.json` contains the task/ownership records; it does not assert ownership for every historical proposal. All SHAs are live GitHub heads at the time of writing; re-fetch before any action. Open PRs are not part of `main`.
 
 | PR | Title / state | Base → HEAD | Files | Author / branch | Task / ownership | Duplicates, dependencies, risks |
 |---|---|---|---|---|---|---|
@@ -33,15 +33,16 @@ This is the full PR ledger for the night task scope plus the post-73 open PRs re
 | #72 | feat(coordinator): autonomous task DAG delegation layer — open | main → `214f4ac13475d30483c1886dbb8c6a66517c255b` | 9 | GPT-5 | `TRACK-PR-072` (frozen/unmerged) | Open, one commit, base main 7c800d5a. Separate from NIGHT-GPT5-MODELS-001 (model manager). |
 | #73 | feat(model): smart provider catalog, quota ledger and FREE-first routing — open | main → `ab6bb28f18c80a6c8767c9c471054dd74c1dc171` | 16 | GPT-5 | `NIGHT-GPT5-MODELS-001` (implementation vehicle) | Open, one commit, base main 7c800d5a. Not part of main; no live availability claim. |
 
-## Post-73 open PRs recorded by the minimal F-05 slice (2026-12-25T09:55:00Z)
+## Post-73 coordination PRs (current, 2026-12-25T10:30:00Z)
 
 | PR | Title / state | Base → HEAD | Files | Author / branch | Task / ownership | Duplicates, dependencies, risks |
 |---|---|---|---|---|---|---|
 | #99 | coordination: refresh registry and extend validator handoff exceptions — open (superseded by #108) | main → `83b11d193ce78627626171f815979f31cf5527b3` | 11 | GPT-1 | `NIGHT-GPT1-COORD-001` (historical) | Historical registry refresh; cumulative predecessor of #108; recorded for history only; do not merge as-is. |
 | #108 | coordination: refresh registry 2026-12-24T1330Z with run results and governance-gap record — open (superseded by #161 split) | main → `faa167247b85f79bfa8321d3e5fc4abf346b0e2b` | 11 | GPT-1 | `NIGHT-GPT1-COORD-001` (historical) | Cumulative registry refresh; superseded by the #161 split (minimal slice + follow-up); do not merge as-is. |
-| #148 | feat(task-control): task_control.py scaffold (superseded) — open | main → `9f994a7c1a2fafe4c092c484cf801c6270a2c5d6` | 2 | executor-1 | `TASK-CONTROL-S1-131` (EXECUTION-PLANNER) | DUPLICATE/SUPERSEDED by canonical PR #149; do not merge; UNSTABLE (3.11 known #124 flake). |
+| #148 | feat(task-control): task_control.py scaffold (superseded) — closed (duplicate of #149) | main → `9f994a7c1a2fafe4c092c484cf801c6270a2c5d6` | 2 | executor-1 | `TASK-CONTROL-S1-131` (EXECUTION-PLANNER) | DUPLICATE/SUPERSEDED by canonical PR #149; closed by GPT-2 2026-12-25T04:17Z; branch retained; do not merge. |
 | #149 | feat(task-control): task_control.py with injectable runner — open | main → `67cd0991c74a0980256a65c0ddd84a034ca2189c` | 2 | executor-2 | `TASK-CONTROL-S1-131` (EXECUTION-PLANNER) | Canonical #131 S1; +1549/−0; size >800 requires ADR-0002 disposition/split before merge. |
-| #183 | e1: minimal F-05 registry/owner slice for #161 (split of #171) — open | main → `b576c3570b87414167277dac8080784f6a5d0026` | 10 | executor-1 | `NIGHT-GPT1-COORD-001` (GPT-1) | Minimal slice; registry record added by follow-up commit (self-record lag, head advances); CI pending (not green); no merge. |
+| #171 | coordination: refresh registry for merge batch, add owner rows and validator coverage (#161) — open (full-registry refresh handoff) | main → `101487e1fbf96d7c183b81d53332ddd26f5ea134` | 11 | executor-1 | `NIGHT-GPT1-COORD-001` (GPT-1) | Broader refresh/split; GPT-2 NEEDS SPLIT + current-base reconciliation (03:36:44Z); +3291/−759; 13 ahead/2 behind main; CONFLICTING; >800; not merge-approved. Minimal slice #183 merged; this PR stays open as the handoff; full-refresh follow-up replaces it; do not discard broader work. |
+| #183 | e1: minimal F-05 registry/owner slice for #161 (split of #171) — merged | main → `af57c876b62fc7a97068460a1261d9d1c6376bf1` | 10 | executor-1 | `NIGHT-GPT1-COORD-001` (GPT-1) | Minimal F-05 slice; squash-merged by GPT-2/merge-gate 2026-12-25T04:10:52Z as `41af1785`; validator 0/8, 35 coordination tests, full suite 1177/433 at head; no source edits. |
 
 ## Key findings
 
@@ -49,7 +50,7 @@ This is the full PR ledger for the night task scope plus the post-73 open PRs re
 - **PR #61 is closed/unmerged** and superseded by open PR #62 (same P1-D Skills v2 scope); #61 must not be used as a merge target.
 - **PR #48 was stacked on #43**, then retargeted to main and merged; its historical Orchestrator hunk is separate from the frozen PR #43 hunk.
 - **PR #70–73 are separate one-commit branches** from main `7c800d5a`; none is part of main. They are frozen for GPT-2 review.
-- **PR #55/#56 are merged** and are the newest main commits (05:16:06Z / 05:48:49Z); main is `7c800d5a`.
+- **PR #55/#56 are merged** historical baselines; main advanced to `41af1785` after PR #183 (2026-12-25T04:10:52Z).
 - **Stale-base risk:** PRs #25/#26 are based on `integration/validate-pr23-pr24` and 147 commits behind main; they are read-only triage only.
 
 ## Refresh rule

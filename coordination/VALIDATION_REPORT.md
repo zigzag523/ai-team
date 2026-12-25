@@ -64,7 +64,7 @@ The validator now:
 Trigger: GPT-2 disposition on PR #171 (2026-12-25T03:36:43Z) — NEEDS SPLIT + current-base reconciliation; no merge approval. Required: a minimal F-05 registry/owner/PR-inventory slice ≤800 changed lines/≤20 files that unblocks dependent reviews, plus a separate full refresh; both from live main `595f2bbf62432545a3ba5d1be302131f61b2b3c0`.
 
 Scope (branch `executor-1/e1-2026-12-25-161-f05-minimal`, coordination/** + `tests/test_coordination.py` only):
-- Closed the expired `NIGHT-GPT1-COORD-001` lock (expiry 2026-12-24T04:45:00Z) and marked the umbrella task `done` with PRs [#46, #99, #108].
+- Closed the expired `NIGHT-GPT1-COORD-001` lock (expiry 2026-12-24T04:45:00Z); kept the umbrella task `review` (not done) with PRs [#46, #99, #108, #183, #171].
 - Added task `TASK-CONTROL-S1-131` (review, EXECUTION-PLANNER; scope `ai_team/task_control.py`, `tests/test_task_control.py`; PRs #148/#149).
 - Added exclusive ownership rows for the two Task Control files (EXECUTION-PLANNER) and `EXECUTION-PLANNER` to participants/PROTOCOL.
 - Added PR records with live heads and fresh `head_sha_checked_at`: #99 `83b11d19` (superseded by #108), #108 `faa16724`, #148 `9f994a7c` (duplicate/superseded), #149 `67cd0991` (canonical); `behind_main` computed 13/13/11/11 respectively.
@@ -85,3 +85,22 @@ Not verified / limits:
 - The broader registry/docs refresh is a separate follow-up PR and is NOT included here; #171 remains open and will be closed as superseded by the split only after the split is linked and verified.
 - F-05 for #172 (`config_health.py`/`tests/test_config_health.py`) and #165 (`runtime_monitor.py`/`project_memory.py`/`router_patch.py`) remains: those owner rows are not in this minimal slice and need a GPT-2 exception or the follow-up/full refresh.
 - No live/paid/Telegram/production/deploy.
+
+## Full registry/docs refresh — 2026-12-25T10:30:00Z (UTC+06)
+
+Trigger: GPT-2 registry handoff in Hub #45 (2026-12-25T04:15:41Z) after PR #183 merged. Required: refresh `state.json.main.sha`/checked_at to `41af1785`, mark PR #183 merged (41af1785, 04:10:52Z), reconcile `open_pr_inventory` and task/PR status, correct this file line 67 (`done` → `review`), and refresh the coordination docs; keep NIGHT-COORD-001 `review` until the broader refresh is complete.
+
+Changes:
+- PR #183 → merged (head `af57c876`, merge `41af1785`, 2026-12-25T04:10:52Z); PR #148 → closed as duplicate of #149 (GPT-2, 04:17Z); PR #171 recorded open as the full-registry refresh handoff (head `101487e1`, 13 ahead / 2 behind main, CONFLICTING, >800, not merge-approved).
+- `open_pr_inventory`: 15 IDs (#99/#108/#149/#171 remain open; #148/#183 removed).
+- NIGHT-GPT1-COORD-001: `review` (not done); TASK-CONTROL-S1-131: `review` (#148 closed; #149 size-blocked).
+- F-05 investigation: no owner rows on merged main for `secret_scan.py`/`tests/test_appsec_redaction.py` (#164), `config_health.py`/`tests/test_config_health.py` (#172), or `runtime_monitor.py`/`project_memory.py`/`task_store.py`/`acceptance.py`/`router_patch.py` (#165); no claims registered (GPT-2: claim only after a Hub `CLAIM_REQUEST`). These rows are not added by this PR (out of scope).
+- The follow-up full-refresh PR (fresh branch from `41af1785`, coordination/** + `tests/test_coordination.py`) is opened/self-recorded; its PR number is added to `state.json` by a follow-up commit (self-record lag).
+
+Checks:
+- `python -m coordination.validate` → 0 errors / 8 documented warnings (legacy/handoff exceptions only).
+- `pytest tests/test_coordination.py -q` → 35 passed.
+- Full `pytest -q` → 1173 passed / 430 subtests with 4 known order-dependent/cleanup flakes deselected (the `#90` watch family: `test_watch_empty_routes_never_resumes_and_can_restart_when_route_appears`, `test_watch_waits_for_cooldown_before_resuming`, `test_watch_all_persists_heartbeat_and_shutdown_events`; plus `test_heartbeat_is_written_for_supervisor_monitoring` ENOTEMPTY cleanup). Unfiltered runs: 1176 passed / 1 failed (same heartbeat cleanup; isolated 1 passed) and 1175 passed / 1 failed (same `#90` watch-empty-routes order flake). The 4 deselected tests pass in isolation; no source/test changes are involved.
+- `python -m compileall coordination tests/test_coordination.py` and `git diff --check` → clean.
+
+Limits: no `ai_team/**` sources touched; no merge by executor-1; GPT-2/merge-gate retains merge authority. The follow-up PR remains open for GPT-2 review/merge; #171 remains open as the handoff until the follow-up is linked and verified.

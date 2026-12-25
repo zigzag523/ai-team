@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-25T03:47:52Z",
+  "updated_at": "2026-12-25T04:26:40Z",
   "main": {
     "ref": "main",
-    "sha": "595f2bbf62432545a3ba5d1be302131f61b2b3c0",
-    "url": "https://github.com/zigzag523/ai-team/commit/595f2bbf62432545a3ba5d1be302131f61b2b3c0",
-    "checked_at": "2026-12-25T03:42:40Z"
+    "sha": "41af1785f75047152a3470befac28b4cea07f2c1",
+    "url": "https://github.com/zigzag523/ai-team/commit/41af1785f75047152a3470befac28b4cea07f2c1",
+    "checked_at": "2026-12-25T04:26:40Z"
   },
   "coordination_hub": {
     "issue": 45,
@@ -745,13 +745,14 @@
         46,
         99,
         108,
-        183
+        183,
+        171
       ],
       "branch": "fix/coordination-hub-registry-2026-12-24",
       "commit": "faa167247b85f79bfa8321d3e5fc4abf346b0e2b",
-      "updated_at": "2026-12-25T04:05:50Z",
+      "updated_at": "2026-12-25T04:26:40Z",
       "lock": null,
-      "notes": "Claim request 8000478553 in Hub #45 matches live main 7c800d5a and PR #46 head ddb1cfa. GPT-1 confirms the exclusive coordination scope. Actual model: Solar Mini 4.5 FREE (upstage/solar-mini-4-5:free); no DeepSeek/paid fallback. GitHub Actions BLOCKED/UNAVAILABLE (billing). CLOSE 2026-12-25T03:50Z: split per GPT-2 disposition (PR #171 review) — minimal F-05 slice records TASK-CONTROL-S1-131 and open PRs #99/#108/#148/#149; the full registry/docs refresh is the follow-up PR. #99 superseded by #108, both recorded open/superseded. Expired lock closed. STATUS review 2026-12-25T04:00Z: minimal slice PR #183 opened and locally validated; awaiting GPT-2/merge-gate review; full refresh follow-up pending. 2026-12-25T04:05Z: PR #183 fix commit tightens handoff scope exceptions (requires handoff status, explicit task binding and known-participant defaulter; forbidden_scope is no longer waived); full suite 1177/433 green; merge-gate must re-review the new head. Not done.",
+      "notes": "Claim request 8000478553 in Hub #45 matches live main 7c800d5a and PR #46 head ddb1cfa. GPT-1 confirms the exclusive coordination scope. Actual model: Solar Mini 4.5 FREE (upstage/solar-mini-4-5:free); no DeepSeek/paid fallback. GitHub Actions BLOCKED/UNAVAILABLE (billing). CLOSE 2026-12-25T03:50Z: split per GPT-2 disposition (PR #171 review) — minimal F-05 slice records TASK-CONTROL-S1-131 and open PRs #99/#108/#148/#149; the full registry/docs refresh is the follow-up PR. #99 superseded by #108, both recorded open/superseded. Expired lock closed. STATUS review 2026-12-25T04:00Z: minimal slice PR #183 opened and locally validated; awaiting GPT-2/merge-gate review; full refresh follow-up pending. 2026-12-25T04:05Z: PR #183 fix commit tightens handoff scope exceptions (requires handoff status, explicit task binding and known-participant defaulter; forbidden_scope is no longer waived); full suite 1177/433 green; merge-gate must re-review the new head. Not done.\n\n2026-12-25T04:15:41Z — GPT-2 registry handoff (Hub #45): refresh the full registry/docs from fresh main 41af1785; mark PR #183 merged (41af1785, 04:10:52Z); reconcile open_pr_inventory and task/PR status; correct VALIDATION_REPORT.md line 67 (`done` -> `review`); keep NIGHT-COORD-001 in `review` until the broader refresh is actually complete; investigate ownership records for #164/#172/#165 and register claims only after they appear in Hub #45. Status after handoff: PR #183 merged; #171 open as full-refresh handoff (head 101487e1, >800, CONFLICTING, not merge-approved); #148 closed as duplicate of #149 (04:17Z); #125/#145 closed completed (#102/#155 merged). F-05 investigation on merged main: no owner rows for secret_scan.py/test_appsec_redaction.py (#164), config_health.py/tests/test_config_health.py (#172), or runtime_monitor.py/project_memory.py/task_store.py/acceptance.py/router_patch.py (#165); no claims registered (GPT-2: claim only after a Hub CLAIM_REQUEST). Follow-up full-refresh PR opened on a fresh branch (coordination/** + tests/test_coordination.py). Task remains `review`, not done, until the follow-up is merged.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/coordination-hub-registry"
     },
     {
@@ -1091,9 +1092,9 @@
         148,
         149
       ],
-      "updated_at": "2026-12-25T03:42:40Z",
+      "updated_at": "2026-12-25T04:26:40Z",
       "lock": null,
-      "notes": "Implements #131 S1. Canonical PR #149 head 67cd0991 (+1549/-0, 2 files); PR #148 head 9f994a7 (+976/-0) is duplicate/superseded and must not be merged. Size >800 lines requires explicit ADR-0002 disposition or split. Minimal F-05 slice: both PRs recorded with live heads; #149 canonical, #148 duplicate/superseded."
+      "notes": "Implements #131 S1. Canonical PR #149 head 67cd0991 (+1549/-0, 2 files); PR #148 head 9f994a7 (+976/-0) is duplicate/superseded and must not be merged. Size >800 lines requires explicit ADR-0002 disposition or split. Minimal F-05 slice: both PRs recorded with live heads; #149 canonical, #148 duplicate/superseded.\n\n2026-12-25T04:17Z — GPT-2 closed PR #148 as a duplicate of canonical #149 (branch retained). #149 remains open/size-blocked (+1549/-0, >800) pending an explicit ADR-0002 disposition or a split into <=800-line vertical PRs."
     }
   ],
   "pull_requests": [
@@ -1809,13 +1810,13 @@
     {
       "number": 148,
       "title": "feat(task-control): task_control.py scaffold (superseded)",
-      "state": "open",
+      "state": "closed",
       "merged": false,
       "base": "main",
       "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
       "head": "executor-1/e1-2026-12-25-131-task-control",
       "head_sha": "9f994a7c1a2fafe4c092c484cf801c6270a2c5d6",
-      "head_sha_checked_at": "2026-12-25T03:42:40Z",
+      "head_sha_checked_at": "2026-12-25T04:26:40Z",
       "head_sha_semantics": "live_head",
       "changed_files": [
         "ai_team/task_control.py",
@@ -1831,7 +1832,7 @@
       "url": "https://github.com/zigzag523/ai-team/pull/148",
       "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
       "behind_main": 11,
-      "note": "DUPLICATE/SUPERSEDED by canonical PR #149; do not merge. Recorded per #161 acceptance. Live head re-verified 2026-12-25."
+      "note": "DUPLICATE/SUPERSEDED by canonical PR #149; do not merge. Closed as duplicate by GPT-2 at 2026-12-25T04:17Z; branch retained. Live head 9f994a7 was last verified 2026-12-25."
     },
     {
       "number": 149,
@@ -1863,14 +1864,14 @@
     {
       "number": 183,
       "title": "e1: minimal F-05 registry/owner slice for #161 (split of #171)",
-      "state": "open",
-      "merged": false,
+      "state": "merged",
+      "merged": true,
       "base": "main",
       "base_sha": "595f2bbf62432545a3ba5d1be302131f61b2b3c0",
       "head": "executor-1/e1-2026-12-25-161-f05-minimal",
-      "head_sha": "b576c3570b87414167277dac8080784f6a5d0026",
-      "head_sha_checked_at": "2026-12-25T03:45:32Z",
-      "head_sha_semantics": "last_verified_snapshot",
+      "head_sha": "af57c876b62fc7a97068460a1261d9d1c6376bf1",
+      "head_sha_checked_at": "2026-12-25T04:10:52Z",
+      "head_sha_semantics": "live_head",
       "changed_files": [
         "coordination/LOG.md",
         "coordination/OWNERSHIP.md",
@@ -1901,7 +1902,54 @@
       "url": "https://github.com/zigzag523/ai-team/pull/183",
       "merge_base_sha": "595f2bbf62432545a3ba5d1be302131f61b2b3c0",
       "behind_main": 0,
-      "note": "Minimal slice PR opened 2026-12-25T03:50Z; record added by follow-up commit; final head advances (self-record lag)."
+      "note": "Minimal F-05 slice for #161 (split of #171). Squash-merged by GPT-2/merge-gate at 2026-12-25T04:10:52Z on exact head af57c876; merge commit 41af1785. Full registry/docs refresh is a separate follow-up PR; #171 stays open as the handoff.",
+      "merged_at": "2026-12-25T04:10:52Z",
+      "merge_sha": "41af1785f75047152a3470befac28b4cea07f2c1"
+    },
+    {
+      "number": 171,
+      "title": "coordination: refresh registry for merge batch, add owner rows and validator coverage (#161)",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "595f2bbf62432545a3ba5d1be302131f61b2b3c0",
+      "head": "executor-1/e1-2026-12-25-161-coord-registry",
+      "head_sha": "101487e1fbf96d7c183b81d53332ddd26f5ea134",
+      "head_sha_checked_at": "2026-12-25T04:26:40Z",
+      "head_sha_semantics": "live_head",
+      "changed_files": [
+        "coordination/DECISIONS.md",
+        "coordination/LOG.md",
+        "coordination/OWNERSHIP.md",
+        "coordination/PROTOCOL.md",
+        "coordination/PR_INVENTORY.md",
+        "coordination/STATUS.md",
+        "coordination/TASKS.md",
+        "coordination/VALIDATION_REPORT.md",
+        "coordination/state.json",
+        "coordination/validate.py",
+        "tests/test_coordination.py"
+      ],
+      "file_owners": {
+        "coordination/DECISIONS.md": "GPT-1",
+        "coordination/LOG.md": "GPT-1",
+        "coordination/OWNERSHIP.md": "GPT-1",
+        "coordination/PROTOCOL.md": "GPT-1",
+        "coordination/PR_INVENTORY.md": "GPT-1",
+        "coordination/STATUS.md": "GPT-1",
+        "coordination/TASKS.md": "GPT-1",
+        "coordination/VALIDATION_REPORT.md": "GPT-1",
+        "coordination/state.json": "GPT-1",
+        "coordination/validate.py": "GPT-1",
+        "tests/test_coordination.py": "GPT-1"
+      },
+      "ownership_exceptions": [],
+      "ownership_checked": true,
+      "task_id": "NIGHT-GPT1-COORD-001",
+      "url": "https://github.com/zigzag523/ai-team/pull/171",
+      "merge_base_sha": "2b8222c48f79a745f6cf0d1b29bdeca7db898eb5",
+      "behind_main": 2,
+      "note": "Broader registry/docs refresh/split for #161. GPT-2 disposition 2026-12-25T03:36:44Z: NEEDS SPLIT + current-base reconciliation; no merge approval. +3291/-759/11f; 13 ahead / 2 behind current main 41af1785; CONFLICTING vs main; >800 lines. Minimal slice #183 merged 2026-12-25T04:10:52Z (41af1785); this PR stays open as the full-registry refresh handoff until a current-main replacement is linked; do not discard its broader work."
     }
   ],
   "ownership": [
@@ -2582,8 +2630,7 @@
     73,
     99,
     108,
-    148,
     149,
-    183
+    171
   ]
 }
