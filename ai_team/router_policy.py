@@ -152,12 +152,23 @@ def approved_paid_routes(role: str, config: dict[str, Any] | None = None) -> lis
 def approved_routes_for_role(
     role: str, config: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
-    """Combine the free policy allow-list with explicitly approved paid role routes."""
-    routes: list[dict[str, str]] = []
-    try:
-        routes.extend(approved_routes(role))
-    except RouterPolicyError:
-        pass
+    """Combine the free policy allow-list with explicitly approved paid role routes.
+
+    FREE_FIRST requires a missing or invalid free policy to be a hard error: it
+    must never silently fall back to paid routes. A valid policy that simply
+    has no free route for the role may still be completed with explicitly
+    approved paid routes when the role is paid-enabled.
+    """
+    policy_file = policy_path()
+    if not policy_file.exists():
+        raise RouterPolicyError(
+            f"Файл AI Team policy не найден: {policy_file}. "
+            "Бесплатная policy обязана быть явно настроена; платный fallback не применяется."
+        )
+    # load_policy is strict: corrupt/forbidden/invalid content raises instead
+    # of being swallowed and replaced by a paid-only list.
+    policy = load_policy()
+    routes = [dict(route) for route in policy["router_free_routes"].get(role, [])]
     routes.extend(approved_paid_routes(role, config))
     result: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
