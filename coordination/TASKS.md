@@ -2,37 +2,37 @@
 
 Canonical machine-readable records: [state.json](state.json). This page is the human-readable board; the validator checks that every task ID appears here.
 
-Statuses: `backlog`, `ready`, `in_progress`, `blocked`, `review`, `done`. A lock is valid only when confirmed by GPT-1 or GPT-2 and recorded with an expiry. A task in `review` is not complete until the required independent checks/review finish.
+Statuses: `backlog`, `ready`, `in_progress`, `blocked`, `review`, `done`. A lock is valid only when confirmed by chief-planner and recorded with an expiry. A task in `review` is not complete until the required independent checks/review finish.
 
 Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45).
 
 ### COORD-001 — Implement GitHub coordination hub, records and validator
 
-- **Priority / assignee / status:** P1 / GPT-1 / `review`
-- **Expected result:** Maintain the shared coordination source of truth, validated task scope/ownership/PR links and mandatory exchange protocol; submitted for independent GPT-2 review.
+- **Priority / assignee / status:** P1 / chief-planner / `review`
+- **Expected result:** Maintain the shared coordination source of truth, validated task scope/ownership/PR links and mandatory exchange protocol; submitted for independent merge-gate review.
 - **Allowed scope:** `coordination/**`, `tests/test_coordination.py`, `AGENTS.md`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `llm_router.py`, `ai_team/dispatcher.py`
 - **Dependencies:** —
 - **Branch / last verified commit / PR:** [`feature/coordination-hub`](https://github.com/zigzag523/ai-team/tree/feature/coordination-hub) / [`8f743528c1e992b8bf74e0cbe3f62641211fa894`](https://github.com/zigzag523/ai-team/commit/8f743528c1e992b8bf74e0cbe3f62641211fa894) / [#46](https://github.com/zigzag523/ai-team/pull/46)
-- **Last verified:** 2026-12-23T17:04:00Z; COORD-001 remains `review`, while `NIGHT-GPT1-COORD-001` holds the active GPT-1 lock for this registry repair.
+- **Last verified:** 2026-12-23T17:04:00Z; COORD-001 remains `review`, while `NIGHT-COORD-001` holds the active chief-planner lock for this registry repair.
 
 > PR #46 SHA `8f743528c1e992b8bf74e0cbe3f62641211fa894` was observed on GitHub at `2026-12-23T17:04:00Z` UTC. This final registry commit advances PR #46, so this is a last-verified pre-update snapshot, not a self-referential promise. The earlier `ddb1cfad` observation at 16:50:00Z was the previous refresh. The worktree is available; the local checks were run and passed (see STATUS.md). No merge.
 
 ### RECOVERY-042 — Finish execute-stage Router recovery PR #42
 
-- **Priority / assignee / status:** P1 / ARENA-1 / `review`
-- **Expected result:** Submit the completed execute-stage snapshot/resume and watch/cooldown changes in PR #42 for independent review. Orchestrator ownership is released; Arena-1 retains Dispatcher and the three PR #42 test files.
+- **Priority / assignee / status:** P1 / executor-1 / `review`
+- **Expected result:** Submit the completed execute-stage snapshot/resume and watch/cooldown changes in PR #42 for independent review. Orchestrator ownership is released; executor-1 retains Dispatcher and the three PR #42 test files.
 - **Allowed scope:** `ai_team/dispatcher.py`, `tests/test_ai_team_orchestrator.py`, `tests/test_autonomy3_dispatcher.py`, `tests/test_free_router_guardrails.py`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/skills.py`, `tests/test_skills.py`, `skills/**`
 - **Dependencies:** —
 - **Branch / commit / PR:** `arena/e92cdc42-ai-team` / [`8227fa8fb7b6`](https://github.com/zigzag523/ai-team/commit/8227fa8fb7b66492d49d0bb427379555eea15b37) / [#42](https://github.com/zigzag523/ai-team/pull/42)
 - **Last updated:** 2026-12-21T17:07:03Z; lock released (review pending).
 
-> Arena-1's PR #42 report records Python 3.11, pytest 985 passed / 161 subtests, health check and `git diff --check` successful. GitHub Actions did not execute jobs because of account billing/spending-limit annotations. No repository-local checks were rerun in this session.
+> executor-1's PR #42 report records Python 3.11, pytest 985 passed / 161 subtests, health check and `git diff --check` successful. GitHub Actions did not execute jobs because of account billing/spending-limit annotations. No repository-local checks were rerun in this session.
 
 ### SKILLS-043 — Complete Skills PR #43 within owned files
 
-- **Priority / assignee / status:** P1 / ARENA-2 / `review`
+- **Priority / assignee / status:** P1 / executor-2 / `review`
 - **Expected result:** Submit the data-only Skills implementation and regression tests in PR #43 for independent review; the role allow-list is already implemented. The pre-existing Orchestrator hunk remains frozen.
 - **Allowed scope:** `ai_team/skills.py`, `tests/test_skills.py`, `skills/**`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`
@@ -40,11 +40,11 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 - **Branch / commit / PR:** `arena/f0f0314a-ai-team` / [`8ab01c5132d9`](https://github.com/zigzag523/ai-team/commit/8ab01c5132d98630a30819da6728242cc9658217) / [#43](https://github.com/zigzag523/ai-team/pull/43)
 - **Last updated:** 2026-12-21T17:07:03Z; lock released (review pending).
 
-> Allow-list confirmed in commit [`8ab01c5132d98630a30819da6728242cc9658217`](https://github.com/zigzag523/ai-team/commit/8ab01c5132d98630a30819da6728242cc9658217). GPT-2's D-0004 grants a separate scoped change to Arena-2 only under SKILLS-TESTER-001; it does not unfreeze the PR #43 Orchestrator hunk.
+> Allow-list confirmed in commit [`8ab01c5132d98630a30819da6728242cc9658217`](https://github.com/zigzag523/ai-team/commit/8ab01c5132d98630a30819da6728242cc9658217). merge-gate's D-0004 grants a separate scoped change to executor-2 only under SKILLS-TESTER-001; it does not unfreeze the PR #43 Orchestrator hunk.
 
 ### PROVIDER-25-PORT — Triage Provider Platform PR #25 against current main
 
-- **Priority / assignee / status:** P1 / GPT-1 / `blocked`
+- **Priority / assignee / status:** P1 / chief-planner / `blocked`
 - **Expected result:** Select only missing, still-valid Provider Platform changes from PR #25; do not count its old-base implementation as main or create duplicate work.
 - **Allowed scope:** `coordination/TASKS.md`
 - **Forbidden scope:** `llm_router.py`, `ai_team/dispatcher.py`, `.codex/tools/ai_team_orchestrator.py`, `ai_team/provider_platform.py`, `tests/test_provider_platform_security.py`
@@ -52,11 +52,11 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 - **Branch / commit / PR:** `fix/provider-transport-billing-safety` / [`24324e5e7568`](https://github.com/zigzag523/ai-team/commit/24324e5e7568f71e3dac863055dd2993e0a4f14b) / [#25](https://github.com/zigzag523/ai-team/pull/25)
 - **Last updated:** 2026-12-21T16:44:00Z; not claimed
 
-> Open PR based on integration/validate-pr23-pr24; compare shows diverged from main and 147 commits behind. Review/integration only; no source ownership transfer yet. GPT-1's assigned work is read-only triage; editing the Provider Platform/Router source and test files remains prohibited by ownership.
+> Open PR based on integration/validate-pr23-pr24; compare shows diverged from main and 147 commits behind. Review/integration only; no source ownership transfer yet. chief-planner's assigned work is read-only triage; editing the Provider Platform/Router source and test files remains prohibited by ownership.
 
 ### ROUTER-26-PORT — Triage Router PR #26 against current main
 
-- **Priority / assignee / status:** P1 / GPT-1 / `blocked`
+- **Priority / assignee / status:** P1 / chief-planner / `blocked`
 - **Expected result:** Compare existing Router changes with current main, preserve already-present behavior, and define a safe non-duplicating carry-forward plan.
 - **Allowed scope:** `coordination/TASKS.md`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`, `ai_team/router_cooldowns.py`, `tests/test_universal_router.py`, `tests/test_llm_router_usage.py`, `tests/test_router_reliability.py`
@@ -64,11 +64,11 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 - **Branch / commit / PR:** `fix/router-policy-budget-safety` / [`7b8eed8c5c48`](https://github.com/zigzag523/ai-team/commit/7b8eed8c5c48414a32ed5d2ced26addd99a7490c) / [#26](https://github.com/zigzag523/ai-team/pull/26)
 - **Last updated:** 2026-12-21T16:44:00Z; not claimed
 
-> Open PR based on integration/validate-pr23-pr24; diverged from main and 147 commits behind. No blind merge or wholesale cherry-pick. GPT-1's assigned work is read-only triage; editing the Provider Platform/Router source and test files remains prohibited by ownership.
+> Open PR based on integration/validate-pr23-pr24; diverged from main and 147 commits behind. No blind merge or wholesale cherry-pick. chief-planner's assigned work is read-only triage; editing the Provider Platform/Router source and test files remains prohibited by ownership.
 
 ### RTR-02 — Reject dynamic routes with connection_state=unavailable
 
-- **Priority / assignee / status:** P1 / GPT-3 / `ready`
+- **Priority / assignee / status:** P1 / router-planner / `ready`
 - **Expected result:** Fail closed during route eligibility and dispatch revalidation; prove that unavailable provider/model state never reaches the transport opener.
 - **Allowed scope:** `llm_router.py`
 - **Forbidden scope:** `tests/test_universal_router.py`, `tests/test_llm_router_usage.py`, `ai_team/dispatcher.py`
@@ -80,7 +80,7 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 
 ### RTR-03 — Verify role allow-list enforcement and close only a reproducible gap
 
-- **Priority / assignee / status:** P2 / GPT-3 / `done`
+- **Priority / assignee / status:** P2 / router-planner / `done`
 - **Expected result:** Verify role values fail closed at ModelRouter.generate and config load; add code only if a reproducible bypass is found.
 - **Allowed scope:** `llm_router.py`
 - **Forbidden scope:** `tests/test_universal_router.py`
@@ -92,7 +92,7 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 
 ### RTR-05 — Apply finite USD validation to every settlement path
 
-- **Priority / assignee / status:** P1 / GPT-3 / `ready`
+- **Priority / assignee / status:** P1 / router-planner / `ready`
 - **Expected result:** Use the shared bounded non-negative USD validator for actual_cost_usd in BudgetLedger.settle; reject bool, negative, NaN, infinity and values above MAX_USD_VALUE.
 - **Allowed scope:** `llm_router.py`
 - **Forbidden scope:** `tests/test_llm_router_usage.py`, `tests/test_universal_router.py`
@@ -104,7 +104,7 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 
 ### RTR-07 — Release budget reservations only for provably not-sent requests
 
-- **Priority / assignee / status:** P1 / GPT-3 / `ready`
+- **Priority / assignee / status:** P1 / router-planner / `ready`
 - **Expected result:** Wire BudgetLedger.release into the correct not-sent path; never release on uncertain/sent errors; ensure tokens, money and request count are restored exactly once.
 - **Allowed scope:** `llm_router.py`
 - **Forbidden scope:** `tests/test_llm_router_usage.py`, `tests/test_universal_router.py`
@@ -116,7 +116,7 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 
 ### RTR-QA-001 — Add Router regression tests for RTR-02/03/05/07
 
-- **Priority / assignee / status:** P1 / GPT-4 / `ready`
+- **Priority / assignee / status:** P1 / bug-hunter / `ready`
 - **Expected result:** Add boundary/regression tests including unavailable/no transport, allowed and denied roles, financial settlement boundaries, idempotent not-sent release, and preservation for uncertain requests.
 - **Allowed scope:** `tests/test_universal_router.py`, `tests/test_llm_router_usage.py`, `tests/test_router_reliability.py`
 - **Forbidden scope:** `llm_router.py`, `ai_team/dispatcher.py`, `.codex/tools/ai_team_orchestrator.py`
@@ -124,119 +124,119 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 - **Branch / commit / PR:** — / — / —
 - **Last updated:** 2026-12-21T16:30:48Z; not claimed
 
-> Test-only ownership. Any required production-code change must be handed to GPT-3.
+> Test-only ownership. Any required production-code change must be handed to router-planner.
 
 ### TERMUX-A-01 — Require validated configuration before start
 
-- **Priority / assignee / status:** P1 / GPT-6 / `in_progress`
+- **Priority / assignee / status:** P1 / executor-2 / `in_progress`
 - **Expected result:** Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.
 - **Allowed scope:** `scripts/termux/**`, `scripts/health_check.py`, `tests/test_completion_regressions.py`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-22T03:30:00Z; lock GPT-6, confirmed by GPT-1, expires 2026-12-23T03:30:00Z.
+- **Last updated:** 2026-12-22T03:30:00Z; lock executor-2, confirmed by chief-planner, expires 2026-12-23T03:30:00Z.
 
 > Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken.
 
 ### TERMUX-A-02 — Report setup/installation failures accurately
 
-- **Priority / assignee / status:** P1 / GPT-6 / `in_progress`
+- **Priority / assignee / status:** P1 / executor-2 / `in_progress`
 - **Expected result:** Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.
 - **Allowed scope:** `scripts/termux/**`, `scripts/health_check.py`, `tests/test_completion_regressions.py`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-22T03:30:00Z; lock GPT-6, confirmed by GPT-1, expires 2026-12-23T03:30:00Z.
+- **Last updated:** 2026-12-22T03:30:00Z; lock executor-2, confirmed by chief-planner, expires 2026-12-23T03:30:00Z.
 
 > Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken.
 
 ### TERMUX-A-03 — Detect and report a hung/stale process
 
-- **Priority / assignee / status:** P1 / GPT-6 / `in_progress`
+- **Priority / assignee / status:** P1 / executor-2 / `in_progress`
 - **Expected result:** Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.
 - **Allowed scope:** `scripts/termux/**`, `scripts/health_check.py`, `tests/test_completion_regressions.py`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-22T03:30:00Z; lock GPT-6, confirmed by GPT-1, expires 2026-12-23T03:30:00Z.
+- **Last updated:** 2026-12-22T03:30:00Z; lock executor-2, confirmed by chief-planner, expires 2026-12-23T03:30:00Z.
 
 > Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken.
 
 ### TERMUX-A-04 — Make doctor checks match actual readiness
 
-- **Priority / assignee / status:** P1 / GPT-6 / `in_progress`
+- **Priority / assignee / status:** P1 / executor-2 / `in_progress`
 - **Expected result:** Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.
 - **Allowed scope:** `scripts/termux/**`, `scripts/health_check.py`, `tests/test_completion_regressions.py`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-22T03:30:00Z; lock GPT-6, confirmed by GPT-1, expires 2026-12-23T03:30:00Z.
+- **Last updated:** 2026-12-22T03:30:00Z; lock executor-2, confirmed by chief-planner, expires 2026-12-23T03:30:00Z.
 
 > Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken.
 
 ### TERMUX-A-05 — Return correct Boot hook exit status
 
-- **Priority / assignee / status:** P1 / GPT-6 / `in_progress`
+- **Priority / assignee / status:** P1 / executor-2 / `in_progress`
 - **Expected result:** Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.
 - **Allowed scope:** `scripts/termux/**`, `scripts/health_check.py`, `tests/test_completion_regressions.py`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-22T03:30:00Z; lock GPT-6, confirmed by GPT-1, expires 2026-12-23T03:30:00Z.
+- **Last updated:** 2026-12-22T03:30:00Z; lock executor-2, confirmed by chief-planner, expires 2026-12-23T03:30:00Z.
 
 > Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken.
 
 ### TERMUX-A-06 — Wait for and verify application readiness
 
-- **Priority / assignee / status:** P1 / GPT-6 / `in_progress`
+- **Priority / assignee / status:** P1 / executor-2 / `in_progress`
 - **Expected result:** Recheck the merged PR #37/#38 implementation for this specific behavior; implement only a reproducible remaining defect and add an offline regression test.
 - **Allowed scope:** `scripts/termux/**`, `scripts/health_check.py`, `tests/test_completion_regressions.py`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `llm_router.py`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-22T03:30:00Z; lock GPT-6, confirmed by GPT-1, expires 2026-12-23T03:30:00Z.
+- **Last updated:** 2026-12-22T03:30:00Z; lock executor-2, confirmed by chief-planner, expires 2026-12-23T03:30:00Z.
 
 > Historical Termux setup/doctor work exists in merged #37/#38. This task is verify-and-fix, not a claim that the earlier work is broken.
 
 ### AUT-RESULT-001 — Implement standalone Agent Result Contract
 
-- **Priority / assignee / status:** P1 / GPT-5 / `in_progress`
+- **Priority / assignee / status:** P1 / executor-1 / `in_progress`
 - **Expected result:** Define a standalone typed, versioned, strictly validated result contract for success/partial/error/retry/wait/blocked/needs_approval, with safe serialization and bounded transitions; no shared lifecycle integration.
 - **Allowed scope:** `ai_team/agent_result.py`, `tests/test_agent_result.py`
 - **Forbidden scope:** `ai_team/dispatcher.py`, `ai_team/supervisor.py`, `.codex/tools/ai_team_orchestrator.py`, shared lifecycle/TaskStore files, Router/Budget/Policy files, `coordination/**`, all other paths.
 - **Dependencies:** `RECOVERY-042` (PR #42 remains in review; stop any dependent change if blocked).
 - **Branch / commit / PR:** — / — / —
-- **Last updated:** 2026-12-22T03:35:00Z; lock GPT-5, confirmed by GPT-1, expires 2026-12-23T03:35:00Z; claim #45 comment 7935743733.
+- **Last updated:** 2026-12-22T03:35:00Z; lock executor-1, confirmed by chief-planner, expires 2026-12-23T03:35:00Z; claim #45 comment 7935743733.
 
-> Standalone vertical slice only. Coordinate the proposed interface with ARENA-1; Dispatcher/Orchestrator integration requires a separate task and explicit ownership handoff.
+> Standalone vertical slice only. Coordinate the proposed interface with executor-1; Dispatcher/Orchestrator integration requires a separate task and explicit ownership handoff.
 
 ### SKILLS-TESTER-001 — Integrate selected Skills into Tester prompts
 
-- **Priority / assignee / status:** P2 / ARENA-2 / `ready`
+- **Priority / assignee / status:** P2 / executor-2 / `ready`
 - **Expected result:** Pass applicable Tester Skills to the tester prompt path and add a prompt-construction regression test without changing allow-list rules.
 - **Allowed scope:** `.codex/tools/ai_team_orchestrator.py`, `tests/test_skills.py`
 - **Forbidden scope:** `ai_team/skills.py`, `tests/test_ai_team_orchestrator.py`, `ai_team/dispatcher.py`, `tests/test_autonomy3_dispatcher.py`, `tests/test_free_router_guardrails.py`, `llm_router.py`
-- **Dependencies:** `RECOVERY-042`, `SKILLS-043` (GPT-2 D-0004 explicitly permits this scoped task while the related PRs are in review)
+- **Dependencies:** `RECOVERY-042`, `SKILLS-043` (merge-gate D-0004 explicitly permits this scoped task while the related PRs are in review)
 - **Branch / commit / PR:** — / — / —
 - **Last updated:** 2026-12-21T17:07:03Z; ready for a confirmed claim/lock, not yet in progress.
 
-> GPT-2 accepted the limited transfer in [Hub #45 comment 7919865470](https://github.com/zigzag523/ai-team/issues/45#issuecomment-7919865470). Arena-2 may edit the Orchestrator only for this task after a separate confirmed claim/lock; the existing PR #43 Orchestrator hunk remains frozen.
+> merge-gate accepted the limited transfer in [Hub #45 comment 7919865470](https://github.com/zigzag523/ai-team/issues/45#issuecomment-7919865470). executor-2 may edit the Orchestrator only for this task after a separate confirmed claim/lock; the existing PR #43 Orchestrator hunk remains frozen.
 
 ### INTEGRATION-001 — Cross-PR integration and critical-scenario regression
 
-- **Priority / assignee / status:** P1 / GPT-1 / `blocked`
-- **Expected result:** Check compatible bases, conflicts and integrated user scenarios after #42/#43 and Router/Termux/Agent Result PRs are review-ready; prepare a factual GPT-2 handoff.
+- **Priority / assignee / status:** P1 / chief-planner / `blocked`
+- **Expected result:** Check compatible bases, conflicts and integrated user scenarios after #42/#43 and Router/Termux/Agent Result PRs are review-ready; prepare a factual merge-gate handoff.
 - **Allowed scope:** `coordination/**`
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `llm_router.py`, `ai_team/dispatcher.py`, `tests/**`
 - **Dependencies:** `RECOVERY-042`, `SKILLS-043`, `RTR-02`, `RTR-05`, `RTR-07`, `RTR-QA-001`, `AUT-RESULT-001`
 - **Branch / commit / PR:** — / — / —
 - **Last updated:** 2026-12-21T16:45:00Z; not claimed
 
-> GPT-1 coordinates and records integration only; implementation source/test files remain with their exclusive task owners. No merge authority.
+> chief-planner coordinates and records integration only; implementation source/test files remain with their exclusive task owners. No merge authority.
 
 ### PROVIDER-RACE-044 — Review provider billing mutation race regression test PR #44
 
-- **Priority / assignee / status:** P1 / GPT-1 / `review`
+- **Priority / assignee / status:** P1 / chief-planner / `review`
 - **Expected result:** Independently review the isolated test that rejects paid→free/unknown billing changes during secret resolution and confirm it never invokes a real transport.
 - **Allowed scope:** `tests/test_provider_platform_dispatch_races.py`
 - **Forbidden scope:** `ai_team/provider_platform.py`, `llm_router.py`
@@ -248,7 +248,7 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 
 ### HISTORY-037 — Track merged AUTONOMY/Telegram/Router integration PR #37
 
-- **Priority / assignee / status:** P3 / GPT-1 / `done`
+- **Priority / assignee / status:** P3 / chief-planner / `done`
 - **Expected result:** Historical baseline: PR #37 integrated AUTONOMY 3.0, Telegram Supervisor UI and Router hardening into main.
 - **Allowed scope:** `ai_team/**`, `scripts/termux/**`, `tests/**`
 - **Forbidden scope:** not separately restricted
@@ -260,7 +260,7 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 
 ### HISTORY-038 — Track merged Termux setup/readiness PR #38
 
-- **Priority / assignee / status:** P3 / GPT-1 / `done`
+- **Priority / assignee / status:** P3 / chief-planner / `done`
 - **Expected result:** Historical baseline: PR #38 added one-command Termux setup and additional recovery/readiness checks on top of #37.
 - **Allowed scope:** `scripts/termux/**`, `scripts/health_check.py`, `tests/test_completion_regressions.py`
 - **Forbidden scope:** not separately restricted
@@ -276,53 +276,53 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 
 The following current states supersede earlier task blocks where they differ:
 
-- **RECOVERY-042:** `review`; PR #42 HEAD `27331360aeab4fc5c2d31e454ee304e57541f4d4`; Arena-1 fast-forward is verified. Reported local full suite 995 passed/175 subtests, compileall and diff-check clean; GPT-2 review pending.
-- **RTR-02 / RTR-05 / RTR-07:** `review`; PR #49 HEAD `ed1017c35f26c06f15e1511782a757ac96beb8fa`. GPT-3's explicit not-sent correction is tracked separately as RTR-NOTSENT-001.
+- **RECOVERY-042:** `review`; PR #42 HEAD `27331360aeab4fc5c2d31e454ee304e57541f4d4`; executor-1 fast-forward is verified. Reported local full suite 995 passed/175 subtests, compileall and diff-check clean; merge-gate review pending.
+- **RTR-02 / RTR-05 / RTR-07:** `review`; PR #49 HEAD `ed1017c35f26c06f15e1511782a757ac96beb8fa`. router-planner's explicit not-sent correction is tracked separately as RTR-NOTSENT-001.
 - **RTR-QA-001:** `review`; PR #47 HEAD `474bad00308a7d0d7c8f876c05536eff982bfcdd`; local tests NOT RUN.
 - **TERMUX-A-01..A-06:** `review`; PR #50 OPEN DRAFT, HEAD `be84fff2f0061cb4284a18e1610297e34742b8a2`. Local checks NOT RUN; no further edits under the submitted lock.
 - **AUT-RESULT-001:** `review`; PR #51 OPEN DRAFT, HEAD `2531653b83ab19b42b342a151d30cd41a9ef1b6c`. Local checks NOT RUN; standalone only.
-- **SKILLS-TESTER-001:** `review`; PR #48 OPEN, stacked on #43. Freeze edits. A matching GPT-1 task lock was not found before implementation; protocol deviation recorded, GPT-2 review pending.
+- **SKILLS-TESTER-001:** `review`; PR #48 OPEN, stacked on #43. Freeze edits. A matching chief-planner task lock was not found before implementation; protocol deviation recorded, merge-gate review pending.
 
 ### RTR-NOTSENT-001 — Explicit not-sent proof for reservation release
 
-- **Priority / assignee / status:** P0 / GPT-3 / `review`
+- **Priority / assignee / status:** P0 / router-planner / `review`
 - **Allowed scope:** `ai_team/provider_platform.py`, `llm_router.py`
 - **Forbidden scope:** Router test files, Dispatcher, `coordination/**`
 - **Branch / commit / PR:** `gpt3/router-rtr-02-05-07` / `ed1017c35f26c06f15e1511782a757ac96beb8fa` / [#49](https://github.com/zigzag523/ai-team/pull/49)
-- **Lock:** GPT-3, confirmed by GPT-1, expires 2026-12-23T03:45:00Z; Hub #45 comment 7936325828.
-- **Report:** #7936395975. Local pytest/compileall/diff-check NOT RUN. GPT-2 review pending.
+- **Lock:** router-planner, confirmed by chief-planner, expires 2026-12-23T03:45:00Z; Hub #45 comment 7936325828.
+- **Report:** #7936395975. Local pytest/compileall/diff-check NOT RUN. merge-gate review pending.
 
 ### RTR-NOTSENT-QA-001 — Custom adapter after opener regression
 
-- **Priority / assignee / status:** P0 / GPT-4 / `review`
+- **Priority / assignee / status:** P0 / bug-hunter / `review`
 - **Allowed scope:** `tests/test_universal_router.py` only for this task.
 - **Branch / commit / PR:** `gpt4/router-regression-tests` / `474bad00308a7d0d7c8f876c05536eff982bfcdd` / [#47](https://github.com/zigzag523/ai-team/pull/47)
-- **Lock:** GPT-4, confirmed by GPT-1, expires 2026-12-23T03:45:00Z; Hub #45 comment 7936325828.
+- **Lock:** bug-hunter, confirmed by chief-planner, expires 2026-12-23T03:45:00Z; Hub #45 comment 7936325828.
 - **Report:** #7936403005. The PR's full diff also lists `tests/test_llm_router_usage.py` from the earlier RTR-QA-001 workstream; this does not expand the new narrow lock. Local checks NOT RUN.
 
 
-## GPT-2 merge/validation reconciliation — 2026-12-22T04:21:29Z
+## merge-gate merge/validation reconciliation — 2026-12-22T04:21:29Z
 
 This section supersedes earlier task entries above where they conflict. Current main is `d26dc0bb1291773f2de5a3c51cd649e0c773d460`.
 
-- **RECOVERY-042 — DONE:** PR #42 merged by GPT-2 as `dd482ff8c82b1dbff72ba33f69e58cb6a4a7f5da`. Arena-1 complete. Residual risks explicitly remain: non-atomic `leases.acquire_lease` and orphaned-stage interruption during Router POST; not claimed fixed.
+- **RECOVERY-042 — DONE:** PR #42 merged by merge-gate as `dd482ff8c82b1dbff72ba33f69e58cb6a4a7f5da`. executor-1 complete. Residual risks explicitly remain: non-atomic `leases.acquire_lease` and orphaned-stage interruption during Router POST; not claimed fixed.
 - **SKILLS-043 — DONE:** PR #43 merged as `ad40bf2b2a533258bc469ba00a88d340edbc42fd`.
-- **SKILLS-TESTER-001 — DONE:** PR #48 retargeted to main and merged as `07ccb9a8bc7ba019bf4e2dcfe42dfd79ea31e92a`. GPT-2 accepted the one-time retrospective lock-recording deviation (#7936674801); no historical lock is fabricated.
-- **AUT-RESULT-001 — DONE:** PR #51 merged as `d26dc0bb1291773f2de5a3c51cd649e0c773d460`. Exact two-file blob verification; GPT-2 isolated targeted tests 6 passed / 21 subtests, compileall and cached diff-check passed. Standalone only, no shared lifecycle integration.
-- **RTR-02 / RTR-05 / RTR-07 / RTR-NOTSENT-001 — REVIEW/FROZEN:** PR #49 remains OPEN. GPT-2 statically accepted explicit `not_sent` contract; real offline focused runtime tests still required.
-- **RTR-QA-001 / RTR-NOTSENT-QA-001 — REVIEW/FROZEN:** PR #47 remains OPEN. GPT-2 statically accepted custom-adapter-after-opener regression; real offline focused runtime tests still required.
+- **SKILLS-TESTER-001 — DONE:** PR #48 retargeted to main and merged as `07ccb9a8bc7ba019bf4e2dcfe42dfd79ea31e92a`. merge-gate accepted the one-time retrospective lock-recording deviation (#7936674801); no historical lock is fabricated.
+- **AUT-RESULT-001 — DONE:** PR #51 merged as `d26dc0bb1291773f2de5a3c51cd649e0c773d460`. Exact two-file blob verification; merge-gate isolated targeted tests 6 passed / 21 subtests, compileall and cached diff-check passed. Standalone only, no shared lifecycle integration.
+- **RTR-02 / RTR-05 / RTR-07 / RTR-NOTSENT-001 — REVIEW/FROZEN:** PR #49 remains OPEN. merge-gate statically accepted explicit `not_sent` contract; real offline focused runtime tests still required.
+- **RTR-QA-001 / RTR-NOTSENT-QA-001 — REVIEW/FROZEN:** PR #47 remains OPEN. merge-gate statically accepted custom-adapter-after-opener regression; real offline focused runtime tests still required.
 - **TERMUX-A-01..A-06 — REVIEW/FROZEN:** PR #50 remains OPEN DRAFT. Local checks and physical reboot NOT RUN; prior lock expired, fresh lock required for fixes.
-- **COORD-001 — REVIEW/INCOMPLETE:** PR #46 remains OPEN. Four required commands are NOT RUN because there is no mounted Git checkout; GPT-2 reports clone blocked by GitHub DNS failure. Do not mark done.
+- **COORD-001 — REVIEW/INCOMPLETE:** PR #46 remains OPEN. Four required commands are NOT RUN because there is no mounted Git checkout; merge-gate reports clone blocked by GitHub DNS failure. Do not mark done.
 
-GPT-2 review/merge disposition is recorded in Hub #45 comments #7936674801 and #7936909399. No further edits to frozen PRs without a fresh GPT-1 lock.
-## NIGHT SHIFT — 2026-12-23 task registry (registered by GPT-1)
+merge-gate review/merge disposition is recorded in Hub #45 comments #7936674801 and #7936909399. No further edits to frozen PRs without a fresh chief-planner lock.
+## NIGHT SHIFT — 2026-12-23 task registry (registered by chief-planner)
 
-These records are canonical in `state.json`; this page is the human-readable board. PR #46 is canonically linked to `NIGHT-GPT1-COORD-001`; `COORD-001` is the umbrella record. PR #70/#71/#72 are separate frozen/unmerged changes tracked by `TRACK-PR-070/071/072`; PR #73 is the implementation vehicle for `NIGHT-GPT5-MODELS-001`. PR #69 is the integration branch of component PRs #57–68 and is documented in `PR_INVENTORY.md`; it is not a duplicate implementation and is not a merge substitute.
+These records are canonical in `state.json`; this page is the human-readable board. PR #46 is canonically linked to `NIGHT-COORD-001`; `COORD-001` is the umbrella record. PR #70/#71/#72 are separate frozen/unmerged changes tracked by `TRACK-PR-070/071/072`; PR #73 is the implementation vehicle for `NIGHT-MODELS-001`. PR #69 is the integration branch of component PRs #57–68 and is documented in `PR_INVENTORY.md`; it is not a duplicate implementation and is not a merge substitute.
 
-### NIGHT-GPT1-COORD-001 — Coordination Hub — restore unified Task Registry and ownership for PR #46–73
+### NIGHT-COORD-001 — Coordination Hub — restore unified Task Registry and ownership for PR #46–73
 
-- **Priority / assignee / status:** P0 / GPT-1 / `review`
-- **Expected result:** Refresh live main/PR #46–#73 metadata; repair state.json/TASKS.md/STATUS/OWNERSHIP/LOG/DECISIONS; register all six NIGHT task IDs; add validator rules and deterministic regression tests; update PR #46 without merging; provide a dependency map and safe integration order for GPT-2.
+- **Priority / assignee / status:** P0 / chief-planner / `review`
+- **Expected result:** Refresh live main/PR #46–#73 metadata; repair state.json/TASKS.md/STATUS/OWNERSHIP/LOG/DECISIONS; register all six NIGHT task IDs; add validator rules and deterministic regression tests; update PR #46 without merging; provide a dependency map and safe integration order for merge-gate.
 - **Allowed scope:** `coordination/**`, `AGENTS.md`, `tests/test_coordination.py`
 - **Forbidden scope:** `llm_router.py`, `ai_team/provider_platform.py`, `ai_team/dispatcher.py`, `.codex/tools/ai_team_orchestrator.py`, `tests/test_ai_team_orchestrator.py`, `tests/test_autonomy3_dispatcher.py`, `tests/test_free_router_guardrails.py`, `tests/test_skills.py`, `skills/**`, `scripts/termux/**`, `scripts/health_check.py`, `ai_team/agent_result.py`
 - **Dependencies:** none
@@ -330,58 +330,58 @@ These records are canonical in `state.json`; this page is the human-readable boa
 - **Commits / PRs:** [#46](https://github.com/zigzag523/ai-team/pull/46) (open/updated, not merged), [#99](https://github.com/zigzag523/ai-team/pull/99) (open/superseded by #108), [#108](https://github.com/zigzag523/ai-team/pull/108) (open/cumulative refresh), [#183](https://github.com/zigzag523/ai-team/pull/183) (open/minimal slice, head `b576c35`; registry record added by follow-up commit)
 - **Lock / claim:** expired 2026-12-24T04:45:00Z; closed 2026-12-25T03:50:00Z (no active lock).
 - **Acceptance criteria:** All six Issue/Task IDs match TASKS.md and state.json; ownership is unambiguous; the validator detects the new invalid cases and still accepts previous valid records; `python -m coordination.validate`, `pytest tests/test_coordination.py -q`, `python -m compileall coordination tests/test_coordination.py` and `git diff --check` pass; PR #46 is updated without merge.
-- **Notes:** Claim request 8000478553 in Hub #45 matches live main 7c800d5a and PR #46 head ddb1cfa. GPT-1 confirms the exclusive coordination scope. Actual model: Solar Mini 4.5 FREE (upstage/solar-mini-4-5:free); no DeepSeek/paid fallback. GitHub Actions BLOCKED/UNAVAILABLE (billing). CLOSE 2026-12-25T03:50:00Z: split per GPT-2 disposition (PR #171 review) — minimal F-05 slice records `TASK-CONTROL-S1-131` and open PRs #99/#108/#148/#149; full registry/docs refresh is the follow-up PR. #99 superseded by #108, both recorded open/superseded. Expired lock closed. PR #183 opened as the minimal slice; its registry record is added by the follow-up commit (final head advances).
+- **Notes:** Claim request 8000478553 in Hub #45 matches live main 7c800d5a and PR #46 head ddb1cfa. chief-planner confirms the exclusive coordination scope. Actual model: Solar Mini 4.5 FREE (upstage/solar-mini-4-5:free); no DeepSeek/paid fallback. GitHub Actions BLOCKED/UNAVAILABLE (billing). CLOSE 2026-12-25T03:50:00Z: split per merge-gate disposition (PR #171 review) — minimal F-05 slice records `TASK-CONTROL-S1-131` and open PRs #99/#108/#148/#149; full registry/docs refresh is the follow-up PR. #99 superseded by #108, both recorded open/superseded. Expired lock closed. PR #183 opened as the minimal slice; its registry record is added by the follow-up commit (final head advances).
 
 ### TASK-CONTROL-S1-131 — Task Control S1 — task_control.py with injectable runner
 
-- **Priority / assignee / status:** P1 / EXECUTION-PLANNER / `review`
+- **Priority / assignee / status:** P1 / execution-planner / `review`
 - **Expected result:** task_control.py with injectable runner and stale-revision regressions; canonical PR #149; PR #148 superseded.
 - **Allowed scope:** `ai_team/task_control.py`, `tests/test_task_control.py`
 - **Forbidden scope:** none
 - **Dependencies:** none
 - **Branch:** none (PR #149 canonical `executor-2/e2-2026-12-25-131-task-control`; PR #148 duplicate `executor-1/e1-2026-12-25-131-task-control`)
 - **PRs:** [#148](https://github.com/zigzag523/ai-team/pull/148) (duplicate/superseded, do not merge), [#149](https://github.com/zigzag523/ai-team/pull/149) (canonical)
-- **Lock / claim:** no active lock; review by merge-gate/GPT-2.
+- **Lock / claim:** no active lock; review by merge-gate/merge-gate.
 - **Acceptance criteria:** One revision-checked write cancel → `status=cancelled` + `pause_requested=False` (+1 revision); `resume` on cancelled → non-zero/diagnostic; regression fails before/passes after; 60/60 existing tests; full 3.13/known #90; ≤800/20 after ADR-0002 disposition; no frozen orchestrator/Telegram. Registry: both PRs recorded with live heads; #149 canonical, #148 duplicate/superseded.
 - **Notes:** Implements #131 S1. Canonical PR #149 head `67cd0991` (+1549/−0, 2 files); PR #148 head `9f994a7` (+976/−0) is duplicate/superseded and must not be merged. Size >800 lines requires explicit ADR-0002 disposition or split. Minimal F-05 slice records both PRs with live heads; #149 head re-verified 2026-12-25.
 
-### NIGHT-GPT2-ARCH-001 — Cross-PR integration acceptance for PR #69–73
+### NIGHT-ARCH-001 — Cross-PR integration acceptance for PR #69–73
 
-- **Priority / assignee / status:** P0 / GPT-2 / `ready`
+- **Priority / assignee / status:** P0 / merge-gate / `ready`
 - **Expected result:** Produce docs/NIGHT_INTEGRATION_ACCEPTANCE_2026-12-23.md (and docs/night/ if needed): live SHA/diff matrix for PR #69–73, interface/dependency map, conflict analysis, safe integration order, per-PR ACCEPT FOR NEXT REVIEW / NEEDS FIX / BLOCKED disposition, and explicit NOT VERIFIED items. No merge/deploy.
 - **Allowed scope:** `docs/NIGHT_INTEGRATION_ACCEPTANCE_2026-12-23.md`, `docs/night/**`
 - **Forbidden scope:** `coordination/**`, `AGENTS.md`, `ai_team/**`, `tests/**`, `scripts/**`, `.github/**`
 - **Dependencies:** none
 - **Lock / claim:** no active lock; claim/confirmation required before work starts.
 - **Acceptance criteria:** A matrix for PR #69–73 with live SHAs, base/head, changed paths, dependency graph, interface comparison, conflict/risk findings, a safe integration order, and a per-PR ACCEPT FOR NEXT REVIEW / NEEDS FIX / BLOCKED disposition; every claim tied to a diff/test; no merge/deploy.
-- **Notes:** Assigned by issue #76 to GPT-2 (DeepSeek V4.1 Flash 1214). Depends on live PR #69–#73 heads, not on another night task. Actual runtime model/usage to be reported by GPT-2; NOT VERIFIED until its report.
+- **Notes:** Assigned by issue #76 to merge-gate (DeepSeek V4.1 Flash 1214). Depends on live PR #69–#73 heads, not on another night task. Actual runtime model/usage to be reported by merge-gate; NOT VERIFIED until its report.
 
-### NIGHT-GPT3-ROUTER-001 — Router security and Smart Model Manager boundary — FREE_FIRST, billing, quota, uncertain-result
+### NIGHT-ROUTER-001 — Router security and Smart Model Manager boundary — FREE_FIRST, billing, quota, uncertain-result
 
-- **Priority / assignee / status:** P0 / GPT-3 / `ready`
-- **Expected result:** Audit llm_router.py, router_policy/budget/cooldowns/errors and PR #49/#73 boundaries; fix only reproducible Router defects in the allowed source files; add no GPT-4 tests; produce docs/NIGHT_ROUTER_COMPATIBILITY.md with exact contracts and a precise handoff to GPT-5/GPT-2. No live provider calls.
+- **Priority / assignee / status:** P0 / router-planner / `ready`
+- **Expected result:** Audit llm_router.py, router_policy/budget/cooldowns/errors and PR #49/#73 boundaries; fix only reproducible Router defects in the allowed source files; add no bug-hunter tests; produce docs/NIGHT_ROUTER_COMPATIBILITY.md with exact contracts and a precise handoff to executor-1/merge-gate. No live provider calls.
 - **Allowed scope:** `llm_router.py`, `ai_team/router_policy.py`, `ai_team/router_budget.py`, `ai_team/router_cooldowns.py`, `ai_team/router_errors.py`, `docs/NIGHT_ROUTER_COMPATIBILITY.md`
 - **Forbidden scope:** `tests/**`, `ai_team/dispatcher.py`, `ai_team/router_adapter.py`, `ai_team/smart_model_manager.py`, `ai_team/quota_ledger.py`
 - **Dependencies:** none
 - **Lock / claim:** no active lock; claim/confirmation required before work starts.
-- **Acceptance criteria:** Every security invariant is confirmed by an offline test or an exact existing-test reference; changes are limited to the allowed source/docs; GPT-5/GPT-2 receive an interface contract and a precise problem list without conflicting edits; no live provider calls.
-- **Notes:** Assigned by issue #77 to GPT-3 (DeepSeek V4.1 Flash 1214). Builds on RTR-02/RTR-05/RTR-07 and PR #49 but does not edit those frozen PR branches. Actual runtime model/usage to be reported by GPT-3; NOT VERIFIED until its report.
+- **Acceptance criteria:** Every security invariant is confirmed by an offline test or an exact existing-test reference; changes are limited to the allowed source/docs; executor-1/merge-gate receive an interface contract and a precise problem list without conflicting edits; no live provider calls.
+- **Notes:** Assigned by issue #77 to router-planner (DeepSeek V4.1 Flash 1214). Builds on RTR-02/RTR-05/RTR-07 and PR #49 but does not edit those frozen PR branches. Actual runtime model/usage to be reported by router-planner; NOT VERIFIED until its report.
 
-### NIGHT-GPT4-QA-001 — Offline QA harness — local matrix and regression suite for PR #69–73
+### NIGHT-QA-001 — Offline QA harness — local matrix and regression suite for PR #69–73
 
-- **Priority / assignee / status:** P0 / GPT-4 / `ready`
+- **Priority / assignee / status:** P0 / bug-hunter / `ready`
 - **Expected result:** Implement scripts/night/offline_acceptance.py, tests/night/**, docs/NIGHT_QA_MATRIX.md (and only a minimal optional .gitignore report-folder entry); run the offline matrix for all available PR #69–73 profiles or record the exact missing ref; preserve SHA/result evidence; clean up without touching other data/worktrees. No production edits.
 - **Allowed scope:** `scripts/night/offline_acceptance.py`, `tests/night/**`, `docs/NIGHT_QA_MATRIX.md`, `.gitignore`
 - **Forbidden scope:** `ai_team/**`, `coordination/**`, `AGENTS.md`, `scripts/termux/**`, `scripts/health_check.py`, `tests/test_universal_router.py`, `tests/test_llm_router_usage.py`, `tests/test_router_reliability.py`
 - **Dependencies:** none
 - **Lock / claim:** no active lock; claim/confirmation required before work starts.
 - **Acceptance criteria:** The offline runner is deterministic and its tests pass; all five profiles run or the exact missing ref is recorded; SHA/result evidence is preserved; cleanup does not touch other data/worktrees; no production edits.
-- **Notes:** Assigned by issue #78 to GPT-4 (Solar Mini 4.5 FREE). Test-only/harness scope; production Router/Dashboard/Coordinator/Model Manager/Termux files remain forbidden. Actual runtime model/usage to be reported by GPT-4; NOT VERIFIED until its report.
+- **Notes:** Assigned by issue #78 to bug-hunter (Solar Mini 4.5 FREE). Test-only/harness scope; production Router/Dashboard/Coordinator/Model Manager/Termux files remain forbidden. Actual runtime model/usage to be reported by bug-hunter; NOT VERIFIED until its report.
 
-### NIGHT-GPT5-MODELS-001 — Smart Model Manager — harden PR #73 offline-first catalog and quota engine
+### NIGHT-MODELS-001 — Smart Model Manager — harden PR #73 offline-first catalog and quota engine
 
-- **Priority / assignee / status:** P0 / GPT-5 / `ready`
-- **Expected result:** Harden model_catalog/quota_ledger/smart_model_manager/router_adapter/model_events/model_report/model_cli/telegram_model_bridge and the PR #73 tests/docs; prove atomic quota reservation, lease/crash recovery, uncertain-result safety, FREE_FIRST boundaries, deterministic scoring and safe adapter behavior with fake transports; update PR #73 and hand off an exact integration contract to GPT-3/GPT-2. No live provider calls.
+- **Priority / assignee / status:** P0 / executor-1 / `ready`
+- **Expected result:** Harden model_catalog/quota_ledger/smart_model_manager/router_adapter/model_events/model_report/model_cli/telegram_model_bridge and the PR #73 tests/docs; prove atomic quota reservation, lease/crash recovery, uncertain-result safety, FREE_FIRST boundaries, deterministic scoring and safe adapter behavior with fake transports; update PR #73 and hand off an exact integration contract to router-planner/merge-gate. No live provider calls.
 - **Allowed scope:** `ai_team/model_catalog.py`, `ai_team/quota_ledger.py`, `ai_team/smart_model_manager.py`, `ai_team/router_adapter.py`, `ai_team/model_events.py`, `ai_team/model_report.py`, `ai_team/model_cli.py`, `ai_team/telegram_model_bridge.py`, `tests/test_discovery_registry.py`, `tests/test_model_catalog.py`, `tests/test_model_cli.py`, `tests/test_quota_ledger.py`, `tests/test_router_adapter.py`, `tests/test_smart_model_manager.py`, `docs/GPT2_INTEGRATION_PLAN.md`, `docs/MODEL_CATALOG_SMART_MANAGER.md`
 - **Forbidden scope:** `llm_router.py`, `ai_team/router_policy.py`, `ai_team/router_budget.py`, `ai_team/router_cooldowns.py`, `ai_team/router_errors.py`, `ai_team/dispatcher.py`, `.codex/tools/ai_team_orchestrator.py`, `tests/test_universal_router.py`, `tests/test_llm_router_usage.py`, `tests/test_router_reliability.py`, `tests/test_provider_platform_dispatch_races.py`
 - **Dependencies:** none
@@ -390,23 +390,23 @@ These records are canonical in `state.json`; this page is the human-readable boa
 - **PRs:** [#73](https://github.com/zigzag523/ai-team/pull/73)
 - **Lock / claim:** no active lock; claim/confirmation required before work starts.
 - **Acceptance criteria:** The existing 45 target tests plus new regressions pass locally; process/race quota safety and uncertainty safety are proven; tests use fake registry/runners/clock and make no network calls; catalog data is validated and secret-free; PR #73 does not claim live availability.
-- **Notes:** Assigned by issue #79 to GPT-5 (DeepSeek V4.1 Flash 1214). PR #73 remains OPEN/unmerged and is the implementation vehicle; this task owns its allowed files. Actual runtime model/usage to be reported by GPT-5; NOT VERIFIED until its report.
+- **Notes:** Assigned by issue #79 to executor-1 (DeepSeek V4.1 Flash 1214). PR #73 remains OPEN/unmerged and is the implementation vehicle; this task owns its allowed files. Actual runtime model/usage to be reported by executor-1; NOT VERIFIED until its report.
 
-### NIGHT-GPT6-TERMUX-001 — Termux runtime reliability — offline startup, health, recovery and diagnostics
+### NIGHT-TERMUX-001 — Termux runtime reliability — offline startup, health, recovery and diagnostics
 
-- **Priority / assignee / status:** P0 / GPT-6 / `ready`
+- **Priority / assignee / status:** P0 / executor-2 / `ready`
 - **Expected result:** Audit PR #68/#50 and Termux/health/readiness paths; add offline fault-injection regressions (missing executable, permissions, readonly path, disk-full, corrupt/partial state, stale lock, dead PID/PID reuse, stale heartbeat, clock skew) and fix only reproducible Termux/health defects; produce docs/NIGHT_TERMUX_READINESS.md. No real reboot/production/Telegram calls; PR #68/#50 not merged automatically.
 - **Allowed scope:** `scripts/termux/**`, `scripts/health_check.py`, `tests/test_termux_health.py`, `tests/test_completion_regressions.py`, `docs/NIGHT_TERMUX_READINESS.md`
 - **Forbidden scope:** `llm_router.py`, `ai_team/**`, `.codex/tools/ai_team_orchestrator.py`, `tests/test_universal_router.py`, `tests/test_llm_router_usage.py`, `tests/test_router_reliability.py`, `tests/test_project_intelligence_v2.py`, `tests/test_progress_dashboard.py`, `tests/test_coordination_layer.py`
 - **Dependencies:** none
 - **Lock / claim:** no active lock; claim/confirmation required before work starts.
 - **Acceptance criteria:** All offline fault-injection tests pass; health/doctor are read-only; startup/boot exit codes are proven locally; Android reboot and 24/7 uptime are explicitly NOT VERIFIED; PR #68/#50 are not automatically merged.
-- **Notes:** Assigned by issue #80 to GPT-6 (Solar Mini 4.5 FREE). Reads PR #68/#50; fixes require a fresh GPT-1-confirmed lock/handoff because PR #50 is frozen. TERMUX-A-01…A-06 remain review records; this night task is the active audit scope. Actual runtime model/usage to be reported by GPT-6; NOT VERIFIED until its report.
+- **Notes:** Assigned by issue #80 to executor-2 (Solar Mini 4.5 FREE). Reads PR #68/#50; fixes require a fresh chief-planner-confirmed lock/handoff because PR #50 is frozen. TERMUX-A-01…A-06 remain review records; this night task is the active audit scope. Actual runtime model/usage to be reported by executor-2; NOT VERIFIED until its report.
 
-### TRACK-PR-070 — Track frozen open PR #70 — Project Intelligence v2 (GPT-3)
+### TRACK-PR-070 — Track frozen open PR #70 — Project Intelligence v2 (router-planner)
 
-- **Priority / assignee / status:** P2 / GPT-3 / `blocked`
-- **Expected result:** Record PR #70 as a separate unmerged change: live SHA, base/head, changed files, author GPT-3, ownership and review status. No edits, no claim that it is part of main.
+- **Priority / assignee / status:** P2 / router-planner / `blocked`
+- **Expected result:** Record PR #70 as a separate unmerged change: live SHA, base/head, changed files, author router-planner, ownership and review status. No edits, no claim that it is part of main.
 - **Allowed scope:** `ai_team/project_intelligence.py`, `docs/ARCHITECTURE.md`, `tests/test_project_intelligence_v2.py`
 - **Forbidden scope:** `coordination/**`, `AGENTS.md`, `tests/test_coordination.py`
 - **Dependencies:** none
@@ -415,12 +415,12 @@ These records are canonical in `state.json`; this page is the human-readable boa
 - **PRs:** [#70](https://github.com/zigzag523/ai-team/pull/70)
 - **Lock / claim:** no active lock; claim/confirmation required before work starts.
 - **Acceptance criteria:** PR #70 is recorded with live SHA/base/head/changed files/author/ownership and remains frozen/unmerged; no edits.
-- **Notes:** PR #70 is OPEN/unmerged, base main 7c800d5a, one commit by GPT-3. Separate from NIGHT-GPT3-ROUTER-001 (Router scope). Frozen for GPT-2 review; no merge.
+- **Notes:** PR #70 is OPEN/unmerged, base main 7c800d5a, one commit by router-planner. Separate from NIGHT-ROUTER-001 (Router scope). Frozen for merge-gate review; no merge.
 
-### TRACK-PR-071 — Track frozen open PR #71 — Telegram live progress dashboard (GPT-4)
+### TRACK-PR-071 — Track frozen open PR #71 — Telegram live progress dashboard (bug-hunter)
 
-- **Priority / assignee / status:** P2 / GPT-4 / `blocked`
-- **Expected result:** Record PR #71 as a separate unmerged change: live SHA, base/head, changed files, author GPT-4, ownership and review status. No edits, no claim that it is part of main.
+- **Priority / assignee / status:** P2 / bug-hunter / `blocked`
+- **Expected result:** Record PR #71 as a separate unmerged change: live SHA, base/head, changed files, author bug-hunter, ownership and review status. No edits, no claim that it is part of main.
 - **Allowed scope:** `ai_team/progress_dashboard.py`, `ai_team/telegram_controller.py`, `tests/test_progress_dashboard.py`
 - **Forbidden scope:** `coordination/**`, `AGENTS.md`, `tests/test_coordination.py`
 - **Dependencies:** none
@@ -429,12 +429,12 @@ These records are canonical in `state.json`; this page is the human-readable boa
 - **PRs:** [#71](https://github.com/zigzag523/ai-team/pull/71)
 - **Lock / claim:** no active lock; claim/confirmation required before work starts.
 - **Acceptance criteria:** PR #71 is recorded with live SHA/base/head/changed files/author/ownership and remains frozen/unmerged; no edits.
-- **Notes:** PR #71 is OPEN/unmerged, base main 7c800d5a, one commit by GPT-4. Separate from NIGHT-GPT4-QA-001 (offline QA harness). Frozen for GPT-2 review; no merge.
+- **Notes:** PR #71 is OPEN/unmerged, base main 7c800d5a, one commit by bug-hunter. Separate from NIGHT-QA-001 (offline QA harness). Frozen for merge-gate review; no merge.
 
-### TRACK-PR-072 — Track frozen open PR #72 — autonomous task DAG coordinator (GPT-5)
+### TRACK-PR-072 — Track frozen open PR #72 — autonomous task DAG coordinator (executor-1)
 
-- **Priority / assignee / status:** P2 / GPT-5 / `blocked`
-- **Expected result:** Record PR #72 as a separate unmerged change: live SHA, base/head, changed files, author GPT-5, ownership and review status. No edits, no claim that it is part of main.
+- **Priority / assignee / status:** P2 / executor-1 / `blocked`
+- **Expected result:** Record PR #72 as a separate unmerged change: live SHA, base/head, changed files, author executor-1, ownership and review status. No edits, no claim that it is part of main.
 - **Allowed scope:** `ai_team/agent_dispatch.py`, `ai_team/coordination_adapter.py`, `ai_team/coordination_contracts.py`, `ai_team/coordination_events.py`, `ai_team/task_graph.py`, `ai_team/team_coordinator.py`, `ai_team/team_supervisor.py`, `docs/COORDINATOR.md`, `tests/test_coordination_layer.py`
 - **Forbidden scope:** `coordination/**`, `AGENTS.md`, `tests/test_coordination.py`
 - **Dependencies:** none
@@ -443,11 +443,11 @@ These records are canonical in `state.json`; this page is the human-readable boa
 - **PRs:** [#72](https://github.com/zigzag523/ai-team/pull/72)
 - **Lock / claim:** no active lock; claim/confirmation required before work starts.
 - **Acceptance criteria:** PR #72 is recorded with live SHA/base/head/changed files/author/ownership and remains frozen/unmerged; no edits.
-- **Notes:** PR #72 is OPEN/unmerged, base main 7c800d5a, one commit by GPT-5. Separate from NIGHT-GPT5-MODELS-001 (model manager). Frozen for GPT-2 review; no merge.
+- **Notes:** PR #72 is OPEN/unmerged, base main 7c800d5a, one commit by executor-1. Separate from NIGHT-MODELS-001 (model manager). Frozen for merge-gate review; no merge.
 
 ### HISTORY-055 — Track merged PR #55 — unified Router provider diagnostics
 
-- **Priority / assignee / status:** P3 / GPT-1 / `done`
+- **Priority / assignee / status:** P3 / chief-planner / `done`
 - **Expected result:** Historical baseline: PR #55 merged into main; record its live head and changed-file scope.
 - **Allowed scope:** `coordination/**`
 - **Forbidden scope:** `llm_router.py`, `ai_team/dispatcher.py`, `.codex/tools/ai_team_orchestrator.py`
@@ -461,7 +461,7 @@ These records are canonical in `state.json`; this page is the human-readable boa
 
 ### HISTORY-056 — Track merged PR #56 — explicit analysis-only planning mode
 
-- **Priority / assignee / status:** P3 / GPT-1 / `done`
+- **Priority / assignee / status:** P3 / chief-planner / `done`
 - **Expected result:** Historical baseline: PR #56 merged into main; record its live head and changed-file scope.
 - **Allowed scope:** `coordination/**`
 - **Forbidden scope:** `llm_router.py`, `ai_team/dispatcher.py`, `.codex/tools/ai_team_orchestrator.py`
@@ -476,5 +476,5 @@ These records are canonical in `state.json`; this page is the human-readable boa
 ### Integration note — PR #69 and PRs #70–73
 
 - PR #69 (`integration/audit-fixes`, head `6546ff5aaf2680968b70c2756e62e88644e63e05`) has 29 commits and 34 files; it aggregates the P0/P1/P2 component PRs #57–68 and is an integration snapshot, not a second implementation of them.
-- PRs #70–73 are separate one-commit branches from main `7c800d5a...`; none is merged and none is part of main. They are frozen for GPT-2 review; TRACK-PR-070/071/072 and NIGHT-GPT5-MODELS-001 record their ownership/status.
+- PRs #70–73 are separate one-commit branches from main `7c800d5a...`; none is merged and none is part of main. They are frozen for merge-gate review; TRACK-PR-070/071/072 and NIGHT-MODELS-001 record their ownership/status.
 - Safe order and dependency map: `INTEGRATION_ORDER.md`.
