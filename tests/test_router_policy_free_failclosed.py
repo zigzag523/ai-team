@@ -161,6 +161,24 @@ class FreePolicyFailClosedTests(unittest.TestCase):
         routes = approved_routes_for_role("planner", config)
         self.assertEqual(routes, [{"provider": "gemini", "model": "gemini-3.5-flash-lite"}])
 
+    def test_policy_removed_between_exists_and_read_fails_closed(self):
+        # Regression for the TOCTOU window: the strict loader must not fall
+        # back to an empty policy (and then paid routes) if the file vanishes
+        # between the existence check and the read.
+        self._add_paid_provider()
+        self._write_policy({"schema_version": 1, "router_free_routes": {}})
+        real_exists = Path.exists
+
+        def exists_then_remove(self_path):
+            result = real_exists(self_path)
+            if self_path == self.policy_path:
+                self.policy_path.unlink(missing_ok=True)
+            return result
+
+        with patch.object(Path, "exists", exists_then_remove):
+            with self.assertRaises(RouterPolicyError):
+                approved_routes_for_role("planner", self.config)
+
 
 if __name__ == "__main__":
     unittest.main()

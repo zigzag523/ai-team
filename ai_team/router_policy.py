@@ -51,13 +51,21 @@ def _is_confirmed_free(provider: str, model: str) -> bool:
 PAID_PROVIDERS = frozenset({"tookenclub"})
 
 
-def load_policy(path: Path | None = None) -> dict[str, Any]:
-    source = path or policy_path()
+def _load_policy_source(source: Path, *, missing_ok: bool) -> dict[str, Any]:
     if source.is_symlink():
         raise RouterPolicyError("Файл AI Team policy не должен быть symlink.")
     if not source.exists():
-        return {"schema_version": 1, "router_free_routes": {}}
-    if source.stat().st_size > 32 * 1024:
+        if missing_ok:
+            return {"schema_version": 1, "router_free_routes": {}}
+        raise RouterPolicyError(
+            f"Файл AI Team policy не найден: {source}. "
+            "Бесплатная policy обязана быть явно настроена; платный fallback не применяется."
+        )
+    try:
+        size = source.stat().st_size
+    except OSError:
+        raise RouterPolicyError("Не удалось прочитать AI Team policy.") from None
+    if size > 32 * 1024:
         raise RouterPolicyError("Файл AI Team policy слишком большой.")
     try:
         data = json.loads(source.read_text(encoding="utf-8"))
@@ -105,6 +113,22 @@ def load_policy(path: Path | None = None) -> dict[str, Any]:
                 seen.add(pair)
         cleaned[role] = accepted
     return {"schema_version": 1, "router_free_routes": cleaned}
+
+
+def load_policy(path: Path | None = None) -> dict[str, Any]:
+    """Load the free policy; a missing file is treated as an empty policy.
+
+    Lenient missing-file behaviour is kept for configuration-health probes.
+    ``_load_policy_strict`` is used where a missing/invalid policy must be a
+    hard error (approved_routes_for_role).
+    """
+    return _load_policy_source(path or policy_path(), missing_ok=True)
+
+
+def _load_policy_strict(path: Path | None = None) -> dict[str, Any]:
+    """Load the free policy or raise RouterPolicyError if it is missing/invalid."""
+    return _load_policy_source(path or policy_path(), missing_ok=False)
+
 
 def approved_routes(role: str, path: Path | None = None) -> list[dict[str, str]]:
     policy = load_policy(path)
@@ -157,17 +181,11 @@ def approved_routes_for_role(
     FREE_FIRST requires a missing or invalid free policy to be a hard error: it
     must never silently fall back to paid routes. A valid policy that simply
     has no free route for the role may still be completed with explicitly
-    approved paid routes when the role is paid-enabled.
+    approved paid routes when at least one paid route resolves.
     """
-    policy_file = policy_path()
-    if not policy_file.exists():
-        raise RouterPolicyError(
-            f"Файл AI Team policy не найден: {policy_file}. "
-            "Бесплатная policy обязана быть явно настроена; платный fallback не применяется."
-        )
-    # load_policy is strict: corrupt/forbidden/invalid content raises instead
-    # of being swallowed and replaced by a paid-only list.
-    policy = load_policy()
+    # Strict single read: a missing/invalid policy raises here; there is no
+    # second path lookup that could fall back to an empty policy.
+    policy = _load_policy_strict()
     routes = [dict(route) for route in policy["router_free_routes"].get(role, [])]
     routes.extend(approved_paid_routes(role, config))
     result: list[dict[str, str]] = []
