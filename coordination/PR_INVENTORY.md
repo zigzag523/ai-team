@@ -2,6 +2,8 @@
 
 This is the full PR ledger for the night task scope plus the post-73 coordination PRs. `state.json` contains the task/ownership records; it does not assert ownership for every historical proposal. All SHAs are live GitHub heads at the time of writing; re-fetch before any action. Open PRs are not part of `main`.
 
+> Strategic goal (NOT a PR): [P0] AI Team Full Autonomy & Convergence — Issue #201 / Milestone #1. PRs link to #201; the goal itself is an issue, not a PR.
+
 | PR | Title / state | Base → HEAD | Files | Author / branch | Task / ownership | Duplicates, dependencies, risks |
 |---|---|---|---|---|---|---|
 | #46 | Add shared AI Team coordination hub, task registry and ownership validator — open | main → `ddb1cfad20486a336b414d8136ce9b18af3149d9` | 11 | GPT-1 | `NIGHT-GPT1-COORD-001` (canonical) | Open coordination PR; last-verified head ddb1cfa at 16:50Z; this update advances it. Not merged. |

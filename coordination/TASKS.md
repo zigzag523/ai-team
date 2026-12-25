@@ -6,6 +6,8 @@ Statuses: `backlog`, `ready`, `in_progress`, `blocked`, `review`, `done`. A lock
 
 Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45).
 
+> Strategic goal (NOT a task): [P0] AI Team Full Autonomy & Convergence — Issue #201 / Milestone #1. It is a project objective, not a task record, and is not claimable by executors.
+
 ### COORD-001 — Implement GitHub coordination hub, records and validator
 
 - **Priority / assignee / status:** P1 / GPT-1 / `review`
