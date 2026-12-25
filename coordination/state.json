@@ -54,7 +54,7 @@
       "prs": [],
       "updated_at": "2026-12-23T17:04:00Z",
       "lock": null,
-      "notes": "Live main 7c800d5afee45994a76056e124e344e317f78a57; PR #46 live head at session start ddb1cfad20486a336b414d8136ce9b18af3149d9 (last-verified pre-update snapshot). The registry repair, validator rules and six NIGHT task records are committed on fix/coordination-hub-registry and pushed to the PR #46 branch; that push advances PR #46, so the stored SHA is not a self-referential claim about the resulting commit. COORD-001 remains review/incomplete pending GPT-2 independent re-review; no merge.",
+      "notes": "Live main 7c800d5afee45994a76056e124e344e317f78a57; PR #46 live head at session start ddb1cfad20486a336b414d8136ce9b18af3149d9 (last-verified pre-update snapshot). The registry repair, validator rules and six NIGHT task records are committed on fix/coordination-hub-registry and pushed to the PR #46 branch; that push advances PR #46, so the stored SHA is not a self-referential claim about the resulting commit. COORD-001 remains review/incomplete pending merge-gate independent re-review; no merge.",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/eca2898e839e2f2ff7bfe71d8e22c2c6c96bfdcb",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/feature/coordination-hub"
     },
@@ -64,7 +64,7 @@
       "priority": "P1",
       "assignee": "executor-1",
       "status": "done",
-      "expected_result": "Submit the completed execute-stage snapshot/resume and watch/cooldown changes in PR #42 for independent review. Orchestrator ownership is released by GPT-2 D-0004; Arena-1 retains Dispatcher and the three PR #42 test files until separate handoffs.",
+      "expected_result": "Submit the completed execute-stage snapshot/resume and watch/cooldown changes in PR #42 for independent review. Orchestrator ownership is released by merge-gate D-0004; executor-1 retains Dispatcher and the three PR #42 test files until separate handoffs.",
       "allowed_scope": [
         "ai_team/dispatcher.py",
         "tests/test_ai_team_orchestrator.py",
@@ -85,7 +85,7 @@
       ],
       "updated_at": "2026-12-22T04:21:29Z",
       "lock": null,
-      "notes": "GPT-2 merged PR #42 at 2026-12-22T04:17:23Z; merge commit dd482ff8c82b1dbff72ba33f69e58cb6a4a7f5da. Accepted for integration review by GPT-2 #7936674801. Arena-1 report #7935550006: Python 3.11.2 full suite 995 passed / 175 subtests, compileall and diff-check clean. Residual risks remain: non-atomic leases.acquire_lease and orphaned-stage interruption during Router POST; not claimed fixed. Arena-1 complete/stand by.",
+      "notes": "merge-gate merged PR #42 at 2026-12-22T04:17:23Z; merge commit dd482ff8c82b1dbff72ba33f69e58cb6a4a7f5da. Accepted for integration review by merge-gate #7936674801. executor-1 report #7935550006: Python 3.11.2 full suite 995 passed / 175 subtests, compileall and diff-check clean. Residual risks remain: non-atomic leases.acquire_lease and orphaned-stage interruption during Router POST; not claimed fixed. executor-1 complete/stand by.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/arena/e92cdc42-ai-team",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/8227fa8fb7b66492d49d0bb427379555eea15b37"
     },
@@ -116,7 +116,7 @@
       ],
       "updated_at": "2026-12-22T04:21:29Z",
       "lock": null,
-      "notes": "GPT-2 merged PR #43 at 2026-12-22T04:17:42Z; merge commit ad40bf2b2a533258bc469ba00a88d340edbc42fd. GPT-2 static review #7936674801 accepted the data-only Skills registry, role allow-list and untrusted/advisory skill text. Arena-2 complete/stand by.",
+      "notes": "merge-gate merged PR #43 at 2026-12-22T04:17:42Z; merge commit ad40bf2b2a533258bc469ba00a88d340edbc42fd. merge-gate static review #7936674801 accepted the data-only Skills registry, role allow-list and untrusted/advisory skill text. executor-2 complete/stand by.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/arena/f0f0314a-ai-team",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/8ab01c5132d98630a30819da6728242cc9658217"
     },
@@ -148,7 +148,7 @@
       ],
       "updated_at": "2026-12-21T16:44:00Z",
       "lock": null,
-      "notes": "Open PR based on integration/validate-pr23-pr24; compare shows diverged from main and 147 commits behind. Review/integration only; no source ownership transfer yet. GPT-1's assigned work is read-only triage; editing the Provider Platform/Router source and test files remains prohibited by ownership.",
+      "notes": "Open PR based on integration/validate-pr23-pr24; compare shows diverged from main and 147 commits behind. Review/integration only; no source ownership transfer yet. chief-planner's assigned work is read-only triage; editing the Provider Platform/Router source and test files remains prohibited by ownership.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/provider-transport-billing-safety",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/24324e5e7568f71e3dac863055dd2993e0a4f14b"
     },
@@ -182,7 +182,7 @@
       ],
       "updated_at": "2026-12-21T16:44:00Z",
       "lock": null,
-      "notes": "Open PR based on integration/validate-pr23-pr24; diverged from main and 147 commits behind. No blind merge or wholesale cherry-pick. GPT-1's assigned work is read-only triage; editing the Provider Platform/Router source and test files remains prohibited by ownership.",
+      "notes": "Open PR based on integration/validate-pr23-pr24; diverged from main and 147 commits behind. No blind merge or wholesale cherry-pick. chief-planner's assigned work is read-only triage; editing the Provider Platform/Router source and test files remains prohibited by ownership.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/router-policy-budget-safety",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/7b8eed8c5c48414a32ed5d2ced26addd99a7490c"
     },
@@ -210,7 +210,7 @@
       "prs": [],
       "updated_at": "2026-12-22T04:21:29Z",
       "lock": null,
-      "notes": "PR #49 remains OPEN at ed1017c35f26c06f15e1511782a757ac96beb8fa. GPT-2 static review accepted explicit not_sent safety fix (#7936674801); frozen pending real offline focused Router tests. No local pytest/compileall/diff-check executed; Actions billing-blocked. Fresh GPT-1 lock required before any code edits."
+      "notes": "PR #49 remains OPEN at ed1017c35f26c06f15e1511782a757ac96beb8fa. merge-gate static review accepted explicit not_sent safety fix (#7936674801); frozen pending real offline focused Router tests. No local pytest/compileall/diff-check executed; Actions billing-blocked. Fresh chief-planner lock required before any code edits."
     },
     {
       "id": "RTR-03",
@@ -256,7 +256,7 @@
       "prs": [],
       "updated_at": "2026-12-22T04:21:29Z",
       "lock": null,
-      "notes": "PR #49 remains OPEN at ed1017c35f26c06f15e1511782a757ac96beb8fa. GPT-2 static review accepted explicit not_sent safety fix (#7936674801); frozen pending real offline focused Router tests. No local pytest/compileall/diff-check executed; Actions billing-blocked. Fresh GPT-1 lock required before any code edits."
+      "notes": "PR #49 remains OPEN at ed1017c35f26c06f15e1511782a757ac96beb8fa. merge-gate static review accepted explicit not_sent safety fix (#7936674801); frozen pending real offline focused Router tests. No local pytest/compileall/diff-check executed; Actions billing-blocked. Fresh chief-planner lock required before any code edits."
     },
     {
       "id": "RTR-07",
@@ -281,7 +281,7 @@
       "prs": [],
       "updated_at": "2026-12-22T04:21:29Z",
       "lock": null,
-      "notes": "PR #49 remains OPEN at ed1017c35f26c06f15e1511782a757ac96beb8fa. GPT-2 static review accepted explicit not_sent safety fix (#7936674801); frozen pending real offline focused Router tests. No local pytest/compileall/diff-check executed; Actions billing-blocked. Fresh GPT-1 lock required before any code edits."
+      "notes": "PR #49 remains OPEN at ed1017c35f26c06f15e1511782a757ac96beb8fa. merge-gate static review accepted explicit not_sent safety fix (#7936674801); frozen pending real offline focused Router tests. No local pytest/compileall/diff-check executed; Actions billing-blocked. Fresh chief-planner lock required before any code edits."
     },
     {
       "id": "RTR-QA-001",
@@ -313,7 +313,7 @@
       ],
       "updated_at": "2026-12-22T04:21:29Z",
       "lock": null,
-      "notes": "PR #47 remains OPEN at 474bad00308a7d0d7c8f876c05536eff982bfcdd. GPT-2 static review accepted the custom-adapter-after-opener regression (#7936674801); frozen pending real offline focused Router tests. Local pytest/compileall/diff-check NOT RUN; Actions billing-blocked. Fresh GPT-1 lock required before edits."
+      "notes": "PR #47 remains OPEN at 474bad00308a7d0d7c8f876c05536eff982bfcdd. merge-gate static review accepted the custom-adapter-after-opener regression (#7936674801); frozen pending real offline focused Router tests. Local pytest/compileall/diff-check NOT RUN; Actions billing-blocked. Fresh chief-planner lock required before edits."
     },
     {
       "id": "TERMUX-A-01",
@@ -516,7 +516,7 @@
       ],
       "updated_at": "2026-12-22T04:21:29Z",
       "lock": null,
-      "notes": "GPT-2 merged PR #51 at 2026-12-22T04:21:07Z; merge commit d26dc0bb1291773f2de5a3c51cd649e0c773d460. Exact two files verified by Git blob SHA-1 in isolated workspace; targeted tests 6 passed / 21 subtests, compileall and git diff --cached --check passed (GPT-2 report #7936909399). Standalone contract only; no Dispatcher/Orchestrator/shared lifecycle integration. Previous lock completed; no active lock."
+      "notes": "merge-gate merged PR #51 at 2026-12-22T04:21:07Z; merge commit d26dc0bb1291773f2de5a3c51cd649e0c773d460. Exact two files verified by Git blob SHA-1 in isolated workspace; targeted tests 6 passed / 21 subtests, compileall and git diff --cached --check passed (merge-gate report #7936909399). Standalone contract only; no Dispatcher/Orchestrator/shared lifecycle integration. Previous lock completed; no active lock."
     },
     {
       "id": "SKILLS-TESTER-001",
@@ -548,7 +548,7 @@
       ],
       "updated_at": "2026-12-22T04:21:29Z",
       "lock": null,
-      "notes": "GPT-2 merged PR #48 at 2026-12-22T04:17:57Z; merge commit 07ccb9a8bc7ba019bf4e2dcfe42dfd79ea31e92a after retargeting from PR #43 to main. Incremental diff limited to .codex/tools/ai_team_orchestrator.py and tests/test_skills.py; four tests and local checks reported by Arena-2. GPT-2 #7936674801 accepted the one-time retrospective claim/lock recording deviation; do not fabricate historical lock. Arena-2 complete/stand by."
+      "notes": "merge-gate merged PR #48 at 2026-12-22T04:17:57Z; merge commit 07ccb9a8bc7ba019bf4e2dcfe42dfd79ea31e92a after retargeting from PR #43 to main. Incremental diff limited to .codex/tools/ai_team_orchestrator.py and tests/test_skills.py; four tests and local checks reported by executor-2. merge-gate #7936674801 accepted the one-time retrospective claim/lock recording deviation; do not fabricate historical lock. executor-2 complete/stand by."
     },
     {
       "id": "INTEGRATION-001",
@@ -556,7 +556,7 @@
       "priority": "P1",
       "assignee": "chief-planner",
       "status": "blocked",
-      "expected_result": "Check compatible bases, conflicts and integrated user scenarios after #42/#43 and Router/Termux/Agent Result PRs are review-ready; prepare a factual GPT-2 handoff.",
+      "expected_result": "Check compatible bases, conflicts and integrated user scenarios after #42/#43 and Router/Termux/Agent Result PRs are review-ready; prepare a factual merge-gate handoff.",
       "allowed_scope": [
         "coordination/**"
       ],
@@ -580,7 +580,7 @@
       "prs": [],
       "updated_at": "2026-12-22T04:21:29Z",
       "lock": null,
-      "notes": "Arena PRs #42/#43/#48 and AgentResult PR #51 are merged. Router PRs #47/#49 remain frozen pending real offline focused runtime tests; Termux PR #50 remains Draft and unvalidated. GPT-1 coordinates only; no source/test edits and no merge authority."
+      "notes": "Arena PRs #42/#43/#48 and AgentResult PR #51 are merged. Router PRs #47/#49 remain frozen pending real offline focused runtime tests; Termux PR #50 remains Draft and unvalidated. chief-planner coordinates only; no source/test edits and no merge authority."
     },
     {
       "id": "PROVIDER-RACE-044",
@@ -687,7 +687,7 @@
       ],
       "updated_at": "2026-12-22T04:21:29Z",
       "lock": null,
-      "notes": "PR #49 explicit AdapterError.not_sent contract statically accepted by GPT-2 #7936674801. Frozen pending real offline focused Router tests. Local pytest/compileall/diff-check NOT RUN; Actions billing-blocked. Implementation lock completed; fresh lock required for any edits."
+      "notes": "PR #49 explicit AdapterError.not_sent contract statically accepted by merge-gate #7936674801. Frozen pending real offline focused Router tests. Local pytest/compileall/diff-check NOT RUN; Actions billing-blocked. Implementation lock completed; fresh lock required for any edits."
     },
     {
       "id": "RTR-NOTSENT-QA-001",
@@ -713,7 +713,7 @@
       "prs": [],
       "updated_at": "2026-12-22T04:21:29Z",
       "lock": null,
-      "notes": "PR #47 custom-adapter-after-opener regression statically accepted by GPT-2 #7936674801. Frozen pending real offline focused Router tests. Local pytest/compileall/diff-check NOT RUN; Actions billing-blocked. Implementation lock completed; fresh lock required for any edits."
+      "notes": "PR #47 custom-adapter-after-opener regression statically accepted by merge-gate #7936674801. Frozen pending real offline focused Router tests. Local pytest/compileall/diff-check NOT RUN; Actions billing-blocked. Implementation lock completed; fresh lock required for any edits."
     },
     {
       "id": "NIGHT-COORD-001",
@@ -721,7 +721,7 @@
       "priority": "P0",
       "assignee": "chief-planner",
       "status": "review",
-      "expected_result": "Refresh live main/PR #46–#73 metadata; repair state.json/TASKS.md/STATUS/OWNERSHIP/LOG/DECISIONS; register all six NIGHT task IDs; add validator rules and deterministic regression tests; update PR #46 without merging; provide a dependency map and safe integration order for GPT-2.",
+      "expected_result": "Refresh live main/PR #46–#73 metadata; repair state.json/TASKS.md/STATUS/OWNERSHIP/LOG/DECISIONS; register all six NIGHT task IDs; add validator rules and deterministic regression tests; update PR #46 without merging; provide a dependency map and safe integration order for merge-gate.",
       "allowed_scope": [
         "coordination/**",
         "AGENTS.md",
@@ -752,7 +752,7 @@
       "commit": "faa167247b85f79bfa8321d3e5fc4abf346b0e2b",
       "updated_at": "2026-12-25T04:05:50Z",
       "lock": null,
-      "notes": "Claim request 8000478553 in Hub #45 matches live main 7c800d5a and PR #46 head ddb1cfa. GPT-1 confirms the exclusive coordination scope. Actual model: Solar Mini 4.5 FREE (upstage/solar-mini-4-5:free); no DeepSeek/paid fallback. GitHub Actions BLOCKED/UNAVAILABLE (billing). CLOSE 2026-12-25T03:50Z: split per GPT-2 disposition (PR #171 review) — minimal F-05 slice records TASK-CONTROL-S1-131 and open PRs #99/#108/#148/#149; the full registry/docs refresh is the follow-up PR. #99 superseded by #108, both recorded open/superseded. Expired lock closed. STATUS review 2026-12-25T04:00Z: minimal slice PR #183 opened and locally validated; awaiting GPT-2/merge-gate review; full refresh follow-up pending. 2026-12-25T04:05Z: PR #183 fix commit tightens handoff scope exceptions (requires handoff status, explicit task binding and known-participant defaulter; forbidden_scope is no longer waived); full suite 1177/433 green; merge-gate must re-review the new head. Not done.",
+      "notes": "Claim request 8000478553 in Hub #45 matches live main 7c800d5a and PR #46 head ddb1cfa. chief-planner confirms the exclusive coordination scope. Actual model: Solar Mini 4.5 FREE (upstage/solar-mini-4-5:free); no DeepSeek/paid fallback. GitHub Actions BLOCKED/UNAVAILABLE (billing). CLOSE 2026-12-25T03:50Z: split per merge-gate disposition (PR #171 review) — minimal F-05 slice records TASK-CONTROL-S1-131 and open PRs #99/#108/#148/#149; the full registry/docs refresh is the follow-up PR. #99 superseded by #108, both recorded open/superseded. Expired lock closed. STATUS review 2026-12-25T04:00Z: minimal slice PR #183 opened and locally validated; awaiting merge-gate/merge-gate review; full refresh follow-up pending. 2026-12-25T04:05Z: PR #183 fix commit tightens handoff scope exceptions (requires handoff status, explicit task binding and known-participant defaulter; forbidden_scope is no longer waived); full suite 1177/433 green; merge-gate must re-review the new head. Not done.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/coordination-hub-registry"
     },
     {
@@ -780,7 +780,7 @@
       "commit": null,
       "updated_at": "2026-12-23T16:50:00Z",
       "lock": null,
-      "notes": "Assigned by issue #76 to GPT-2 (DeepSeek V4.1 Flash 1214). Depends on live PR #69–#73 heads, not on another night task. Actual runtime model/usage to be reported by GPT-2; NOT VERIFIED until its report."
+      "notes": "Assigned by issue #76 to merge-gate (DeepSeek V4.1 Flash 1214). Depends on live PR #69–#73 heads, not on another night task. Actual runtime model/usage to be reported by merge-gate; NOT VERIFIED until its report."
     },
     {
       "id": "NIGHT-ROUTER-001",
@@ -788,7 +788,7 @@
       "priority": "P0",
       "assignee": "router-planner",
       "status": "ready",
-      "expected_result": "Audit llm_router.py, router_policy/budget/cooldowns/errors and PR #49/#73 boundaries; fix only reproducible Router defects in the allowed source files; add no GPT-4 tests; produce docs/NIGHT_ROUTER_COMPATIBILITY.md with exact contracts and a precise handoff to GPT-5/GPT-2. No live provider calls.",
+      "expected_result": "Audit llm_router.py, router_policy/budget/cooldowns/errors and PR #49/#73 boundaries; fix only reproducible Router defects in the allowed source files; add no bug-hunter tests; produce docs/NIGHT_ROUTER_COMPATIBILITY.md with exact contracts and a precise handoff to executor-1/merge-gate. No live provider calls.",
       "allowed_scope": [
         "llm_router.py",
         "ai_team/router_policy.py",
@@ -810,7 +810,7 @@
       "commit": null,
       "updated_at": "2026-12-23T16:50:00Z",
       "lock": null,
-      "notes": "Assigned by issue #77 to GPT-3 (DeepSeek V4.1 Flash 1214). Builds on RTR-02/RTR-05/RTR-07 and PR #49 but does not edit those frozen PR branches. Actual runtime model/usage to be reported by GPT-3; NOT VERIFIED until its report."
+      "notes": "Assigned by issue #77 to router-planner (DeepSeek V4.1 Flash 1214). Builds on RTR-02/RTR-05/RTR-07 and PR #49 but does not edit those frozen PR branches. Actual runtime model/usage to be reported by router-planner; NOT VERIFIED until its report."
     },
     {
       "id": "NIGHT-QA-001",
@@ -841,7 +841,7 @@
       "commit": null,
       "updated_at": "2026-12-23T16:50:00Z",
       "lock": null,
-      "notes": "Assigned by issue #78 to GPT-4 (Solar Mini 4.5 FREE). Test-only/harness scope; production Router/Dashboard/Coordinator/Model Manager/Termux files remain forbidden. Actual runtime model/usage to be reported by GPT-4; NOT VERIFIED until its report."
+      "notes": "Assigned by issue #78 to bug-hunter (Solar Mini 4.5 FREE). Test-only/harness scope; production Router/Dashboard/Coordinator/Model Manager/Termux files remain forbidden. Actual runtime model/usage to be reported by bug-hunter; NOT VERIFIED until its report."
     },
     {
       "id": "NIGHT-MODELS-001",
@@ -849,7 +849,7 @@
       "priority": "P0",
       "assignee": "executor-1",
       "status": "ready",
-      "expected_result": "Harden model_catalog/quota_ledger/smart_model_manager/router_adapter/model_events/model_report/model_cli/telegram_model_bridge and the PR #73 tests/docs; prove atomic quota reservation, lease/crash recovery, uncertain-result safety, FREE_FIRST boundaries, deterministic scoring and safe adapter behavior with fake transports; update PR #73 and hand off an exact integration contract to GPT-3/GPT-2. No live provider calls.",
+      "expected_result": "Harden model_catalog/quota_ledger/smart_model_manager/router_adapter/model_events/model_report/model_cli/telegram_model_bridge and the PR #73 tests/docs; prove atomic quota reservation, lease/crash recovery, uncertain-result safety, FREE_FIRST boundaries, deterministic scoring and safe adapter behavior with fake transports; update PR #73 and hand off an exact integration contract to router-planner/merge-gate. No live provider calls.",
       "allowed_scope": [
         "ai_team/model_catalog.py",
         "ai_team/quota_ledger.py",
@@ -889,7 +889,7 @@
       "commit": "ab6bb28f18c80a6c8767c9c471054dd74c1dc171",
       "updated_at": "2026-12-23T16:50:00Z",
       "lock": null,
-      "notes": "Assigned by issue #79 to GPT-5 (DeepSeek V4.1 Flash 1214). PR #73 remains OPEN/unmerged and is the implementation vehicle; this task owns its allowed files. Actual runtime model/usage to be reported by GPT-5; NOT VERIFIED until its report.",
+      "notes": "Assigned by issue #79 to executor-1 (DeepSeek V4.1 Flash 1214). PR #73 remains OPEN/unmerged and is the implementation vehicle; this task owns its allowed files. Actual runtime model/usage to be reported by executor-1; NOT VERIFIED until its report.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/GPT-5",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/ab6bb28f18c80a6c8767c9c471054dd74c1dc171"
     },
@@ -924,15 +924,15 @@
       "commit": null,
       "updated_at": "2026-12-23T16:50:00Z",
       "lock": null,
-      "notes": "Assigned by issue #80 to GPT-6 (Solar Mini 4.5 FREE). Reads PR #68/#50; fixes require a fresh GPT-1-confirmed lock/handoff because PR #50 is frozen. TERMUX-A-01…A-06 remain review records; this night task is the active audit scope. Actual runtime model/usage to be reported by GPT-6; NOT VERIFIED until its report."
+      "notes": "Assigned by issue #80 to executor-2 (Solar Mini 4.5 FREE). Reads PR #68/#50; fixes require a fresh chief-planner-confirmed lock/handoff because PR #50 is frozen. TERMUX-A-01…A-06 remain review records; this night task is the active audit scope. Actual runtime model/usage to be reported by executor-2; NOT VERIFIED until its report."
     },
     {
       "id": "TRACK-PR-070",
-      "title": "Track frozen open PR #70 — Project Intelligence v2 (GPT-3)",
+      "title": "Track frozen open PR #70 — Project Intelligence v2 (router-planner)",
       "priority": "P2",
       "assignee": "router-planner",
       "status": "blocked",
-      "expected_result": "Record PR #70 as a separate unmerged change: live SHA, base/head, changed files, author GPT-3, ownership and review status. No edits, no claim that it is part of main.",
+      "expected_result": "Record PR #70 as a separate unmerged change: live SHA, base/head, changed files, author router-planner, ownership and review status. No edits, no claim that it is part of main.",
       "allowed_scope": [
         "ai_team/project_intelligence.py",
         "docs/ARCHITECTURE.md",
@@ -951,17 +951,17 @@
       "commit": "14f8391a47a9278a1ebfd20d54084badbd8d5d61",
       "updated_at": "2026-12-23T16:50:00Z",
       "lock": null,
-      "notes": "PR #70 is OPEN/unmerged, base main 7c800d5a, one commit by GPT-3. Separate from NIGHT-GPT3-ROUTER-001 (Router scope). Frozen for GPT-2 review; no merge.",
+      "notes": "PR #70 is OPEN/unmerged, base main 7c800d5a, one commit by router-planner. Separate from NIGHT-ROUTER-001 (Router scope). Frozen for merge-gate review; no merge.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/feat/project-intelligence-v2",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/14f8391a47a9278a1ebfd20d54084badbd8d5d61"
     },
     {
       "id": "TRACK-PR-071",
-      "title": "Track frozen open PR #71 — Telegram live progress dashboard (GPT-4)",
+      "title": "Track frozen open PR #71 — Telegram live progress dashboard (bug-hunter)",
       "priority": "P2",
       "assignee": "bug-hunter",
       "status": "blocked",
-      "expected_result": "Record PR #71 as a separate unmerged change: live SHA, base/head, changed files, author GPT-4, ownership and review status. No edits, no claim that it is part of main.",
+      "expected_result": "Record PR #71 as a separate unmerged change: live SHA, base/head, changed files, author bug-hunter, ownership and review status. No edits, no claim that it is part of main.",
       "allowed_scope": [
         "ai_team/progress_dashboard.py",
         "ai_team/telegram_controller.py",
@@ -980,17 +980,17 @@
       "commit": "ceed9bd644c87066a8c844f43ea492d64967b5ff",
       "updated_at": "2026-12-23T16:50:00Z",
       "lock": null,
-      "notes": "PR #71 is OPEN/unmerged, base main 7c800d5a, one commit by GPT-4. Separate from NIGHT-GPT4-QA-001 (offline QA harness). Frozen for GPT-2 review; no merge.",
+      "notes": "PR #71 is OPEN/unmerged, base main 7c800d5a, one commit by bug-hunter. Separate from NIGHT-QA-001 (offline QA harness). Frozen for merge-gate review; no merge.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/feat/telegram-progress-dashboard-v2",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/ceed9bd644c87066a8c844f43ea492d64967b5ff"
     },
     {
       "id": "TRACK-PR-072",
-      "title": "Track frozen open PR #72 — autonomous task DAG coordinator (GPT-5)",
+      "title": "Track frozen open PR #72 — autonomous task DAG coordinator (executor-1)",
       "priority": "P2",
       "assignee": "executor-1",
       "status": "blocked",
-      "expected_result": "Record PR #72 as a separate unmerged change: live SHA, base/head, changed files, author GPT-5, ownership and review status. No edits, no claim that it is part of main.",
+      "expected_result": "Record PR #72 as a separate unmerged change: live SHA, base/head, changed files, author executor-1, ownership and review status. No edits, no claim that it is part of main.",
       "allowed_scope": [
         "ai_team/agent_dispatch.py",
         "ai_team/coordination_adapter.py",
@@ -1015,7 +1015,7 @@
       "commit": "214f4ac13475d30483c1886dbb8c6a66517c255b",
       "updated_at": "2026-12-23T16:50:00Z",
       "lock": null,
-      "notes": "PR #72 is OPEN/unmerged, base main 7c800d5a, one commit by GPT-5. Separate from NIGHT-GPT5-MODELS-001 (model manager). Frozen for GPT-2 review; no merge.",
+      "notes": "PR #72 is OPEN/unmerged, base main 7c800d5a, one commit by executor-1. Separate from NIGHT-MODELS-001 (model manager). Frozen for merge-gate review; no merge.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/feat/autonomous-team-coordinator",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/214f4ac13475d30483c1886dbb8c6a66517c255b"
     },
@@ -1125,12 +1125,12 @@
         {
           "path": "ai_team/provider_platform.py",
           "status": "legacy_pr_pending_port",
-          "reason": "PR #25 is a stale-base legacy proposal assigned to GPT-1 for read-only triage; this source file remains forbidden and must not be edited under PROVIDER-25-PORT."
+          "reason": "PR #25 is a stale-base legacy proposal assigned to chief-planner for read-only triage; this source file remains forbidden and must not be edited under PROVIDER-25-PORT."
         },
         {
           "path": "tests/test_provider_platform_security.py",
           "status": "legacy_pr_pending_port",
-          "reason": "PR #25 is a stale-base legacy proposal assigned to GPT-1 for read-only triage; this test file remains forbidden and must not be edited under PROVIDER-25-PORT."
+          "reason": "PR #25 is a stale-base legacy proposal assigned to chief-planner for read-only triage; this test file remains forbidden and must not be edited under PROVIDER-25-PORT."
         }
       ],
       "head_sha_checked_at": "2026-12-23T16:50:00Z",
@@ -1162,27 +1162,27 @@
         {
           "path": "ai_team/router_cooldowns.py",
           "status": "legacy_pr_pending_port",
-          "reason": "PR #26 is 147 commits behind and is for GPT-1 triage only; GPT-1 must not edit this GPT-3/GPT-4-owned resource."
+          "reason": "PR #26 is 147 commits behind and is for chief-planner triage only; chief-planner must not edit this router-planner/bug-hunter-owned resource."
         },
         {
           "path": "llm_router.py",
           "status": "legacy_pr_pending_port",
-          "reason": "PR #26 is 147 commits behind and is for GPT-1 triage only; GPT-1 must not edit this GPT-3/GPT-4-owned resource."
+          "reason": "PR #26 is 147 commits behind and is for chief-planner triage only; chief-planner must not edit this router-planner/bug-hunter-owned resource."
         },
         {
           "path": "tests/test_llm_router_usage.py",
           "status": "legacy_pr_pending_port",
-          "reason": "PR #26 is 147 commits behind and is for GPT-1 triage only; GPT-1 must not edit this GPT-3/GPT-4-owned resource."
+          "reason": "PR #26 is 147 commits behind and is for chief-planner triage only; chief-planner must not edit this router-planner/bug-hunter-owned resource."
         },
         {
           "path": "tests/test_router_reliability.py",
           "status": "legacy_pr_pending_port",
-          "reason": "PR #26 is 147 commits behind and is for GPT-1 triage only; GPT-1 must not edit this GPT-3/GPT-4-owned resource."
+          "reason": "PR #26 is 147 commits behind and is for chief-planner triage only; chief-planner must not edit this router-planner/bug-hunter-owned resource."
         },
         {
           "path": "tests/test_universal_router.py",
           "status": "legacy_pr_pending_port",
-          "reason": "PR #26 is 147 commits behind and is for GPT-1 triage only; GPT-1 must not edit this GPT-3/GPT-4-owned resource."
+          "reason": "PR #26 is 147 commits behind and is for chief-planner triage only; chief-planner must not edit this router-planner/bug-hunter-owned resource."
         }
       ],
       "file_owners": {
@@ -1249,7 +1249,7 @@
       ],
       "task_id": "RECOVERY-042",
       "url": "https://github.com/zigzag523/ai-team/pull/42",
-      "note": "Open and awaiting GPT-2 review. Fast-forward incorporation verified; commit parent was former PR head 8227fa8...; exact commit changes ai_team/dispatcher.py and tests/test_autonomy3_dispatcher.py. Arena-1 local report: full pytest 995 passed/175 subtests, compileall and diff-check clean.",
+      "note": "Open and awaiting merge-gate review. Fast-forward incorporation verified; commit parent was former PR head 8227fa8...; exact commit changes ai_team/dispatcher.py and tests/test_autonomy3_dispatcher.py. executor-1 local report: full pytest 995 passed/175 subtests, compileall and diff-check clean.",
       "ownership_checked": true,
       "file_owners": {
         ".codex/tools/ai_team_orchestrator.py": "executor-2",
@@ -1262,7 +1262,7 @@
         {
           "path": ".codex/tools/ai_team_orchestrator.py",
           "status": "historical_handoff_review",
-          "reason": "This is the already-submitted Arena-1 PR #42 diff, retained for review after GPT-2's scoped handoff. Arena-1 has no further edit authority on this file; this exception does not authorize additional changes."
+          "reason": "This is the already-submitted executor-1 PR #42 diff, retained for review after merge-gate's scoped handoff. executor-1 has no further edit authority on this file; this exception does not authorize additional changes."
         }
       ],
       "head_sha_checked_at": "2026-12-23T16:50:00Z",
@@ -1396,7 +1396,7 @@
       ],
       "task_id": "RTR-QA-001",
       "url": "https://github.com/zigzag523/ai-team/pull/47",
-      "note": "OPEN/frozen after GPT-2 static acceptance; focused offline runtime tests still required. Canonical task RTR-QA-001; RTR-NOTSENT-QA-001 is the P0 subset implemented in the same PR. No live provider calls.",
+      "note": "OPEN/frozen after merge-gate static acceptance; focused offline runtime tests still required. Canonical task RTR-QA-001; RTR-NOTSENT-QA-001 is the P0 subset implemented in the same PR. No live provider calls.",
       "ownership_checked": true,
       "file_owners": {
         "tests/test_universal_router.py": "bug-hunter",
@@ -1421,7 +1421,7 @@
       ],
       "task_id": "SKILLS-TESTER-001",
       "url": "https://github.com/zigzag523/ai-team/pull/48",
-      "note": "Open, stacked on PR #43 head. No verified GPT-1 lock for the task was found before implementation report; freeze and await GPT-2 review. Requested final local-check report pending.",
+      "note": "Open, stacked on PR #43 head. No verified chief-planner lock for the task was found before implementation report; freeze and await merge-gate review. Requested final local-check report pending.",
       "ownership_checked": true,
       "merged_at": "2026-12-22T04:17:57Z",
       "merge_commit_sha": "07ccb9a8bc7ba019bf4e2dcfe42dfd79ea31e92a",
@@ -1448,7 +1448,7 @@
       ],
       "task_id": "RTR-NOTSENT-001",
       "url": "https://github.com/zigzag523/ai-team/pull/49",
-      "note": "OPEN/frozen after GPT-2 static acceptance; focused offline runtime tests still required. Canonical task RTR-NOTSENT-001; the same PR also implements RTR-02/RTR-05/RTR-07. No live provider calls.",
+      "note": "OPEN/frozen after merge-gate static acceptance; focused offline runtime tests still required. Canonical task RTR-NOTSENT-001; the same PR also implements RTR-02/RTR-05/RTR-07. No live provider calls.",
       "ownership_checked": true,
       "file_owners": {
         "ai_team/provider_platform.py": "router-planner",
@@ -1502,7 +1502,7 @@
       ],
       "task_id": "AUT-RESULT-001",
       "url": "https://github.com/zigzag523/ai-team/pull/51",
-      "note": "Open DRAFT. GPT-5 report #7936360584. Standalone contract only; local pytest/compileall/diff-check NOT RUN. Review pending.",
+      "note": "Open DRAFT. executor-1 report #7936360584. Standalone contract only; local pytest/compileall/diff-check NOT RUN. Review pending.",
       "ownership_checked": true,
       "merged_at": "2026-12-22T04:21:07Z",
       "merge_commit_sha": "d26dc0bb1291773f2de5a3c51cd649e0c773d460",
@@ -1581,7 +1581,7 @@
       ],
       "task_id": "TRACK-PR-070",
       "url": "https://github.com/zigzag523/ai-team/pull/70",
-      "note": "OPEN/unmerged, base main 7c800d5a, one commit by GPT-3. Separate frozen PR; not part of main.",
+      "note": "OPEN/unmerged, base main 7c800d5a, one commit by router-planner. Separate frozen PR; not part of main.",
       "ownership_checked": true,
       "file_owners": {
         "ai_team/project_intelligence.py": "router-planner",
@@ -1610,7 +1610,7 @@
       ],
       "task_id": "TRACK-PR-071",
       "url": "https://github.com/zigzag523/ai-team/pull/71",
-      "note": "OPEN/unmerged, base main 7c800d5a, one commit by GPT-4. Separate frozen PR; not part of main.",
+      "note": "OPEN/unmerged, base main 7c800d5a, one commit by bug-hunter. Separate frozen PR; not part of main.",
       "ownership_checked": true,
       "file_owners": {
         "ai_team/progress_dashboard.py": "bug-hunter",
@@ -1645,7 +1645,7 @@
       ],
       "task_id": "TRACK-PR-072",
       "url": "https://github.com/zigzag523/ai-team/pull/72",
-      "note": "OPEN/unmerged, base main 7c800d5a, one commit by GPT-5. Separate frozen PR; not part of main.",
+      "note": "OPEN/unmerged, base main 7c800d5a, one commit by executor-1. Separate frozen PR; not part of main.",
       "ownership_checked": true,
       "file_owners": {
         "ai_team/agent_dispatch.py": "executor-1",
@@ -1693,7 +1693,7 @@
       ],
       "task_id": "NIGHT-MODELS-001",
       "url": "https://github.com/zigzag523/ai-team/pull/73",
-      "note": "OPEN/unmerged, base main 7c800d5a, one commit by GPT-5. Implementation vehicle for NIGHT-GPT5-MODELS-001; not part of main.",
+      "note": "OPEN/unmerged, base main 7c800d5a, one commit by executor-1. Implementation vehicle for NIGHT-MODELS-001; not part of main.",
       "ownership_checked": true,
       "file_owners": {
         "ai_team/model_catalog.py": "executor-1",
@@ -1911,17 +1911,17 @@
       "owner": "chief-planner",
       "exclusive": true,
       "additional": [
-        "GPT-2 (decision authority; review only)"
+        "merge-gate (decision authority; review only)"
       ],
       "status": "active",
-      "notes": "Coordination documents, registry and validator maintained by GPT-1; updates through PR."
+      "notes": "Coordination documents, registry and validator maintained by chief-planner; updates through PR."
     },
     {
       "resource": "AGENTS.md",
       "owner": "chief-planner",
       "exclusive": true,
       "additional": [
-        "GPT-2 (review)"
+        "merge-gate (review)"
       ],
       "status": "active",
       "notes": "Coordination protocol entry is maintained with the coordination PR."
@@ -1931,21 +1931,21 @@
       "owner": "executor-2",
       "exclusive": true,
       "additional": [
-        "ARENA-1 (PR #42 Orchestrator diff is historical/review-only; no further edits)",
-        "GPT-5 (future integration by separate explicit handoff only)"
+        "executor-1 (PR #42 Orchestrator diff is historical/review-only; no further edits)",
+        "executor-1 (future integration by separate explicit handoff only)"
       ],
       "status": "active",
-      "notes": "GPT-2 decision D-0004 / Hub #45 comment 7919865470 releases this file from Arena-1 and grants Arena-2 scoped ownership only for SKILLS-TESTER-001. Arena-2 must obtain the task's confirmed claim/lock before editing. Do not treat the transfer as permission to change the frozen Orchestrator hunk already present in PR #43. Arena-1 retains ai_team/dispatcher.py and tests/test_ai_team_orchestrator.py, tests/test_autonomy3_dispatcher.py, tests/test_free_router_guardrails.py until separate handoffs. Related implementation is merged (#42/#43/#48); Arena-1/Arena-2 are complete and on standby. Future changes require a new scoped task/claim."
+      "notes": "merge-gate decision D-0004 / Hub #45 comment 7919865470 releases this file from executor-1 and grants executor-2 scoped ownership only for SKILLS-TESTER-001. executor-2 must obtain the task's confirmed claim/lock before editing. Do not treat the transfer as permission to change the frozen Orchestrator hunk already present in PR #43. executor-1 retains ai_team/dispatcher.py and tests/test_ai_team_orchestrator.py, tests/test_autonomy3_dispatcher.py, tests/test_free_router_guardrails.py until separate handoffs. Related implementation is merged (#42/#43/#48); executor-1/executor-2 are complete and on standby. Future changes require a new scoped task/claim."
     },
     {
       "resource": "ai_team/dispatcher.py",
       "owner": "executor-1",
       "exclusive": true,
       "additional": [
-        "GPT-5 (future integration by explicit handoff only)"
+        "executor-1 (future integration by explicit handoff only)"
       ],
       "status": "active",
-      "notes": "Part of PR #42 ownership. Related implementation is merged (#42/#43/#48); Arena-1/Arena-2 are complete and on standby. Future changes require a new scoped task/claim."
+      "notes": "Part of PR #42 ownership. Related implementation is merged (#42/#43/#48); executor-1/executor-2 are complete and on standby. Future changes require a new scoped task/claim."
     },
     {
       "resource": "tests/test_ai_team_orchestrator.py",
@@ -1977,7 +1977,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "Skills implementation; PR #43. Related implementation is merged (#42/#43/#48); Arena-1/Arena-2 are complete and on standby. Future changes require a new scoped task/claim."
+      "notes": "Skills implementation; PR #43. Related implementation is merged (#42/#43/#48); executor-1/executor-2 are complete and on standby. Future changes require a new scoped task/claim."
     },
     {
       "resource": "tests/test_skills.py",
@@ -1985,7 +1985,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "Skills regression tests; PR #43. Related implementation is merged (#42/#43/#48); Arena-1/Arena-2 are complete and on standby. Future changes require a new scoped task/claim."
+      "notes": "Skills regression tests; PR #43. Related implementation is merged (#42/#43/#48); executor-1/executor-2 are complete and on standby. Future changes require a new scoped task/claim."
     },
     {
       "resource": "skills/**",
@@ -1993,7 +1993,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "Built-in data-only skill definitions; PR #43. Related implementation is merged (#42/#43/#48); Arena-1/Arena-2 are complete and on standby. Future changes require a new scoped task/claim."
+      "notes": "Built-in data-only skill definitions; PR #43. Related implementation is merged (#42/#43/#48); executor-1/executor-2 are complete and on standby. Future changes require a new scoped task/claim."
     },
     {
       "resource": "llm_router.py",
@@ -2001,7 +2001,7 @@
       "exclusive": true,
       "additional": [],
       "status": "review_only",
-      "notes": "GPT-3 exclusive ownership for RTR-NOTSENT-001 and PR #49; confirmed lock through 2026-12-23T03:45:00Z (Hub #45 comment 7936325828). GPT-2 disposition #7936674801: related PRs #47/#49 frozen after static acceptance; no code edits pending offline focused tests. Fresh GPT-1 lock required for any change."
+      "notes": "router-planner exclusive ownership for RTR-NOTSENT-001 and PR #49; confirmed lock through 2026-12-23T03:45:00Z (Hub #45 comment 7936325828). merge-gate disposition #7936674801: related PRs #47/#49 frozen after static acceptance; no code edits pending offline focused tests. Fresh chief-planner lock required for any change."
     },
     {
       "resource": "ai_team/router_cooldowns.py",
@@ -2017,7 +2017,7 @@
       "exclusive": true,
       "additional": [],
       "status": "review_only",
-      "notes": "GPT-4 exclusive test ownership; narrow RTR-NOTSENT-QA-001 lock through 2026-12-23T03:45:00Z, confirmed Hub #45 comment 7936325828. GPT-2 disposition #7936674801: related PRs #47/#49 frozen after static acceptance; no code edits pending offline focused tests. Fresh GPT-1 lock required for any change."
+      "notes": "bug-hunter exclusive test ownership; narrow RTR-NOTSENT-QA-001 lock through 2026-12-23T03:45:00Z, confirmed Hub #45 comment 7936325828. merge-gate disposition #7936674801: related PRs #47/#49 frozen after static acceptance; no code edits pending offline focused tests. Fresh chief-planner lock required for any change."
     },
     {
       "resource": "tests/test_llm_router_usage.py",
@@ -2025,7 +2025,7 @@
       "exclusive": true,
       "additional": [],
       "status": "review_only",
-      "notes": "Existing GPT-4 RTR-QA-001 PR #47 content only; the new RTR-NOTSENT-QA-001 lock does not authorize additional edits here without reporting/confirmation. GPT-2 disposition #7936674801: related PRs #47/#49 frozen after static acceptance; no code edits pending offline focused tests. Fresh GPT-1 lock required for any change."
+      "notes": "Existing bug-hunter RTR-QA-001 PR #47 content only; the new RTR-NOTSENT-QA-001 lock does not authorize additional edits here without reporting/confirmation. merge-gate disposition #7936674801: related PRs #47/#49 frozen after static acceptance; no code edits pending offline focused tests. Fresh chief-planner lock required for any change."
     },
     {
       "resource": "tests/test_router_reliability.py",
@@ -2041,7 +2041,7 @@
       "exclusive": true,
       "additional": [],
       "status": "review_only",
-      "notes": "GPT-6 implementation submitted in DRAFT PR #50; no further edits under submitted lock. Prior lock expires 2026-12-23T03:30:00Z; new lock required for any fixes. GPT-2 directive #7936909399: PR #50 remains Draft/frozen; all repository-local checks and physical Android reboot NOT RUN. Fresh lock required for edits."
+      "notes": "executor-2 implementation submitted in DRAFT PR #50; no further edits under submitted lock. Prior lock expires 2026-12-23T03:30:00Z; new lock required for any fixes. merge-gate directive #7936909399: PR #50 remains Draft/frozen; all repository-local checks and physical Android reboot NOT RUN. Fresh lock required for edits."
     },
     {
       "resource": "scripts/health_check.py",
@@ -2049,7 +2049,7 @@
       "exclusive": true,
       "additional": [],
       "status": "review_only",
-      "notes": "GPT-6 PR #50 review only; local validation NOT RUN; new lock required for any fixes. GPT-2 directive #7936909399: PR #50 remains Draft/frozen; all repository-local checks and physical Android reboot NOT RUN. Fresh lock required for edits."
+      "notes": "executor-2 PR #50 review only; local validation NOT RUN; new lock required for any fixes. merge-gate directive #7936909399: PR #50 remains Draft/frozen; all repository-local checks and physical Android reboot NOT RUN. Fresh lock required for edits."
     },
     {
       "resource": "tests/test_completion_regressions.py",
@@ -2057,7 +2057,7 @@
       "exclusive": true,
       "additional": [],
       "status": "review_only",
-      "notes": "GPT-6 PR #50 review only, limited to A-01..A-06; local pytest NOT RUN; new lock required for any fixes. GPT-2 directive #7936909399: PR #50 remains Draft/frozen; all repository-local checks and physical Android reboot NOT RUN. Fresh lock required for edits."
+      "notes": "executor-2 PR #50 review only, limited to A-01..A-06; local pytest NOT RUN; new lock required for any fixes. merge-gate directive #7936909399: PR #50 remains Draft/frozen; all repository-local checks and physical Android reboot NOT RUN. Fresh lock required for edits."
     },
     {
       "resource": "ai_team/agent_result.py",
@@ -2065,7 +2065,7 @@
       "exclusive": true,
       "additional": [],
       "status": "review_only",
-      "notes": "GPT-5 submitted standalone implementation in DRAFT PR #51; review only, no shared lifecycle integration. Lock expiry 2026-12-23T03:35:00Z. PR #51 merged in d26dc0b; GPT-5 task completed. No active lock; future edits require a new task/claim."
+      "notes": "executor-1 submitted standalone implementation in DRAFT PR #51; review only, no shared lifecycle integration. Lock expiry 2026-12-23T03:35:00Z. PR #51 merged in d26dc0b; executor-1 task completed. No active lock; future edits require a new task/claim."
     },
     {
       "resource": "tests/test_agent_result.py",
@@ -2073,7 +2073,7 @@
       "exclusive": true,
       "additional": [],
       "status": "review_only",
-      "notes": "GPT-5 PR #51 tests; local pytest NOT RUN; review only. PR #51 merged in d26dc0b; GPT-5 task completed. No active lock; future edits require a new task/claim."
+      "notes": "executor-1 PR #51 tests; local pytest NOT RUN; review only. PR #51 merged in d26dc0b; executor-1 task completed. No active lock; future edits require a new task/claim."
     },
     {
       "resource": "tests/test_provider_platform_dispatch_races.py",
@@ -2089,14 +2089,14 @@
       "exclusive": true,
       "additional": [],
       "status": "review_only",
-      "notes": "GPT-1 released legacy read-only review reservation and transferred exclusive edit ownership to GPT-3 for RTR-NOTSENT-001 only; confirmed in Hub #45 comment 7936325828, lock through 2026-12-23T03:45:00Z. This is not a blanket PR #25 ownership transfer. GPT-2 disposition #7936674801: related PRs #47/#49 frozen after static acceptance; no code edits pending offline focused tests. Fresh GPT-1 lock required for any change."
+      "notes": "chief-planner released legacy read-only review reservation and transferred exclusive edit ownership to router-planner for RTR-NOTSENT-001 only; confirmed in Hub #45 comment 7936325828, lock through 2026-12-23T03:45:00Z. This is not a blanket PR #25 ownership transfer. merge-gate disposition #7936674801: related PRs #47/#49 frozen after static acceptance; no code edits pending offline focused tests. Fresh chief-planner lock required for any change."
     },
     {
       "resource": "tests/test_provider_platform_security.py",
       "owner": "chief-planner",
       "exclusive": true,
       "additional": [
-        "GPT-4 (no edits without transfer)"
+        "bug-hunter (no edits without transfer)"
       ],
       "status": "review_only",
       "notes": "PR #25 proposed test file; review only while old-base port is decided."
@@ -2123,7 +2123,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "Primary deliverable of NIGHT-GPT2-ARCH-001; written only by GPT-2."
+      "notes": "Primary deliverable of NIGHT-ARCH-001; written only by merge-gate."
     },
     {
       "resource": "ai_team/router_policy.py",
@@ -2131,7 +2131,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT3-ROUTER-001 scope."
+      "notes": "NIGHT-ROUTER-001 scope."
     },
     {
       "resource": "ai_team/router_budget.py",
@@ -2139,7 +2139,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT3-ROUTER-001 scope."
+      "notes": "NIGHT-ROUTER-001 scope."
     },
     {
       "resource": "ai_team/router_errors.py",
@@ -2147,7 +2147,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT3-ROUTER-001 scope."
+      "notes": "NIGHT-ROUTER-001 scope."
     },
     {
       "resource": "docs/NIGHT_ROUTER_COMPATIBILITY.md",
@@ -2155,7 +2155,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT3-ROUTER-001 scope."
+      "notes": "NIGHT-ROUTER-001 scope."
     },
     {
       "resource": "scripts/night/**",
@@ -2163,7 +2163,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT4-QA-001 offline harness/QA scope; .gitignore only for an optional report-folder entry."
+      "notes": "NIGHT-QA-001 offline harness/QA scope; .gitignore only for an optional report-folder entry."
     },
     {
       "resource": "tests/night/**",
@@ -2171,7 +2171,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT4-QA-001 offline harness/QA scope; .gitignore only for an optional report-folder entry."
+      "notes": "NIGHT-QA-001 offline harness/QA scope; .gitignore only for an optional report-folder entry."
     },
     {
       "resource": "docs/NIGHT_QA_MATRIX.md",
@@ -2179,7 +2179,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT4-QA-001 offline harness/QA scope; .gitignore only for an optional report-folder entry."
+      "notes": "NIGHT-QA-001 offline harness/QA scope; .gitignore only for an optional report-folder entry."
     },
     {
       "resource": ".gitignore",
@@ -2187,7 +2187,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT4-QA-001 offline harness/QA scope; .gitignore only for an optional report-folder entry."
+      "notes": "NIGHT-QA-001 offline harness/QA scope; .gitignore only for an optional report-folder entry."
     },
     {
       "resource": "ai_team/project_intelligence.py",
@@ -2315,7 +2315,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "ai_team/quota_ledger.py",
@@ -2323,7 +2323,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "ai_team/smart_model_manager.py",
@@ -2331,7 +2331,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "ai_team/router_adapter.py",
@@ -2339,7 +2339,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "ai_team/model_events.py",
@@ -2347,7 +2347,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "ai_team/model_report.py",
@@ -2355,7 +2355,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "ai_team/model_cli.py",
@@ -2363,7 +2363,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "ai_team/telegram_model_bridge.py",
@@ -2371,7 +2371,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "tests/test_discovery_registry.py",
@@ -2379,7 +2379,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "tests/test_model_catalog.py",
@@ -2387,7 +2387,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "tests/test_model_cli.py",
@@ -2395,7 +2395,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "tests/test_quota_ledger.py",
@@ -2403,7 +2403,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "tests/test_router_adapter.py",
@@ -2411,7 +2411,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "tests/test_smart_model_manager.py",
@@ -2419,7 +2419,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "docs/GPT2_INTEGRATION_PLAN.md",
@@ -2427,7 +2427,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "docs/MODEL_CATALOG_SMART_MANAGER.md",
@@ -2435,7 +2435,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT5-MODELS-001 / PR #73 model-manager scope."
+      "notes": "NIGHT-MODELS-001 / PR #73 model-manager scope."
     },
     {
       "resource": "tests/test_termux_health.py",
@@ -2443,7 +2443,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT6-TERMUX-001 Termux health test scope."
+      "notes": "NIGHT-TERMUX-001 Termux health test scope."
     },
     {
       "resource": "docs/NIGHT_TERMUX_READINESS.md",
@@ -2451,7 +2451,7 @@
       "exclusive": true,
       "additional": [],
       "status": "active",
-      "notes": "NIGHT-GPT6-TERMUX-001 readiness report scope."
+      "notes": "NIGHT-TERMUX-001 readiness report scope."
     },
     {
       "resource": "ai_team/task_control.py",
@@ -2484,7 +2484,7 @@
         "merge-gate",
         "planner-qa"
       ],
-      "source": "Owner-supplied task instructions; not represented as a new GPT-2 architecture vote."
+      "source": "Owner-supplied task instructions; not represented as a new merge-gate architecture vote."
     },
     {
       "id": "D-0002",
@@ -2531,11 +2531,11 @@
     {
       "id": "D-0004",
       "date": "2026-12-21",
-      "class": "GPT-2 ownership decision",
-      "source": "Coordination Hub #45, GPT-2 decision comment 7919865470",
-      "decision": "Arena-1 releases .codex/tools/ai_team_orchestrator.py; Arena-2 receives scoped edit ownership for SKILLS-TESTER-001 only. ai_team/dispatcher.py and the three PR #42 test files remain with Arena-1 until separate explicit handoff.",
-      "reason": "Arena-1 reported completion and release of the Orchestrator file; GPT-2 accepted the scoped-transfer option while preserving ownership boundaries on the remaining PR #42 resources.",
-      "consequences": "The Orchestrator active owner is Arena-2 only for SKILLS-TESTER-001 after coordination ownership is updated and a confirmed task claim/lock is obtained. The existing PR #43 Orchestrator hunk remains frozen. Arena-1 retains Dispatcher and PR #42 tests. RECOVERY-042 and SKILLS-043 move to review; SKILLS-TESTER-001 becomes ready.",
+      "class": "merge-gate ownership decision",
+      "source": "Coordination Hub #45, merge-gate decision comment 7919865470",
+      "decision": "executor-1 releases .codex/tools/ai_team_orchestrator.py; executor-2 receives scoped edit ownership for SKILLS-TESTER-001 only. ai_team/dispatcher.py and the three PR #42 test files remain with executor-1 until separate explicit handoff.",
+      "reason": "executor-1 reported completion and release of the Orchestrator file; merge-gate accepted the scoped-transfer option while preserving ownership boundaries on the remaining PR #42 resources.",
+      "consequences": "The Orchestrator active owner is executor-2 only for SKILLS-TESTER-001 after coordination ownership is updated and a confirmed task claim/lock is obtained. The existing PR #43 Orchestrator hunk remains frozen. executor-1 retains Dispatcher and PR #42 tests. RECOVERY-042 and SKILLS-043 move to review; SKILLS-TESTER-001 becomes ready.",
       "applies_to": [
         "bug-hunter",
         "execution-planner",
@@ -2552,11 +2552,11 @@
     {
       "id": "D-0005",
       "date": "2026-12-22",
-      "class": "GPT-2 review and merge disposition",
+      "class": "merge-gate review and merge disposition",
       "source": "Coordination Hub #45 comments 7936674801 and 7936909399",
-      "decision": "GPT-2 accepted Arena-1 recovery and Arena-2 Skills work for integration; accepted the one-time retrospective SKILLS-TESTER-001 claim/lock recording deviation; statically accepted Router not-sent source/test changes but requires real offline focused tests before merge; merged PRs #42, #43, #48 and #51; kept PR #50 Draft and PRs #47/#49 frozen pending validation; COORD-001 remains incomplete pending four repository-local checks and independent re-review.",
-      "reason": "Record GPT-2's explicit independent review, merge actions and remaining validation gates without implying runtime tests for Router or coordination.",
-      "consequences": "RECOVERY-042, SKILLS-043, SKILLS-TESTER-001 and AUT-RESULT-001 are done. RTR PRs remain open/frozen. TERMUX remains Draft. COORD-001 remains review/incomplete. GPT-2 retains all merge authority.",
+      "decision": "merge-gate accepted executor-1 recovery and executor-2 Skills work for integration; accepted the one-time retrospective SKILLS-TESTER-001 claim/lock recording deviation; statically accepted Router not-sent source/test changes but requires real offline focused tests before merge; merged PRs #42, #43, #48 and #51; kept PR #50 Draft and PRs #47/#49 frozen pending validation; COORD-001 remains incomplete pending four repository-local checks and independent re-review.",
+      "reason": "Record merge-gate's explicit independent review, merge actions and remaining validation gates without implying runtime tests for Router or coordination.",
+      "consequences": "RECOVERY-042, SKILLS-043, SKILLS-TESTER-001 and AUT-RESULT-001 are done. RTR PRs remain open/frozen. TERMUX remains Draft. COORD-001 remains review/incomplete. merge-gate retains all merge authority.",
       "applies_to": [
         "bug-hunter",
         "execution-planner",
