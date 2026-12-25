@@ -124,3 +124,14 @@ The follow-up commit records the vehicle PR and advances the PR head (89357bc �
 | Scope | `coordination/**` + `tests/test_coordination.py` only; no `ai_team/**` source edits |
 
 Remaining: GPT-2 explicit ADR-0002 size disposition for PR #171 (+3307/−735 > 800, cumulative with unmerged #108) or split decision, then merge-gate/GPT-2 merge. #125 remains OPEN/Ready although PR #102 merged and does not close it — closure recommended to GPT-2/owner. No merge by executor-1.
+
+## Registry update validation — 2026-12-25T03:20:00Z (lapsed night locks closed; #171 validator green)
+
+| Check | Result |
+|---|---|
+| `python3 coordination/validate.py` | OK — 0 errors, 9 documented warnings (8 legacy/handoff + 1 #170 GPT-4 exception) |
+| `pytest tests/test_coordination.py -q` | 35 passed |
+| Registry delta | `NIGHT-GPT1-COORD-001` → `done` (lock closed); `NIGHT-GPT3–11` → `blocked`, `lock: null` (night session lapsed; locks expired 2026-12-25T02:50Z; successor PRs frozen/unmerged; re-plan by GPT-2 if still required); `updated_at` 2026-12-25T03:20Z. `TASKS.md` table + snapshot line updated to match. |
+| Scope | `coordination/**` only; no `ai_team/**` source edits; no secrets |
+
+Reason: the 02:25Z reconciliation was green at 02:35Z, but the shared night locks expired at 02:50Z; the validator then reported 10 errors. Closing the lapsed locks keeps the registry validator green and makes #171 scope-check/merge clean. The commit advances the PR head (5a3c8d4 → new); merge-gate must re-fetch the live head before scope-check/merge. No merge by executor-1.

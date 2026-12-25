@@ -719,7 +719,7 @@
       "title": "Registry refresh and #95 scope/ownership reconciliation",
       "priority": "P0",
       "assignee": "GPT-1",
-      "status": "in_progress",
+      "status": "done",
       "expected_result": "Refresh coordination/** from live GitHub at 9594b4e/#95 438149a; record all decisions/claims/handoffs; reconcile PR #46 as merged; repair registry/validator metadata; refresh STATUS/TASKS/OWNERSHIP/LOG/DECISIONS/PR_INVENTORY and validate.",
       "allowed_scope": [
         "coordination/**",
@@ -746,16 +746,9 @@
       ],
       "branch": "fix/coordination-hub-registry-2026-12-24",
       "commit": "63f34cb87c4c91014014a9a67086a4eb9210a2fc",
-      "updated_at": "2026-12-24T11:42:00Z",
-      "lock": {
-        "owner": "GPT-1",
-        "confirmed_by": "GPT-2",
-        "source_comment": "8016153672",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-25T02:50:00Z",
-        "scope": "task-specific per Hub #45"
-      },
-      "notes": "Registry refresh executed 2026-12-24 by the Commander in GPT-1 registry scope (owner directive 8016283580 section 8: registry updates are administrative follow-up, not a gate). main 9594b4e; #46 MERGED (merge commit 9594b4e, PR head f91a54ff). 23 PRs registered; #69/#94/#95 documented as not registered (integration/scope-deferred) because the per-file ownership contract cannot represent cross-owner integration snapshots. PR #99 branch fix/coordination-hub-registry-2026-12-24, head 63f34cb87c4c91014014a9a67086a4eb9210a2fc, OPEN, MERGEABLE, 0 reviews, CI BLOCKED_BILLING; no merge. This run adds QA-73-01-RESIDUAL (GPT-5) and QA-71-01-RESIDUAL (GPT-8) for the Bug Hunter residuals BH-02 (issue #98) and BH-03, and records that PR #100 (head 9f92b89) and #101 (head a9558dc) are MERGEABLE and locally verified (1086 passed / 232 subtests on 3.11-3.13 with the pre-existing watch test deselected) but are NOT registered because Bug Hunter is not a registry participant; no merge. Main has a red watch test; PR #95 contains a _sleep indirection fix and passes 1540/296 on 3.13, but #95 remains NO MERGE (D-0008). UPDATE 2026-12-24T1120Z: PR #99 head 83b11d19 is open/unmerged and still carries updated_at 03:57:50Z; the current refresh is PR #108 (planner/registry-refresh-20261224), cumulative with #99. Validator on main still fails on the expired lock; PR #99/#108 renew it to 2026-12-25T02:50:00Z.\n\nUPDATE 2026-12-24T1142Z: PR #108 (planner/registry-refresh-20261224) is the current cumulative registry refresh, based on PR #99 head 83b11d1 and superseding it; this run advanced it with updated_at/main.checked_at = 2026-12-24T11:42:00Z. PR #108 CI 3.11/3.12/3.13 passed on 11:12Z (own workflow, not the zero-step legacy workflow). PR #107 head 142378e (E2 BH-12 fix) and issue #109 (confirmed main lease/agent-registry races fixed on PR #100/#101) are recorded; no merge. docs/routines-model branch 18f61cb is committed/pushed, PR to be opened. No main commit, no force-push, no merge/deploy/release.",
+      "updated_at": "2026-12-25T03:20:00Z",
+      "lock": null,
+      "notes": "Registry refresh executed 2026-12-24 by the Commander in GPT-1 registry scope (owner directive 8016283580 section 8: registry updates are administrative follow-up, not a gate). main 9594b4e; #46 MERGED (merge commit 9594b4e, PR head f91a54ff). 23 PRs registered; #69/#94/#95 documented as not registered (integration/scope-deferred) because the per-file ownership contract cannot represent cross-owner integration snapshots. PR #99 branch fix/coordination-hub-registry-2026-12-24, head 63f34cb87c4c91014014a9a67086a4eb9210a2fc, OPEN, MERGEABLE, 0 reviews, CI BLOCKED_BILLING; no merge. This run adds QA-73-01-RESIDUAL (GPT-5) and QA-71-01-RESIDUAL (GPT-8) for the Bug Hunter residuals BH-02 (issue #98) and BH-03, and records that PR #100 (head 9f92b89) and #101 (head a9558dc) are MERGEABLE and locally verified (1086 passed / 232 subtests on 3.11-3.13 with the pre-existing watch test deselected) but are NOT registered because Bug Hunter is not a registry participant; no merge. Main has a red watch test; PR #95 contains a _sleep indirection fix and passes 1540/296 on 3.13, but #95 remains NO MERGE (D-0008). UPDATE 2026-12-24T1120Z: PR #99 head 83b11d19 is open/unmerged and still carries updated_at 03:57:50Z; the current refresh is PR #108 (planner/registry-refresh-20261224), cumulative with #99. Validator on main still fails on the expired lock; PR #99/#108 renew it to 2026-12-25T02:50:00Z.\n\nUPDATE 2026-12-24T1142Z: PR #108 (planner/registry-refresh-20261224) is the current cumulative registry refresh, based on PR #99 head 83b11d1 and superseding it; this run advanced it with updated_at/main.checked_at = 2026-12-24T11:42:00Z. PR #108 CI 3.11/3.12/3.13 passed on 11:12Z (own workflow, not the zero-step legacy workflow). PR #107 head 142378e (E2 BH-12 fix) and issue #109 (confirmed main lease/agent-registry races fixed on PR #100/#101) are recorded; no merge. docs/routines-model branch 18f61cb is committed/pushed, PR to be opened. No main commit, no force-push, no merge/deploy/release.\n\nCLOSE 2026-12-25T03:20Z: registry refresh executed; superseded by COORD-REGISTRY-REFRESH (#161)/PR #171 for F-05. Lock closed (expired 2026-12-25T02:50Z).",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/coordination-hub-registry-2026-12-24"
     },
     {
@@ -794,7 +787,7 @@
       "title": "Router successor: connection_state guard, positive not_sent, finite USD settlement",
       "priority": "P0",
       "assignee": "GPT-3",
-      "status": "in_progress",
+      "status": "blocked",
       "expected_result": "New branch from 9594b4e porting valid #91 changes plus unique #49 not_sent behavior; fix ModelSpec.connection_state==\"unavailable\" eligibility and pre-dispatch guard; complete end-to-end reservation release only on positive proof; update docs/NIGHT_ROUTER_COMPATIBILITY.md and #91/#49 disposition. Keep #91/#49 read-only/frozen.",
       "allowed_scope": [
         "llm_router.py",
@@ -822,23 +815,16 @@
       ],
       "branch": "gpt3/night-router-successor",
       "commit": null,
-      "updated_at": "2026-12-24T02:50:00Z",
-      "lock": {
-        "owner": "GPT-3",
-        "confirmed_by": "GPT-2",
-        "source_comment": "8016153672",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-25T02:50:00Z",
-        "scope": "task-specific per Hub #45"
-      },
-      "notes": "Claim confirmed by GPT-2 8016153672 §2 with explicit one-file test exception. #91 (head 7b8ba596, base 7c800d5a, 58 behind) frozen; #49 (ed1017c3, CONFLICTING) frozen. Missing on main: connection_state guard and positive not_sent release (GPT-3 8012226388). No commit/push yet."
+      "updated_at": "2026-12-25T03:20:00Z",
+      "lock": null,
+      "notes": "Claim confirmed by GPT-2 8016153672 §2 with explicit one-file test exception. #91 (head 7b8ba596, base 7c800d5a, 58 behind) frozen; #49 (ed1017c3, CONFLICTING) frozen. Missing on main: connection_state guard and positive not_sent release (GPT-3 8012226388). No commit/push yet.\n\nCLOSE 2026-12-25T03:20Z: night session lapsed; lock expired 2026-12-25T02:50Z; successor PR frozen/unmerged; no active executor — re-plan by GPT-2 if still required."
     },
     {
       "id": "NIGHT-GPT4-QA-001",
       "title": "Offline QA harness, network_guard sendmsg coverage and #47/#49 regressions",
       "priority": "P0",
       "assignee": "GPT-4",
-      "status": "in_progress",
+      "status": "blocked",
       "expected_result": "Run the offline QA harness against #95 and main; fix network_guard.socket.socket.sendmsg coverage; update docs/NIGHT_QA_MATRIX.md with actual matrix/FAIL_LOCAL/BLOCKED_BILLING labels; run #47/#49 regressions; keep #93 read-only or open a successor.",
       "allowed_scope": [
         "scripts/night/**",
@@ -867,23 +853,16 @@
       ],
       "branch": "gpt4/night-qa-successor",
       "commit": null,
-      "updated_at": "2026-12-24T02:50:00Z",
-      "lock": {
-        "owner": "GPT-4",
-        "confirmed_by": "GPT-2",
-        "source_comment": "8016153672",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-25T02:50:00Z",
-        "scope": "task-specific per Hub #45"
-      },
-      "notes": "Claim confirmed by GPT-2 8016153672 §2 (RTR-QA-001 test-only lock) and §11. #93 head 0836e08b, 14 files, FAIL_LOCAL — must not be relabeled PASS. #47 (474bad00) frozen test source; port regressions. ai_team/telegram_controller.py remains GPT-4-owned but is outside this task scope."
+      "updated_at": "2026-12-25T03:20:00Z",
+      "lock": null,
+      "notes": "Claim confirmed by GPT-2 8016153672 §2 (RTR-QA-001 test-only lock) and §11. #93 head 0836e08b, 14 files, FAIL_LOCAL — must not be relabeled PASS. #47 (474bad00) frozen test source; port regressions. ai_team/telegram_controller.py remains GPT-4-owned but is outside this task scope.\n\nCLOSE 2026-12-25T03:20Z: night session lapsed; lock expired 2026-12-25T02:50Z; successor PR frozen/unmerged; no active executor — re-plan by GPT-2 if still required."
     },
     {
       "id": "NIGHT-GPT5-MODELS-001",
       "title": "Quota/smart-model fixes: request_id per-attempt idempotency, negative tokens, QA-73-01/02",
       "priority": "P0",
       "assignee": "GPT-5",
-      "status": "in_progress",
+      "status": "blocked",
       "expected_result": "Fix quota_ledger.py request_id per-attempt idempotency and reject negative/non-finite actual_tokens; add 429→fallback and second-replay regressions; verify QA-73-01/02 residuals (finished replay, agent_id key, unread counter/no resolve API); update the #73 successor.",
       "allowed_scope": [
         "ai_team/model_catalog.py",
@@ -920,16 +899,9 @@
       ],
       "branch": "gpt5/models-successor",
       "commit": null,
-      "updated_at": "2026-12-24T02:50:00Z",
-      "lock": {
-        "owner": "GPT-5",
-        "confirmed_by": "GPT-2",
-        "source_comment": "8016153672",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-25T02:50:00Z",
-        "scope": "task-specific per Hub #45"
-      },
-      "notes": "Claim renewed by GPT-2 8016153672 §9 through task completion. P1 (quota_id per logical request blocks 429→fallback and replays) and P2 (negative/non-finite actual_tokens refunds full reservation) are authorized findings from #95 review, not yet fixed. #73 head 2ae2f4cb, 58 behind, 0 reviews.",
+      "updated_at": "2026-12-25T03:20:00Z",
+      "lock": null,
+      "notes": "Claim renewed by GPT-2 8016153672 §9 through task completion. P1 (quota_id per logical request blocks 429→fallback and replays) and P2 (negative/non-finite actual_tokens refunds full reservation) are authorized findings from #95 review, not yet fixed. #73 head 2ae2f4cb, 58 behind, 0 reviews.\n\nCLOSE 2026-12-25T03:20Z: night session lapsed; lock expired 2026-12-25T02:50Z; successor PR frozen/unmerged; no active executor — re-plan by GPT-2 if still required.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/GPT-5",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/ab6bb28f18c80a6c8767c9c471054dd74c1dc171"
     },
@@ -938,7 +910,7 @@
       "title": "Termux offline validation and #92 successor",
       "priority": "P0",
       "assignee": "GPT-6",
-      "status": "in_progress",
+      "status": "blocked",
       "expected_result": "Run bash -n/scripts/termux/validate.sh/health.py/test_termux_health (77 passed) on #95; document physical Android reboot/Termux:Boot as NOT VERIFIED; update the #92 successor and docs/NIGHT_TERMUX_READINESS.md.",
       "allowed_scope": [
         "scripts/termux/setup.sh",
@@ -967,16 +939,9 @@
       ],
       "branch": "gpt6/termux-successor",
       "commit": null,
-      "updated_at": "2026-12-24T02:50:00Z",
-      "lock": {
-        "owner": "GPT-6",
-        "confirmed_by": "GPT-2",
-        "source_comment": "8016153672",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-25T02:50:00Z",
-        "scope": "task-specific per Hub #45"
-      },
-      "notes": "Claim confirmed by GPT-2 8016153672 §3; #50 frozen/superseded. #92 head db7735a4, 8 files, 58 behind, 0 reviews. Physical device remains NOT VERIFIED."
+      "updated_at": "2026-12-25T03:20:00Z",
+      "lock": null,
+      "notes": "Claim confirmed by GPT-2 8016153672 §3; #50 frozen/superseded. #92 head db7735a4, 8 files, 58 behind, 0 reviews. Physical device remains NOT VERIFIED.\n\nCLOSE 2026-12-25T03:20Z: night session lapsed; lock expired 2026-12-25T02:50Z; successor PR frozen/unmerged; no active executor — re-plan by GPT-2 if still required."
     },
     {
       "id": "TRACK-PR-070",
@@ -1132,17 +1097,10 @@
       ],
       "branch": "gpt7/project-intelligence-successor",
       "commit": null,
-      "lock": {
-        "owner": "GPT-7",
-        "confirmed_by": "GPT-2",
-        "source_comment": "8016153672",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-25T02:50:00Z",
-        "scope": "task-specific per Hub #45"
-      },
+      "lock": null,
       "branch_url": null,
       "assignee": "GPT-7",
-      "status": "in_progress",
+      "status": "blocked",
       "priority": "P0",
       "title": "Project Intelligence ranking fix (NaN/Infinity last) and #70 successor",
       "expected_result": "Rank NaN/Infinity last (not merely crash-free) with a regression naming the NaN warning first; verify legacy header/format_profile and Planner contract; update the #70 successor.",
@@ -1164,8 +1122,8 @@
         "ai_team/secret_scan.py",
         "coordination/**"
       ],
-      "notes": "Claim confirmed by GPT-2 8016153672 §4 (task-specific handoff from frozen TRACK-PR-070; GPT-3 must not edit these paths). Ownership transferred from GPT-3 to GPT-7. #70 head 14f8391a, 3 files, 58 behind, 0 reviews. P2: NaN/Infinity not ranked last (project_intelligence.py:555).",
-      "updated_at": "2026-12-24T02:50:00Z"
+      "notes": "Claim confirmed by GPT-2 8016153672 §4 (task-specific handoff from frozen TRACK-PR-070; GPT-3 must not edit these paths). Ownership transferred from GPT-3 to GPT-7. #70 head 14f8391a, 3 files, 58 behind, 0 reviews. P2: NaN/Infinity not ranked last (project_intelligence.py:555).\n\nCLOSE 2026-12-25T03:20Z: night session lapsed; lock expired 2026-12-25T02:50Z; successor PR frozen/unmerged; no active executor — re-plan by GPT-2 if still required.",
+      "updated_at": "2026-12-25T03:20:00Z"
     },
     {
       "id": "NIGHT-GPT8-TELEGRAM-PROGRESS-001",
@@ -1175,17 +1133,10 @@
       ],
       "branch": "gpt8/progress-dashboard-successor",
       "commit": null,
-      "lock": {
-        "owner": "GPT-8",
-        "confirmed_by": "GPT-2",
-        "source_comment": "8016153672",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-25T02:50:00Z",
-        "scope": "task-specific per Hub #45"
-      },
+      "lock": null,
       "branch_url": null,
       "assignee": "GPT-8",
-      "status": "in_progress",
+      "status": "blocked",
       "priority": "P0",
       "title": "Progress dashboard malformed-id ordering fix and #71 successor",
       "expected_result": "Use a safe stable key for malformed/non-integer event ids instead of 0; add regression; verify /progress bad id and stage selection; update the #71 successor. ai_team/telegram_controller.py remains GPT-4-owned and must not be edited.",
@@ -1204,8 +1155,8 @@
         "ai_team/telegram_controller.py",
         "coordination/**"
       ],
-      "notes": "Claim confirmed by GPT-2 8016153672 §5 (handoff from GPT-4; controller NOT transferred). Ownership of progress_dashboard.py and its test transferred from GPT-4 to GPT-8. #71 head ceed9bd6, 3 files (including GPT-4-owned telegram_controller.py, recorded with a handoff_pending_transfer exception), 58 behind, 0 reviews. P2: malformed ids sort as 0 (ordering not preserved).",
-      "updated_at": "2026-12-24T02:50:00Z"
+      "notes": "Claim confirmed by GPT-2 8016153672 §5 (handoff from GPT-4; controller NOT transferred). Ownership of progress_dashboard.py and its test transferred from GPT-4 to GPT-8. #71 head ceed9bd6, 3 files (including GPT-4-owned telegram_controller.py, recorded with a handoff_pending_transfer exception), 58 behind, 0 reviews. P2: malformed ids sort as 0 (ordering not preserved).\n\nCLOSE 2026-12-25T03:20Z: night session lapsed; lock expired 2026-12-25T02:50Z; successor PR frozen/unmerged; no active executor — re-plan by GPT-2 if still required.",
+      "updated_at": "2026-12-25T03:20:00Z"
     },
     {
       "id": "NIGHT-GPT9-DAG-DELEGATION-001",
@@ -1215,17 +1166,10 @@
       ],
       "branch": "gpt9/dag-successor",
       "commit": null,
-      "lock": {
-        "owner": "GPT-9",
-        "confirmed_by": "GPT-2",
-        "source_comment": "8016153672",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-25T02:50:00Z",
-        "scope": "task-specific per Hub #45"
-      },
+      "lock": null,
       "branch_url": null,
       "assignee": "GPT-9",
-      "status": "in_progress",
+      "status": "blocked",
       "priority": "P0",
       "title": "DAG/coordinator fixes: retry-vs-resume priority, replay truncation, #72 successor",
       "expected_result": "Fix team_supervisor.reconcile retry-vs-resume priority and attempt max across duplicates; fix coordination_events.replay 1000 cap/drop (paginate or clear truncation) and strengthen the >1000 test with envelopes; update the #72 successor; report P-09 as UNAVAILABLE where the real child-agent backend is absent.",
@@ -1250,8 +1194,8 @@
         "ai_team/secret_scan.py",
         "coordination/**"
       ],
-      "notes": "Claim confirmed by GPT-2 8016153672 §6 (task-scoped ownership of coordination_contracts.py; GPT-11 must not touch it). Ownership of the nine PR #72 paths transferred from GPT-5 to GPT-9. #72 head 214f4ac1, 9 files, 58 behind, 0 reviews. P2: reconcile ranks retry(2)>resume(1); replay caps at 1000 envelopes and drops the tail.",
-      "updated_at": "2026-12-24T02:50:00Z"
+      "notes": "Claim confirmed by GPT-2 8016153672 §6 (task-scoped ownership of coordination_contracts.py; GPT-11 must not touch it). Ownership of the nine PR #72 paths transferred from GPT-5 to GPT-9. #72 head 214f4ac1, 9 files, 58 behind, 0 reviews. P2: reconcile ranks retry(2)>resume(1); replay caps at 1000 envelopes and drops the tail.\n\nCLOSE 2026-12-25T03:20Z: night session lapsed; lock expired 2026-12-25T02:50Z; successor PR frozen/unmerged; no active executor — re-plan by GPT-2 if still required.",
+      "updated_at": "2026-12-25T03:20:00Z"
     },
     {
       "id": "NIGHT-GPT10-SKILLS-001",
@@ -1259,17 +1203,10 @@
       "prs": [],
       "branch": "gpt10/skills-v2-hardening",
       "commit": null,
-      "lock": {
-        "owner": "GPT-10",
-        "confirmed_by": "GPT-2",
-        "source_comment": "8016153672",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-25T02:50:00Z",
-        "scope": "task-specific per Hub #45"
-      },
+      "lock": null,
       "branch_url": null,
       "assignee": "GPT-10",
-      "status": "in_progress",
+      "status": "blocked",
       "priority": "P0",
       "title": "Skills v2 hardening verification and #62 successor",
       "expected_result": "Run the hardening suite; verify duplicate ids, non-regular files, eval bounds and render budget; add regressions for any gap; update the #62 successor.",
@@ -1288,8 +1225,8 @@
         "ai_team/secret_scan.py",
         "coordination/**"
       ],
-      "notes": "Claim confirmed by GPT-2 8016153672 §7, narrowly limited (no Orchestrator/Project Memory/Worktree/Tool Runtime edits, no Planner/Executor integration). #62 head ad3ad158 is the base; do not edit #62 or #69 branches. 15/18 adversarial tests failed before hardening; 56 passed on 3.11/3.12/3.13 per the GPT-10 report (not re-run this run).",
-      "updated_at": "2026-12-24T02:50:00Z"
+      "notes": "Claim confirmed by GPT-2 8016153672 §7, narrowly limited (no Orchestrator/Project Memory/Worktree/Tool Runtime edits, no Planner/Executor integration). #62 head ad3ad158 is the base; do not edit #62 or #69 branches. 15/18 adversarial tests failed before hardening; 56 passed on 3.11/3.12/3.13 per the GPT-10 report (not re-run this run).\n\nCLOSE 2026-12-25T03:20Z: night session lapsed; lock expired 2026-12-25T02:50Z; successor PR frozen/unmerged; no active executor — re-plan by GPT-2 if still required.",
+      "updated_at": "2026-12-25T03:20:00Z"
     },
     {
       "id": "NIGHT-GPT11-APPSEC-001",
@@ -1297,17 +1234,10 @@
       "prs": [],
       "branch": "gpt11/appsec-redaction",
       "commit": null,
-      "lock": {
-        "owner": "GPT-11",
-        "confirmed_by": "GPT-2",
-        "source_comment": "8016153672",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-25T02:50:00Z",
-        "scope": "task-specific per Hub #45"
-      },
+      "lock": null,
       "branch_url": null,
       "assignee": "GPT-11",
-      "status": "in_progress",
+      "status": "blocked",
       "priority": "P0",
       "title": "AppSec redaction fixes (passphrase-with-spaces, tuple/set/bytes recursion) and #85 successor",
       "expected_result": "Fix secret_scan.py passphrase-with-spaces matching and tuple/set/bytes recursion; add regressions including ProjectMemory raw persistence and nested tuple/set; run a diff secret scan; document Gitleaks 11/17 false positives/clearance; update the #85 successor.",
@@ -1334,8 +1264,8 @@
         "ai_team/telegram_controller.py",
         "coordination/**"
       ],
-      "notes": "Claim confirmed by GPT-2 8016153672 §8 (runtime_monitor.py/project_memory.py/tool_runtime.py excluded because PR #69 already changes them). P2: passphrases with spaces not redacted; redact() does not recurse tuple/set/bytes. #85 successor not yet opened.",
-      "updated_at": "2026-12-24T02:50:00Z"
+      "notes": "Claim confirmed by GPT-2 8016153672 §8 (runtime_monitor.py/project_memory.py/tool_runtime.py excluded because PR #69 already changes them). P2: passphrases with spaces not redacted; redact() does not recurse tuple/set/bytes. #85 successor not yet opened.\n\nCLOSE 2026-12-25T03:20Z: night session lapsed; lock expired 2026-12-25T02:50Z; successor PR frozen/unmerged; no active executor — re-plan by GPT-2 if still required.",
+      "updated_at": "2026-12-25T03:20:00Z"
     },
     {
       "id": "QA-73-01-RESIDUAL",

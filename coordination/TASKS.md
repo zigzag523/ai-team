@@ -14,7 +14,7 @@ Coordination channel: [AI Team Coordination Hub #45](https://github.com/zigzag52
 - **Forbidden scope:** `.codex/tools/ai_team_orchestrator.py`, `llm_router.py`, `ai_team/dispatcher.py`
 - **Dependencies:** —
 - **Branch / last verified commit / PR:** [`feature/coordination-hub`](https://github.com/zigzag523/ai-team/tree/feature/coordination-hub) / [`8f743528c1e992b8bf74e0cbe3f62641211fa894`](https://github.com/zigzag523/ai-team/commit/8f743528c1e992b8bf74e0cbe3f62641211fa894) / [#46](https://github.com/zigzag523/ai-team/pull/46)
-- **Last verified:** 2026-12-23T17:04:00Z; COORD-001 remains `review`, while `NIGHT-GPT1-COORD-001` holds the active GPT-1 lock for this registry repair.
+- **Last verified:** 2026-12-23T17:04:00Z; COORD-001 remains `review`. `NIGHT-GPT1-COORD-001` was closed as `done` on 2026-12-25T03:20Z (registry refresh executed; superseded by COORD-REGISTRY-REFRESH #161/PR #171); its expired lock was closed.
 
 > PR #46 SHA `8f743528c1e992b8bf74e0cbe3f62641211fa894` was observed on GitHub at `2026-12-23T17:04:00Z` UTC. This final registry commit advances PR #46, so this is a last-verified pre-update snapshot, not a self-referential promise. The earlier `ddb1cfad` observation at 16:50:00Z was the previous refresh. The worktree is available; the local checks were run and passed (see STATUS.md). No merge.
 
@@ -495,24 +495,26 @@ These records are canonical in `state.json`; this page is the human-readable boa
 | HISTORY-038 | GPT-1 | done | P3 | `scripts/termux/**` | #38 | feat/complete-ai-team / `03482628` |
 | RTR-NOTSENT-001 | GPT-3 | review | P0 | `ai_team/provider_platform.py` | #49 | gpt3/router-rtr-02-05-07 / `ed1017c3` |
 | RTR-NOTSENT-QA-001 | GPT-4 | review | P0 | `tests/test_universal_router.py` | — | gpt4/router-regression-tests / `474bad00` |
-| NIGHT-GPT1-COORD-001 | GPT-1 | in_progress | P0 | `coordination/**` | #46 | fix/coordination-hub-registry-2026-12-24 |
+| NIGHT-GPT1-COORD-001 | GPT-1 | done | P0 | `coordination/**` | #46 | fix/coordination-hub-registry-2026-12-24 |
 | NIGHT-GPT2-ARCH-001 | GPT-2 | ready | P0 | `docs/NIGHT_INTEGRATION_ACCEPTANCE_2026-12-23.md` | #86 | — |
-| NIGHT-GPT3-ROUTER-001 | GPT-3 | in_progress | P0 | `llm_router.py` | #91 | gpt3/night-router-successor |
-| NIGHT-GPT4-QA-001 | GPT-4 | in_progress | P0 | `scripts/night/**` | #93 | gpt4/night-qa-successor |
-| NIGHT-GPT5-MODELS-001 | GPT-5 | in_progress | P0 | `ai_team/model_catalog.py` | #73 | gpt5/models-successor |
-| NIGHT-GPT6-TERMUX-001 | GPT-6 | in_progress | P0 | `scripts/termux/setup.sh` | #92 | gpt6/termux-successor |
+| NIGHT-GPT3-ROUTER-001 | GPT-3 | blocked | P0 | `llm_router.py` | #91 | gpt3/night-router-successor |
+| NIGHT-GPT4-QA-001 | GPT-4 | blocked | P0 | `scripts/night/**` | #93 | gpt4/night-qa-successor |
+| NIGHT-GPT5-MODELS-001 | GPT-5 | blocked | P0 | `ai_team/model_catalog.py` | #73 | gpt5/models-successor |
+| NIGHT-GPT6-TERMUX-001 | GPT-6 | blocked | P0 | `scripts/termux/setup.sh` | #92 | gpt6/termux-successor |
 | TRACK-PR-070 | GPT-7 | blocked | P2 | `ai_team/project_intelligence.py` | — | feat/project-intelligence-v2 / `14f8391a` |
 | TRACK-PR-071 | GPT-8 | blocked | P2 | `ai_team/progress_dashboard.py` | — | feat/telegram-progress-dashboard-v2 / `ceed9bd6` |
 | TRACK-PR-072 | GPT-9 | blocked | P2 | `ai_team/agent_dispatch.py` | — | feat/autonomous-team-coordinator / `214f4ac1` |
 | HISTORY-055 | GPT-1 | done | P3 | `coordination/**` | #55 | gpt1/universal-router-diagnostics-001 / `e9a5e9fa` |
 | HISTORY-056 | GPT-1 | done | P3 | `coordination/**` | #56 | fix/analytics-readonly-001 / `0b24396f` |
-| NIGHT-GPT7-PROJECT-INTEL-001 | GPT-7 | in_progress | P0 | `ai_team/project_intelligence.py` | #70 | gpt7/project-intelligence-successor |
-| NIGHT-GPT8-TELEGRAM-PROGRESS-001 | GPT-8 | in_progress | P0 | `ai_team/progress_dashboard.py` | #71 | gpt8/progress-dashboard-successor |
-| NIGHT-GPT9-DAG-DELEGATION-001 | GPT-9 | in_progress | P0 | `ai_team/agent_dispatch.py` | #72 | gpt9/dag-successor |
-| NIGHT-GPT10-SKILLS-001 | GPT-10 | in_progress | P0 | `ai_team/skills_v2.py` | — | gpt10/skills-v2-hardening |
-| NIGHT-GPT11-APPSEC-001 | GPT-11 | in_progress | P0 | `ai_team/secret_scan.py` | — | gpt11/appsec-redaction |
+| NIGHT-GPT7-PROJECT-INTEL-001 | GPT-7 | blocked | P0 | `ai_team/project_intelligence.py` | #70 | gpt7/project-intelligence-successor |
+| NIGHT-GPT8-TELEGRAM-PROGRESS-001 | GPT-8 | blocked | P0 | `ai_team/progress_dashboard.py` | #71 | gpt8/progress-dashboard-successor |
+| NIGHT-GPT9-DAG-DELEGATION-001 | GPT-9 | blocked | P0 | `ai_team/agent_dispatch.py` | #72 | gpt9/dag-successor |
+| NIGHT-GPT10-SKILLS-001 | GPT-10 | blocked | P0 | `ai_team/skills_v2.py` | — | gpt10/skills-v2-hardening |
+| NIGHT-GPT11-APPSEC-001 | GPT-11 | blocked | P0 | `ai_team/secret_scan.py` | — | gpt11/appsec-redaction |
 | QA-73-01-RESIDUAL | GPT-5 | ready | P1 | `ai_team/quota_ledger.py` | — | gpt5/qa-73-01-terminal-replay |
 | QA-71-01-RESIDUAL | GPT-8 | ready | P2 | `ai_team/progress_dashboard.py` | — | gpt8/qa-71-01-non-dict-journal |
+
+> STATUS SNAPSHOT 2026-12-25T03:20Z: `NIGHT-GPT1-COORD-001` → `done`; `NIGHT-GPT3–11` → `blocked` (night session lapsed; locks expired 2026-12-25T02:50Z; successor PRs frozen/unmerged; re-plan by GPT-2 if still required). Canonical machine state: `state.json`.
 
 ### QA-73-01-RESIDUAL — QA-73-01 residual: terminal replay must reborrow quota (issue #98)
 
