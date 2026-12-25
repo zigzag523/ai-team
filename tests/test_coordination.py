@@ -653,3 +653,16 @@ if __name__ == "__main__":
         )
         errors, _warnings = validate_state(state, now=NOW)
         self.assertEqual(errors, [])
+
+
+    def test_claim_confirmation_must_be_chief_planner(self):
+        state = valid_state()
+        task = state["tasks"][0]
+        task["status"] = "in_progress"
+        task["lock"] = {
+            "owner": "chief-planner",
+            "confirmed_by": "merge-gate",
+            "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
+            "expires_at": "2026-12-22T16:30:00Z",
+        }
+        self.assert_invalid(state, "lock must be confirmed by chief-planner")

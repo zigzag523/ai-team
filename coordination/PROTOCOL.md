@@ -20,7 +20,6 @@ Routine schedules and prompts are not governed or changed by this document.
 ## Source of truth
 
 - Versioned state: `coordination/STATUS.md`, `TASKS.md`, `DECISIONS.md`, `OWNERSHIP.md`, `LOG.md` and machine-readable `state.json`.
-- **Bootstrap while PR #46 is open:** these files are not yet in `main`. Read them from [PR #46](https://github.com/zigzag523/ai-team/pull/46), branch `feature/coordination-hub`. After a merge-gate-approved merge, switch to `main`. Never assume an open PR is already in main.
 - Operational messages: [AI Team Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45).
 - Main baseline: read the live `main` SHA from GitHub; the SHA in STATUS/registry is a snapshot and must be refreshed before any new claim.
 - **PR #46 SHA semantics:** `pull_requests[].head_sha` plus `head_sha_checked_at` is the last externally verified GitHub HEAD and observation time. A commit updating this registry necessarily advances the branch, so the stored SHA is not a self-referential claim about the resulting commit. STATUS.md must show the same SHA/time pair. Re-fetch the live PR head before any action/review and update both records together only from an observed GitHub response.
@@ -33,7 +32,7 @@ Routine schedules and prompts are not governed or changed by this document.
 3. Find your assigned task ID. Confirm that the task is not already locked by another executor and that dependencies are complete or explicitly allowed.
 4. Inspect current open PRs, each relevant PR's base/head SHA, changed file list, review comments and local worktree changes. Never assume an open PR is merged.
 5. Compare the exact files you need to edit with OWNERSHIP.md and the task's `allowed_scope`/`forbidden_scope`. Every changed file in a PR must match an exact allowed path or a `/**` directory pattern for its linked task, must not match that task's forbidden scope, and must have the declared unique owner. Ownership of the same file under a different task does not grant scope. Only path-specific, documented legacy/frozen/historical exceptions accepted by the validator may cross these boundaries.
-6. Post a `CLAIM_REQUEST` to the Hub with executor, task ID, current main SHA, exact paths and related PRs. **Do not start editing until chief-planner (or merge-gate) confirms the claim.** The confirmed claim is the lock; posting an unconfirmed request does not reserve the file.
+6. Post a `CLAIM_REQUEST` to the Hub with executor, task ID, current main SHA, exact paths and related PRs. **Do not start editing until chief-planner confirms the claim.** The confirmed claim is the lock; posting an unconfirmed request does not reserve the file.
 7. chief-planner records `in_progress`, `locked_by`, `confirmed_by` and `expires_at` in the coordination registry. Claims expire and must be renewed after rechecking main/PR state. No self-service takeover.
 
 ## During work
