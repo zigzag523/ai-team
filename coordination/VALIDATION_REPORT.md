@@ -95,7 +95,7 @@ Changes:
 - `open_pr_inventory`: 15 IDs (#99/#108/#149/#171 remain open; #148/#183 removed).
 - NIGHT-GPT1-COORD-001: `review` (not done); TASK-CONTROL-S1-131: `review` (#148 closed; #149 size-blocked).
 - F-05 investigation: no owner rows on merged main for `secret_scan.py`/`tests/test_appsec_redaction.py` (#164), `config_health.py`/`tests/test_config_health.py` (#172), or `runtime_monitor.py`/`project_memory.py`/`task_store.py`/`acceptance.py`/`router_patch.py` (#165); no claims registered (GPT-2: claim only after a Hub `CLAIM_REQUEST`). These rows are not added by this PR (out of scope).
-- The follow-up full-refresh PR (fresh branch from `41af1785`, coordination/** + `tests/test_coordination.py`) is opened/self-recorded; its PR number is added to `state.json` by a follow-up commit (self-record lag).
+- The follow-up full-refresh PR is **#190** (fresh branch from `41af1785`, coordination/** + `tests/test_coordination.py`), opened 2026-12-25 and self-recorded by a follow-up commit (self-record lag).
 
 Checks:
 - `python -m coordination.validate` → 0 errors / 8 documented warnings (legacy/handoff exceptions only).
