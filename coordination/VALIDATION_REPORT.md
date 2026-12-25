@@ -99,3 +99,16 @@ Registry delta: 44 → 58 tasks, 20 → 39 PR records, 80 → 98 ownership rows,
 - Merge/review/merge-gate disposition — not performed; merge-gate/GPT-2 retains authority.
 - PRs #99/#108/#148 are recorded as open/superseded but not closed; closing/superseding is the owner/merge-gate action.
 - Physical Android reboot, live Telegram/provider, production/payments — NOT VERIFIED.
+
+
+
+## Registry update validation — 2026-12-25T01:35:00Z (PR #171 vehicle record / #161 follow-up)
+
+| Check | Result |
+|---|---|
+| `python3 coordination/validate.py` | OK — 0 errors, 9 documented warnings (8 legacy/handoff + 1 #170 GPT-4 exception; self-claim lock released at review) |
+| `pytest tests/test_coordination.py -q` | 35 passed |
+| Registry delta | PR #171 record added (task COORD-REGISTRY-REFRESH, 11 file_owners GPT-1); `open_pr_inventory` 28 → 29; task `status` in_progress → review (self-claim lock released), `prs` [] → [171], `branch`/`commit` set |
+| Scope | `coordination/**` + `tests/test_coordination.py` only; no `ai_team/**` source edits |
+
+The follow-up commit records the vehicle PR and advances the PR head (89357bc → new commit); merge-gate must re-fetch the live head before scope-check/merge. Remaining: GPT-1/GPT-2 self-claim reconciliation, ADR-0002 size disposition (+3284/−746), merge order #171 before #170, close/supersede #99/#108/#148. No merge.

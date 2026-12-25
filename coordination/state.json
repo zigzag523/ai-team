@@ -1756,7 +1756,7 @@
       "title": "Coordination registry/ownership refresh for PRs #147–#151 and new components (F-05)",
       "priority": "P1",
       "assignee": "GPT-1",
-      "status": "in_progress",
+      "status": "review",
       "expected_result": "Refresh state.json/TASKS.md/OWNERSHIP.md/STATUS.md/LOG.md/DECISIONS.md for live PRs #147–#151, #155, #156, #170, #102/#104/#118/#119 and merged #100/#101; add exclusive owner rows for supervisor/task-control/route-readiness/task-status/execution-guard components and tests; extend the validator with an open-PR inventory and unowned-file failures; add a synthetic fixture; keep #148/#149 duplicate recorded. No source outside coordination/** + tests/test_coordination.py.",
       "allowed_scope": [
         "coordination/**",
@@ -1765,20 +1765,14 @@
       ],
       "forbidden_scope": [],
       "dependencies": [],
-      "branch": null,
-      "commit": null,
-      "prs": [],
-      "updated_at": "2026-12-25T00:55:00Z",
-      "lock": {
-        "owner": "GPT-1",
-        "confirmed_by": "OWNER_DIRECTIVE",
-        "self_claim": true,
-        "source_comment": "8051484658",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-25T12:55:00Z",
-        "scope": "coordination/**; executor-1 self-claim per OWNER DIRECTIVE 2026-12-24"
-      },
-      "notes": "executor-1 self-claimed per OWNER DIRECTIVE 2026-12-24 (Hub CLAIM/START 8051484658) because GPT-1 has no active routine/lock; registry lock is a self-claim, not a GPT-1 confirmation. PR #108 is the cumulative base and is superseded by this PR; #99 superseded by #108. Branch executor-1/e1-2026-12-25-161-coord-registry. No merge."
+      "branch": "executor-1/e1-2026-12-25-161-coord-registry",
+      "commit": "89357bc7114a42adc4acc609f32794a145eb4113",
+      "prs": [
+        171
+      ],
+      "updated_at": "2026-12-25T01:30:00Z",
+      "lock": null,
+      "notes": "executor-1 self-claimed per OWNER DIRECTIVE 2026-12-24 (Hub CLAIM/START 8051484658) because GPT-1 has no active routine/lock; the self-claim lock was released when the task moved to review (validator rule: only in_progress tasks hold an active lock). PR #108 is the cumulative base and is superseded by this PR; #99 superseded by #108. PR #171 opened 2026-12-25T01:03Z, head 89357bc (+3284/−746, 11 files); this registry update records the vehicle and advances the head — merge-gate must re-fetch. Branch executor-1/e1-2026-12-25-161-coord-registry. Awaiting GPT-1/GPT-2 reconciliation and ADR-0002 size disposition; merge order #171 before #170. No merge."
     }
   ],
   "pull_requests": [
@@ -3046,6 +3040,51 @@
       "note": "Implements #168; TOCTOU fix 84982b3 verified. GPT-4-owned test file included via documented exception."
     },
     {
+      "number": 171,
+      "title": "coordination: refresh registry for merge batch, add owner rows and validator coverage (#161)",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "head": "executor-1/e1-2026-12-25-161-coord-registry",
+      "head_sha": "89357bc7114a42adc4acc609f32794a145eb4113",
+      "head_sha_checked_at": "2026-12-25T01:30:00Z",
+      "head_sha_semantics": "live_head",
+      "changed_files": [
+        "coordination/DECISIONS.md",
+        "coordination/LOG.md",
+        "coordination/OWNERSHIP.md",
+        "coordination/PROTOCOL.md",
+        "coordination/PR_INVENTORY.md",
+        "coordination/STATUS.md",
+        "coordination/TASKS.md",
+        "coordination/VALIDATION_REPORT.md",
+        "coordination/state.json",
+        "coordination/validate.py",
+        "tests/test_coordination.py"
+      ],
+      "file_owners": {
+        "coordination/DECISIONS.md": "GPT-1",
+        "coordination/LOG.md": "GPT-1",
+        "coordination/OWNERSHIP.md": "GPT-1",
+        "coordination/PROTOCOL.md": "GPT-1",
+        "coordination/PR_INVENTORY.md": "GPT-1",
+        "coordination/STATUS.md": "GPT-1",
+        "coordination/TASKS.md": "GPT-1",
+        "coordination/VALIDATION_REPORT.md": "GPT-1",
+        "coordination/state.json": "GPT-1",
+        "coordination/validate.py": "GPT-1",
+        "tests/test_coordination.py": "GPT-1"
+      },
+      "ownership_exceptions": [],
+      "ownership_checked": true,
+      "task_id": "COORD-REGISTRY-REFRESH",
+      "url": "https://github.com/zigzag523/ai-team/pull/171",
+      "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "behind_main": 0,
+      "note": "Implements #161; executor-1 self-claim per OWNER DIRECTIVE 2026-12-24 (Hub 8051484658); GPT-1/GPT-2 reconciliation required before merge. Cumulative with unmerged #108 (superseded); +3284/−746, 11 files. This registry record commit advances the PR head — merge-gate must re-fetch the live head."
+    },
+    {
       "number": 108,
       "title": "coordination: refresh registry 2026-12-24T1330Z with run results and governance-gap record",
       "state": "open",
@@ -4176,6 +4215,7 @@
     151,
     155,
     156,
-    170
+    170,
+    171
   ]
 }
