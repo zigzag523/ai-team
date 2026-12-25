@@ -35,6 +35,15 @@ python scripts/health_check.py
 python -m pytest -q
 ```
 
-## Обязательная координация GPT/Arena
+## Текущие роли и координация
 
-Перед любой работой прочитай `coordination/STATUS.md`, `TASKS.md`, `DECISIONS.md`, `OWNERSHIP.md`, `PROTOCOL.md` и `LOG.md`. Следуй `coordination/PROTOCOL.md`: найди назначенный Task ID, проверь актуальные PR и ownership, запроси подтверждённый GPT-1/GPT-2 claim в [Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45) и не редактируй файл до подтверждения. Не считай открытые PR частью main; не меняй main, не выполняй merge без GPT-2 и не публикуй секреты. После реализации обнови task record, открой/обнови PR, выполни проверки и отправь REPORT в Hub. GPT-2 сохраняет окончательные полномочия по архитектуре, приоритетам, критическим передачам и merge.
+Единый справочник действующих Routine и границ их ответственности находится в [docs/TEAM_ROLES.md](docs/TEAM_ROLES.md). Перед любой работой прочитай `coordination/STATUS.md`, `TASKS.md`, `DECISIONS.md`, `OWNERSHIP.md`, `PROTOCOL.md` и `LOG.md`.
+
+- `chief-planner` ведёт портфель задач, координирует очередь и подтверждает claims.
+- `execution-planner`, `router-planner`, `security-planner` и `evolution-planner` планируют задачи в своих доменах.
+- `planner-qa` — обязательный независимый гейт качества плана до исполнения.
+- `executor-1` и `executor-2` реализуют только утверждённые тикеты и разрешённые файлы.
+- `bug-hunter` проверяет дефекты, регрессии, flake и здоровье тестов.
+- `merge-gate` проводит независимое ревью и выполняет merge только при выполнении ADR-0002.
+
+Не меняй расписания, системные инструкции, настройки или обязанности самих Routine без отдельной явно утверждённой задачи. Не считай открытые PR частью main. Перед редактированием проверь Task ID, актуальные PR и эксклюзивный ownership; до подтверждённого claim не редактируй файлы. После реализации обнови task record, открой/обнови PR, выполни проверки и отправь REPORT в Hub.
