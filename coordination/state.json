@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-23T16:50:00Z",
+  "updated_at": "2026-12-25T03:42:40Z",
   "main": {
     "ref": "main",
-    "sha": "7c800d5afee45994a76056e124e344e317f78a57",
-    "url": "https://github.com/zigzag523/ai-team/commit/7c800d5afee45994a76056e124e344e317f78a57",
-    "checked_at": "2026-12-23T16:50:00Z"
+    "sha": "595f2bbf62432545a3ba5d1be302131f61b2b3c0",
+    "url": "https://github.com/zigzag523/ai-team/commit/595f2bbf62432545a3ba5d1be302131f61b2b3c0",
+    "checked_at": "2026-12-25T03:42:40Z"
   },
   "coordination_hub": {
     "issue": 45,
@@ -26,7 +26,8 @@
     "GPT-5",
     "GPT-6",
     "ARENA-1",
-    "ARENA-2"
+    "ARENA-2",
+    "EXECUTION-PLANNER"
   ],
   "tasks": [
     {
@@ -715,10 +716,10 @@
     },
     {
       "id": "NIGHT-GPT1-COORD-001",
-      "title": "Coordination Hub — restore unified Task Registry and ownership for PR #46–73",
+      "title": "Coordination Hub — restore unified Task Registry and ownership for PR #46–73 (split 2026-12-25)",
       "priority": "P0",
       "assignee": "GPT-1",
-      "status": "in_progress",
+      "status": "done",
       "expected_result": "Refresh live main/PR #46–#73 metadata; repair state.json/TASKS.md/STATUS/OWNERSHIP/LOG/DECISIONS; register all six NIGHT task IDs; add validator rules and deterministic regression tests; update PR #46 without merging; provide a dependency map and safe integration order for GPT-2.",
       "allowed_scope": [
         "coordination/**",
@@ -741,19 +742,15 @@
       ],
       "dependencies": [],
       "prs": [
-        46
+        46,
+        99,
+        108
       ],
-      "branch": "fix/coordination-hub-registry",
-      "commit": null,
-      "updated_at": "2026-12-23T16:50:00Z",
-      "lock": {
-        "owner": "GPT-1",
-        "confirmed_by": "GPT-1",
-        "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
-        "expires_at": "2026-12-24T04:45:00Z",
-        "claim_comment_id": 8000478553
-      },
-      "notes": "Claim request 8000478553 in Hub #45 matches live main 7c800d5a and PR #46 head ddb1cfa. GPT-1 confirms the exclusive coordination scope. Actual model: Solar Mini 4.5 FREE (upstage/solar-mini-4-5:free); no DeepSeek/paid fallback. GitHub Actions BLOCKED/UNAVAILABLE (billing).",
+      "branch": "fix/coordination-hub-registry-2026-12-24",
+      "commit": "faa167247b85f79bfa8321d3e5fc4abf346b0e2b",
+      "updated_at": "2026-12-25T03:42:40Z",
+      "lock": null,
+      "notes": "Claim request 8000478553 in Hub #45 matches live main 7c800d5a and PR #46 head ddb1cfa. GPT-1 confirms the exclusive coordination scope. Actual model: Solar Mini 4.5 FREE (upstage/solar-mini-4-5:free); no DeepSeek/paid fallback. GitHub Actions BLOCKED/UNAVAILABLE (billing). CLOSE 2026-12-25T03:50Z: split per GPT-2 disposition (PR #171 review) — minimal F-05 slice records TASK-CONTROL-S1-131 and open PRs #99/#108/#148/#149; the full registry/docs refresh is the follow-up PR. #99 superseded by #108, both recorded open/superseded. Expired lock closed.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/coordination-hub-registry"
     },
     {
@@ -1073,6 +1070,29 @@
       "notes": "MERGED 2026-12-23T05:48:49Z; historical record only. No active work.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/analytics-readonly-001",
       "commit_url": "https://github.com/zigzag523/ai-team/commit/0b24396fec0e9461371b9b24eddbf8e829e44ea3"
+    },
+    {
+      "id": "TASK-CONTROL-S1-131",
+      "title": "Task Control S1 — task_control.py with injectable runner",
+      "priority": "P1",
+      "assignee": "EXECUTION-PLANNER",
+      "status": "review",
+      "expected_result": "task_control.py with injectable runner and stale-revision regressions; canonical PR #149; PR #148 superseded.",
+      "allowed_scope": [
+        "ai_team/task_control.py",
+        "tests/test_task_control.py"
+      ],
+      "forbidden_scope": [],
+      "dependencies": [],
+      "branch": null,
+      "commit": null,
+      "prs": [
+        148,
+        149
+      ],
+      "updated_at": "2026-12-25T03:42:40Z",
+      "lock": null,
+      "notes": "Implements #131 S1. Canonical PR #149 head 67cd0991 (+1549/-0, 2 files); PR #148 head 9f994a7 (+976/-0) is duplicate/superseded and must not be merged. Size >800 lines requires explicit ADR-0002 disposition or split. Minimal F-05 slice: both PRs recorded with live heads; #149 canonical, #148 duplicate/superseded."
     }
   ],
   "pull_requests": [
@@ -1694,6 +1714,150 @@
       "ownership_exceptions": [],
       "head_sha_checked_at": "2026-12-23T16:50:00Z",
       "head_sha_semantics": "live_head"
+    },
+    {
+      "number": 99,
+      "title": "coordination: refresh registry and extend validator handoff exceptions",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "head": "fix/coordination-hub-registry-2026-12-24",
+      "head_sha": "83b11d193ce78627626171f815979f31cf5527b3",
+      "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "behind_main": 13,
+      "changed_files": [
+        "coordination/DECISIONS.md",
+        "coordination/LOG.md",
+        "coordination/OWNERSHIP.md",
+        "coordination/PROTOCOL.md",
+        "coordination/PR_INVENTORY.md",
+        "coordination/STATUS.md",
+        "coordination/TASKS.md",
+        "coordination/VALIDATION_REPORT.md",
+        "coordination/state.json",
+        "coordination/validate.py",
+        "tests/test_coordination.py"
+      ],
+      "task_id": "NIGHT-GPT1-COORD-001",
+      "url": "https://github.com/zigzag523/ai-team/pull/99",
+      "note": "Superseded by #108; historical registry refresh. Live head re-verified 2026-12-25; superseded by #108.",
+      "ownership_checked": true,
+      "file_owners": {
+        "coordination/DECISIONS.md": "GPT-1",
+        "coordination/LOG.md": "GPT-1",
+        "coordination/OWNERSHIP.md": "GPT-1",
+        "coordination/PROTOCOL.md": "GPT-1",
+        "coordination/PR_INVENTORY.md": "GPT-1",
+        "coordination/STATUS.md": "GPT-1",
+        "coordination/TASKS.md": "GPT-1",
+        "coordination/VALIDATION_REPORT.md": "GPT-1",
+        "coordination/state.json": "GPT-1",
+        "coordination/validate.py": "GPT-1",
+        "tests/test_coordination.py": "GPT-1"
+      },
+      "ownership_exceptions": [],
+      "head_sha_checked_at": "2026-12-25T03:42:40Z",
+      "head_sha_semantics": "live_head"
+    },
+    {
+      "number": 108,
+      "title": "coordination: refresh registry 2026-12-24T1330Z with run results and governance-gap record",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "head": "planner/registry-refresh-20261224",
+      "head_sha": "faa167247b85f79bfa8321d3e5fc4abf346b0e2b",
+      "head_sha_checked_at": "2026-12-25T03:42:40Z",
+      "head_sha_semantics": "live_head",
+      "changed_files": [
+        "coordination/DECISIONS.md",
+        "coordination/LOG.md",
+        "coordination/OWNERSHIP.md",
+        "coordination/PROTOCOL.md",
+        "coordination/PR_INVENTORY.md",
+        "coordination/STATUS.md",
+        "coordination/TASKS.md",
+        "coordination/VALIDATION_REPORT.md",
+        "coordination/state.json",
+        "coordination/validate.py",
+        "tests/test_coordination.py"
+      ],
+      "file_owners": {
+        "coordination/DECISIONS.md": "GPT-1",
+        "coordination/LOG.md": "GPT-1",
+        "coordination/OWNERSHIP.md": "GPT-1",
+        "coordination/PROTOCOL.md": "GPT-1",
+        "coordination/PR_INVENTORY.md": "GPT-1",
+        "coordination/STATUS.md": "GPT-1",
+        "coordination/TASKS.md": "GPT-1",
+        "coordination/VALIDATION_REPORT.md": "GPT-1",
+        "coordination/state.json": "GPT-1",
+        "coordination/validate.py": "GPT-1",
+        "tests/test_coordination.py": "GPT-1"
+      },
+      "ownership_exceptions": [],
+      "ownership_checked": true,
+      "task_id": "NIGHT-GPT1-COORD-001",
+      "url": "https://github.com/zigzag523/ai-team/pull/108",
+      "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "behind_main": 13,
+      "note": "Cumulative registry refresh; SUPERSEDED by #161 (executor-1). Do not merge #108 as-is. Live head re-verified 2026-12-25."
+    },
+    {
+      "number": 148,
+      "title": "feat(task-control): task_control.py scaffold (superseded)",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "head": "executor-1/e1-2026-12-25-131-task-control",
+      "head_sha": "9f994a7c1a2fafe4c092c484cf801c6270a2c5d6",
+      "head_sha_checked_at": "2026-12-25T03:42:40Z",
+      "head_sha_semantics": "live_head",
+      "changed_files": [
+        "ai_team/task_control.py",
+        "tests/test_task_control.py"
+      ],
+      "file_owners": {
+        "ai_team/task_control.py": "EXECUTION-PLANNER",
+        "tests/test_task_control.py": "EXECUTION-PLANNER"
+      },
+      "ownership_exceptions": [],
+      "ownership_checked": true,
+      "task_id": "TASK-CONTROL-S1-131",
+      "url": "https://github.com/zigzag523/ai-team/pull/148",
+      "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "behind_main": 11,
+      "note": "DUPLICATE/SUPERSEDED by canonical PR #149; do not merge. Recorded per #161 acceptance. Live head re-verified 2026-12-25."
+    },
+    {
+      "number": 149,
+      "title": "feat(task-control): task_control.py with injectable runner",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "head": "executor-2/e2-2026-12-25-131-task-control",
+      "head_sha": "67cd0991c74a0980256a65c0ddd84a034ca2189c",
+      "head_sha_checked_at": "2026-12-25T03:42:40Z",
+      "head_sha_semantics": "live_head",
+      "changed_files": [
+        "ai_team/task_control.py",
+        "tests/test_task_control.py"
+      ],
+      "file_owners": {
+        "ai_team/task_control.py": "EXECUTION-PLANNER",
+        "tests/test_task_control.py": "EXECUTION-PLANNER"
+      },
+      "ownership_exceptions": [],
+      "ownership_checked": true,
+      "task_id": "TASK-CONTROL-S1-131",
+      "url": "https://github.com/zigzag523/ai-team/pull/149",
+      "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "behind_main": 11,
+      "note": "Canonical #131 S1. +1549/-0; size >800 requires ADR-0002 disposition/split before merge. Live head re-verified 2026-12-25."
     }
   ],
   "ownership": [
@@ -2243,6 +2407,16 @@
       "additional": [],
       "status": "active",
       "notes": "NIGHT-GPT6-TERMUX-001 readiness report scope."
+    },
+    {
+      "resource": "ai_team/task_control.py",
+      "owner": "EXECUTION-PLANNER",
+      "exclusive": true
+    },
+    {
+      "resource": "tests/test_task_control.py",
+      "owner": "EXECUTION-PLANNER",
+      "exclusive": true
     }
   ],
   "decisions": [
@@ -2349,5 +2523,22 @@
     ],
     "stale_after_days": 3,
     "claim_confirmation_required": true
-  }
+  },
+  "open_pr_inventory": [
+    25,
+    26,
+    44,
+    46,
+    47,
+    49,
+    50,
+    70,
+    71,
+    72,
+    73,
+    99,
+    108,
+    148,
+    149
+  ]
 }

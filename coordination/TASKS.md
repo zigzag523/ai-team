@@ -321,16 +321,29 @@ These records are canonical in `state.json`; this page is the human-readable boa
 
 ### NIGHT-GPT1-COORD-001 — Coordination Hub — restore unified Task Registry and ownership for PR #46–73
 
-- **Priority / assignee / status:** P0 / GPT-1 / `in_progress`
+- **Priority / assignee / status:** P0 / GPT-1 / `done`
 - **Expected result:** Refresh live main/PR #46–#73 metadata; repair state.json/TASKS.md/STATUS/OWNERSHIP/LOG/DECISIONS; register all six NIGHT task IDs; add validator rules and deterministic regression tests; update PR #46 without merging; provide a dependency map and safe integration order for GPT-2.
 - **Allowed scope:** `coordination/**`, `AGENTS.md`, `tests/test_coordination.py`
 - **Forbidden scope:** `llm_router.py`, `ai_team/provider_platform.py`, `ai_team/dispatcher.py`, `.codex/tools/ai_team_orchestrator.py`, `tests/test_ai_team_orchestrator.py`, `tests/test_autonomy3_dispatcher.py`, `tests/test_free_router_guardrails.py`, `tests/test_skills.py`, `skills/**`, `scripts/termux/**`, `scripts/health_check.py`, `ai_team/agent_result.py`
 - **Dependencies:** none
-- **Branch:** `fix/coordination-hub-registry`
-- **PRs:** [#46](https://github.com/zigzag523/ai-team/pull/46)
-- **Lock / claim:** GPT-1, confirmed by GPT-1, expires 2026-12-24T04:45:00Z (Hub #45 claim 8000478553).
+- **Branch:** `fix/coordination-hub-registry-2026-12-24`
+- **Commits / PRs:** [#46](https://github.com/zigzag523/ai-team/pull/46) (open/updated, not merged), [#99](https://github.com/zigzag523/ai-team/pull/99) (open/superseded by #108), [#108](https://github.com/zigzag523/ai-team/pull/108) (open/cumulative refresh)
+- **Lock / claim:** expired 2026-12-24T04:45:00Z; closed 2026-12-25T03:50:00Z (no active lock).
 - **Acceptance criteria:** All six Issue/Task IDs match TASKS.md and state.json; ownership is unambiguous; the validator detects the new invalid cases and still accepts previous valid records; `python -m coordination.validate`, `pytest tests/test_coordination.py -q`, `python -m compileall coordination tests/test_coordination.py` and `git diff --check` pass; PR #46 is updated without merge.
-- **Notes:** Claim request 8000478553 in Hub #45 matches live main 7c800d5a and PR #46 head ddb1cfa. GPT-1 confirms the exclusive coordination scope. Actual model: Solar Mini 4.5 FREE (upstage/solar-mini-4-5:free); no DeepSeek/paid fallback. GitHub Actions BLOCKED/UNAVAILABLE (billing).
+- **Notes:** Claim request 8000478553 in Hub #45 matches live main 7c800d5a and PR #46 head ddb1cfa. GPT-1 confirms the exclusive coordination scope. Actual model: Solar Mini 4.5 FREE (upstage/solar-mini-4-5:free); no DeepSeek/paid fallback. GitHub Actions BLOCKED/UNAVAILABLE (billing). CLOSE 2026-12-25T03:50:00Z: split per GPT-2 disposition (PR #171 review) — minimal F-05 slice records `TASK-CONTROL-S1-131` and open PRs #99/#108/#148/#149; full registry/docs refresh is the follow-up PR. #99 superseded by #108, both recorded open/superseded. Expired lock closed.
+
+### TASK-CONTROL-S1-131 — Task Control S1 — task_control.py with injectable runner
+
+- **Priority / assignee / status:** P1 / EXECUTION-PLANNER / `review`
+- **Expected result:** task_control.py with injectable runner and stale-revision regressions; canonical PR #149; PR #148 superseded.
+- **Allowed scope:** `ai_team/task_control.py`, `tests/test_task_control.py`
+- **Forbidden scope:** none
+- **Dependencies:** none
+- **Branch:** none (PR #149 canonical `executor-2/e2-2026-12-25-131-task-control`; PR #148 duplicate `executor-1/e1-2026-12-25-131-task-control`)
+- **PRs:** [#148](https://github.com/zigzag523/ai-team/pull/148) (duplicate/superseded, do not merge), [#149](https://github.com/zigzag523/ai-team/pull/149) (canonical)
+- **Lock / claim:** no active lock; review by merge-gate/GPT-2.
+- **Acceptance criteria:** One revision-checked write cancel → `status=cancelled` + `pause_requested=False` (+1 revision); `resume` on cancelled → non-zero/diagnostic; regression fails before/passes after; 60/60 existing tests; full 3.13/known #90; ≤800/20 after ADR-0002 disposition; no frozen orchestrator/Telegram. Registry: both PRs recorded with live heads; #149 canonical, #148 duplicate/superseded.
+- **Notes:** Implements #131 S1. Canonical PR #149 head `67cd0991` (+1549/−0, 2 files); PR #148 head `9f994a7` (+976/−0) is duplicate/superseded and must not be merged. Size >800 lines requires explicit ADR-0002 disposition or split. Minimal F-05 slice records both PRs with live heads; #149 head re-verified 2026-12-25.
 
 ### NIGHT-GPT2-ARCH-001 — Cross-PR integration acceptance for PR #69–73
 

@@ -1,6 +1,6 @@
-# PR Inventory — PRs #46–73 (live as of 2026-12-23T16:50:00Z)
+# PR Inventory — PRs #46–73 + post-73 records (live as of 2026-12-25T09:50:00Z)
 
-This is the full PR ledger for the night task scope. `state.json` contains the task/ownership records; it does not assert ownership for every historical proposal. All SHAs are live GitHub heads at the time of writing; re-fetch before any action. Open PRs are not part of `main`.
+This is the full PR ledger for the night task scope plus the post-73 open PRs recorded by the minimal F-05 slice. `state.json` contains the task/ownership records; it does not assert ownership for every historical proposal. All SHAs are live GitHub heads at the time of writing; re-fetch before any action. Open PRs are not part of `main`.
 
 | PR | Title / state | Base → HEAD | Files | Author / branch | Task / ownership | Duplicates, dependencies, risks |
 |---|---|---|---|---|---|---|
@@ -32,6 +32,15 @@ This is the full PR ledger for the night task scope. `state.json` contains the t
 | #71 | feat(telegram): live task progress dashboard — open | main → `ceed9bd644c87066a8c844f43ea492d64967b5ff` | 3 | GPT-4 | `TRACK-PR-071` (frozen/unmerged) | Open, one commit, base main 7c800d5a. Separate from NIGHT-GPT4-QA-001 (QA harness). |
 | #72 | feat(coordinator): autonomous task DAG delegation layer — open | main → `214f4ac13475d30483c1886dbb8c6a66517c255b` | 9 | GPT-5 | `TRACK-PR-072` (frozen/unmerged) | Open, one commit, base main 7c800d5a. Separate from NIGHT-GPT5-MODELS-001 (model manager). |
 | #73 | feat(model): smart provider catalog, quota ledger and FREE-first routing — open | main → `ab6bb28f18c80a6c8767c9c471054dd74c1dc171` | 16 | GPT-5 | `NIGHT-GPT5-MODELS-001` (implementation vehicle) | Open, one commit, base main 7c800d5a. Not part of main; no live availability claim. |
+
+## Post-73 open PRs recorded by the minimal F-05 slice (2026-12-25T09:50:00Z)
+
+| PR | Title / state | Base → HEAD | Files | Author / branch | Task / ownership | Duplicates, dependencies, risks |
+|---|---|---|---|---|---|---|
+| #99 | coordination: refresh registry and extend validator handoff exceptions — open (superseded by #108) | main → `83b11d193ce78627626171f815979f31cf5527b3` | 11 | GPT-1 | `NIGHT-GPT1-COORD-001` (historical) | Historical registry refresh; cumulative predecessor of #108; recorded for history only; do not merge as-is. |
+| #108 | coordination: refresh registry 2026-12-24T1330Z with run results and governance-gap record — open (superseded by #161 split) | main → `faa167247b85f79bfa8321d3e5fc4abf346b0e2b` | 11 | GPT-1 | `NIGHT-GPT1-COORD-001` (historical) | Cumulative registry refresh; superseded by the #161 split (minimal slice + follow-up); do not merge as-is. |
+| #148 | feat(task-control): task_control.py scaffold (superseded) — open | main → `9f994a7c1a2fafe4c092c484cf801c6270a2c5d6` | 2 | executor-1 | `TASK-CONTROL-S1-131` (EXECUTION-PLANNER) | DUPLICATE/SUPERSEDED by canonical PR #149; do not merge; UNSTABLE (3.11 known #124 flake). |
+| #149 | feat(task-control): task_control.py with injectable runner — open | main → `67cd0991c74a0980256a65c0ddd84a034ca2189c` | 2 | executor-2 | `TASK-CONTROL-S1-131` (EXECUTION-PLANNER) | Canonical #131 S1; +1549/−0; size >800 requires ADR-0002 disposition/split before merge. |
 
 ## Key findings
 

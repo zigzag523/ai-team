@@ -52,6 +52,7 @@ def valid_state():
             "lock": None,
         }],
         "pull_requests": [],
+        "open_pr_inventory": [],
         "ownership": [{
             "resource": "tests/test_example.py",
             "owner": "GPT-1",
@@ -283,6 +284,63 @@ class CoordinationValidationTests(unittest.TestCase):
         add_pr(state, 99, "tests/private/test_example.py", "GPT-1")
         self.assert_invalid(state, "matches task TEST-001 forbidden_scope")
 
+    def test_open_pr_missing_registry_record_is_rejected(self):
+        state = valid_state()
+        state["open_pr_inventory"] = [999]
+        self.assert_invalid(state, "missing registry records")
+
+    def test_open_pr_unowned_file_is_rejected(self):
+        state = valid_state()
+        state["open_pr_inventory"] = [777]
+        task = state["tasks"][0]
+        task["prs"].append(777)
+        state["pull_requests"].append({
+            "number": 777,
+            "title": "Unowned fixture",
+            "state": "open",
+            "merged": False,
+            "base": "main",
+            "base_sha": SHA,
+            "head": "feature/unowned-fixture",
+            "head_sha": SHA,
+            "head_sha_checked_at": "2026-12-23T16:45:00Z",
+            "head_sha_semantics": "live_head",
+            "changed_files": ["tests/test_example.py", "tests/unowned.py"],
+            "file_owners": {"tests/test_example.py": "GPT-1", "tests/unowned.py": "GPT-1"},
+            "ownership_exceptions": [],
+            "ownership_checked": True,
+            "task_id": task["id"],
+            "url": "https://github.com/zigzag523/ai-team/pull/777",
+        })
+        self.assert_invalid(state, "has no unique exclusive owner")
+
+    def test_self_claim_lock_is_accepted_with_warning(self):
+        state = valid_state()
+        task = state["tasks"][0]
+        task["status"] = "in_progress"
+        task["lock"] = {
+            "owner": "GPT-1",
+            "confirmed_by": "OWNER_DIRECTIVE",
+            "self_claim": True,
+            "source_comment": "8051484658",
+            "issue_url": "https://github.com/zigzag523/ai-team/issues/45",
+            "expires_at": "2026-12-31T00:00:00Z",
+            "scope": "coordination/**",
+        }
+        errors, warnings = validate_state(state, now=NOW)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("self-claim" in warning for warning in warnings), warnings)
+
+    def test_untracked_open_pr_errors_only_in_strict_mode(self):
+        state = valid_state()
+        state["open_pr_inventory"] = [777]
+        add_pr(state, 778, "tests/test_example.py", "GPT-1")
+        errors, _warnings = validate_state(state, now=NOW)
+        self.assertFalse(any("not listed in open_pr_inventory" in error for error in errors))
+        state["status_rules"]["strict_pr_scope"] = True
+        errors, _warnings = validate_state(state, now=NOW)
+        self.assert_invalid(state, "not listed in open_pr_inventory")
+
     def test_documented_legacy_and_frozen_scope_exceptions_remain_valid(self):
         legacy = valid_state()
         legacy_task = legacy["tasks"][0]
@@ -380,6 +438,44 @@ class CoordinationValidationTests(unittest.TestCase):
         errors, _warnings = validate_state(historical, now=NOW)
         self.assertEqual(errors, [])
 
+
+    def test_handoff_exception_requires_deferred_by_and_keeps_file_owner(self):
+        def build(with_deferred):
+            state = valid_state()
+            state["participants"] = ["GPT-1", "GPT-4", "GPT-8"]
+            task = state["tasks"][0]
+            task["id"] = "NIGHT-GPT8-TELEGRAM-PROGRESS-001"
+            task["assignee"] = "GPT-8"
+            task["allowed_scope"] = ["ai_team/progress_dashboard.py"]
+            task["forbidden_scope"] = []
+            state["ownership"].append({
+                "resource": "ai_team/progress_dashboard.py",
+                "owner": "GPT-8",
+                "exclusive": True,
+            })
+            state["ownership"].append({
+                "resource": "ai_team/telegram_controller.py",
+                "owner": "GPT-4",
+                "exclusive": True,
+            })
+            exception = {
+                "path": "ai_team/telegram_controller.py",
+                "status": "handoff_pending_transfer",
+                "reason": "Controller remains GPT-4-owned; GPT-8 must not edit it.",
+            }
+            if with_deferred:
+                exception["deferred_by"] = "GPT-1"
+            add_pr(state, 71, "ai_team/telegram_controller.py", "GPT-4", [exception])
+            return state
+
+        errors, _warnings = validate_state(build(True), now=NOW)
+        self.assertEqual(errors, [])
+
+        errors, _warnings = validate_state(build(False), now=NOW)
+        self.assertTrue(
+            any("invalid or out-of-date ownership exception" in error for error in errors),
+            errors,
+        )
 
     def test_duplicate_allowed_scope_entries_rejected(self):
         state = valid_state()
