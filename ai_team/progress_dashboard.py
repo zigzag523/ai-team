@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -368,9 +369,42 @@ def read_tool_history(root: Path) -> list[dict[str, Any]]:
     return result
 
 
+def _mapping_records(records: Iterable[Any]) -> list[dict[str, Any]]:
+    """Keep only mapping records from a journal/records sequence.
+
+    A partially written or schema-drifted journal can contain null, scalar or
+    list entries.  Skipping a bad record keeps it from aborting the whole
+    progress calculation; valid records still count.
+    """
+    return [record for record in records if isinstance(record, dict)]
+
+
+def _event_id(event: Mapping[str, Any]) -> int | None:
+    """Return a usable integer journal id, or None for a malformed row.
+
+    A schema-drifted row can be a dict whose ``id`` is itself a dict, list,
+    bool or a non-integral number.  ``int()`` on those truncates (3.5 -> 3)
+    and can collide with a real id, so they are treated as unusable instead
+    of being coerced silently.  Integral floats (3.0) and numeric strings
+    ("3") are accepted (legacy journals); bool, non-integral floats, NaN,
+    infinities, containers and non-scalars are not.
+    """
+    raw = event.get("id")
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            return None
+        return int(raw)
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _usage_for_task(events: Iterable[Mapping[str, Any]], task_id: str) -> list[dict[str, Any]]:
     return [
-        event for event in events
+        event for event in _mapping_records(events)
         if str(event.get("task_id") or "") == task_id
         and str(event.get("status") or "") not in {"reserved", "released"}
     ]
@@ -456,16 +490,6 @@ def _aggregate_usage(
                 seen_notes.add(note)
                 unique_changes.append(note)
     return agents, unique_changes
-
-
-def _tool_events_for_task(
-    events: Iterable[Mapping[str, Any]], task_id: str,
-) -> list[dict[str, Any]]:
-    return [
-        event for event in events
-        if str(event.get("task_id") or "") == task_id
-        and str(event.get("type") or "").startswith(("tool.", "tool_"))
-    ]
 
 
 def _aggregate_tools(
@@ -641,6 +665,7 @@ def _derive_stages(
     now: float,
 ) -> tuple[list[StageState], tuple[str, ...], str]:
     """Return ordered visible stages, their states and the current stage key."""
+    events = _mapping_records(events)
     status = str(task.get("status") or "")
     created_at = ts_epoch(task.get("created_at"))
     started_at = ts_epoch(task.get("started_at")) or ts_epoch(next(
@@ -653,7 +678,9 @@ def _derive_stages(
     # Event-driven transitions.  ids keep late/out-of-order journal entries safe.
     transitions: list[tuple[int, float, str, str]] = []
     for event in events:
-        event_id = int(event.get("id") or 0)
+        event_id = _event_id(event)
+        if event_id is None:
+            continue
         at = ts_epoch(event.get("at"))
         if at is None:
             continue
@@ -1145,9 +1172,15 @@ def collect_task_progress(
 ) -> TaskProgress:
     """Build the full progress model for one task from real records."""
     now = time.time() if now is None else float(now)
+    events = _mapping_records(events)
+    usage_events = _mapping_records(usage_events)
+    tool_events = _mapping_records(tool_events)
     task_id = str(task.get("id") or "")
-    task_events = [event for event in events if str(event.get("task_id") or "") == task_id]
-    task_events.sort(key=lambda event: (int(event.get("id") or 0), str(event.get("at") or "")))
+    task_events = [
+        event for event in events
+        if str(event.get("task_id") or "") == task_id and _event_id(event) is not None
+    ]
+    task_events.sort(key=lambda event: (_event_id(event) or 0, str(event.get("at") or "")))
     usage_events = [event for event in usage_events if str(event.get("task_id") or "") == task_id]
     tool_events = [event for event in tool_events if str(event.get("task_id") or "") == task_id]
     created_at = ts_epoch(task.get("created_at"))
@@ -2294,17 +2327,18 @@ class ProgressBoard:
             events = self.events.tail(500)
         except Exception:  # noqa: BLE001
             return
-        for event in events:
+        events = _mapping_records(events)
+        usable = [event for event in events if (_event_id(event) or 0) > 0]
+        for event in usable:
             self._add_event(event)
-        if events:
-            self._cursor = max(int(event.get("id") or 0) for event in events)
+        if usable:
+            self._cursor = max(_event_id(event) or 0 for event in usable)
 
     def _add_event(self, event: Mapping[str, Any]) -> None:
-        try:
-            event_id = int(event.get("id") or 0)
-        except (TypeError, ValueError):
+        if not isinstance(event, dict):
             return
-        if event_id <= 0:
+        event_id = _event_id(event)
+        if event_id is None or event_id <= 0:
             return
         task_id = str(event.get("task_id") or "")
         if task_id:
@@ -2313,7 +2347,7 @@ class ProgressBoard:
                 pass
             else:
                 bucket.append(dict(event))
-                bucket.sort(key=lambda item: (int(item.get("id") or 0), str(item.get("at") or "")))
+                bucket.sort(key=lambda item: (_event_id(item) or 0, str(item.get("at") or "")))
                 if len(bucket) > 2000:
                     del bucket[:-2000]
         if event_id > self._cursor:
@@ -2321,6 +2355,7 @@ class ProgressBoard:
 
     def observe(self, events: Sequence[Mapping[str, Any]]) -> None:
         """Consume new journal events (also called by the Telegram controller)."""
+        events = _mapping_records(events)
         with self._lock:
             for event in events:
                 self._add_event(event)
@@ -2372,10 +2407,15 @@ class ProgressBoard:
                 events = self.events.read_events(self._cursor, limit=200)
             except Exception:  # noqa: BLE001
                 return
-            if not events:
+            events = _mapping_records(events)
+            usable = [event for event in events if (_event_id(event) or 0) > 0]
+            if not usable:
+                # A fully malformed batch cannot be advanced past with an id
+                # cursor; production EventStore.read_events already filters
+                # non-dicts, so this path is defensive only.
                 return
             new_tasks: set[str] = set()
-            for event in events:
+            for event in usable:
                 self._add_event(event)
                 task_id = str(event.get("task_id") or "")
                 if task_id:
@@ -2393,8 +2433,6 @@ class ProgressBoard:
                 self._pending_overview[chat_id] = min(
                     self._pending_overview.get(chat_id, now), now
                 )
-            if not events:
-                return
 
     # -- task/task-list data ----------------------------------------------
     def _tasks(self, *, force: bool = False) -> dict[str, dict[str, Any]]:
@@ -2428,10 +2466,14 @@ class ProgressBoard:
             event for event in self._events_by_task.get(task_id, [])
             if str(event.get("type") or "").startswith(("tool.", "tool_"))
         ]
-        seen_tool_ids = {int(event.get("id") or 0) for event in journal_tools}
+        seen_tool_ids = {
+            event_id for event in journal_tools if (event_id := _event_id(event)) is not None
+        }
         merged_tools = list(journal_tools)
         for event in tools:
-            event_id = int(event.get("id") or 0)
+            event_id = _event_id(event)
+            if event_id is None:
+                continue
             if event_id and event_id in seen_tool_ids:
                 continue
             merged_tools.append(event)
