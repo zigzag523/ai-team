@@ -1,11 +1,26 @@
 # AI Team — Mandatory Coordination Protocol
 
-Applies to **GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, EXECUTION-PLANNER, ARENA-1 and ARENA-2** working in `zigzag523/ai-team`.
+Applies to the ten current Routines listed in [docs/TEAM_ROLES.md](../docs/TEAM_ROLES.md). These exact names define the active roster; do not invent additional identities.
+
+## Current Routine boundaries
+
+- `chief-planner`: portfolio coordination, task registry and claim confirmation.
+- `execution-planner`: orchestration and execution planning, dependencies and handoffs.
+- `router-planner`: Router and Provider Platform planning.
+- `security-planner`: security and secret-protection planning.
+- `evolution-planner`: organization-level continuous-improvement planning.
+- `planner-qa`: mandatory independent plan-quality gate before execution.
+- `executor-1` and `executor-2`: implementation of approved ticket scopes only.
+- `bug-hunter`: defect, regression, flake and test-health investigation.
+- `merge-gate`: independent PR review and merge under ADR-0002.
+
+Routine schedules and prompts are not governed or changed by this document.
+
 
 ## Source of truth
 
 - Versioned state: `coordination/STATUS.md`, `TASKS.md`, `DECISIONS.md`, `OWNERSHIP.md`, `LOG.md` and machine-readable `state.json`.
-- **Bootstrap while PR #46 is open:** these files are not yet in `main`. Read them from [PR #46](https://github.com/zigzag523/ai-team/pull/46), branch `feature/coordination-hub`. After a GPT-2-approved merge, switch to `main`. Never assume an open PR is already in main.
+- **Bootstrap while PR #46 is open:** these files are not yet in `main`. Read them from [PR #46](https://github.com/zigzag523/ai-team/pull/46), branch `feature/coordination-hub`. After a merge-gate-approved merge, switch to `main`. Never assume an open PR is already in main.
 - Operational messages: [AI Team Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45).
 - Main baseline: read the live `main` SHA from GitHub; the SHA in STATUS/registry is a snapshot and must be refreshed before any new claim.
 - **PR #46 SHA semantics:** `pull_requests[].head_sha` plus `head_sha_checked_at` is the last externally verified GitHub HEAD and observation time. A commit updating this registry necessarily advances the branch, so the stored SHA is not a self-referential claim about the resulting commit. STATUS.md must show the same SHA/time pair. Re-fetch the live PR head before any action/review and update both records together only from an observed GitHub response.
@@ -18,8 +33,8 @@ Applies to **GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, EXECUTION-PLANNER, ARENA-
 3. Find your assigned task ID. Confirm that the task is not already locked by another executor and that dependencies are complete or explicitly allowed.
 4. Inspect current open PRs, each relevant PR's base/head SHA, changed file list, review comments and local worktree changes. Never assume an open PR is merged.
 5. Compare the exact files you need to edit with OWNERSHIP.md and the task's `allowed_scope`/`forbidden_scope`. Every changed file in a PR must match an exact allowed path or a `/**` directory pattern for its linked task, must not match that task's forbidden scope, and must have the declared unique owner. Ownership of the same file under a different task does not grant scope. Only path-specific, documented legacy/frozen/historical exceptions accepted by the validator may cross these boundaries.
-6. Post a `CLAIM_REQUEST` to the Hub with executor, task ID, current main SHA, exact paths and related PRs. **Do not start editing until GPT-1 (or GPT-2) confirms the claim.** The confirmed claim is the lock; posting an unconfirmed request does not reserve the file.
-7. GPT-1 records `in_progress`, `locked_by`, `confirmed_by` and `expires_at` in the coordination registry. Claims expire and must be renewed after rechecking main/PR state. No self-service takeover.
+6. Post a `CLAIM_REQUEST` to the Hub with executor, task ID, current main SHA, exact paths and related PRs. **Do not start editing until chief-planner (or merge-gate) confirms the claim.** The confirmed claim is the lock; posting an unconfirmed request does not reserve the file.
+7. chief-planner records `in_progress`, `locked_by`, `confirmed_by` and `expires_at` in the coordination registry. Claims expire and must be renewed after rechecking main/PR state. No self-service takeover.
 
 ## During work
 
@@ -38,14 +53,14 @@ Applies to **GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, EXECUTION-PLANNER, ARENA-
 3. Create/update a PR; include task ID, exact behavior, changed files, checks and infrastructure blockers. Never mark `done` just because code was written.
 4. Set status to `review` when implementation and required local checks are complete and independent review is pending. Set `done` only after required review/checks are complete and accepted.
 5. Post a compact `REPORT` to the Hub with executor, task ID, result, commit SHA, PR, exact checks, blockers and ownership state.
-6. If finished, post a `HANDOFF` when releasing a shared file. The outgoing owner remains active until GPT-1 confirms the transfer.
-7. GPT-1 updates STATUS/TASKS/OWNERSHIP/LOG through a branch and PR. GPT-2 retains merge authority.
+6. If finished, post a `HANDOFF` when releasing a shared file. The outgoing owner remains active until chief-planner confirms the transfer.
+7. chief-planner updates STATUS/TASKS/OWNERSHIP/LOG through a branch and PR. merge-gate retains merge authority.
 
 ## Status and lock semantics
 
 - `backlog`: not ready to start.
 - `ready`: dependencies/plan permit a claim; no active lock yet.
-- `in_progress`: assigned executor has a GPT-1/GPT-2-confirmed, unexpired lock.
+- `in_progress`: assigned executor has a chief-planner/merge-gate-confirmed, unexpired lock.
 - `blocked`: a concrete dependency/policy/infra blocker prevents this task; report safe independent work.
 - `review`: implementation is submitted and awaiting independent review or final required evidence.
 - `done`: accepted and all required checks are evidenced.
@@ -54,7 +69,7 @@ Locks are exclusive by exact resource or containing `/**` scope. For each PR cha
 
 ## Hub message templates
 
-Use the exact assignment/report/handoff/decision/blocker templates in [Issue #45](https://github.com/zigzag523/ai-team/issues/45). Post only meaningful assignments, confirmed claims, milestone reports, blockers, ownership handoffs and GPT-2 decisions; do not post every command.
+Use the exact assignment/report/handoff/decision/blocker templates in [Issue #45](https://github.com/zigzag523/ai-team/issues/45). Post only meaningful assignments, confirmed claims, milestone reports, blockers, ownership handoffs and merge-gate decisions; do not post every command.
 
 ## Local validation
 
