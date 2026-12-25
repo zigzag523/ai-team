@@ -68,10 +68,12 @@ Scope (branch `executor-1/e1-2026-12-25-161-f05-minimal`, coordination/** + `tes
 - Added task `TASK-CONTROL-S1-131` (review, EXECUTION-PLANNER; scope `ai_team/task_control.py`, `tests/test_task_control.py`; PRs #148/#149).
 - Added exclusive ownership rows for the two Task Control files (EXECUTION-PLANNER) and `EXECUTION-PLANNER` to participants/PROTOCOL.
 - Added PR records with live heads and fresh `head_sha_checked_at`: #99 `83b11d19` (superseded by #108), #108 `faa16724`, #148 `9f994a7c` (duplicate/superseded), #149 `67cd0991` (canonical); `behind_main` computed 13/13/11/11 respectively.
-- Updated `TASKS.md`, `OWNERSHIP.md`, `STATUS.md`, `PR_INVENTORY.md`, `LOG.md`, `PROTOCOL.md`; registry counts 36 tasks / 23 PR records / 69 ownership / 5 decisions / 9 participants.
+- Updated `TASKS.md`, `OWNERSHIP.md`, `STATUS.md`, `PR_INVENTORY.md`, `LOG.md`, `PROTOCOL.md`; registry counts 36 tasks / 24 PR records / 69 ownership / 5 decisions / 9 participants.
 - Included the #171 validator additions (`open_pr_inventory`, self-claim, handoff/transfer scope exceptions, EXECUTION-PLANNER/GPT-7–11 participants) and the 5 new validator regression tests.
 
-Size/scope: 10 files, +413/−34 — under ADR-0002 (≤800 changed lines, ≤20 files); no `ai_team/**` sources touched.
+Size/scope: 10 files, +417/−34 at `b576c35` — under ADR-0002 (≤800 changed lines, ≤20 files); the PR #183 registration commit adds ~60 lines (state.json + docs), still under the gate; no `ai_team/**` sources touched.
+
+**PR #183 registration (follow-up commit, 2026-12-25T03:55Z):** registers PR #183 in `state.json` (NIGHT prs `[46, 99, 108, 183]`, open-PR inventory 16, PR record head `b576c35` with `last_verified_snapshot`/self-record lag). The PR head advances with this commit; re-fetch before merge/scope-check. Re-ran validator 0 errors/8 warnings, coordination tests 35 passed, full suite 1177/433.
 
 Checks run on the exact branch head:
 - `python -m coordination.validate` → 0 errors / 8 documented warnings (legacy/handoff exceptions only).

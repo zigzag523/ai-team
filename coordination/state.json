@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-25T03:42:40Z",
+  "updated_at": "2026-12-25T03:45:32Z",
   "main": {
     "ref": "main",
     "sha": "595f2bbf62432545a3ba5d1be302131f61b2b3c0",
@@ -744,7 +744,8 @@
       "prs": [
         46,
         99,
-        108
+        108,
+        183
       ],
       "branch": "fix/coordination-hub-registry-2026-12-24",
       "commit": "faa167247b85f79bfa8321d3e5fc4abf346b0e2b",
@@ -1858,6 +1859,49 @@
       "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
       "behind_main": 11,
       "note": "Canonical #131 S1. +1549/-0; size >800 requires ADR-0002 disposition/split before merge. Live head re-verified 2026-12-25."
+    },
+    {
+      "number": 183,
+      "title": "e1: minimal F-05 registry/owner slice for #161 (split of #171)",
+      "state": "open",
+      "merged": false,
+      "base": "main",
+      "base_sha": "595f2bbf62432545a3ba5d1be302131f61b2b3c0",
+      "head": "executor-1/e1-2026-12-25-161-f05-minimal",
+      "head_sha": "b576c3570b87414167277dac8080784f6a5d0026",
+      "head_sha_checked_at": "2026-12-25T03:45:32Z",
+      "head_sha_semantics": "last_verified_snapshot",
+      "changed_files": [
+        "coordination/LOG.md",
+        "coordination/OWNERSHIP.md",
+        "coordination/PROTOCOL.md",
+        "coordination/PR_INVENTORY.md",
+        "coordination/STATUS.md",
+        "coordination/TASKS.md",
+        "coordination/VALIDATION_REPORT.md",
+        "coordination/state.json",
+        "coordination/validate.py",
+        "tests/test_coordination.py"
+      ],
+      "file_owners": {
+        "coordination/LOG.md": "GPT-1",
+        "coordination/OWNERSHIP.md": "GPT-1",
+        "coordination/PROTOCOL.md": "GPT-1",
+        "coordination/PR_INVENTORY.md": "GPT-1",
+        "coordination/STATUS.md": "GPT-1",
+        "coordination/TASKS.md": "GPT-1",
+        "coordination/VALIDATION_REPORT.md": "GPT-1",
+        "coordination/state.json": "GPT-1",
+        "coordination/validate.py": "GPT-1",
+        "tests/test_coordination.py": "GPT-1"
+      },
+      "ownership_exceptions": [],
+      "ownership_checked": true,
+      "task_id": "NIGHT-GPT1-COORD-001",
+      "url": "https://github.com/zigzag523/ai-team/pull/183",
+      "merge_base_sha": "595f2bbf62432545a3ba5d1be302131f61b2b3c0",
+      "behind_main": 0,
+      "note": "Minimal slice PR opened 2026-12-25T03:50Z; record added by follow-up commit; final head advances (self-record lag)."
     }
   ],
   "ownership": [
@@ -2539,6 +2583,7 @@
     99,
     108,
     148,
-    149
+    149,
+    183
   ]
 }
