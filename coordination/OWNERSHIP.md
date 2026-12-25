@@ -210,3 +210,6 @@ This mirror exists so the human-readable OWNERSHIP.md remains complete for valid
   - `COORD-001` (review, umbrella) + `NIGHT-GPT1-COORD-001` (in_progress, canonical PR #46) is the umbrella/task relationship, not two concurrent owners.
   - `TRACK-PR-070/071/072` are blocked/frozen and do not overlap the active night task scopes for their PRs.
 - **Rule:** when a lock is active on a resource, any other task touching it must be blocked or explicitly handed off. The registry has no duplicate active lock today; this scan should be re-run after every new lock.
+| `ai_team/router_request.py`, `ai_team/router_patch.py` | GPT-3 | GPT-1 (review) | active; F-05 owner row added 2026-12-25 (owner-authorized); router source. |
+| `ai_team/config_health.py`, `ai_team/runtime_monitor.py` | GPT-6 | — | active; F-05 owner row added 2026-12-25 (owner-authorized); health/Termux checks. |
+| `ai_team/project_memory.py`, `ai_team/task_store.py`, `ai_team/acceptance.py`, log redaction | GPT-11 | GPT-2 (decision) | active; F-05 owner rows added 2026-12-25 (owner-authorized); security redaction (#165). |
