@@ -499,12 +499,14 @@ class TaskStore:
         with self._write_lock(task_id):
             existing = self._read_path(path, task_id) if path.exists() else None
             actual = existing["revision"] if existing else 0
-            if (
-                existing
-                and existing.get("baseline_commit") is not None
-                and validated_input.get("baseline_commit") != existing["baseline_commit"]
-            ):
-                raise TaskStoreError("Baseline commit задачи неизменяем; создай новую задачу для другого состояния проекта.")
+            if existing is not None:
+                # The baseline is immutable from the first persisted value:
+                # a task created without a commit (non-Git project) must not
+                # later inherit one, and an existing commit must not be
+                # replaced or cleared.  Both directions are integrity checks:
+                # a re-pointed baseline can hide post-baseline changes.
+                if existing.get("baseline_commit") != validated_input.get("baseline_commit"):
+                    raise TaskStoreError("Baseline commit задачи неизменяем; создай новую задачу для другого состояния проекта.")
             if actual != expected:
                 raise TaskConflictError(
                     f"Задача {task_id} уже обновлена другим процессом "
@@ -578,10 +580,9 @@ class TaskStore:
                     f"{validated_input['revision']} для checkpoint {checkpoint_revision}."
                 )
 
-            if (
-                existing.get("baseline_commit") is not None
-                and validated_input.get("baseline_commit") != existing["baseline_commit"]
-            ):
+            # The baseline is immutable from the first persisted value (see save):
+            # both a later attachment and a replacement/clearance are rejected.
+            if existing.get("baseline_commit") != validated_input.get("baseline_commit"):
                 raise TaskStoreError(
                     "Baseline commit задачи неизменяем; создай новую задачу для другого состояния проекта."
                 )

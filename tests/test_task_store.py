@@ -102,6 +102,39 @@ class TaskStoreTests(unittest.TestCase):
             self.store.save(item)
         self.assertEqual(self.store.load(item["id"])["baseline_commit"], pinned)
 
+    def test_baseline_commit_cannot_be_attached_or_cleared_after_creation(self):
+        # A task created outside a Git repository has no baseline commit.
+        item = self._create()
+        self.assertIsNone(item["baseline_commit"])
+        subprocess.run(["git", "-C", str(self.root), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.email", "tests@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.name", "AI Team Tests"], check=True)
+        (self.root / "README.md").write_text("baseline\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "baseline"], check=True)
+        head = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"],
+            text=True, capture_output=True, check=True,
+        ).stdout.strip()
+
+        # Attaching a commit that did not exist at creation must be rejected:
+        # a re-pointed baseline can hide changes made after the task started.
+        item["baseline_commit"] = head
+        with self.assertRaisesRegex(TaskStoreError, "неизменяем"):
+            self.store.save(item)
+        reloaded = self.store.load(item["id"])
+        self.assertIsNone(reloaded["baseline_commit"])
+        self.assertEqual(reloaded["revision"], 1)
+
+        # Clearing an existing baseline must be rejected just as hard.
+        pinned = self._create()
+        self.assertIsNotNone(pinned["baseline_commit"])
+        original = pinned["baseline_commit"]
+        pinned["baseline_commit"] = None
+        with self.assertRaisesRegex(TaskStoreError, "неизменяем"):
+            self.store.save(pinned)
+        self.assertEqual(self.store.load(pinned["id"])["baseline_commit"], original)
+
     def test_invalid_baseline_commit_is_rejected(self):
         item = self._create()
         item["baseline_commit"] = "not-a-full-sha"
