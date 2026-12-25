@@ -52,27 +52,42 @@ class RouterReliabilityTests(unittest.TestCase):
                     calls.append(timeout)
                     raise _http_error(status)
 
-                config = ROUTER.default_config()
-                config["roles"]["general"] = [
-                    {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
-                    {"provider": "openrouter", "model": "openrouter/free"},
-                ]
-                keys = {
-                    ROUTER.PROVIDERS["gemini"]["key"]: "mock-gemini-key",
-                    ROUTER.PROVIDERS["openrouter"]["key"]: "mock-openrouter-key",
-                }
-                router = ROUTER.ModelRouter(config=config, keys=keys, opener=opener)
+                with tempfile.TemporaryDirectory() as td:
+                    config_home = Path(td) / "config"
+                    state_home = Path(td) / "state"
+                    policy_path = config_home / "ai-team" / "ai-team-policy.json"
+                    policy_path.parent.mkdir(parents=True)
+                    policy_path.write_text(json.dumps({
+                        "schema_version": 1,
+                        "router_free_routes": {"general": [
+                            {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+                            {"provider": "openrouter", "model": "openrouter/free"},
+                        ]},
+                    }), encoding="utf-8")
+                    config = ROUTER.default_config()
+                    config["roles"]["general"] = [
+                        {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+                        {"provider": "openrouter", "model": "openrouter/free"},
+                    ]
+                    keys = {
+                        ROUTER.PROVIDERS["gemini"]["key"]: "mock-gemini-key",
+                        ROUTER.PROVIDERS["openrouter"]["key"]: "mock-openrouter-key",
+                    }
+                    with patch.dict(os.environ, {
+                        "XDG_CONFIG_HOME": str(config_home),
+                        "XDG_STATE_HOME": str(state_home),
+                    }):
+                        router = ROUTER.ModelRouter(config=config, keys=keys, opener=opener)
+                        with self.assertRaises(error_type) as caught:
+                            router.generate("general", "Summarize this short note.")
 
-                with self.assertRaises(error_type) as caught:
-                    router.generate("general", "Summarize this short note.")
-
-                self.assertEqual(len(calls), 1, "401/403/402 must stop before another route is called")
-                record = caught.exception.to_record()
-                self.assertEqual(record["code"], error_code)
-                self.assertEqual(record["status"], status)
-                self.assertFalse(record["retryable"])
-                self.assertTrue(record["requires_user_action"])
-                self.assertNotIn("provider test response", json.dumps(record))
+                        self.assertEqual(len(calls), 1, "401/403/402 must stop before another route is called")
+                        record = caught.exception.to_record()
+                        self.assertEqual(record["code"], error_code)
+                        self.assertEqual(record["status"], status)
+                        self.assertFalse(record["retryable"])
+                        self.assertTrue(record["requires_user_action"])
+                        self.assertNotIn("provider test response", json.dumps(record))
 
     def test_classification_uses_status_not_error_message(self):
         self.assertIsNone(classify_router_error(RuntimeError("HTTP 401 unauthorized")))

@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
+import inspect
 import os
 import re
 import sys
@@ -21,7 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from ai_team.router_selection import classify_task_complexity, rank_free_routes
 from ai_team.router_errors import (
@@ -78,6 +80,54 @@ def default_config() -> dict:
     }
 
 
+MAX_USD_VALUE = 1_000_000.0
+
+
+def _validate_usd(value: Any, field_name: str, *, maximum: float = MAX_USD_VALUE) -> float:
+    """Validate a financial input without accepting bool, NaN or infinities."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} должен быть конечным числом от 0 до {maximum:g} USD.")
+    try:
+        numeric = float(value)
+    except (OverflowError, ValueError):
+        raise ValueError(f"{field_name} должен быть конечным числом от 0 до {maximum:g} USD.") from None
+    if not math.isfinite(numeric) or numeric < 0 or numeric > maximum:
+        raise ValueError(f"{field_name} должен быть конечным числом от 0 до {maximum:g} USD.")
+    return numeric
+
+
+def _validate_stored_financial_state(data: dict) -> None:
+    """Reject corrupt/non-finite money already persisted in the usage ledger."""
+    for day in data.values():
+        if not isinstance(day, dict):
+            raise RuntimeError("Неверная запись дневного ledger Router.")
+        for name in ("used_cost_usd", "reserved_cost_usd"):
+            if name in day:
+                value = day[name]
+                try:
+                    numeric = float(value) if not isinstance(value, bool) and isinstance(value, (int, float)) else float("nan")
+                except (OverflowError, ValueError):
+                    numeric = float("nan")
+                if not math.isfinite(numeric) or numeric < 0:
+                    raise RuntimeError(f"Повреждено финансовое поле ledger Router: {name}.")
+        events = day.get("events", [])
+        if not isinstance(events, list):
+            raise RuntimeError("Повреждён список событий ledger Router.")
+        for event in events:
+            if not isinstance(event, dict):
+                raise RuntimeError("Повреждена запись события ledger Router.")
+            for name in ("reserved_cost_usd", "cost_usd"):
+                if name not in event:
+                    continue
+                value = event[name]
+                try:
+                    numeric = float(value) if not isinstance(value, bool) and isinstance(value, (int, float)) else float("nan")
+                except (OverflowError, ValueError):
+                    numeric = float("nan")
+                if not math.isfinite(numeric) or numeric < 0 or numeric > MAX_USD_VALUE:
+                    raise RuntimeError(f"Повреждено финансовое поле события ledger Router: {name}.")
+
+
 def _atomic_json(path: Path, obj: dict, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.parent.chmod(0o700)
@@ -85,7 +135,7 @@ def _atomic_json(path: Path, obj: dict, mode: int = 0o600) -> None:
     try:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(obj, stream, ensure_ascii=False, indent=2)
+            json.dump(obj, stream, ensure_ascii=False, indent=2, allow_nan=False)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
@@ -144,9 +194,10 @@ def load_config(path: Path | None = None) -> dict:
     for key, default in cfg["limits"].items():
         value = raw_limits.get(key, default)
         if key == "daily_budget_usd":
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0 or value > 1_000_000:
-                raise RuntimeError("daily_budget_usd должен быть числом от 0 до 1000000")
-            cfg["limits"][key] = float(value)
+            try:
+                cfg["limits"][key] = _validate_usd(value, "daily_budget_usd")
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from None
             continue
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise RuntimeError(f"Лимит {key} должен быть целым числом >= 0")
@@ -164,6 +215,7 @@ def save_config(cfg: dict, path: Path | None = None) -> Path:
     normalized = {
         "schema_version": 1,
         "roles": cfg.get("roles", {}),
+        "paid_roles": cfg.get("paid_roles", []),
         "limits": cfg.get("limits", {}),
     }
     tmp = path.with_name(path.name + ".validate-tmp")
@@ -223,6 +275,7 @@ def _locked_config_update(path: Path | None, mutate: Callable[[dict], dict],
             normalized = {
                 "schema_version": 1,
                 "roles": candidate.get("roles", {}),
+                "paid_roles": candidate.get("paid_roles", []),
                 "limits": candidate.get("limits", {}),
             }
             validation = target.with_name(target.name + ".validate-tmp")
@@ -284,9 +337,16 @@ class BudgetLedger:
                 daily_budget_usd: float = 0.0, catalog_provider: bool = False,
                 requests_per_minute: int | None = None,
                 tokens_per_minute: int | None = None) -> str:
+        if daily_budget_usd is None:
+            raise ValueError("daily_budget_usd должен быть конечным числом от 0 до 1000000 USD.")
+        daily_budget_usd = _validate_usd(daily_budget_usd, "daily_budget_usd")
+        if cost_estimate_usd is not None:
+            cost_estimate_usd = _validate_usd(cost_estimate_usd, "cost_estimate_usd")
         reservation = f"{os.getpid()}-{time.time_ns()}"
+        now = datetime.now(timezone.utc)
+        current_day = now.date().isoformat()
         with self._locked() as data:
-            day = data.setdefault(today_key(), {"requests": 0, "used_tokens": 0, "reserved_tokens": 0, "used_cost_usd": 0.0, "reserved_cost_usd": 0.0, "events": []})
+            day = data.setdefault(current_day, {"requests": 0, "used_tokens": 0, "reserved_tokens": 0, "used_cost_usd": 0.0, "reserved_cost_usd": 0.0, "events": []})
             day.setdefault("used_cost_usd", 0.0)
             day.setdefault("reserved_cost_usd", 0.0)
             req_limit, token_limit = limits["daily_request_limit"], limits["daily_token_limit"]
@@ -298,29 +358,38 @@ class BudgetLedger:
                 if day["used_cost_usd"] + day["reserved_cost_usd"] + cost_estimate_usd > daily_budget_usd:
                     raise CostBudgetExceeded(f"Запрос превысит дневной бюджет Router: ${daily_budget_usd:.4f}")
             if requests_per_minute or tokens_per_minute:
-                now = datetime.now(timezone.utc)
                 recent: list[dict[str, Any]] = []
-                for previous in day.get("events", []):
-                    if (
-                        not isinstance(previous, dict)
-                        or previous.get("provider") != provider
-                        or previous.get("model") != model
-                        or previous.get("status") == "released"
-                    ):
+                # RPM/TPM is a true rolling window. Include the previous UTC
+                # day's events so the counters cannot reset at midnight.
+                for previous_day in data.values():
+                    if not isinstance(previous_day, dict):
                         continue
-                    try:
-                        stamp = datetime.fromisoformat(str(previous.get("at", "")).replace("Z", "+00:00"))
-                        if stamp.tzinfo is None or (now - stamp).total_seconds() > 60:
+                    for previous in previous_day.get("events", []):
+                        if (
+                            not isinstance(previous, dict)
+                            or previous.get("provider") != provider
+                            or previous.get("model") != model
+                            or previous.get("status") == "released"
+                        ):
                             continue
-                        recent.append(previous)
-                    except (TypeError, ValueError):
-                        continue
+                        try:
+                            stamp = datetime.fromisoformat(str(previous.get("at", "")).replace("Z", "+00:00"))
+                            if stamp.tzinfo is None:
+                                continue
+                            age = (now - stamp).total_seconds()
+                            if age < 0 or age > 60:
+                                continue
+                            recent.append(previous)
+                        except (TypeError, ValueError, OverflowError):
+                            continue
                 if requests_per_minute and len(recent) >= requests_per_minute:
                     raise ProviderRateLimitExceeded(
                         f"{provider}/{model} достиг локального лимита {requests_per_minute} запросов в минуту."
                     )
                 recent_tokens = sum(
-                    int(item.get("tokens") if isinstance(item.get("tokens"), int) else item.get("reserved_tokens", 0))
+                    int(item["tokens"])
+                    if type(item.get("tokens")) is int and item["tokens"] >= 0
+                    else int(item.get("reserved_tokens", 0))
                     for item in recent
                 )
                 if tokens_per_minute and recent_tokens + estimate_tokens > tokens_per_minute:
@@ -329,8 +398,8 @@ class BudgetLedger:
                     )
             event = {
                 "id": reservation, "status": "reserved",
-                "reserved_tokens": estimate_tokens, "day": today_key(),
-                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "reserved_tokens": estimate_tokens, "day": current_day,
+                "at": now.isoformat(timespec="seconds"),
             }
             # Provider/model IDs are bounded operational metadata, never prompt content.
             if isinstance(provider, str) and re.fullmatch(r"[a-z][a-z0-9_-]{1,39}", provider) and (provider in {"gemini", "openrouter"} or catalog_provider):
@@ -340,18 +409,44 @@ class BudgetLedger:
             for field_name, value in (("role", role), ("project_id", project_id), ("task_id", task_id)):
                 if isinstance(value, str) and 0 < len(value) <= 160 and not contains_secret_like_text(value):
                     event[field_name] = value
-            if cost_estimate_usd is not None and isinstance(cost_estimate_usd, (int, float)) and not isinstance(cost_estimate_usd, bool) and 0 <= cost_estimate_usd <= 1_000_000:
-                event["reserved_cost_usd"] = float(cost_estimate_usd)
-                day["reserved_cost_usd"] += float(cost_estimate_usd)
+            if cost_estimate_usd is not None:
+                event["reserved_cost_usd"] = cost_estimate_usd
+                day["reserved_cost_usd"] = float(day["reserved_cost_usd"]) + cost_estimate_usd
             day["requests"] += 1
             day["reserved_tokens"] += estimate_tokens
             day["events"].append(event)
-            day["events"] = [e for e in day["events"] if e.get("status") == "reserved"] + [e for e in day["events"] if e.get("status") != "reserved"][-1000:]
+            # Retain every event in the live rolling 60-second window, even
+            # when the daily history exceeds its normal 1000-event tail. This
+            # prevents a high-volume previous-day tail from being pruned just
+            # before UTC midnight and silently resetting RPM/TPM.
+            pending_events: list[dict[str, Any]] = []
+            recent_events: list[dict[str, Any]] = []
+            older_events: list[dict[str, Any]] = []
+            for saved_event in day["events"]:
+                if not isinstance(saved_event, dict):
+                    continue
+                if saved_event.get("status") == "reserved":
+                    pending_events.append(saved_event)
+                    continue
+                try:
+                    saved_at = datetime.fromisoformat(
+                        str(saved_event.get("at", "")).replace("Z", "+00:00")
+                    )
+                    age = (now - saved_at).total_seconds()
+                    if saved_at.tzinfo is not None and 0 <= age <= 60:
+                        recent_events.append(saved_event)
+                    else:
+                        older_events.append(saved_event)
+                except (TypeError, ValueError, OverflowError):
+                    older_events.append(saved_event)
+            day["events"] = pending_events + recent_events + older_events[-1000:]
         return reservation
 
     def settle(self, reservation: str, actual_tokens: int | None, status: str,
                finish_reason: str | None = None, *, actual_cost_usd: float | None = None,
                error_category: str | None = None, error_status: int | None = None) -> None:
+        if actual_cost_usd is not None:
+            actual_cost_usd = _validate_usd(actual_cost_usd, "actual_cost_usd")
         with self._locked() as data:
             event = None
             day = None
@@ -384,10 +479,10 @@ class BudgetLedger:
             day["used_tokens"] += max(0, int(actual_tokens))
             event["reservation_retained"] = False
             reserved_cost = float(event.get("reserved_cost_usd", 0.0))
-            if actual_cost_usd is not None and isinstance(actual_cost_usd, (int, float)) and not isinstance(actual_cost_usd, bool) and 0 <= actual_cost_usd <= 1_000_000:
-                day["reserved_cost_usd"] = max(0.0, day["reserved_cost_usd"] - reserved_cost)
-                day["used_cost_usd"] += float(actual_cost_usd)
-                event["cost_usd"] = float(actual_cost_usd)
+            if actual_cost_usd is not None:
+                day["reserved_cost_usd"] = max(0.0, float(day["reserved_cost_usd"]) - reserved_cost)
+                day["used_cost_usd"] = float(day["used_cost_usd"]) + actual_cost_usd
+                event["cost_usd"] = actual_cost_usd
                 event["cost_reservation_retained"] = False
             elif reserved_cost:
                 event["cost_reservation_retained"] = True
@@ -507,6 +602,7 @@ class _LedgerLock:
                 self.data = json.loads(self.path.read_text(encoding="utf-8"))
                 if not isinstance(self.data, dict):
                     raise RuntimeError("Неверный формат файла статистики")
+                _validate_stored_financial_state(self.data)
         except (OSError, json.JSONDecodeError, RuntimeError) as exc:
             fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
             self.stream.close()
@@ -705,6 +801,7 @@ class ModelRouter:
                  provider_registry: ProviderRegistry | None = None,
                  secret_resolver: SecretResolver | None = None):
         self.config = config or load_config()
+        self._config_path = config_path()
         self.keys = keys if keys is not None else available_keys()
         self.opener = opener if opener is not None else _safe_opener()
         self.ledger = ledger or BudgetLedger()
@@ -759,9 +856,15 @@ class ModelRouter:
         except urllib.error.URLError as exc:
             reason = getattr(exc, "reason", None)
             reason_name = reason.__class__.__name__ if reason is not None else "NetworkError"
-            raise ProviderError(provider, f"сетевая ошибка ({reason_name})", True) from None
+            raise ProviderError(
+                provider, f"сетевая ошибка ({reason_name})", True,
+                category="network_error",
+            ) from None
         except (TimeoutError, OSError):
-            raise ProviderError(provider, "тайм-аут или ошибка сети", True) from None
+            raise ProviderError(
+                provider, "тайм-аут или ошибка сети", True,
+                category="network_error",
+            ) from None
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise ProviderError(provider, "провайдер вернул невалидный JSON") from None
 
@@ -862,21 +965,131 @@ class ModelRouter:
             )
         return text, inp, out, total
 
+    def _current_config(self) -> dict:
+        # Re-read persisted authorization immediately before paid dispatch so
+        # revocation cannot be hidden by a long-lived ModelRouter instance.
+        if self._config_path.exists() or self._config_path.is_symlink():
+            return load_config(self._config_path)
+        return self.config
+
     def _call(self, provider: str, model: str, prompt: str, system: str,
               max_output: int, timeout: int,
-              required_capabilities: Iterable[str] = ("chat",)) -> tuple[str, int | None, int | None, int | None]:
+              required_capabilities: Iterable[str] = ("chat",), *,
+              role: str | None = None, allow_paid: bool = False) -> tuple[str, int | None, int | None, int | None]:
         try:
             dynamic_ids = self.provider_registry.provider_ids
         except ProviderPlatformError:
             dynamic_ids = set()
         if provider not in dynamic_ids:
+            # Built-in Gemini/OpenRouter calls remain governed by the strict
+            # owner policy enforced during route selection.
             return self._call_legacy(provider, model, prompt, system, max_output, timeout)
+
+        authorization_state = {"checked": False, "allowed": False}
+        billing = "unknown"
         try:
-            result = self.provider_registry.complete(provider, ProviderRequest(
+            definition = self.provider_registry.provider(provider)
+            if definition.get("enabled") is not True:
+                raise ProviderError(provider, "provider is disabled", category="provider_configuration")
+            billing = definition.get("billing_type", "unknown")
+            if billing == "paid" and definition.get("allow_paid") is not True:
+                raise ProviderError(
+                    provider, "paid provider approval is not currently enabled",
+                    category="permission_denied",
+                )
+            if billing not in {"free", "paid"}:
+                raise ProviderError(
+                    provider, "billing type is unknown or unsupported",
+                    category="provider_configuration",
+                )
+            self.provider_registry.model(provider, model)
+            request = ProviderRequest(
                 model=model, prompt=prompt, system=system,
                 max_output_tokens=max_output, timeout_seconds=timeout,
                 required_capabilities=frozenset(required_capabilities),
-            ))
+            )
+
+            def authorize_paid() -> bool:
+                """Re-read and validate role authorization at Registry dispatch time."""
+                authorization_state["checked"] = True
+                authorization_state["allowed"] = False
+                if type(allow_paid) is not bool or allow_paid is not True:
+                    return False
+                if not isinstance(role, str) or role not in ROLES:
+                    return False
+                try:
+                    # Persisted configuration is the only paid authorization
+                    # source. An absent file or corrupt state is a denial.
+                    if not self._config_path.exists() and not self._config_path.is_symlink():
+                        return False
+                    current = load_config(self._config_path)
+                    if (
+                        type(current) is not dict
+                        or type(current.get("schema_version")) is not int
+                        or current.get("schema_version") != 1
+                        or type(current.get("roles")) is not dict
+                        or type(current.get("limits")) is not dict
+                    ):
+                        return False
+                    paid_roles = current.get("paid_roles")
+                    if type(paid_roles) is not list or any(
+                        type(item) is not str or item not in ROLES
+                        for item in paid_roles
+                    ):
+                        return False
+                    authorized = role in paid_roles
+                    authorization_state["allowed"] = authorized
+                    return authorized
+                except Exception:
+                    # A missing, unreadable, corrupt or otherwise invalid
+                    # config is a denial, never permission inherited from cache.
+                    return False
+
+            complete = self.provider_registry.complete
+            try:
+                parameters = inspect.signature(complete).parameters
+                def accepts_keyword(name: str) -> bool:
+                    parameter = parameters.get(name)
+                    # Require the agreed, explicit API. A catch-all **kwargs
+                    # wrapper alone does not prove it forwards authorization.
+                    return parameter is not None and parameter.kind in {
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    }
+
+                accepts_allow_paid = accepts_keyword("allow_paid")
+                accepts_authorize_paid = accepts_keyword("authorize_paid")
+            except (TypeError, ValueError):
+                accepts_allow_paid = False
+                accepts_authorize_paid = False
+
+            if billing == "paid":
+                # A legacy or intermediate Registry cannot enforce the role
+                # callback at the final dispatch boundary and must be denied.
+                if not (accepts_allow_paid and accepts_authorize_paid):
+                    raise ProviderError(
+                        provider,
+                        "ProviderRegistry lacks final paid authorization callback support",
+                        category="permission_denied",
+                    )
+                result = complete(
+                    provider, request,
+                    allow_paid=allow_paid,
+                    authorize_paid=authorize_paid,
+                )
+            elif accepts_allow_paid and accepts_authorize_paid:
+                result = complete(
+                    provider, request,
+                    allow_paid=False,
+                    authorize_paid=authorize_paid,
+                )
+            elif accepts_allow_paid:
+                # Intermediate GPT-1 compatibility is safe for free routes only.
+                result = complete(provider, request, allow_paid=False)
+            else:
+                # The original Registry remains usable for free routes only.
+                result = complete(provider, request)
+
             return result.text, result.input_tokens, result.output_tokens, result.total_tokens
         except AdapterError as exc:
             raise ProviderError(
@@ -884,7 +1097,19 @@ class ModelRouter:
                 exc.category, uncertain_result=exc.uncertain_result,
             ) from None
         except ProviderPlatformError as exc:
-            raise ProviderError(provider, str(exc), False, category="provider_configuration") from None
+            category = (
+                "permission_denied" if billing == "paid"
+                else "provider_configuration"
+            )
+            raise ProviderError(provider, str(exc), False, category=category) from None
+        except TypeError:
+            # A wrapper that advertises keyword support but drops the arguments
+            # into an old complete() implementation fails closed.
+            category = "permission_denied" if billing == "paid" else "provider_configuration"
+            raise ProviderError(
+                provider, "ProviderRegistry authorization interface failed closed",
+                False, category=category,
+            ) from None
 
     def generate(self, role: str, prompt: str, system: str = "", max_output_tokens: int | None = None,
                  *, required_capabilities: Iterable[str] = ("chat",), allow_paid: bool = False,
@@ -895,7 +1120,8 @@ class ModelRouter:
             raise ValueError("prompt не должен быть пустым")
         if type(allow_paid) is not bool:
             raise ValueError("allow_paid must be boolean")
-        role_paid_allowed = allow_paid or role in self.config.get("paid_roles", [])
+        current_config = self._current_config()
+        role_paid_allowed = allow_paid is True and role in current_config.get("paid_roles", [])
         if contains_secret_like_text(prompt + "\n" + system):
             raise ValueError("В финальном prompt обнаружен текст, похожий на секрет; запрос не отправлен")
         try:
@@ -926,9 +1152,27 @@ class ModelRouter:
         dynamic_specs: dict[tuple[str, str], Any] = {}
         filtered: list[dict[str, str]] = []
         rejection_reasons: list[str] = []
+        legacy_routes = [
+            route for route in configured_routes
+            if isinstance(route, dict) and route.get("provider") in PROVIDERS
+        ]
+        legacy_approved: set[tuple[str, str]] = set()
+        if legacy_routes:
+            # Legacy models are not inherently free. The exact pair must be in
+            # this role's owner-approved policy before any request is possible.
+            from ai_team.router_policy import load_policy
+            approved = load_policy()["router_free_routes"].get(role, [])
+            legacy_approved = {
+                (entry["provider"], entry["model"])
+                for entry in approved
+                if entry["provider"] in PROVIDERS
+            }
         for route in configured_routes:
             provider, model = route.get("provider"), route.get("model")
             if provider in PROVIDERS:
+                if (provider, model) not in legacy_approved:
+                    rejection_reasons.append(f"{provider}/{model}: legacy route is not explicitly approved for role {role}")
+                    continue
                 if required - {"chat"}:
                     rejection_reasons.append(f"{provider}/{model}: capabilities are not verified in the legacy catalogue")
                     continue
@@ -1052,7 +1296,8 @@ class ModelRouter:
                 attempts += 1
                 try:
                     text, inp, out, total = self._call(
-                        provider, model, prompt, system, route_output, timeout, required
+                        provider, model, prompt, system, route_output, timeout, required,
+                        role=role, allow_paid=allow_paid,
                     )
                     if not text.strip():
                         raise ProviderError(
@@ -1089,6 +1334,18 @@ class ModelRouter:
                     )
                     failures.append(f"{provider}: {exc}")
                     last_provider_error = exc
+                    # Network failures without HTTP status also receive a
+                    # persistent per-route cooldown. Keep the category allow-list
+                    # narrow so auth/configuration/safety failures never cool down.
+                    if exc.transient and callable(mark_route_failed):
+                        try:
+                            if exc.status in {408, 409, 425, 429, 500, 502, 503, 504}:
+                                mark_route_failed(provider, model, exc.status, exc.retry_after)
+                            elif exc.status is None and exc.category in {"network", "network_error", "timeout_uncertain"}:
+                                from ai_team.router_cooldowns import mark_route_network_failed
+                                mark_route_network_failed(provider, model)
+                        except Exception:
+                            pass
                     # A timed-out paid request may have completed remotely. Do not
                     # retry it or send the same paid operation to another fallback.
                     if billing == "paid" and exc.uncertain_result:
@@ -1106,15 +1363,15 @@ class ModelRouter:
                         # a different provider could incur an unintended paid charge.
                         raise classified from None
                     if exc.transient:
-                        if (
-                            callable(mark_route_failed)
-                            and exc.status in {408, 409, 425, 429, 500, 502, 503, 504}
-                        ):
-                            try:
-                                mark_route_failed(provider, model, exc.status, exc.retry_after)
-                            except Exception:
-                                pass
                         if isinstance(classified, RouterRateLimitError):
+                            break
+                        if exc.status is None and exc.category in {
+                            "network", "network_error", "timeout_uncertain",
+                        }:
+                            # A network cooldown is route-scoped. Do not send
+                            # another request to that same route inside this
+                            # request; let the next explicitly configured route
+                            # be considered under its own policy and cooldown.
                             break
                         if retry_index < retry_attempts:
                             delay = exc.retry_after if exc.retry_after is not None else min(2 ** retry_index, 4)
@@ -1759,16 +2016,18 @@ def main() -> int:
         print(f"Платные маршруты для роли {args.role}: {'разрешены' if args.allow else 'запрещены'}.")
         return 0
     if args.cmd == "set-budget":
-        if args.usd < 0 or args.usd > 1_000_000:
-            raise RuntimeError("Бюджет должен быть от 0 до 1000000 USD.")
+        try:
+            budget_usd = _validate_usd(args.usd, "daily_budget_usd")
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from None
         def mutate_budget(cfg: dict) -> dict:
             candidate = dict(cfg)
             limits = dict(cfg.get("limits", {}))
-            limits["daily_budget_usd"] = float(args.usd)
+            limits["daily_budget_usd"] = budget_usd
             candidate["limits"] = limits
             return candidate
         _locked_config_update(None, mutate_budget)
-        print(f"Дневной бюджет Router установлен: {args.usd:.4f} USD.")
+        print(f"Дневной бюджет Router установлен: {budget_usd:.4f} USD.")
         return 0
     if args.cmd == "discover": return discover_models()
     if args.cmd == "set-route":
