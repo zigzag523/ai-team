@@ -5,6 +5,7 @@ import sys
 import types
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,26 @@ spec.loader.exec_module(team)
 
 
 class OrchestratorTests(unittest.TestCase):
+    def _create_planned_task(self, root: Path, auto_pipeline: bool = False):
+        root.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+        (root / "tracked.py").write_text("VALUE = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(root), "add", "tracked.py"], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+        store = team.TaskStore(root)
+        item = store.create("Worktree task", "Recover task-local changes safely", [], baseline_hashes={})
+        item["status"] = "planned"
+        item["plan"] = (
+            "1. Понимание задачи\n2. Архитектура\n"
+            "3. Разрешённые к изменению файлы\n- `change.py`\n"
+            "4. Этапы реализации"
+        )
+        item["auto_pipeline"] = auto_pipeline
+        store.save(item)
+        return store, item
+
     def test_secret_detector_flags_common_tokens(self):
         self.assertTrue(team.contains_secret_like_text("Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345"))
         self.assertTrue(team.contains_secret_like_text("OPENAI_API_KEY=sk-12345678901234567890"))
@@ -70,6 +91,117 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIn("--ephemeral", cmd)
         self.assertNotIn("--yolo", cmd)
         self.assertEqual(cmd[-1], "-")
+
+    def test_codex_lock_is_free_reports_free_and_occupied_states(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            project = Path(td) / "project"
+            self.assertTrue(team.codex_lock_is_free(project))
+            with team.codex_lock(project):
+                self.assertFalse(team.codex_lock_is_free(project))
+            self.assertTrue(team.codex_lock_is_free(project))
+
+    def test_run_codex_uses_one_project_lock_root_for_distinct_worktrees(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            project = Path(td) / "project"
+            workspaces = [Path(td) / "trees" / "task-a", Path(td) / "trees" / "task-b"]
+            usage = __import__("ai_team.codex_usage", fromlist=["CodexUsage", "UsageWindow"])
+            safe_usage = usage.CodexUsage(
+                True, (usage.UsageWindow("codex", "primary", 10.0, None),), True, "", "chatgpt"
+            )
+            original_lock = team.codex_lock
+            lock_roots = []
+            def recording_lock(lock_root):
+                lock_roots.append(Path(lock_root))
+                return original_lock(lock_root)
+            def fake_runner(cmd, **kwargs):
+                return SimpleNamespace(returncode=0, stdout="Done", stderr="")
+            with patch.object(team, "codex_lock", side_effect=recording_lock):
+                for workspace in workspaces:
+                    self.assertEqual(
+                        team.run_codex(
+                            "safe test prompt", workspace, "read-only",
+                            binary=os.sys.executable, runner=fake_runner,
+                            usage_reader=lambda _binary: safe_usage, lock_root=project,
+                        ),
+                        "Done",
+                    )
+            self.assertEqual(lock_roots, [project, project])
+
+    def test_second_codex_process_cannot_start_while_first_holds_project_lock(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            project = Path(td) / "project"
+            workspace_one = Path(td) / "trees" / "task-one"
+            workspace_two = Path(td) / "trees" / "task-two"
+            ready = Path(td) / "first-started"
+            release = Path(td) / "release-first"
+            outcome = Path(td) / "first-outcome"
+            child_code = r"""
+import importlib.util
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+module_path, project, workspace, ready, release, outcome = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("child_ai_team_orchestrator", module_path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+from ai_team.codex_usage import CodexUsage, UsageWindow
+usage = CodexUsage(True, (UsageWindow("codex", "primary", 10.0, None),), True, "", "chatgpt")
+
+def fake_runner(cmd, **kwargs):
+    Path(ready).write_text("started", encoding="utf-8")
+    deadline = time.monotonic() + 15
+    while not Path(release).exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return SimpleNamespace(returncode=0, stdout="first complete", stderr="")
+
+try:
+    result = module.run_codex(
+        "first prompt", Path(workspace), "read-only",
+        binary=sys.executable, runner=fake_runner,
+        usage_reader=lambda _binary: usage, lock_root=Path(project),
+    )
+    Path(outcome).write_text("ok:" + result, encoding="utf-8")
+except BaseException as exc:
+    Path(outcome).write_text("error:" + type(exc).__name__, encoding="utf-8")
+"""
+            first = subprocess.Popen(
+                [sys.executable, "-c", child_code, str(MODULE), str(project),
+                 str(workspace_one), str(ready), str(release), str(outcome)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            calls = []
+            usage = __import__("ai_team.codex_usage", fromlist=["CodexUsage", "UsageWindow"])
+            safe_usage = usage.CodexUsage(
+                True, (usage.UsageWindow("codex", "primary", 10.0, None),), True, "", "chatgpt"
+            )
+            try:
+                deadline = time.monotonic() + 8
+                while not ready.exists() and first.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(ready.exists(), "Первый процесс не дошёл до fake Codex runner.")
+                def second_runner(cmd, **kwargs):
+                    calls.append(cmd)
+                    return SimpleNamespace(returncode=0, stdout="second complete", stderr="")
+                with self.assertRaises(team.CodexQuotaBlocked):
+                    team.run_codex(
+                        "second prompt", workspace_two, "read-only",
+                        binary=os.sys.executable, runner=second_runner,
+                        usage_reader=lambda _binary: safe_usage, lock_root=project,
+                    )
+                self.assertEqual(calls, [], "Второй Codex runner не должен запускаться до освобождения общего lock.")
+            finally:
+                release.write_text("release", encoding="utf-8")
+                stdout, stderr = first.communicate(timeout=10)
+            self.assertEqual(first.returncode, 0, stderr or stdout)
+            self.assertEqual(outcome.read_text(encoding="utf-8"), "ok:first complete")
 
     def test_run_codex_captures_stdout_and_passes_prompt_on_stdin(self):
         seen = {}
@@ -226,6 +358,517 @@ class OrchestratorTests(unittest.TestCase):
                 self.assertEqual(team.watch_task(args), 0)
             self.assertEqual(store.load(item["id"])["status"], "reviewed")
 
+    def test_watch_task_saves_recovery_snapshot_from_task_worktree(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item = team.prepare_task_worktree(root, store, item)
+            worktree = Path(item["worktree"]["path"])
+            (worktree / "change.py").write_text("VALUE = 2\n", encoding="utf-8")
+            item = store.load(item["id"])
+            item["status"] = "executing"
+            item["active_stage"] = "execute"
+            store.save(item)
+            args = SimpleNamespace(
+                root=str(root), id=item["id"], poll_seconds=15, max_wait_hours=1,
+                codex_bin="codex", timeout=30,
+            )
+            def fake_resume(_resume_args):
+                current = store.load(item["id"])
+                self.assertEqual(current["recovery_paths"], ["change.py"])
+                self.assertEqual(
+                    current["recovery_hashes"],
+                    team.hash_dirty_paths(worktree, ["change.py"]),
+                )
+                current["status"] = "reviewed"
+                store.save(current)
+                return 0
+            with patch.object(team, "resume_task", side_effect=fake_resume):
+                self.assertEqual(team.watch_task(args), 0)
+
+    def test_watch_all_saves_recovery_snapshot_from_task_worktree(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root, auto_pipeline=True)
+            item = team.prepare_task_worktree(root, store, item)
+            worktree = Path(item["worktree"]["path"])
+            (worktree / "change.py").write_text("VALUE = 3\n", encoding="utf-8")
+            item = store.load(item["id"])
+            item["status"] = "executing"
+            item["active_stage"] = "execute"
+            store.save(item)
+            args = SimpleNamespace(
+                root=str(root), poll_seconds=15, max_wait_hours=1,
+                codex_bin="codex", timeout=30,
+            )
+            class StopWatcherForTest(Exception):
+                pass
+
+            with patch.object(team, "codex_lock_is_free", return_value=False), patch.object(
+                team, "_watch_sleep", side_effect=StopWatcherForTest
+            ):
+                with self.assertRaises(StopWatcherForTest):
+                    team.watch_all_task(args)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "interrupted")
+            self.assertEqual(saved["recovery_paths"], ["change.py"])
+            self.assertEqual(
+                saved["recovery_hashes"],
+                team.hash_dirty_paths(worktree, ["change.py"]),
+            )
+
+    def test_invalid_task_worktree_never_falls_back_to_source_checkout_snapshot(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item = team.prepare_task_worktree(root, store, item)
+            (root / "source-only.py").write_text("OWNER_CHANGE = True\n", encoding="utf-8")
+            item = store.load(item["id"])
+            item["status"] = "executing"
+            item["active_stage"] = "execute"
+            item["worktree"]["path"] = str(root)
+            store.save(item)
+            args = SimpleNamespace(
+                root=str(root), id=item["id"], poll_seconds=15, max_wait_hours=1,
+                codex_bin="codex", timeout=30,
+            )
+            with self.assertRaises(RuntimeError):
+                team.watch_task(args)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "executing")
+            self.assertNotIn("recovery_paths", saved)
+            self.assertNotIn("recovery_hashes", saved)
+            self.assertEqual(saved["worktree"]["state"], "needs_review")
+
+    def test_task_store_round_trips_isolation_preference(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item["isolate"] = True
+            store.save(item)
+            self.assertIs(store.load(item["id"])["isolate"], True)
+            loaded = store.load(item["id"])
+            loaded["isolate"] = False
+            store.save(loaded)
+            self.assertIs(store.load(item["id"])["isolate"], False)
+
+    def test_plan_cli_isolate_persists_and_execute_uses_saved_preference(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "tracked.py").write_text("VALUE = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "tracked.py"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+            task_file = Path(td) / "request.txt"
+            task_file.write_text("Add an isolated feature.", encoding="utf-8")
+            plan_text = (
+                "1. Понимание задачи\n2. Архитектура\n"
+                "3. Разрешённые к изменению файлы\n- `change.py`\n"
+                "4. Этапы реализации"
+            )
+            plan_args = team.build_parser().parse_args([
+                "--root", str(root), "plan", "--title", "Isolated plan",
+                "--task-file", str(task_file), "--planner", "router",
+                "--reviewer", "router", "--isolate",
+            ])
+            self.assertTrue(plan_args.isolate)
+            with patch.object(team, "generate_plan_for_item", return_value=(plan_text, "mock-plan")):
+                self.assertEqual(team.create_plan(plan_args), 0)
+            items = team.TaskStore(root).list()
+            item = next(value for value in items if value["title"] == "Isolated plan")
+            self.assertIs(team.TaskStore(root).load(item["id"])["isolate"], True)
+
+            execute_args = team.build_parser().parse_args([
+                "--root", str(root), "execute", item["id"],
+            ])
+            self.assertFalse(execute_args.isolate)
+            used_workspaces = []
+            def fake_codex(_prompt, workspace, _sandbox, _binary, **_kwargs):
+                used_workspaces.append(Path(workspace))
+                (Path(workspace) / "change.py").write_text("VALUE = 2\n", encoding="utf-8")
+                return "mocked execution report"
+            with patch.object(team, "run_codex", side_effect=fake_codex):
+                self.assertEqual(team.execute_task(execute_args), 0)
+            saved = team.TaskStore(root).load(item["id"])
+            self.assertIs(saved["isolate"], True)
+            self.assertEqual(saved["status"], "executed")
+            self.assertEqual(len(used_workspaces), 1)
+            self.assertNotEqual(used_workspaces[0], root)
+            self.assertEqual(used_workspaces[0], Path(saved["worktree"]["path"]))
+
+    def test_run_cli_isolate_uses_task_worktree_in_automatic_pipeline(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ai-team-tests@example.invalid"], check=True)
+            (root / "tracked.py").write_text("VALUE = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "tracked.py"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+            plan_text = (
+                "1. Понимание задачи\n2. Архитектура\n"
+                "3. Разрешённые к изменению файлы\n- `new_feature.py`\n"
+                "4. Этапы реализации"
+            )
+            args = team.build_parser().parse_args([
+                "--root", str(root), "run", "Add a harmless feature",
+                "--title", "Run isolated", "--planner", "router",
+                "--reviewer", "router", "--isolate",
+            ])
+            self.assertTrue(args.isolate)
+            used_workspaces = []
+            def fake_codex(_prompt, workspace, sandbox, _binary, **_kwargs):
+                used_workspaces.append(Path(workspace))
+                self.assertEqual(sandbox, "workspace-write")
+                (Path(workspace) / "new_feature.py").write_text("VALUE = 7\n", encoding="utf-8")
+                return "mocked execution report"
+            with patch.object(team, "generate_plan_for_item", return_value=(plan_text, "mock-plan")), \
+                 patch.object(team, "run_codex", side_effect=fake_codex), \
+                 patch.object(
+                     team, "generate_review_for_item",
+                     return_value=("No blockers.\nVerdict: APPROVE", "mock-review"),
+                 ):
+                self.assertEqual(team.run_full_task(args), 0)
+            saved = next(
+                value for value in team.TaskStore(root).list()
+                if value["title"] == "Run isolated"
+            )
+            self.assertIs(saved["isolate"], True)
+            self.assertEqual(saved["status"], "reviewed")
+            self.assertTrue(saved["auto_pipeline_complete"])
+            self.assertEqual(len(used_workspaces), 1)
+            self.assertEqual(used_workspaces[0], Path(saved["worktree"]["path"]))
+            self.assertNotEqual(used_workspaces[0], root)
+            self.assertFalse((root / "new_feature.py").exists())
+
+    def test_execute_cli_isolate_flag_prepares_and_uses_task_worktree(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            args = team.build_parser().parse_args([
+                "--root", str(root), "execute", item["id"], "--isolate",
+            ])
+            self.assertTrue(args.isolate)
+            with patch.object(team, "run_codex", return_value="mocked execution report") as fake_codex:
+                self.assertEqual(team.execute_task(args), 0)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "executed")
+            self.assertEqual(saved["worktree"]["state"], "ready")
+            worktree = Path(saved["worktree"]["path"])
+            self.assertTrue(worktree.is_dir())
+            self.assertEqual(Path(fake_codex.call_args.args[1]), worktree)
+            self.assertNotEqual(Path(fake_codex.call_args.args[1]), root)
+
+    def test_resume_fails_closed_when_isolated_worktree_binding_is_lost(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item = team.prepare_task_worktree(root, store, item)
+            worktree = Path(item["worktree"]["path"])
+            (worktree / "change.py").write_text("PARTIAL = True\\n", encoding="utf-8")
+            item = store.load(item["id"])
+            item["status"] = "quota_paused"
+            item["pause_stage"] = "execute"
+            item["after_paths"] = team.git_status_paths(worktree)
+            item["after_hashes"] = team.hash_dirty_paths(worktree, item["after_paths"])
+            item["isolate"] = True
+            item.pop("worktree")
+            store.save(item)
+            source_before = (root / "tracked.py").read_bytes()
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
+            with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")), \
+                 patch.object(team, "prepare_task_worktree", side_effect=AssertionError("must not recreate")):
+                with self.assertRaisesRegex(RuntimeError, "Потеряна обязательная привязка"):
+                    team.resume_task(args)
+            saved = store.load(item["id"])
+            self.assertTrue(saved["isolate"])
+            self.assertNotIn("worktree", saved)
+            self.assertEqual(saved["status"], "quota_paused")
+            self.assertEqual((root / "tracked.py").read_bytes(), source_before)
+            self.assertTrue((worktree / "change.py").exists())
+
+    def test_watch_and_recover_fail_closed_for_lost_isolated_binding(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root, auto_pipeline=True)
+            item = team.prepare_task_worktree(root, store, item)
+            item["status"] = "executing"
+            item["active_stage"] = "execute"
+            item["isolate"] = True
+            item.pop("worktree")
+            store.save(item)
+            source_before = (root / "tracked.py").read_bytes()
+            watch_args = SimpleNamespace(
+                root=str(root), id=item["id"], poll_seconds=15, max_wait_hours=1,
+                codex_bin="codex", timeout=30,
+            )
+            with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")):
+                with self.assertRaisesRegex(RuntimeError, "Потеряна обязательная привязка"):
+                    team.watch_task(watch_args)
+                class StopDispatcher(Exception):
+                    pass
+                with patch.object(team, "_watch_sleep", side_effect=StopDispatcher):
+                    with self.assertRaises(StopDispatcher):
+                        team.watch_all_task(SimpleNamespace(
+                            root=str(root), poll_seconds=15, max_wait_hours=1,
+                            codex_bin="codex", timeout=30,
+                        ))
+                self.assertEqual(team.recover_tasks(SimpleNamespace(root=str(root))), 0)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "executing")
+            self.assertNotIn("recovery_paths", saved)
+            self.assertNotIn("recovery_hashes", saved)
+            self.assertEqual((root / "tracked.py").read_bytes(), source_before)
+
+    def test_isolated_plan_stage_without_worktree_remains_recoverable(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item["isolate"] = True
+            item["status"] = "quota_paused"
+            item["pause_stage"] = "plan"
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
+            with patch.object(team, "generate_plan_for_item", return_value=(
+                item["plan"], "mock-plan"
+            )):
+                self.assertEqual(team.resume_task(args), 0)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "planned")
+            self.assertTrue(saved["isolate"])
+            self.assertNotIn("worktree", saved)
+
+    def test_resume_after_quota_pause_reuses_existing_worktree_and_partial_changes(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item = team.prepare_task_worktree(root, store, item)
+            worktree = Path(item["worktree"]["path"])
+            partial = worktree / "change.py"
+            partial.write_text("PARTIAL_IMPLEMENTATION = 1\\n", encoding="utf-8")
+            item = store.load(item["id"])
+            item["isolate"] = True
+            item["status"] = "quota_paused"
+            item["pause_stage"] = "execute"
+            item["after_paths"] = team.git_status_paths(worktree)
+            item["after_hashes"] = team.hash_dirty_paths(worktree, item["after_paths"])
+            store.save(item)
+            before = partial.read_bytes()
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
+            seen = []
+            def fake_codex(_prompt, workspace, _sandbox, _binary, **_kwargs):
+                seen.append(Path(workspace))
+                self.assertEqual(partial.read_bytes(), before)
+                return "continued safely"
+            with patch.object(team, "run_codex", side_effect=fake_codex):
+                self.assertEqual(team.resume_task(args), 0)
+            saved = store.load(item["id"])
+            self.assertEqual(seen, [worktree])
+            self.assertEqual(saved["worktree"]["path"], str(worktree))
+            self.assertEqual(partial.read_bytes(), before)
+            self.assertEqual(saved["status"], "executed")
+            self.assertFalse((root / "change.py").exists())
+
+    def test_router_cooldown_resume_keeps_isolated_worktree_and_never_uses_paid_fallback(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item = team.prepare_task_worktree(root, store, item)
+            worktree = Path(item["worktree"]["path"])
+            partial = worktree / "change.py"
+            partial.write_text("IMPLEMENTED = True\\n", encoding="utf-8")
+            item = store.load(item["id"])
+            item["isolate"] = True
+            item["status"] = "router_paused"
+            item["pause_stage"] = "review"
+            item["reviewer_mode"] = "router"
+            item["after_paths"] = team.git_status_paths(worktree)
+            item["after_hashes"] = team.hash_dirty_paths(worktree, item["after_paths"])
+            store.save(item)
+            before = partial.read_bytes()
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
+            seen = []
+            def fake_review(workspace, _item, paths, mode, *_args, **kwargs):
+                seen.append((Path(workspace), mode, kwargs.get("lock_root")))
+                self.assertEqual(partial.read_bytes(), before)
+                self.assertEqual(paths, ["change.py"])
+                return "APPROVE", "router"
+            with patch.object(team, "generate_review_for_item", side_effect=fake_review), \
+                 patch.object(team, "generate_plan_for_item", side_effect=AssertionError("no plan")), \
+                 patch.object(team, "run_codex", side_effect=AssertionError("no Codex fallback")):
+                self.assertEqual(team.resume_task(args), 0)
+            saved = store.load(item["id"])
+            self.assertEqual(seen, [(worktree, "router", root)])
+            self.assertEqual(saved["status"], "reviewed")
+            self.assertEqual(saved["worktree"]["path"], str(worktree))
+            self.assertEqual(partial.read_bytes(), before)
+            self.assertEqual(saved["review_source"], "router")
+
+    def test_review_fails_closed_when_isolated_worktree_binding_is_lost(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item = team.prepare_task_worktree(root, store, item)
+            worktree = Path(item["worktree"]["path"])
+            partial = worktree / "change.py"
+            partial.write_text("PARTIAL_REVIEW_TARGET = True\n", encoding="utf-8")
+
+            item = store.load(item["id"])
+            item["status"] = "executed"
+            item["active_stage"] = ""
+            item["isolate"] = True
+            # Deliberately empty snapshots ensure a source-checkout snapshot
+            # cannot accidentally make this regression test pass.
+            item["after_paths"] = []
+            item["after_hashes"] = {}
+            item.pop("worktree")
+            store.save(item)
+            before_record = store.load(item["id"])
+            source_before = (root / "tracked.py").read_bytes()
+            partial_before = partial.read_bytes()
+            source_status_before = team.git_status_paths(root)
+
+            args = SimpleNamespace(
+                root=str(root), id=item["id"], reviewer="router",
+                codex_bin="codex", timeout=10,
+            )
+            with patch.object(
+                team, "generate_review_for_item",
+                side_effect=AssertionError("reviewer must not run"),
+            ) as reviewer, patch.object(
+                team, "run_codex",
+                side_effect=AssertionError("Codex must not run"),
+            ) as codex, patch.object(
+                team, "prepare_task_worktree",
+                side_effect=AssertionError("worktree must not be recreated"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Потеряна обязательная привязка"):
+                    team.review_task(args)
+
+            reviewer.assert_not_called()
+            codex.assert_not_called()
+            self.assertEqual(store.load(item["id"]), before_record)
+            self.assertEqual((root / "tracked.py").read_bytes(), source_before)
+            self.assertEqual(partial.read_bytes(), partial_before)
+            self.assertEqual(team.git_status_paths(root), source_status_before)
+
+    def test_watch_waits_for_free_router_cooldown_then_reviews_in_same_worktree(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}
+        ):
+            root = Path(td) / "repo"
+            store, item = self._create_planned_task(root)
+            item = team.prepare_task_worktree(root, store, item)
+            worktree = Path(item["worktree"]["path"])
+            partial = worktree / "change.py"
+            partial.write_text("PARTIAL_IMPLEMENTATION = 42\n", encoding="utf-8")
+
+            item = store.load(item["id"])
+            item["isolate"] = True
+            item["status"] = "router_paused"
+            item["pause_stage"] = "review"
+            item["reviewer_mode"] = "router"
+            item["error"] = "All approved free routes temporarily unavailable (HTTP 429)"
+            item["after_paths"] = team.git_status_paths(worktree)
+            item["after_hashes"] = team.hash_dirty_paths(worktree, item["after_paths"])
+            store.save(item)
+            partial_before = partial.read_bytes()
+            source_before = (root / "tracked.py").read_bytes()
+
+            fake_now = [1000.0]
+            approved = [
+                {"provider": "gemini", "model": "free-review-a"},
+                {"provider": "cerebras", "model": "free-review-b"},
+            ]
+            retry_checks = []
+            sleeps = []
+            review_calls = []
+
+            def fake_retry_at(provider, model):
+                retry_checks.append((provider, model, fake_now[0]))
+                return 1020.0 if fake_now[0] < 1020.0 else None
+
+            def fake_sleep(seconds):
+                sleeps.append(seconds)
+                fake_now[0] += seconds
+
+            def fake_review(workspace, saved_item, paths, mode, *_args, **kwargs):
+                review_calls.append((Path(workspace), mode, kwargs.get("lock_root")))
+                self.assertEqual(Path(workspace), worktree)
+                self.assertEqual(mode, "router")
+                self.assertEqual(paths, ["change.py"])
+                self.assertEqual(partial.read_bytes(), partial_before)
+                self.assertEqual(saved_item["isolate"], True)
+                return "APPROVE", "router"
+
+            args = SimpleNamespace(
+                root=str(root), id=item["id"], poll_seconds=15,
+                max_wait_hours=1, codex_bin="codex", timeout=10,
+            )
+            with patch("ai_team.router_policy.approved_routes", return_value=approved) as routes_mock, \
+                 patch("ai_team.router_cooldowns.route_retry_at", side_effect=fake_retry_at), \
+                 patch.object(team.time, "time", side_effect=lambda: fake_now[0]), \
+                 patch.object(team, "_watch_sleep", side_effect=fake_sleep), \
+                 patch.object(team, "generate_review_for_item", side_effect=fake_review), \
+                 patch.object(team, "run_codex", side_effect=AssertionError("no Codex fallback")) as codex, \
+                 patch.object(team, "_router_generate_paid", side_effect=AssertionError("no paid fallback")) as paid, \
+                 patch.object(team, "generate_plan_for_item", side_effect=AssertionError("review stage only")):
+                self.assertEqual(team.watch_task(args), 0)
+
+            routes_mock.assert_called()
+            self.assertEqual(sleeps, [22.0])
+            self.assertEqual(
+                [(provider, model) for provider, model, _now in retry_checks],
+                [
+                    ("gemini", "free-review-a"),
+                    ("cerebras", "free-review-b"),
+                    ("gemini", "free-review-a"),
+                    ("cerebras", "free-review-b"),
+                ],
+            )
+            self.assertEqual(retry_checks[0][2], 1000.0)
+            self.assertEqual(retry_checks[-1][2], 1022.0)
+            self.assertEqual(review_calls, [(worktree, "router", root)])
+            codex.assert_not_called()
+            paid.assert_not_called()
+
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "reviewed")
+            self.assertEqual(saved["worktree"]["path"], str(worktree))
+            self.assertEqual(partial.read_bytes(), partial_before)
+            self.assertEqual((root / "tracked.py").read_bytes(), source_before)
+            self.assertFalse((root / "change.py").exists())
+
     def test_watch_does_not_retry_router_without_owner_allowlist(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_CONFIG_HOME": td}):
             delay, reason = team._watch_delay(
@@ -275,17 +918,17 @@ class OrchestratorTests(unittest.TestCase):
             item["status"] = "quota_paused"
             item["pause_stage"] = "execute"
             item["plan"] = (
-                "3. Разрешённые к изменению файлы\\n- `partial.py`\\n"
-                "4. Этапы\\n- Implement"
-            ).replace("\\n", "\n")
+                "3. Разрешённые к изменению файлы\n- `partial.py`\n"
+                "4. Этапы\n- Implement"
+            ).replace("\n", "\n")
             item["allowed_paths"] = ["partial.py"]
             partial = root / "partial.py"
-            partial.write_text("AGENT_PARTIAL = 1\\n", encoding="utf-8")
+            partial.write_text("AGENT_PARTIAL = 1\n", encoding="utf-8")
             item["after_paths"] = team.git_status_paths(root)
             item["after_hashes"] = team.hash_dirty_paths(root, item["after_paths"])
             store.save(item)
 
-            partial.write_text("OWNER_EDIT = 2\\n", encoding="utf-8")
+            partial.write_text("OWNER_EDIT = 2\n", encoding="utf-8")
             args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
             with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")):
                 with self.assertRaisesRegex(RuntimeError, "изменилось после паузы квоты"):
@@ -343,11 +986,11 @@ class OrchestratorTests(unittest.TestCase):
             item = store.create("Stale plan", "Do not overwrite later edits", [], {})
             item["status"] = "planned"
             item["plan"] = (
-                "3. Разрешённые к изменению файлы\\n- `new_feature.py`\\n"
-                "4. Этапы\\n- Implement"
-            ).replace("\\n", "\n")
+                "3. Разрешённые к изменению файлы\n- `new_feature.py`\n"
+                "4. Этапы\n- Implement"
+            ).replace("\n", "\n")
             store.save(item)
-            (root / "user_change.py").write_text("OWNER_EDIT = True\\n", encoding="utf-8")
+            (root / "user_change.py").write_text("OWNER_EDIT = True\n", encoding="utf-8")
 
             args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
             with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")):
@@ -361,18 +1004,18 @@ class OrchestratorTests(unittest.TestCase):
             root.mkdir()
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             user_file = root / "draft.py"
-            user_file.write_text("OWNER_EDIT = 1\\n", encoding="utf-8")
+            user_file.write_text("OWNER_EDIT = 1\n", encoding="utf-8")
             baseline = team.git_status_paths(root)
             baseline_hashes = team.hash_dirty_paths(root, baseline)
             store = team.TaskStore(root)
             item = store.create("Stale dirty baseline", "Preserve the owner's draft", baseline, baseline_hashes)
             item["status"] = "planned"
             item["plan"] = (
-                "3. Разрешённые к изменению файлы\\n- `new_feature.py`\\n"
-                "4. Этапы\\n- Implement"
-            ).replace("\\n", "\n")
+                "3. Разрешённые к изменению файлы\n- `new_feature.py`\n"
+                "4. Этапы\n- Implement"
+            ).replace("\n", "\n")
             store.save(item)
-            user_file.write_text("OWNER_EDIT = 2\\n", encoding="utf-8")
+            user_file.write_text("OWNER_EDIT = 2\n", encoding="utf-8")
 
             args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="codex", timeout=10)
             with patch.object(team, "run_codex", side_effect=AssertionError("Codex must not run")):
@@ -396,10 +1039,10 @@ class OrchestratorTests(unittest.TestCase):
             item["status"] = "planned"
             item["reviewer_mode"] = "codex"  # explicit opt-in to the extra Codex review call
             item["plan"] = (
-                "1. Понимание задачи\\n2. Архитектура\\n"
-                "3. Разрешённые к изменению файлы\\n- `new_feature.py`\\n"
-                "4. Этапы\\n5. Проверки"
-            ).replace("\\n", "\n")
+                "1. Понимание задачи\n2. Архитектура\n"
+                "3. Разрешённые к изменению файлы\n- `new_feature.py`\n"
+                "4. Этапы\n5. Проверки"
+            ).replace("\n", "\n")
             store.save(item)
 
             fake = Path(td) / "fake-codex"
