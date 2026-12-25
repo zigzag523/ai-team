@@ -13,8 +13,8 @@ REQUIRED_DOCS = ("STATUS.md", "TASKS.md", "DECISIONS.md", "OWNERSHIP.md", "PROTO
 STATUSES = {"backlog", "ready", "in_progress", "blocked", "review", "done"}
 PR_STATES = {"open", "merged", "closed"}
 PRIORITIES = {"P0", "P1", "P2", "P3"}
-PARTICIPANTS = {"GPT-1", "GPT-2", "GPT-3", "GPT-4", "GPT-5", "GPT-6", "GPT-7", "GPT-8", "GPT-9", "GPT-10", "GPT-11", "EXECUTION-PLANNER", "ARENA-1", "ARENA-2"}
-CONFIRMERS = {"GPT-1", "GPT-2"}
+PARTICIPANTS = {"bug-hunter", "execution-planner", "chief-planner", "router-planner", "evolution-planner", "executor-1", "executor-2", "security-planner", "merge-gate", "planner-qa"}
+CONFIRMERS = {"chief-planner"}
 SHA_RE = __import__("re").compile(r"^[0-9a-f]{40}$")
 
 
@@ -262,23 +262,23 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
                 if lock.get("owner") != assignee:
                     errors.append(f"{ident}: lock owner must match assignee")
                 # OWNER DIRECTIVE 2026-12-24 allows a self-claim without a
-                # GPT-1/GPT-2 confirmation; record it explicitly and require
+                # chief-planner/merge-gate confirmation; record it explicitly and require
                 # human/registry reconciliation before merge.
                 self_claim = lock.get("self_claim") is True and lock.get("confirmed_by") == "OWNER_DIRECTIVE"
                 if not self_claim and lock.get("confirmed_by") not in CONFIRMERS:
-                    errors.append(f"{ident}: lock must be confirmed by GPT-1 or GPT-2")
+                    errors.append(f"{ident}: lock must be confirmed by chief-planner")
                 if not self_claim and not _github_path(lock.get("issue_url"), "/zigzag523/ai-team/issues/"):
                     errors.append(f"{ident}: lock must link to the coordination issue")
                 if self_claim:
                     warnings.append(
                         f"{ident}: self-claim lock per OWNER DIRECTIVE "
-                        f"(GPT-1/GPT-2 reconciliation required before merge)"
+                        f"(chief-planner/chief-planner reconciliation required before merge)"
                     )
                 expires = _parse_datetime(lock.get("expires_at"))
                 if expires is None:
                     errors.append(f"{ident}: lock expires_at must be timezone-aware ISO-8601")
                 elif expires <= now:
-                    errors.append(f"{ident}: task lock has expired; GPT-1 must revalidate before work resumes")
+                    errors.append(f"{ident}: task lock has expired; chief-planner must revalidate before work resumes")
         elif lock is not None:
             errors.append(f"{ident}: only in_progress tasks may hold an active lock")
 
