@@ -1600,6 +1600,17 @@ def resume_task(args: argparse.Namespace) -> int:
     if item.get("status") == "interrupted":
         if current_paths != item.get("recovery_paths", []) or current_hashes != item.get("recovery_hashes", {}):
             raise RuntimeError("После recover рабочее состояние изменилось. Автоматическое продолжение остановлено; сначала проверь git status и diff.")
+    if item.get("status") == "quota_paused" and stage == "execute":
+        if "after_paths" not in item or "after_hashes" not in item:
+            raise RuntimeError(
+                "Для продолжения после паузы квоты нет snapshot частичных изменений. "
+                "Сначала проверь git status и создай новый план."
+            )
+        if current_paths != item.get("after_paths", []) or current_hashes != item.get("after_hashes", {}):
+            raise RuntimeError(
+                "Рабочее дерево изменилось после паузы квоты во время execute. "
+                "Автоматическое продолжение остановлено; проверь частичные изменения и пересоздай план."
+            )
     baseline_hashes = item.get("baseline_hashes") or {}
     current_baseline_hashes = hash_dirty_paths(root, list(baseline_hashes))
     changed_baseline = [p for p, digest in baseline_hashes.items() if current_baseline_hashes.get(p) != digest]
