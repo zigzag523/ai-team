@@ -3029,8 +3029,8 @@
       "base": "main",
       "base_sha": "2b8222c48f79a745f6cf0d1b29bdeca7db898eb5",
       "head": "executor-1/e1-2026-12-25-161-coord-registry",
-      "head_sha": "077ac69a5d2d7bd29efe6db810a3189aa75efea2",
-      "head_sha_checked_at": "2026-12-25T02:25:00Z",
+      "head_sha": "cf3a74cfbcc4f5df54b2a2141b47eba931391770",
+      "head_sha_checked_at": "2026-12-25T02:35:00Z",
       "head_sha_semantics": "live_head",
       "changed_files": [
         "coordination/DECISIONS.md",
@@ -3064,7 +3064,7 @@
       "url": "https://github.com/zigzag523/ai-team/pull/171",
       "merge_base_sha": "2b8222c48f79a745f6cf0d1b29bdeca7db898eb5",
       "behind_main": 1,
-      "note": "Implements #161; executor-1 self-claim per OWNER DIRECTIVE 2026-12-24 (Hub 8051484658); GPT-1/GPT-2 reconciliation required before merge. Cumulative with unmerged #108 (superseded); +3307/−735 vs merge base 2b8222c, 11 files. Head 077ac69 includes the registry reconciliation for nine merged gate PRs (#170/#156/#151/#150/#142/#102/#104/#119/#118) and merge of main d422a98; main is 595f2bb (1 commit ahead). Merge-gate must re-fetch the live head before scope-check/merge."
+      "note": "Implements #161; executor-1 self-claim per OWNER DIRECTIVE 2026-12-24 (Hub 8051484658); GPT-1/GPT-2 reconciliation required before merge. Cumulative with unmerged #108 (superseded); +3307/−735 vs merge base 2b8222c, 11 files. Head cf3a74c includes the docs/state refresh follow-up; the registry record last verified 077ac69. Nine merged gate PRs (#170/#156/#151/#150/#142/#102/#104/#119/#118) reconciled; main is 595f2bb (1 commit ahead). Merge-gate must re-fetch the live head before scope-check/merge."
     },
     {
       "number": 108,

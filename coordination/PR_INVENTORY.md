@@ -75,7 +75,7 @@ Registered in `coordination/state.json` (23 PRs). Open PRs are not part of `main
 | #155 | #145 | open | `6a66412ab026eb7724c187a91923cbb3bbe8555f` | 2 | GPT-11 | Merge candidate; 1099/242 clean. |
 | #156 | #144 | merged | `a4eb86c0066c341825da082abed649b5023a8c0e` | 4 | GPT-3 | MERGED 2026-12-25T01:48:42Z as c4817b6a (squash, closes #144). 1100/232 with known #90 deselected. |
 | #170 | #168 | merged | `84982b30abecc8460c30cdf632c3b538859695b6` | 3 | GPT-3 + GPT-4 exception | MERGED 2026-12-25T01:46:30Z as c59d7d53 (squash, closes #168). Fail-closed fix; TOCTOU fix verified. |
-| #171 | #161 (coordination) | open | `077ac69a5d2d7bd29efe6db810a3189aa75efea2` | 11 | GPT-1 | Registry reconciliation for the nine merged gate PRs; awaiting GPT-2 ADR-0002 size disposition (+3307/−735, 11 files). Not merged. |
+| #171 | #161 (coordination) | open | `cf3a74cfbcc4f5df54b2a2141b47eba931391770` | 11 | GPT-1 | Registry reconciliation for the nine merged gate PRs; cf3a74c adds docs/state refresh (registry record last verified 077ac69); awaiting GPT-2 ADR-0002 size disposition (+3307/−735, 11 files). Not merged. |
 | #99 | registry refresh | open | `63f34cb87c4c91014014a9a67086a4eb9210a2fc` (last verified) | 11 | GPT-1 | Superseded by #108. |
 | #108 | registry refresh | open | `faa167247b85f79bfa8321d3e5fc4abf346b0e2b` | 11 | GPT-1 | Superseded by #161; cumulative base. |
 | #100 | #109 | merged | `b227a70348e7ea0c8c702ae7fd7ef1a3b70bdc94` | 3 | EXECUTION-PLANNER (historical) | MERGED 2026-12-24T15:23:32Z. |

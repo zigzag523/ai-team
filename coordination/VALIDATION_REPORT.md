@@ -120,7 +120,7 @@ The follow-up commit records the vehicle PR and advances the PR head (89357bc �
 | `python3 coordination/validate.py` | OK — 0 errors, 9 documented warnings (8 legacy/handoff + 1 #170 GPT-4 exception) |
 | `pytest tests/test_coordination.py -q` | 35 passed |
 | `python3 -m pytest -q` | 1177 passed, 433 subtests passed (77.25s) |
-| Registry delta | nine gate PRs (#170/#156/#151/#150/#142/#102/#104/#119/#118) → `state: merged` with squash commits; pruned from `open_pr_inventory` (29→20); nine task records `review`→`done`; PR #171 record/head updated to 077ac69, merge base 2b8222c, `behind_main` 1; metadata main 595f2bb |
+| Registry delta | nine gate PRs (#170/#156/#151/#150/#142/#102/#104/#119/#118) → `state: merged` with squash commits; pruned from `open_pr_inventory` (29→20); nine task records `review`→`done`; PR #171 record/head updated to cf3a74c (077ac69 last verified before the docs refresh), merge base 2b8222c, `behind_main` 1; metadata main 595f2bb |
 | Scope | `coordination/**` + `tests/test_coordination.py` only; no `ai_team/**` source edits |
 
 Remaining: GPT-2 explicit ADR-0002 size disposition for PR #171 (+3307/−735 > 800, cumulative with unmerged #108) or split decision, then merge-gate/GPT-2 merge. #125 remains OPEN/Ready although PR #102 merged and does not close it — closure recommended to GPT-2/owner. No merge by executor-1.
