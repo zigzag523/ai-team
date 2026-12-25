@@ -105,6 +105,25 @@ class OrchestratorTests(unittest.TestCase):
             with self.assertRaises(team.CodexQuotaBlocked):
                 team.run_codex("hello", Path("/repo"), "read-only", binary=os.sys.executable, runner=fake_runner)
 
+    def test_auto_pipeline_marks_approved_task_complete_and_does_not_repeat(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            store = team.TaskStore(root)
+            item = store.create("Approved", "Complete a harmless task", [])
+            item["status"] = "reviewed"
+            item["auto_pipeline"] = True
+            item["review_report"] = "Tests passed. Verdict: APPROVE"
+            store.save(item)
+
+            self.assertEqual(team.continue_auto_pipeline(root, item["id"], "codex", 10), 0)
+            completed = store.load(item["id"])
+            self.assertTrue(completed["auto_pipeline_complete"])
+            revision = completed["revision"]
+            self.assertEqual(team.continue_auto_pipeline(root, item["id"], "codex", 10), 0)
+            self.assertEqual(store.load(item["id"])["revision"], revision)
+            self.assertEqual(team.watch_all_candidates([completed]), [])
+
     def test_auto_pipeline_requires_explicit_approve_verdict(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
             root = Path(td) / "repo"
@@ -528,6 +547,7 @@ class OrchestratorTests(unittest.TestCase):
             {"id": "cccccccccc", "status": "planned", "auto_pipeline": False, "created_at": "2026-12-18T00:00:00Z"},
             {"id": "dddddddddd", "status": "reviewed", "auto_pipeline": True, "created_at": "2026-12-18T00:30:00Z"},
             {"id": "eeeeeeeeee", "status": "execution_failed", "auto_pipeline": True, "created_at": "2026-12-18T00:15:00Z"},
+            {"id": "9999999999", "status": "reviewed", "auto_pipeline": True, "auto_pipeline_complete": True, "created_at": "2026-12-18T00:10:00Z"},
         ]
         selected = team.watch_all_candidates(items)
         self.assertEqual([item["id"] for item in selected], ["dddddddddd", "aaaaaaaaaa", "bbbbbbbbbb"])

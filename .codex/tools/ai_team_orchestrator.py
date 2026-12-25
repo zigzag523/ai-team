@@ -1118,6 +1118,8 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
     store = TaskStore(root)
     while True:
         item = store.load(item_id)
+        if item.get("auto_pipeline_complete") is True:
+            return 0
         args = SimpleNamespace(
             root=str(root), id=item_id, codex_bin=codex_bin, timeout=timeout,
             reviewer=item.get("reviewer_mode", "auto"),
@@ -1150,6 +1152,10 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
             item["error"] = "Ревью не подтвердило APPROVE; нужна ручная проверка."
             store.save(item)
             return 1
+        item["auto_pipeline_complete"] = True
+        item["error"] = ""
+        store.save(item)
+        print(f"Задача {item_id}: автоматический цикл успешно завершён.")
         return 0
 
 
@@ -1714,7 +1720,11 @@ def watch_all_candidates(items: list[dict]) -> list[dict]:
     }
     candidates = [
         item for item in items
-        if item.get("auto_pipeline") is True and item.get("status") in eligible_statuses
+        if (
+            item.get("auto_pipeline") is True
+            and item.get("auto_pipeline_complete") is not True
+            and item.get("status") in eligible_statuses
+        )
     ]
     return sorted(candidates, key=lambda item: (str(item.get("created_at", "")), str(item.get("id", ""))))
 
