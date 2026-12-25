@@ -10,11 +10,11 @@
 - GOVERNANCE GAP: the four roles are not registered participants/owners; published tasks are not formally accepted. No merge, no main commit, no force-push, no deploy/release; no paid/live API calls; no secrets.
 
 
-**Snapshot updated:** 2026-12-24T13:30:00Z (UTC)
+**Snapshot updated:** 2026-12-25T00:55:00Z (UTC)
 **Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)
-**Current main:** [`9594b4ee3d703aa985d88e29113932154a413682`](https://github.com/zigzag523/ai-team/commit/9594b4ee3d703aa985d88e29113932154a413682) (merge PR #46, 2026-12-23T17:39:01Z)
+**Current main:** [`306faf54b41a181bf878b5e6d23962b2292fa5c1`](https://github.com/zigzag523/ai-team/commit/306faf54b41a181bf878b5e6d23962b2292fa5c1) (advanced 2026-12-25 from merge PR #46 `9594b4e`)
 **Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45)
-**Registry:** `coordination/state.json` — 44 tasks, 24 registered PRs, 80 ownership entries, 11 decisions. Validator: `python3 coordination/validate.py`.
+**Registry:** `coordination/state.json` — 58 tasks, 39 registered PRs, 98 ownership entries, 12 decisions. Validator: `python3 coordination/validate.py`.
 
 - **PR #46 — MERGED** 2026-12-23T17:39:01Z via merge commit `9594b4ee3d703aa985d88e29113932154a413682`; PR head `f91a54ff158c65f7354044a9359858e846606564`; 14 files; last verified 2026-12-24T02:50:00Z.
 - **Open PR #95** (head `438149a5f07c83beadebf272086f2afb9194a016`, 100 files, +36556/−512, MERGEABLE, 0 reviews) is **NOT merged and NOT merge-approved**: P1 quota fallback defect, P2 defects, scope/ownership violations, zero independent review, CI BLOCKED_BILLING (zero-step jobs — not a test result). See D-0008 and #96.
@@ -199,3 +199,12 @@ This paragraph is retained only as history. On 2026-12-23 a real worktree was mo
 - E1-2026-12-24-03 (PR #104 matrix) and T-2026-12-24-03 (read-only #100/#101 review + BH-12 spec) are PUBLISHED in #45/#96 without claims/locks; E2-2026-12-24-03 is COMPLETED; E2-2026-12-24-04 (BH-12 edge cases + #107 merge-readiness package) was published to EXECUTOR-2. GOVERNANCE GAP: PLANNER/EXECUTOR-1/EXECUTOR-2/TESTER are not registered participants/owners, so no formal claim/lock can be recorded in `state.json`; Hub claims are the record until GPT-2/owner registration.
 - `docs/routines-model` branch `18f61cb8e2aac36fc1d037b880c648180ebad3ad` (GLOSSARY.md, docs/adr/0002-0004) is committed/pushed; no PR existed at 11:40Z, so this run opens the PR against main.
 - QA-73-01 remains P1 (issue #98) in unmerged #73/#95; no assignment without a GPT-5 handoff. No merge/deploy/release; no source outside coordination/** edited; no direct commits to main.
+
+
+## Live reconciliation — 2026-12-25T00:55:00Z
+
+- main advanced to `306faf54b41a181bf878b5e6d23962b2292fa5c1` (fix(agent-registry) #101; origin/main verified). Registry refreshed: 58 tasks / 39 PRs / 98 ownership entries / 12 decisions / open_pr_inventory 28.
+- Batch PR records added with exact heads: #102 `083754ad`, #104 `04e0d8ea`, #118 `f17bf2d3`, #119 `bfd74646`, #142 `f735c821`, #148 `9f994a7` (superseded), #149 `67cd0991` (canonical), #150 `b36da0c`, #151 `f03dce99`, #155 `6a66412`, #156 `a4eb86c`, #170 `84982b3` (GPT-4 exception for tests/test_universal_router.py). Merged historical: #100 `b227a703`, #101 `a9558dc0`.
+- New exclusive owner rows: EXECUTION-PLANNER for execution_guard/task_store/project_registry/task_status/task_control/supervisor + tests; GPT-3 for route_readiness + tests, test_route_dispatch_safety, test_router_policy_free_failclosed; GPT-2 for GLOSSARY.md and docs/adr/**.
+- Validator extended: `open_pr_inventory` set equality (missing/non-open/untracked) and self-claim locks (`self_claim: true`, `confirmed_by: OWNER_DIRECTIVE`, warning + reconciliation required).
+- COORD-REGISTRY-REFRESH (#161) is `in_progress` under a self-claim lock (Hub 8051484658) by executor-1; PR #108 is superseded by #161 and #99 by #108; #148 is duplicate/superseded by canonical #149. No merge; merge-gate/GPT-2 retains authority.

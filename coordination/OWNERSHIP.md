@@ -292,3 +292,22 @@ This mirror exists so the human-readable OWNERSHIP.md remains complete for valid
 | `tests/test_appsec_redaction.py` | GPT-11 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |
 | `docs/security/APPSEC_AUDIT_2026-12-23.md` | GPT-11 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |
 | `tests/test_router_night_gpt3_regressions.py` | GPT-3 | True | active | Task-specific ownership per GPT-2 decision comment 8016153672 (2026-12-24). |
+
+| `ai_team/execution_guard.py` | EXECUTION-PLANNER | True | active | #161 F-05 owner row; PR #102 scope (previously unowned). |
+| `tests/test_execution_guard.py` | EXECUTION-PLANNER | True | active | #161 F-05 owner row; PR #102 test scope. |
+| `ai_team/task_store.py` | EXECUTION-PLANNER | True | active | #161 F-05 owner row; PR #104 scope. |
+| `tests/test_task_store.py` | EXECUTION-PLANNER | True | active | #161 F-05 owner row; PR #104 test scope. |
+| `ai_team/project_registry.py` | EXECUTION-PLANNER | True | active | #161 F-05 owner row; PR #119 scope. |
+| `tests/test_project_registry.py` | EXECUTION-PLANNER | True | active | #161 F-05 owner row; PR #119 test scope. |
+| `ai_team/task_status.py` | EXECUTION-PLANNER | True | active | #161 F-05 owner row; PR #142 scope. |
+| `tests/test_task_status.py` | EXECUTION-PLANNER | True | active | #161 F-05 owner row; PR #142 test scope. |
+| `ai_team/task_control.py` | EXECUTION-PLANNER | True | active | #161 F-05 owner row; PR #149 canonical / #148 duplicate. |
+| `tests/test_task_control.py` | EXECUTION-PLANNER | True | active | #161 F-05 owner row; PR #149/#148 test scope. |
+| `ai_team/supervisor.py` | EXECUTION-PLANNER | True | active | #161 F-05 owner row; PR #150 scope. |
+| `tests/test_supervisor_hung_orphan.py` | EXECUTION-PLANNER | True | active | #161 F-05 owner row; PR #150 test scope. |
+| `ai_team/route_readiness.py` | GPT-3 | True | active | #161 F-05 owner row; PR #151 scope. |
+| `tests/test_route_readiness.py` | GPT-3 | True | active | #161 F-05 owner row; PR #151 test scope. |
+| `tests/test_route_dispatch_safety.py` | GPT-3 | True | active | #161 F-05 owner row; PR #156 test scope. |
+| `tests/test_router_policy_free_failclosed.py` | GPT-3 | True | active | #161 F-05 owner row; PR #170 test scope. |
+| `GLOSSARY.md` | GPT-2 | True | active | #161 F-05 owner row; PR #118 docs scope. |
+| `docs/adr/**` | GPT-2 | True | active | #161 F-05 owner row; PR #118 ADR scope. |

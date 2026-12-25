@@ -104,3 +104,16 @@ No pending architecture-policy proposal is recorded in this initial snapshot. Ne
 **Applies to:** GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, GPT-7, GPT-8, GPT-9, GPT-10, GPT-11, ARENA-1, ARENA-2
 
 **Source:** Hub #45 reports 8030902563, 8030951313, Bug Hunter 8018000745 (11:19Z), EXECUTOR-2 report 11:28:35Z, Merge Gate 11:35:27Z, live `gh pr checks`
+
+
+### D-0013 — 2026-12-25T00:55Z: COORD-REGISTRY-REFRESH (#161), EXECUTION-PLANNER participant, self-claim locks and open-PR inventory
+
+**Decision:** Record the executor-1 COORD-REGISTRY-REFRESH (#161) run: register `EXECUTION-PLANNER` as a participant/owner for the previously unowned execution-domain components (`supervisor.py`, `task_control.py`, `task_status.py`, `task_store.py`, `project_registry.py`, `execution_guard.py` and their tests) and add the missing route-readiness/router-policy test owners (GPT-3) plus docs owners (GPT-2). Add `open_pr_inventory` to `state.json` and a validator check that every inventory PR exists, is open, and that every open tracked PR is inventoried (untracked = error in strict mode, warning otherwise). Add explicit support for self-claim locks (`self_claim: true`, `confirmed_by: OWNER_DIRECTIVE`) so the OWNER DIRECTIVE 2026-12-24 self-claim model is representable without fabricating a GPT-1/GPT-2 confirmation; such locks emit a warning and require GPT-1/GPT-2 reconciliation before merge. Record #108 as superseded by #161 and #99 as superseded by #108; record #148 as duplicate/superseded by canonical #149. No source edits outside `coordination/**` + `tests/test_coordination.py`; no merge.
+
+**Reason:** Closes the F-05 registry/ownership gaps for the merge-candidate batch, makes self-claims honest under the owner directive, and gives the offline validator a deterministic open-PR coverage check without network access.
+
+**Consequences:** `python coordination/validate.py` must report 0 errors (10 documented warnings: 8 legacy/handoff + 1 self-claim + 1 #170 GPT-4 exception) and `tests/test_coordination.py` must include the synthetic missing-record/unowned-file fixtures (35 passing). The registry is still not authoritative for PRs absent from `open_pr_inventory` (the offline validator cannot enumerate GitHub); GPT-1/GPT-2 must reconcile self-claims and close/supersede #99/#108/#148 before merge. No merge.
+
+**Applies to:** GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, GPT-7, GPT-8, GPT-9, GPT-10, GPT-11, EXECUTION-PLANNER, ARENA-1, ARENA-2
+
+**Source:** Hub #45 CLAIM/START 8051484658, OWNER DIRECTIVE 2026-12-24, issues #147–#151/#161, registry refresh run 2026-12-25T00:55Z

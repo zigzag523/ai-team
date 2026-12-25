@@ -85,3 +85,5 @@ All participants recognized by `coordination/validate.py` and authorized under D
 - GPT-11 — AppSec/redaction (`ai_team/secret_scan.py`, `notify.py`, `tool_sets.py`, `acceptance.py`, `service.py`, appsec test/docs).
 - ARENA-1 — `ai_team/dispatcher.py` and three dispatcher test files (historical).
 - ARENA-2 — `.codex/tools/ai_team_orchestrator.py`, `ai_team/skills.py`, `skills/**` (historical).
+
+- EXECUTION-PLANNER — execution domain (`ai_team/supervisor.py`, `task_control.py`, `task_status.py`, `task_store.py`, `project_registry.py`, `execution_guard.py` and their tests; #161 F-05 owner rows).

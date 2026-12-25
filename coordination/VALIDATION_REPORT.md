@@ -79,3 +79,23 @@ Validator extension (D-0010): `handoff_pending_transfer` and `integration_scope_
 - GitHub Actions BLOCKED_BILLING (zero-step jobs) — not a test result.
 - No commit/push/PR/merge/deploy performed in this refresh; the branch/PR is pending.
 - Physical Android reboot, live Telegram/provider, production/payments — NOT VERIFIED.
+
+
+## Registry refresh validation — 2026-12-25T00:55:00Z (COORD-REGISTRY-REFRESH / #161, executor-1 self-claim)
+
+| Check | Result |
+|---|---|
+| `python3 coordination/validate.py` | OK — 0 errors, 10 documented warnings (8 legacy/handoff + 1 self-claim + 1 #170 GPT-4 exception) |
+| `pytest tests/test_coordination.py -q` | 35 passed (31 existing + 4 new: missing PR record, unowned open-PR file, self-claim lock warning, strict-mode untracked PR) |
+| `python3 -m compileall coordination tests/test_coordination.py` | OK (run with the org Python 3.13) |
+| `git diff --check` | clean (before commit) |
+| Scope | `coordination/**` + `tests/test_coordination.py` only; no `ai_team/**` source edits |
+
+Registry delta: 44 → 58 tasks, 20 → 39 PR records, 80 → 98 ownership rows, 11 → 12 decisions, new `open_pr_inventory` (28 open PRs). New owner rows: EXECUTION-PLANNER (6 source/test pairs), GPT-3 (route_readiness pair + 2 test files), GPT-2 (GLOSSARY.md, docs/adr/**). New tasks for #102/#104/#118/#119/#142/#148/#149/#150/#151/#155/#156/#170 and merged #100/#101; #161 itself recorded as in_progress self-claim.
+
+### Not verified
+
+- GitHub Actions BLOCKED_BILLING (zero-step jobs) — not a test result; no CI claim.
+- Merge/review/merge-gate disposition — not performed; merge-gate/GPT-2 retains authority.
+- PRs #99/#108/#148 are recorded as open/superseded but not closed; closing/superseding is the owner/merge-gate action.
+- Physical Android reboot, live Telegram/provider, production/payments — NOT VERIFIED.
