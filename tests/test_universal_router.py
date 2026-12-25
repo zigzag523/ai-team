@@ -998,6 +998,9 @@ class UniversalRouterTests(unittest.TestCase):
             billing_type="paid", allow_paid=True, key_name="PAID_ROLE_API_KEY",
         )
         config = self._config(("paid-role-api", "model-a"))
+        # #168: a missing policy must fail closed, so the paid fallback in this
+        # test requires an explicitly valid empty free policy (not absence).
+        self._write_policy("planner", [])
         with self.assertRaises(RouterPolicyError):
             approved_routes_for_role("planner", config)
         config["paid_roles"] = ["planner"]
