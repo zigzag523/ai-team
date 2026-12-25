@@ -453,6 +453,20 @@ class OrchestratorTests(unittest.TestCase):
             finally:
                 first.__exit__(None, None, None)
 
+    def test_lock_refuses_symlink_without_opening_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "target"
+            target.write_text("unchanged", encoding="utf-8")
+            link = root / "lock"
+            link.symlink_to(target)
+
+            with self.assertRaises(RuntimeError):
+                with team.FileLock(link, "busy"):
+                    pass
+
+            self.assertEqual(target.read_text(encoding="utf-8"), "unchanged")
+
 
     def test_paid_router_uses_one_tooken_model_and_separate_daily_ledger(self):
         with tempfile.TemporaryDirectory() as td:

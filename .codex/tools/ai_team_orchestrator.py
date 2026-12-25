@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -261,17 +262,36 @@ class FileLock:
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if self.path.is_symlink():
-            raise RuntimeError("Файл блокировки не должен быть symlink.")
-        self.stream = self.path.open("a+", encoding="utf-8")
-        os.chmod(self.path, 0o600)
+        if not hasattr(os, "O_NOFOLLOW"):
+            raise RuntimeError("Платформа не поддерживает безопасное открытие файла блокировки без следования symlink.")
+        descriptor = None
         try:
-            fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            self.stream.close()
-            self.stream = None
-            raise LockBusyError(self.message) from None
-        return self
+            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+            if hasattr(os, "O_CLOEXEC"):
+                flags |= os.O_CLOEXEC
+            try:
+                descriptor = os.open(self.path, flags, 0o600)
+            except OSError:
+                raise RuntimeError("Файл блокировки недоступен или является symlink.") from None
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise RuntimeError("Файл блокировки должен быть обычным файлом.")
+            os.fchmod(descriptor, 0o600)
+            self.stream = os.fdopen(descriptor, "a+", encoding="utf-8")
+            descriptor = None
+            try:
+                fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.stream.close()
+                self.stream = None
+                raise LockBusyError(self.message) from None
+            return self
+        except Exception:
+            if descriptor is not None:
+                os.close(descriptor)
+            if self.stream is not None:
+                self.stream.close()
+                self.stream = None
+            raise
 
     def __exit__(self, exc_type, exc, tb):
         if self.stream is not None:
