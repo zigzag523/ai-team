@@ -199,7 +199,7 @@ class TaskStore:
                     and (
                         not isinstance(worktree.get("issue"), str)
                         or worktree["issue"] not in {
-                            "worktree_unverifiable", "identity_mismatch",
+                            "worktree_unverifiable", "identity_mismatch", "head_mismatch",
                             "unexpected_changes", "unexpected_task_state",
                         }
                     )

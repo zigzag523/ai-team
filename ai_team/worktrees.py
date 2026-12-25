@@ -28,6 +28,10 @@ class WorktreeError(RuntimeError):
     """A worktree operation was unsafe or could not be completed."""
 
 
+class WorktreeHeadMismatchError(WorktreeError):
+    """The worktree HEAD no longer matches its trusted task commit."""
+
+
 def _run_git(root: Path, *args: str, timeout: int = GIT_TIMEOUT_SECONDS) -> str:
     try:
         proc = subprocess.run(
@@ -165,6 +169,26 @@ class WorktreeManager:
             raise WorktreeError("Путь worktree не должен быть symlink.")
         return value
 
+    def _write_metadata(self, metadata_path: Path, value: dict) -> None:
+        """Atomically persist metadata; callers preserve Git side effects on failure."""
+        fd, temporary = tempfile.mkstemp(
+            prefix=".worktree-", suffix=".tmp", dir=self.directory
+        )
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(value, stream, ensure_ascii=False, sort_keys=True)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, metadata_path)
+        except OSError:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
+
     def create(self, task_id: str, base_commit: str) -> dict:
         """Create a dedicated task branch from an exact commit.
 
@@ -209,27 +233,24 @@ class WorktreeManager:
                 "branch": branch,
                 "base_commit": resolved,
             }
-            fd, temporary = tempfile.mkstemp(prefix=".worktree-", suffix=".tmp", dir=self.directory)
             try:
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                    json.dump(value, stream, ensure_ascii=False, sort_keys=True)
-                    stream.write("\n")
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, metadata_path)
+                self._write_metadata(metadata_path, value)
             except OSError:
-                try:
-                    os.unlink(temporary)
-                except OSError:
-                    pass
-                # Keep the worktree: deleting it here could destroy work created
-                # by a process that observed the new branch immediately.
-                raise WorktreeError("Worktree создан, но metadata не записались; каталог сохранён для ручного восстановления.") from None
+                # Keep the worktree and branch. A crash here is ambiguous and
+                # reconcile must require manual review rather than recreating it.
+                raise WorktreeError(
+                    "Worktree создан, но metadata не записались; каталог сохранён для ручного восстановления."
+                ) from None
             return value
 
-    def inspect(self, task_id: str) -> dict:
-        """Return verified metadata and current dirty state for an owned worktree."""
+    def inspect(self, task_id: str, expected_commit: str | None = None) -> dict:
+        """Verify identity, pinned HEAD, and dirty state for an owned worktree.
+
+        expected_commit should be the immutable baseline from TaskStore.
+        The manager metadata pin is checked as well, so changing metadata and
+        resetting the worktree together cannot bypass the lifecycle's anchor.
+        This lifecycle intentionally does not accept task-created commits.
+        """
         with self._lock():
             value = self._read_metadata(task_id)
             tree = Path(value["path"])
@@ -239,19 +260,61 @@ class WorktreeManager:
                 raise WorktreeError("Корень зарегистрированного worktree не совпадает.")
             if _run_git(tree, "branch", "--show-current") != value["branch"]:
                 raise WorktreeError("Ветка зарегистрированного worktree изменилась.")
+
+            trusted_commit = value["base_commit"]
+            if expected_commit is not None:
+                if (
+                    not isinstance(expected_commit, str)
+                    or re.fullmatch(r"[0-9a-fA-F]{40,64}", expected_commit) is None
+                ):
+                    raise WorktreeError("Не задан доверенный полный SHA commit задачи.")
+                trusted_commit = expected_commit.lower()
+                if value["base_commit"] != trusted_commit:
+                    raise WorktreeHeadMismatchError(
+                        "HEAD worktree не совпадает с доверенным commit задачи."
+                    )
+
+            actual_head = _run_git(tree, "rev-parse", "--verify", "HEAD^{commit}").lower()
+            if actual_head != trusted_commit:
+                raise WorktreeHeadMismatchError(
+                    "Фактический HEAD worktree изменился относительно commit задачи."
+                )
+
             value = dict(value)
+            value["head_commit"] = actual_head
             value["dirty"] = bool(_run_git(tree, "status", "--porcelain=v1", "--untracked-files=all"))
             return value
 
-    def remove(self, task_id: str) -> None:
-        """Remove a clean, registered worktree; preserve its task branch."""
+    def remove(self, task_id: str, expected_commit: str) -> None:
+        """Remove a clean worktree only against its trusted task baseline.
+
+        expected_commit must come from the immutable TaskStore baseline,
+        never from this manager mutable metadata. Requiring it prevents a
+        caller from legitimizing a reset simply by rewriting base_commit.
+        """
+        if (
+            not isinstance(expected_commit, str)
+            or re.fullmatch(r"[0-9a-fA-F]{40,64}", expected_commit) is None
+        ):
+            raise WorktreeError("Для удаления нужен доверенный полный SHA commit задачи.")
+        trusted_commit = expected_commit.lower()
+
         with self._lock():
             value = self._read_metadata(task_id)
+            if value["base_commit"] != trusted_commit:
+                raise WorktreeHeadMismatchError(
+                    "Metadata worktree не совпадает с доверенным commit задачи; удаление запрещено."
+                )
             tree = Path(value["path"])
             if not tree.is_dir() or _project_root(tree) != tree.resolve():
                 raise WorktreeError("Нельзя подтвердить идентичность worktree; удаление запрещено.")
             if _run_git(tree, "branch", "--show-current") != value["branch"]:
                 raise WorktreeError("Ветка worktree изменилась; удаление запрещено.")
+            actual_head = _run_git(tree, "rev-parse", "--verify", "HEAD^{commit}").lower()
+            if actual_head != trusted_commit:
+                raise WorktreeHeadMismatchError(
+                    "HEAD worktree изменился относительно доверенного commit задачи; удаление запрещено."
+                )
             # Include ignored files: Git may otherwise delete them during worktree removal.
             if _run_git(tree, "status", "--porcelain=v1", "--untracked-files=all", "--ignored"):
                 raise WorktreeError("Worktree содержит изменения; удаление без потери данных запрещено.")
