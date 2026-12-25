@@ -1,6 +1,6 @@
 # AI Team — Mandatory Coordination Protocol
 
-Applies to **GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, ARENA-1 and ARENA-2** working in `zigzag523/ai-team`.
+Applies to **GPT-1, GPT-2, GPT-3, GPT-4, GPT-5, GPT-6, EXECUTION-PLANNER, ARENA-1 and ARENA-2** working in `zigzag523/ai-team`.
 
 ## Source of truth
 

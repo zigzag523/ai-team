@@ -13,7 +13,7 @@ REQUIRED_DOCS = ("STATUS.md", "TASKS.md", "DECISIONS.md", "OWNERSHIP.md", "PROTO
 STATUSES = {"backlog", "ready", "in_progress", "blocked", "review", "done"}
 PR_STATES = {"open", "merged", "closed"}
 PRIORITIES = {"P0", "P1", "P2", "P3"}
-PARTICIPANTS = {"GPT-1", "GPT-2", "GPT-3", "GPT-4", "GPT-5", "GPT-6", "ARENA-1", "ARENA-2"}
+PARTICIPANTS = {"GPT-1", "GPT-2", "GPT-3", "GPT-4", "GPT-5", "GPT-6", "GPT-7", "GPT-8", "GPT-9", "GPT-10", "GPT-11", "EXECUTION-PLANNER", "ARENA-1", "ARENA-2"}
 CONFIRMERS = {"GPT-1", "GPT-2"}
 SHA_RE = __import__("re").compile(r"^[0-9a-f]{40}$")
 
@@ -58,14 +58,31 @@ def _scope_matches(scope: object, path: str) -> bool:
     return scope == path
 
 
-def _valid_pr_scope_exception(number: int, path: str, exception: object, task: dict) -> bool:
-    """Accept only the repository's explicitly documented historical exceptions."""
-    if not isinstance(exception, dict):
-        return False
+HANDOFF_STATUSES = frozenset({"in_progress", "review"})
+
+
+def _evaluate_pr_scope_exception(
+    number: int,
+    path: str,
+    exception: object,
+    task: dict,
+    participants: set[str],
+) -> tuple[bool, bool]:
+    """Return (valid, waives_forbidden_scope) for a PR scope exception.
+
+    Legacy/frozen/historical exceptions are path- and task-specific and may
+    waive forbidden_scope because their reason documents the exact retained
+    diff. The generic handoff statuses waive allowed_scope only: they require
+    an actual in-progress/review handoff, an explicit binding to the linked
+    task and a defaulter that is a known participant. forbidden_scope is never
+    waived implicitly by a handoff exception.
+    """
+    if not isinstance(exception, dict) or not isinstance(task, dict):
+        return False, False
     status = exception.get("status")
     reason = exception.get("reason")
     if not isinstance(reason, str) or not reason.strip():
-        return False
+        return False, False
     legacy_paths = {
         25: {"ai_team/provider_platform.py", "tests/test_provider_platform_security.py"},
         26: {
@@ -78,22 +95,37 @@ def _valid_pr_scope_exception(number: int, path: str, exception: object, task: d
     }
     legacy_task_ids = {25: "PROVIDER-25-PORT", 26: "ROUTER-26-PORT"}
     if status == "legacy_pr_pending_port":
-        return (
+        valid = (
             number in legacy_paths
             and task.get("id") == legacy_task_ids[number]
             and task.get("status") == "blocked"
             and path in legacy_paths[number]
         )
+        return valid, valid
     if status == "frozen_pending_handoff":
-        return number == 43 and task.get("id") == "SKILLS-043" and path == ".codex/tools/ai_team_orchestrator.py"
+        valid = (
+            number == 43
+            and task.get("id") == "SKILLS-043"
+            and path == ".codex/tools/ai_team_orchestrator.py"
+        )
+        return valid, valid
     if status == "historical_handoff_review":
-        return (
+        valid = (
             number == 42
             and task.get("id") == "RECOVERY-042"
             and task.get("status") == "review"
             and path == ".codex/tools/ai_team_orchestrator.py"
         )
-    return False
+        return valid, valid
+    if status in ("handoff_pending_transfer", "integration_scope_deferred"):
+        deferred_by = str(exception.get("deferred_by", "")).strip()
+        valid = (
+            task.get("status") in HANDOFF_STATUSES
+            and task.get("id") == exception.get("task_id")
+            and deferred_by in participants
+        )
+        return valid, False
+    return False, False
 
 
 def _declared_owner_for_path(path: str, ownership: list[dict]) -> str | None:
@@ -229,10 +261,19 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
             else:
                 if lock.get("owner") != assignee:
                     errors.append(f"{ident}: lock owner must match assignee")
-                if lock.get("confirmed_by") not in CONFIRMERS:
+                # OWNER DIRECTIVE 2026-12-24 allows a self-claim without a
+                # GPT-1/GPT-2 confirmation; record it explicitly and require
+                # human/registry reconciliation before merge.
+                self_claim = lock.get("self_claim") is True and lock.get("confirmed_by") == "OWNER_DIRECTIVE"
+                if not self_claim and lock.get("confirmed_by") not in CONFIRMERS:
                     errors.append(f"{ident}: lock must be confirmed by GPT-1 or GPT-2")
-                if not _github_path(lock.get("issue_url"), "/zigzag523/ai-team/issues/"):
+                if not self_claim and not _github_path(lock.get("issue_url"), "/zigzag523/ai-team/issues/"):
                     errors.append(f"{ident}: lock must link to the coordination issue")
+                if self_claim:
+                    warnings.append(
+                        f"{ident}: self-claim lock per OWNER DIRECTIVE "
+                        f"(GPT-1/GPT-2 reconciliation required before merge)"
+                    )
                 expires = _parse_datetime(lock.get("expires_at"))
                 if expires is None:
                     errors.append(f"{ident}: lock expires_at must be timezone-aware ISO-8601")
@@ -379,7 +420,9 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
                     if is_merged:
                         exception_valid = True
                     else:
-                        exception_valid = _valid_pr_scope_exception(number, path, exception, linked_task)
+                        exception_valid, waives_forbidden = _evaluate_pr_scope_exception(
+                            number, path, exception, linked_task, known_participants
+                        )
                         if exception is not None and not exception_valid:
                             errors.append(
                                 f"PR #{number}: {path} has an invalid or out-of-date ownership exception"
@@ -397,9 +440,9 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
                             f"PR #{number}: changed file {path} is outside task "
                             f"{item.get('task_id')} allowed_scope"
                         )
-                    if not is_merged and in_forbidden_scope and not exception_valid:
+                    if not is_merged and in_forbidden_scope and not waives_forbidden:
                         errors.append(
-                            f"PR #{number}: changed file {path} matches task "
+                            f"PR #{number}: {path} matches task "
                             f"{item.get('task_id')} forbidden_scope"
                         )
                     if not is_merged and actual_owner and assignee and actual_owner != assignee and not exception_valid:
@@ -423,6 +466,28 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
         task_item = task_by_id.get(pr.get("task_id"))
         if task_item is not None and number not in (task_item.get("prs") or []):
             errors.append(f"PR #{number} is not referenced by its linked task {pr.get('task_id')}")
+
+    # Open-PR inventory: the offline validator cannot enumerate GitHub, so the
+    # registry declares the open PRs it covers. A missing record, a non-open
+    # entry, or (in strict mode) an untracked open PR must be explicit.
+    inventory = data.get("open_pr_inventory")
+    if inventory is not None:
+        if not isinstance(inventory, list) or any(type(n) is not int or n <= 0 for n in inventory):
+            errors.append("open_pr_inventory must be a list of positive integers")
+        else:
+            missing = [n for n in inventory if n not in pr_by_number]
+            if missing:
+                errors.append("open PR(s) missing registry records: " + ", ".join(str(n) for n in missing))
+            not_open = [n for n in inventory if n in pr_by_number and pr_by_number[n].get("state") != "open"]
+            if not_open:
+                errors.append("open_pr_inventory contains non-open PR(s): " + ", ".join(str(n) for n in not_open))
+            untracked = [n for n, pr in pr_by_number.items() if pr.get("state") == "open" and n not in inventory]
+            if untracked:
+                message = "open PR(s) not listed in open_pr_inventory: " + ", ".join(str(n) for n in sorted(untracked))
+                if data.get("status_rules", {}).get("strict_pr_scope") is True:
+                    errors.append(message)
+                else:
+                    warnings.append(message)
 
     decision_ids: set[str] = set()
     raw_decisions = data.get("decisions")

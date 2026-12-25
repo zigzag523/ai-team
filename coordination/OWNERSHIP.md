@@ -119,6 +119,8 @@ These scopes are owned exclusively by the named executor for the stated task. Sy
 | `tests/test_quota_ledger.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
 | `tests/test_router_adapter.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
 | `tests/test_smart_model_manager.py` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
+| `ai_team/task_control.py` | **EXECUTION-PLANNER** | #131 S1 / PR #149 canonical · #148 duplicate |
+| `tests/test_task_control.py` | **EXECUTION-PLANNER** | #131 S1 / PR #149/#148 test scope |
 | `docs/GPT2_INTEGRATION_PLAN.md` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
 | `docs/MODEL_CATALOG_SMART_MANAGER.md` | **GPT-5** | NIGHT-GPT5-MODELS-001 / PR #73 |
 
@@ -195,6 +197,8 @@ This mirror exists so the human-readable OWNERSHIP.md remains complete for valid
 | `docs/MODEL_CATALOG_SMART_MANAGER.md` | GPT-5 | true | active |
 | `tests/test_termux_health.py` | GPT-6 | true | active |
 | `docs/NIGHT_TERMUX_READINESS.md` | GPT-6 | true | active |
+| `ai_team/task_control.py` | EXECUTION-PLANNER | true | active |
+| `tests/test_task_control.py` | EXECUTION-PLANNER | true | active |
 
 ## Duplicate ownership scan — 2026-12-23T16:50:00Z
 

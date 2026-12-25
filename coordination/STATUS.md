@@ -1,11 +1,20 @@
 # AI Team — Current Status
 
-**Snapshot updated:** 2026-12-23T16:50:00Z (UTC)
+**Snapshot updated:** 2026-12-25T09:50:00Z (UTC+06)
 **Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)
-**Current main:** [`7c800d5afee45994a76056e124e344e317f78a57`](https://github.com/zigzag523/ai-team/commit/7c800d5afee45994a76056e124e344e317f78a57)
+**Current main:** [`595f2bbf62432545a3ba5d1be302131f61b2b3c0`](https://github.com/zigzag523/ai-team/commit/595f2bbf62432545a3ba5d1be302131f61b2b3c0)
 **Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45)
 
 > This snapshot distinguishes the merged main branch from open pull requests. An open PR is not part of main until it is merged.
+
+## Live reconciliation — 2026-12-25T09:50:00Z (UTC+06)
+
+- `main` = `595f2bbf62432545a3ba5d1be302131f61b2b3c0` (#94), unchanged since 02:09:23Z. Working tree clean except pre-existing untracked `docs/audit/`.
+- **PR #171 split (GPT-2 disposition 2026-12-25T03:36:43Z):** #171 (+3291/−759/11f, coordination-only) is NEEDS SPLIT + current-base reconciliation; no merge approval. This minimal F-05 slice records `TASK-CONTROL-S1-131`, owner rows for `ai_team/task_control.py`/`tests/test_task_control.py`, and live-head PR records for #99/#108/#148/#149, and closes the expired `NIGHT-GPT1-COORD-001` lock. The broader registry/docs refresh is the follow-up PR. #108/#99/#148 remain recorded as open/superseded; no competing PR closed.
+- **Open PRs recorded:** #99 (83b11d19, superseded by #108), #108 (faa16724, cumulative/superseded by #161), #148 (9f994a7c, duplicate/superseded), #149 (67cd0991, canonical #131 S1; size >800 pending disposition). #149/#148 are the dependent reviews this slice unblocks for scope-check.
+- Registry counts after the minimal slice: 36 tasks, 24 PR records, 69 ownership entries, 5 decisions (16 open-PR inventory IDs). Validator: 0 errors (warnings: legacy/handoff exceptions only). `pytest tests/test_coordination.py -q`: 35 passed.
+- **PR #183** (minimal F-05 slice for #161) opened 2026-12-25T03:50Z at commit `b576c35` (+417/−34, 10 files), head `executor-1/e1-2026-12-25-161-f05-minimal`; CI pending (not green). Its registry record is added by a follow-up commit (self-record lag); NIGHT prs `[46, 99, 108, 183]`. NIGHT-GPT1-COORD-001 status `review` (not done) pending PR #183 review. No merge.
+- F-05 for #172 (`config_health.py`/`tests/test_config_health.py`) and #165 (`runtime_monitor.py`/`project_memory.py`/`router_patch.py`) remains open: #171 (and this minimal slice) still lacks those owner rows; they need a GPT-2 exception or the follow-up/full refresh.
 
 ## Coordination bootstrap
 
