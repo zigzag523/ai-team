@@ -2670,4 +2670,6 @@
     171,
     190
   ]
+,
+  "strategic_goal": {"issue": 201, "milestone": 1, "title": "[P0] AI Team Full Autonomy & Convergence", "kind": "strategic_goal_not_task"}
 }

@@ -7,6 +7,10 @@
 
 > This snapshot distinguishes the merged main branch from open pull requests. An open PR is not part of main until it is merged.
 
+## Strategic Goal (not a task)
+
+**Strategic goal — a project-level objective, NOT a routine/task and NOT claimable:** [P0] AI Team Full Autonomy & Convergence — GitHub Issue #201, Milestone #1 "AI Team Autonomy & Convergence". It governs AC-1..AC-5: (AC-1) autonomous merge-gate (comment-verdict + squash, ADR-0002, green main/CI 3.11–3.13); (AC-2) critical tech debt to main — #165/#164/#172, flaky #90/#124 (N=5), #198/#199, recovery/reaping #157–#166/#178–#182; (AC-3) oversized/conflicting PRs #149/#171/#73 disposition/split; (AC-4) second GitHub identity + independent approve (SI-001); (AC-5) Termux/VPS on one green main with clean acceptance. Authoritative text: Issue #201.
+
 ## Live reconciliation — 2026-12-25T10:30:00Z (UTC+06)
 
 - `main` = `41af1785f75047152a3470befac28b4cea07f2c1` (PR #183 squash-merged 04:10:52Z), after #94. Working tree clean except pre-existing untracked `docs/audit/`.
