@@ -439,15 +439,24 @@ class CoordinationValidationTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
 
-    def test_handoff_exception_requires_deferred_by_and_keeps_file_owner(self):
-        def build(with_deferred):
+    def test_handoff_exception_requires_handoff_status_named_defaulter_and_task_binding(self):
+        def build(
+            *,
+            status: str = "review",
+            deferred_by: str | None = "GPT-1",
+            with_task_id: bool = True,
+            forbidden: bool = False,
+        ):
             state = valid_state()
             state["participants"] = ["GPT-1", "GPT-4", "GPT-8"]
             task = state["tasks"][0]
             task["id"] = "NIGHT-GPT8-TELEGRAM-PROGRESS-001"
             task["assignee"] = "GPT-8"
+            task["status"] = status
             task["allowed_scope"] = ["ai_team/progress_dashboard.py"]
-            task["forbidden_scope"] = []
+            task["forbidden_scope"] = (
+                ["ai_team/telegram_controller.py"] if forbidden else []
+            )
             state["ownership"].append({
                 "resource": "ai_team/progress_dashboard.py",
                 "owner": "GPT-8",
@@ -463,17 +472,47 @@ class CoordinationValidationTests(unittest.TestCase):
                 "status": "handoff_pending_transfer",
                 "reason": "Controller remains GPT-4-owned; GPT-8 must not edit it.",
             }
-            if with_deferred:
-                exception["deferred_by"] = "GPT-1"
+            if with_task_id:
+                exception["task_id"] = task["id"]
+            if deferred_by is not None:
+                exception["deferred_by"] = deferred_by
             add_pr(state, 71, "ai_team/telegram_controller.py", "GPT-4", [exception])
             return state
 
-        errors, _warnings = validate_state(build(True), now=NOW)
+        # A real handoff in review, bound to the task, with a named participant
+        # as defaulter: allowed_scope is waived, forbidden_scope stays enforced.
+        errors, warnings = validate_state(build(), now=NOW)
         self.assertEqual(errors, [])
+        self.assertTrue(
+            any("handoff_pending_transfer" in warning for warning in warnings),
+            warnings,
+        )
 
-        errors, _warnings = validate_state(build(False), now=NOW)
+        # Not in a handoff status: the exception is out-of-date and must not
+        # waive the scope (previously status "ready" was accepted).
+        errors, _warnings = validate_state(build(status="ready"), now=NOW)
         self.assertTrue(
             any("invalid or out-of-date ownership exception" in error for error in errors),
+            errors,
+        )
+
+        # Unknown defaulter, missing defaulter or missing task binding: invalid.
+        for kwargs in (
+            {"deferred_by": "GPT-999"},
+            {"deferred_by": None},
+            {"with_task_id": False},
+        ):
+            errors, _warnings = validate_state(build(**kwargs), now=NOW)
+            self.assertTrue(
+                any("invalid or out-of-date ownership exception" in error for error in errors),
+                (kwargs, errors),
+            )
+
+        # forbidden_scope is never waived by a handoff exception, even when
+        # allowed_scope is waived (the previous bypass).
+        errors, _warnings = validate_state(build(forbidden=True), now=NOW)
+        self.assertTrue(
+            any("forbidden_scope" in error for error in errors),
             errors,
         )
 

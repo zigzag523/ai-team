@@ -58,14 +58,31 @@ def _scope_matches(scope: object, path: str) -> bool:
     return scope == path
 
 
-def _valid_pr_scope_exception(number: int, path: str, exception: object, task: dict) -> bool:
-    """Accept only the repository's explicitly documented historical exceptions."""
-    if not isinstance(exception, dict):
-        return False
+HANDOFF_STATUSES = frozenset({"in_progress", "review"})
+
+
+def _evaluate_pr_scope_exception(
+    number: int,
+    path: str,
+    exception: object,
+    task: dict,
+    participants: set[str],
+) -> tuple[bool, bool]:
+    """Return (valid, waives_forbidden_scope) for a PR scope exception.
+
+    Legacy/frozen/historical exceptions are path- and task-specific and may
+    waive forbidden_scope because their reason documents the exact retained
+    diff. The generic handoff statuses waive allowed_scope only: they require
+    an actual in-progress/review handoff, an explicit binding to the linked
+    task and a defaulter that is a known participant. forbidden_scope is never
+    waived implicitly by a handoff exception.
+    """
+    if not isinstance(exception, dict) or not isinstance(task, dict):
+        return False, False
     status = exception.get("status")
     reason = exception.get("reason")
     if not isinstance(reason, str) or not reason.strip():
-        return False
+        return False, False
     legacy_paths = {
         25: {"ai_team/provider_platform.py", "tests/test_provider_platform_security.py"},
         26: {
@@ -78,26 +95,37 @@ def _valid_pr_scope_exception(number: int, path: str, exception: object, task: d
     }
     legacy_task_ids = {25: "PROVIDER-25-PORT", 26: "ROUTER-26-PORT"}
     if status == "legacy_pr_pending_port":
-        return (
+        valid = (
             number in legacy_paths
             and task.get("id") == legacy_task_ids[number]
             and task.get("status") == "blocked"
             and path in legacy_paths[number]
         )
+        return valid, valid
     if status == "frozen_pending_handoff":
-        return number == 43 and task.get("id") == "SKILLS-043" and path == ".codex/tools/ai_team_orchestrator.py"
+        valid = (
+            number == 43
+            and task.get("id") == "SKILLS-043"
+            and path == ".codex/tools/ai_team_orchestrator.py"
+        )
+        return valid, valid
     if status == "historical_handoff_review":
-        return (
+        valid = (
             number == 42
             and task.get("id") == "RECOVERY-042"
             and task.get("status") == "review"
             and path == ".codex/tools/ai_team_orchestrator.py"
         )
+        return valid, valid
     if status in ("handoff_pending_transfer", "integration_scope_deferred"):
-        # Documented handoff/transfer: the file keeps its unique owner and the
-        # declared owner must still match; only the task-scope check is waived.
-        return bool(str(exception.get("deferred_by", "")).strip())
-    return False
+        deferred_by = str(exception.get("deferred_by", "")).strip()
+        valid = (
+            task.get("status") in HANDOFF_STATUSES
+            and task.get("id") == exception.get("task_id")
+            and deferred_by in participants
+        )
+        return valid, False
+    return False, False
 
 
 def _declared_owner_for_path(path: str, ownership: list[dict]) -> str | None:
@@ -392,7 +420,9 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
                     if is_merged:
                         exception_valid = True
                     else:
-                        exception_valid = _valid_pr_scope_exception(number, path, exception, linked_task)
+                        exception_valid, waives_forbidden = _evaluate_pr_scope_exception(
+                            number, path, exception, linked_task, known_participants
+                        )
                         if exception is not None and not exception_valid:
                             errors.append(
                                 f"PR #{number}: {path} has an invalid or out-of-date ownership exception"
@@ -410,9 +440,9 @@ def validate_state(data: object, *, now: datetime | None = None) -> tuple[list[s
                             f"PR #{number}: changed file {path} is outside task "
                             f"{item.get('task_id')} allowed_scope"
                         )
-                    if not is_merged and in_forbidden_scope and not exception_valid:
+                    if not is_merged and in_forbidden_scope and not waives_forbidden:
                         errors.append(
-                            f"PR #{number}: changed file {path} matches task "
+                            f"PR #{number}: {path} matches task "
                             f"{item.get('task_id')} forbidden_scope"
                         )
                     if not is_merged and actual_owner and assignee and actual_owner != assignee and not exception_valid:
