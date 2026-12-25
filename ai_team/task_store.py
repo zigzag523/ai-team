@@ -16,6 +16,7 @@ SCHEMA_VERSION = 1
 MAX_TASK_CHARS = 50_000
 MAX_TASK_FILE_BYTES = 2 * 1024 * 1024
 MAX_HISTORY_EVENTS = 100
+MAX_STAGE_METRICS = 100
 TASK_ID_PATTERN = re.compile(r"^[a-f0-9]{10}$")
 TASK_STATUSES = frozenset({
     "created", "planning", "planned", "executing", "executed", "reviewing",
@@ -126,9 +127,39 @@ class TaskStore:
                     or (previous is not None and (not isinstance(previous, str) or previous not in TASK_STATUSES))
                     or not isinstance(event.get("at"), str)):
                 raise TaskCorruptError("В записи задачи повреждена история переходов.")
+        stage_metrics = value.get("stage_metrics", [])
+        if not isinstance(stage_metrics, list) or len(stage_metrics) > MAX_STAGE_METRICS:
+            raise TaskCorruptError("В записи задачи повреждены метрики этапов.")
+        for metric in stage_metrics:
+            if not isinstance(metric, dict):
+                raise TaskCorruptError("В записи задачи повреждены метрики этапов.")
+            stage, mode = metric.get("stage"), metric.get("mode")
+            outcome, duration = metric.get("outcome"), metric.get("duration_ms")
+            started_at, finished_at = metric.get("started_at"), metric.get("finished_at")
+            if (
+                not isinstance(stage, str) or stage not in {"plan", "execute", "review"}
+                or not isinstance(mode, str) or not 1 <= len(mode) <= 48
+                or not isinstance(outcome, str) or outcome not in {"success", "failed", "paused"}
+                or type(duration) is not int or not 0 <= duration <= 86_400_000
+                or not isinstance(started_at, str) or not 1 <= len(started_at) <= 64
+                or not isinstance(finished_at, str) or not 1 <= len(finished_at) <= 64
+            ):
+                raise TaskCorruptError("В записи задачи повреждены метрики этапов.")
+        clean_metrics = [
+            {
+                "stage": metric["stage"],
+                "mode": metric["mode"],
+                "started_at": metric["started_at"],
+                "finished_at": metric["finished_at"],
+                "duration_ms": metric["duration_ms"],
+                "outcome": metric["outcome"],
+            }
+            for metric in stage_metrics
+        ]
         result = dict(value)
         result["revision"] = revision
         result["history"] = list(history)
+        result["stage_metrics"] = clean_metrics
         return result
 
     def _read_path(self, path: Path, expected_id: str) -> dict[str, Any]:
@@ -260,7 +291,7 @@ class TaskStore:
             "baseline_paths": list(baseline_paths), "baseline_hashes": dict(baseline_hashes or {}),
             "planner_advice": "", "plan": "", "execution_report": "", "review_report": "",
             "after_hashes": {}, "allowed_paths": [], "unexpected_paths": [], "error": "",
-            "revision": 0, "history": [],
+            "revision": 0, "history": [], "stage_metrics": [],
         }
         self.save(item)
         return item
