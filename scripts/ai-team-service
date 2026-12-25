@@ -2,7 +2,7 @@
 # AI Team service control (AUTONOMY 3.0 + service-manager compatibility).
 #
 # Supervisor commands (AUTONOMY 3.0):
-#   scripts/ai-team-service {start|stop|restart|status|doctor|logs|run}
+#   scripts/ai-team-service {up|start|stop|restart|status|doctor|logs|run}
 #   scripts/ai-team-service check-supervisor   # диагностика Supervisor
 #   scripts/ai-team-service check-dispatcher   # диагностика Dispatcher/leases
 #   scripts/ai-team-service recover            # осиротевшие задачи -> interrupted
@@ -42,6 +42,7 @@ usage() {
 Usage: scripts/ai-team-service {command}
 
 Supervisor (AUTONOMY 3.0):
+  up                 запустить и проверить готовность (0 готово, 1 сбой, 3 нет маршрута)
   start              запустить Supervisor, Dispatcher и Telegram
   stop               штатно остановить все компоненты
   restart            остановить и запустить заново
@@ -65,7 +66,7 @@ case "$CMD" in
   install-autostart)
     exec "$PYTHON_BIN" -m ai_team.service --project-root "$TARGET_ROOT" "$CMD" "$@"
     ;;
-  start|stop|restart|status|doctor|logs|run|check-supervisor|check-dispatcher|recover)
+  up|start|stop|restart|status|doctor|logs|run|check-supervisor|check-dispatcher|recover)
     exec "$PYTHON_BIN" -m ai_team.supervisor --root "$TARGET_ROOT" "$CMD" "$@"
     ;;
   dispatcher)

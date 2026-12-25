@@ -356,12 +356,12 @@ if [ -f "$CONFIG_FILE" ] && [ ! -L "$CONFIG_FILE" ]; then
 fi
 AI_TEAM_ROOT="${AI_TEAM_ROOT:-$HOME/ai-team}"
 AI_TEAM_PROJECT_ROOT="${AI_TEAM_PROJECT_ROOT:-$HOME}"
-if [ ! -x "$AI_TEAM_ROOT/scripts/ai-team-service" ]; then
+if [ ! -f "$AI_TEAM_ROOT/scripts/ai-team-service" ]; then
   echo "AI Team service script not found: $AI_TEAM_ROOT/scripts/ai-team-service" >&2
   exit 1
 fi
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
-exec "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$AI_TEAM_PROJECT_ROOT" start
+exec sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$AI_TEAM_PROJECT_ROOT" start
 """
     fd, temp_name = _mkstemp(target_dir, ".boot-")
     try:

@@ -39,6 +39,7 @@ LEGACY_KEY_ENV = {
 _lock = threading.Lock()
 _env_loaded: bool = False
 _env_files_loaded: tuple[str, ...] = ()
+_env_signature: tuple[Any, ...] | None = None
 
 
 def env_file_candidates() -> list[Path]:
@@ -158,6 +159,18 @@ def save_env_value(name: str, value: str) -> str:
     return "saved"
 
 
+def _env_files_signature() -> tuple[Any, ...]:
+    """Cheap fingerprint of the existing key files; an edit changes it."""
+    signature: list[Any] = []
+    for path in env_file_candidates():
+        try:
+            info = path.stat()
+            signature.append((str(path), info.st_mtime_ns, info.st_size))
+        except OSError:
+            continue
+    return tuple(signature)
+
+
 def load_local_env(*, force: bool = False) -> list[str]:
     """Загрузить сохранённые ключи из .env-файлов в ``os.environ``.
 
@@ -167,9 +180,11 @@ def load_local_env(*, force: bool = False) -> list[str]:
     * повторный вызов ничего не делает (идемпотентность, потокобезопасность);
     * повреждённый/слишком большой файл пропускается, не роняя процесс.
     """
-    global _env_loaded, _env_files_loaded
+    global _env_loaded, _env_files_loaded, _env_signature
+    signature = _env_files_signature()
     with _lock:
-        if _env_loaded and not force:
+        # A long-running Dispatcher must notice a key saved after it started.
+        if _env_loaded and not force and set(signature) <= set(_env_signature or ()):
             return list(_env_files_loaded)
         loaded: list[str] = []
         for path in env_file_candidates():
@@ -196,6 +211,7 @@ def load_local_env(*, force: bool = False) -> list[str]:
                 loaded.append(str(path))
         _env_files_loaded = tuple(loaded)
         _env_loaded = True
+        _env_signature = signature
         return list(loaded)
 
 
@@ -342,6 +358,15 @@ def role_route_health(role: str) -> dict[str, Any]:
     return result
 
 
+def only_cooling_down(health: dict[str, Any]) -> bool:
+    """True when a role is set up correctly and only waits out a provider limit."""
+    missing = {(item["provider"], item["model"]) for item in health.get("key_missing") or []}
+    return not health.get("ready") and any(
+        (item["provider"], item["model"]) not in missing
+        for item in health.get("cooldown") or []
+    )
+
+
 def auth_error_recovered(role: str) -> bool:
     """Помогает ли текущая конфигурация снова после ошибки Auth/Config?
 
@@ -374,6 +399,7 @@ def preflight_report() -> dict[str, Any]:
         "key_names": [],
         "policy_ok": False,
         "policy_error": "",
+        "policy_missing": False,
         "router_ok": False,
         "roles": {},
         "paid_roles": [],
@@ -394,9 +420,13 @@ def preflight_report() -> dict[str, Any]:
         if isinstance(os.environ.get(name), str) and os.environ.get(name, "").strip()
     )
     try:
-        from ai_team.router_policy import load_policy
+        from ai_team.router_policy import load_policy, policy_path
         load_policy()
         report["policy_ok"] = True
+        report["policy_missing"] = not policy_path().is_file()
+        if report["policy_missing"]:
+            report["warnings"].append(
+                "бесплатные маршруты ещё не настроены: python llm_router.py setup-free")
     except Exception as exc:  # noqa: BLE001
         report["policy_error"] = f"{type(exc).__name__}: {exc}"
         report["errors"].append(f"AI Team policy: {report['policy_error']}")
@@ -447,7 +477,9 @@ def format_preflight(report: dict[str, Any] | None = None) -> list[str]:
     lines.append(
         "  заданные ключи: " + (", ".join(key_names) if key_names else "нет")
     )
-    if report.get("policy_ok"):
+    if report.get("policy_missing"):
+        lines.append("  policy: файла ещё нет (создаёт llm_router.py setup-free)")
+    elif report.get("policy_ok"):
         lines.append("  policy: прочитана")
     else:
         lines.append(f"  policy: ОШИБКА — {report.get('policy_error') or 'неизвестная'}")

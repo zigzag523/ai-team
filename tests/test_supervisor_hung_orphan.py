@@ -24,6 +24,7 @@ from typing import Callable
 
 from ai_team.dispatcher import Dispatcher
 from ai_team.leases import task_lock_busy
+from ai_team.supervision import pid_is_alive
 from ai_team.supervisor import DefaultLauncher, Supervisor, pid_identity, process_matches
 from ai_team.task_store import TaskStore
 
@@ -57,16 +58,6 @@ def _lock_holders(project: Path, task_id: str) -> list[int]:
         except OSError:
             pass
     return holders
-
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
 
 
 def _make_project(tmp_path: Path) -> tuple[Path, TaskStore, str]:
@@ -146,7 +137,7 @@ def test_hung_teardown_reaps_dispatcher_process_group(tmp_path, monkeypatch):
         assert not task_lock_busy(project, task_id), \
             "orphaned orchestrator still holds the task lock"
         if orchestrator_pid is not None:
-            assert _wait_for(lambda: not _pid_alive(orchestrator_pid), timeout=5.0), \
+            assert _wait_for(lambda: not pid_is_alive(orchestrator_pid), timeout=5.0), \
                 f"orphaned orchestrator {orchestrator_pid} survived the escalation"
 
         # Recovery: a fresh dispatcher must see a recoverable task, not "busy".

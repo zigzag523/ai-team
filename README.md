@@ -71,6 +71,8 @@ fallback. Как прогнать живой бесплатный сценари
 
 ## Установка и запуск в Termux (одной командой)
 
+Пошаговая инструкция для телефона (обновление, запуск, логи, возобновление): [TERMUX_QUICKSTART.md](TERMUX_QUICKSTART.md).
+
 ```bash
 pkg install git -y && git clone https://github.com/zigzag523/ai-team.git ~/ai-team && sh ~/ai-team/scripts/termux/setup.sh
 ```
@@ -81,7 +83,7 @@ pkg install git -y && git clone https://github.com/zigzag523/ai-team.git ~/ai-te
 sh ~/ai-team/scripts/termux/setup.sh
 ```
 
-Скрипт `scripts/termux/setup.sh` идемпотентен: проверяет/ставит пакеты Termux (`python`, `git`, `gh`), создаёт приватные каталоги `~/.config/ai-team` и `~/.local/state/ai-team` (`0700`), при отсутствии создаёт шаблон `.env` (`0600`) без перезаписи существующих секретов, выполняет офлайн `health_check`, при наличии Termux ставит автозапуск Termux:Boot и запускает Supervisor (Telegram + Dispatcher). Флаги: `--project-root DIR`, `--branch NAME`, `--with-tests`, `--no-pkg`, `--no-autostart`, `--no-start`.
+Скрипт `scripts/termux/setup.sh` идемпотентен: проверяет/ставит пакеты Termux (`python`, `git`, `gh`), создаёт приватные каталоги `~/.config/ai-team` и `~/.local/state/ai-team` (`0700`), при отсутствии создаёт шаблон `.env` (`0600`) без перезаписи существующих секретов, выполняет офлайн `health_check`, при наличии Termux ставит автозапуск Termux:Boot и запускает Supervisor (Dispatcher и Telegram-контроллер, если настроен). Флаги: `--project-root DIR`, `--branch NAME`, `--with-tests`, `--no-pkg`, `--no-autostart`, `--no-start`.
 
 Обычная установка берёт стабильную ветку репозитория по умолчанию (`main`). Репозиторий может быть приватным: перед `git clone` авторизуйся в GitHub или скачай исходники способом, доступным для твоего аккаунта.
 
@@ -129,7 +131,7 @@ python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py watch-all --hel
 
 ## Сервис (Telegram + dispatcher)
 
-Долгоживущие процессы управляются одной командой: `start`, `stop`, `restart`, `status`, `logs`, `doctor`, `install-autostart`. Защита от дублей, мягкая остановка, логи и автозапуск через Termux:Boot:
+Долгоживущие процессы управляются одной командой: `start`, `up` (запуск с проверкой готовности), `stop`, `restart`, `status`, `logs`, `doctor`, `install-autostart`. Защита от дублей, мягкая остановка, логи и автозапуск через Termux:Boot:
 
 ```bash
 cd /путь/к/ai-team
@@ -148,6 +150,13 @@ cd /путь/к/ai-team
     cp .env.example .env
     # заполнить только используемые переменные
     export ACME_API_KEY='...'
+
+Быстрая настройка: одна команда сохраняет ключ (скрытый ввод) и назначает
+бесплатные маршруты всем пяти ролям. Существующие маршруты не удаляются,
+платные не добавляются, сеть не используется:
+
+    python llm_router.py setup-free --key openrouter   # или gemini, groq
+    python llm_router.py setup-free                    # по уже сохранённым ключам
 
 Сохранённые ключи подхватываются автоматически и одинаково всеми
 компонентами (CLI, Supervisor, Dispatcher, Telegram): единый loader
@@ -185,6 +194,10 @@ cd /путь/к/ai-team
     python llm_router.py set-route --role reviewer --provider paid-acme --model acme-review
     python llm_router.py set-paid-role --role reviewer --allow
     python llm_router.py set-budget --usd 2.50
+
+Эти разрешения только делают платный маршрут допустимым. Оркестратор тратит деньги
+лишь в команде, запущенной с `AI_TEAM_ALLOW_PAID=1`; без этого исчерпанный бесплатный
+лимит ставит задачу на паузу. Фоновый сервис платные маршруты не использует никогда.
 
 При наличии verified pricing source можно задать цену модели; неизвестные характеристики и цены не придумываются. По умолчанию платный доступ отключён. Ошибки авторизации не повторяются бесконечно, 429/временные сбои учитываются cooldown, а paid timeout с неопределённым результатом не запускается повторно.
 

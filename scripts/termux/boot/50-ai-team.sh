@@ -25,10 +25,10 @@ LOG_FILE="${HOME}/.ai-team-boot.log"
   else
     echo "termux-wake-lock: not available (continuing without it)"
   fi
-  if [ -x "$AI_TEAM_ROOT/scripts/ai-team-service" ]; then
-    "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$AI_TEAM_PROJECT_ROOT" start
+  if [ -f "$AI_TEAM_ROOT/scripts/ai-team-service" ]; then
+    sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$AI_TEAM_PROJECT_ROOT" start
   else
-    echo "ERROR: $AI_TEAM_ROOT/scripts/ai-team-service not found or not executable"
+    echo "ERROR: $AI_TEAM_ROOT/scripts/ai-team-service not found"
     exit 1
   fi
 } >>"$LOG_FILE" 2>&1 || true

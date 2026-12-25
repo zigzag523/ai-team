@@ -213,6 +213,41 @@ def pid_is_alive(pid: Any) -> bool:
     return True
 
 
+def descendant_processes(pid: int) -> list[tuple[int, str | None]]:
+    """Return ``(pid, identity)`` for every live descendant of *pid*.
+
+    Uses ``/proc`` only, which Termux can read for its own processes. The
+    identity (kernel start time) lets a caller signal these processes later
+    without ever hitting a recycled PID.
+    """
+    children: dict[int, list[int]] = {}
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        closing = stat_text.rfind(")")
+        fields = stat_text[closing + 2:].split() if closing >= 0 else []
+        if len(fields) < 2 or fields[0] == "Z" or not fields[1].isdigit():
+            continue
+        children.setdefault(int(fields[1]), []).append(int(entry.name))
+    found: list[tuple[int, str | None]] = []
+    pending, seen = [pid], {pid}
+    while pending:
+        for child in children.get(pending.pop(), []):
+            if child not in seen:
+                seen.add(child)
+                pending.append(child)
+                found.append((child, pid_identity(child)))
+    return found
+
+
 def pid_identity(pid: int) -> str | None:
     """Return the kernel process start identity (Linux /proc starttime).
 
@@ -587,6 +622,10 @@ def collect_autonomy_status(root: Path, now: float | None = None) -> dict[str, A
         needs_attention = status in {"intervention_required", "waiting_budget"} or (
             desired == "running" and status == "running" and not alive
         )
+        # An optional Telegram that was never configured is a valid local
+        # setup, not an intervention. A misconfigured one is still flagged.
+        if name == "telegram" and status == "not_configured":
+            needs_attention = False
         intervention = intervention or needs_attention
         if alive:
             active_processes += 1

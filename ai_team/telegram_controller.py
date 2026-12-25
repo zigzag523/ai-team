@@ -3631,6 +3631,9 @@ class Controller:
                 if item.get("status") not in TASK_CANCELLABLE_STATUSES:
                     raise RuntimeError("Нельзя отменить задачу: статус изменился или уже завершён.")
                 item["status"] = "cancelled"
+                # Cancel is final: a leftover pause request must not make the
+                # task look paused later.
+                item["pause_requested"] = False
                 item["error"] = "Отменена владельцем через Telegram."
                 store.save(item)
         except OSError as exc:

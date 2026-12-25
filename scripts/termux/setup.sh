@@ -160,9 +160,14 @@ PYTHON="$PYTHON_BIN" sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "
 
 if [ "$DO_START" -eq 1 ]; then
   echo "== Starting AI TEAM Supervisor =="
-  PYTHON="$PYTHON_BIN" sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$PROJECT_ROOT" start
-  PYTHON="$PYTHON_BIN" sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$PROJECT_ROOT" status || true
+  UP_CODE=0
+  PYTHON="$PYTHON_BIN" sh "$AI_TEAM_ROOT/scripts/ai-team-service" --project-root "$PROJECT_ROOT" up || UP_CODE=$?
+  # 3 = running, but free routes still need the owner's setup: not an install failure.
+  if [ "$UP_CODE" -ne 0 ] && [ "$UP_CODE" -ne 3 ]; then
+    echo "[FAIL] AI TEAM did not start correctly; see the output above." >&2
+    exit "$UP_CODE"
+  fi
 else
   echo "[OK] Setup completed (--no-start). Start later with:"
-  echo "  sh \"$AI_TEAM_ROOT/scripts/ai-team-service\" --project-root \"$PROJECT_ROOT\" start"
+  echo "  sh \"$AI_TEAM_ROOT/scripts/ai-team-service\" --project-root \"$PROJECT_ROOT\" up"
 fi

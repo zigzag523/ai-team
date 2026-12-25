@@ -7,16 +7,35 @@ import sys
 import types
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 MODULE = Path(__file__).resolve().parents[1] / ".codex/tools/ai_team_orchestrator.py"
 spec = importlib.util.spec_from_file_location("ai_team_orchestrator", MODULE)
 team = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
 spec.loader.exec_module(team)
+
+
+class _TimeProxy:
+    """Clock seen only by the orchestrator module.
+
+    Patching ``time.sleep`` globally also counts the polling sleeps inside
+    ``subprocess`` and made these tests fail at random (#90).
+    """
+
+    def __init__(self, now=None):
+        self.sleep = Mock()
+        self._now = now
+
+    def time(self):
+        return time.time() if self._now is None else self._now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
 
 
 class OrchestratorTests(unittest.TestCase):
@@ -365,12 +384,12 @@ class OrchestratorTests(unittest.TestCase):
                 with patch("ai_team.router_policy.approved_routes", return_value=[]) as routes, \
                      patch("ai_team.router_cooldowns.route_retry_at") as cooldown, \
                      patch.object(team, "resume_task") as resume, \
-                     patch.object(team.time, "sleep") as sleep:
+                     patch.object(team, "time", _TimeProxy()) as clock:
                     self.assertEqual(team.watch_task(args), 2)
                     routes.assert_called_once_with(role)
                     cooldown.assert_not_called()
                     resume.assert_not_called()
-                    sleep.assert_not_called()
+                    clock.sleep.assert_not_called()
                 self.assertEqual(store.load(item["id"])["status"], "router_paused")
 
                 def finish(_args):
@@ -419,11 +438,10 @@ class OrchestratorTests(unittest.TestCase):
 
             with patch("ai_team.router_policy.approved_routes", return_value=[route]), \
                  patch("ai_team.router_cooldowns.route_retry_at", side_effect=[1060, None]), \
-                 patch.object(team.time, "time", return_value=1000), \
-                 patch.object(team.time, "sleep") as sleep, \
+                 patch.object(team, "time", _TimeProxy(now=1000)) as clock, \
                  patch.object(team, "resume_task", side_effect=finish) as resume:
                 self.assertEqual(team.watch_task(args), 0)
-                sleep.assert_called_once_with(62.0)
+                clock.sleep.assert_called_once_with(62.0)
                 resume.assert_called_once()
                 self.assertEqual(store.load(item["id"])["status"], "reviewed")
 

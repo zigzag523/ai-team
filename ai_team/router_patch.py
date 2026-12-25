@@ -180,6 +180,10 @@ def _parse_patch(patch_text: str, allowed_paths: list[str], baseline_paths: list
 
 
 def _run_git_apply(stage_root: Path, patch_text: str, check_only: bool) -> None:
+    # The Router strips model replies, and Git calls a patch without its final
+    # newline corrupt: every otherwise valid proposal would be rejected.
+    if not patch_text.endswith("\n"):
+        patch_text += "\n"
     args = ["git", "apply", "--whitespace=nowarn"]
     if check_only:
         args.append("--check")

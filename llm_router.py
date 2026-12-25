@@ -2493,6 +2493,11 @@ def main() -> int:
     audit = sub.add_parser("audit-log", help="показать последние локальные изменения маршрутов")
     audit.add_argument("--limit", type=int, default=20)
     sub.add_parser("diagnose", help="локально проверить policy, маршруты и наличие ключей без API-запросов")
+    setup_free = sub.add_parser(
+        "setup-free", help="настроить бесплатные маршруты всех ролей по сохранённым ключам, без сети")
+    setup_free.add_argument(
+        "--key", choices=("gemini", "groq", "openrouter"),
+        help="сначала скрыто ввести и сохранить ключ этого провайдера")
     sub.add_parser("sync-routes", help="синхронизировать router.json с бесплатной policy по всем пять ролям")
     sub.add_parser("check-gemini", help="реальная проверка доступа Gemini API бесплатным GET /models (без генераций)")
     allow = sub.add_parser("allow-route", help="подтвердить бесплатную пару в ai-team-policy.json (валидный писатель policy)")
@@ -2649,7 +2654,23 @@ def main() -> int:
         )
         print(f"Провайдер {item['id']} зарегистрирован. Секрет хранится вне каталога: {item['api_key_env']}.")
         return 0
+    if args.cmd == "configure-provider" and args.provider in PROVIDERS:
+        # Built-in providers are not in the editable catalogue: only their key
+        # can be set. Check this before asking for a secret.
+        expected = PROVIDERS[args.provider]["key"]
+        extra = (args.label, args.base_url, args.protocol, args.billing_type)
+        if (not args.set_api_key or args.allow_paid or args.disallow_paid
+                or any(value is not None for value in extra)
+                or args.api_key_env not in (None, expected)):
+            print(f"Встроенный провайдер {args.provider}: можно задать только ключ "
+                  f"{expected} (--set-api-key).")
+            return 1
+        from ai_team.free_setup import run_setup
+        return run_setup(args.provider)
     if args.cmd == "configure-provider":
+        if args.provider not in ProviderRegistry(keys=available_keys()).provider_ids:
+            print(f"Неизвестный провайдер: {args.provider}. Сначала зарегистрируй его: add-provider.")
+            return 1
         if args.set_api_key:
             import getpass as _getpass
             if not args.api_key_env:
@@ -2812,6 +2833,9 @@ def main() -> int:
         print("Аудит хранится локально; ключи и промпты не записываются.")
         return 0
     if args.cmd == "diagnose": return diagnose()
+    if args.cmd == "setup-free":
+        from ai_team.free_setup import run_setup
+        return run_setup(args.key)
     if args.cmd == "sync-routes":
         from ai_team.router_policy import RouterPolicyError
         try:

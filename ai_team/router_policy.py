@@ -138,6 +138,11 @@ def approved_routes(role: str, path: Path | None = None) -> list[dict[str, str]]
     return [dict(route) for route in routes]
 
 
+def paid_consent_given() -> bool:
+    """Explicit paid consent for the current command; off unless exactly ``1``."""
+    return os.environ.get("AI_TEAM_ALLOW_PAID", "").strip() == "1"
+
+
 def approved_paid_routes(role: str, config: dict[str, Any] | None = None) -> list[dict[str, str]]:
     """Paid models require provider-level and role-level owner approval."""
     if role not in {"general", "planner", "coder", "reviewer", "tester"}:

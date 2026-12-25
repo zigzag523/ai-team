@@ -40,7 +40,9 @@ from ai_team.supervision import (  # noqa: E402
     DuplicateInstanceError,
     SupervisionError,
     collect_autonomy_status,
+    descendant_processes,
     iso_from_ts,
+    process_matches,
     release_lock,
     supervision_dir,
     try_lock,
@@ -501,9 +503,25 @@ class Dispatcher:
                 }.get(status, "unknown")
                 fresh["status"] = "interrupted"
                 fresh["interrupted_stage"] = stage
-                paths = orchestrator.git_status_paths(self.root)
+                # The snapshot must describe the tree the stage worked in: an
+                # isolated task writes to its own worktree, and resume compares
+                # the snapshot with that worktree, not with the project root.
+                workspace = self.root
+                if fresh.get("worktree") is not None or (
+                        fresh.get("isolate") is True and stage in {"execute", "review"}):
+                    try:
+                        workspace, resolved = orchestrator.resolve_task_workspace(
+                            self.root, self.store, fresh)
+                    except RuntimeError as exc:
+                        print(f"Диспетчер: worktree задачи {task_id} не подтверждён: {exc}")
+                        self._flag_intervention(fresh, reason="worktree")
+                        return "busy", fresh
+                    resolved["status"] = "interrupted"
+                    resolved["interrupted_stage"] = stage
+                    fresh = resolved
+                paths = orchestrator.git_status_paths(workspace)
                 fresh["recovery_paths"] = paths
-                fresh["recovery_hashes"] = orchestrator.hash_dirty_paths(self.root, paths)
+                fresh["recovery_hashes"] = orchestrator.hash_dirty_paths(workspace, paths)
                 fresh["error"] = (
                     "Диспетчер обнаружил осиротевший этап (worker-процесс завершился). "
                     "Перед продолжением проверяются Git-состояние и завершённость этапа.")
@@ -516,9 +534,16 @@ class Dispatcher:
     # -- execution ------------------------------------------------------------
 
     def _default_runner(self, args: list[str], timeout: float) -> int:
+        try:
+            from ai_team.config_health import load_local_env
+            load_local_env()
+        except Exception:  # noqa: BLE001 — a key-file problem must not stop the queue
+            pass
         env = dict(os.environ)
         existing = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = str(_TEAM_ROOT) + (os.pathsep + existing if existing else "")
+        # Unattended work is free-only, whatever the parent shell exported.
+        env["AI_TEAM_ALLOW_PAID"] = "0"
         log_path = supervision_dir(self.root) / "dispatcher-child.log"
         log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
@@ -565,19 +590,42 @@ class Dispatcher:
         if child is None or child.poll() is not None:
             self._child = None
             return
+        # The orchestrator starts Codex and checks as its own children. They
+        # must stop with it, otherwise they keep writing the task worktree
+        # after the dispatcher has already recorded a recovery snapshot.
+        # The tree stays in the dispatcher's process group on purpose: the
+        # Supervisor reaps that whole group if the dispatcher itself hangs.
+        tree = descendant_processes(child.pid)
         try:
             child.terminate()
         except OSError:
             pass
+        self._signal_processes(tree, signal.SIGTERM)
         try:
             child.wait(timeout=10)
         except subprocess.TimeoutExpired:
+            tree = list({*tree, *descendant_processes(child.pid)})
             try:
                 child.kill()
                 child.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
                 pass
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and any(
+                process_matches(pid, identity) for pid, identity in tree):
+            time.sleep(0.05)
+        self._signal_processes(tree, signal.SIGKILL)
         self._child = None
+
+    @staticmethod
+    def _signal_processes(tree: list[tuple[int, str | None]], signum: int) -> None:
+        for pid, identity in tree:
+            # Identity check: never signal a recycled PID.
+            if identity is not None and process_matches(pid, identity):
+                try:
+                    os.kill(pid, signum)
+                except OSError:
+                    pass
 
     def _execute(self, item: dict[str, Any], decision: Decision,
                  now: float) -> int | None:

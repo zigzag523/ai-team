@@ -762,7 +762,10 @@ def _router_generate_ex(
         router_error_record, safe_error_summary,
     )
     from ai_team.router_diagnostics import normalize_error as normalize_router_diagnostic
-    from ai_team.router_policy import approved_routes_for_role, restrict_router_config
+    from ai_team.router_policy import (
+        RouterPolicyError, approved_routes_for_role, confirmed_free_route,
+        paid_consent_given, restrict_router_config,
+    )
     from llm_router import ModelRouter, load_config
 
     failure_diagnostics: list[dict[str, Any]] = []
@@ -825,7 +828,21 @@ def _router_generate_ex(
     try:
         base_config = load_config()
         allowed = approved_routes_for_role(role, base_config)
-        role_paid_enabled = role in base_config.get("paid_roles", [])
+        # Role membership only makes a paid route eligible. Spending needs the
+        # caller's explicit consent for this command; otherwise a free route
+        # hitting its limit would silently continue on a paid provider.
+        role_paid_enabled = (
+            role in base_config.get("paid_roles", []) and paid_consent_given()
+        )
+        if not role_paid_enabled:
+            allowed = [route for route in allowed
+                       if confirmed_free_route(route["provider"], route["model"])]
+            if not allowed:
+                raise RouterPolicyError(
+                    f"Для роли {role} нет бесплатного маршрута, а платный не разрешён для "
+                    "этой команды. Настрой бесплатный маршрут; для осознанного платного "
+                    "запуска задай AI_TEAM_ALLOW_PAID=1."
+                )
         config = restrict_router_config(
             base_config, role, allowed, allow_paid=role_paid_enabled,
         )
@@ -3153,6 +3170,8 @@ def resume_task(args: argparse.Namespace) -> int:
     store = TaskStore(root)
     with task_lock(root, args.id), worker_slot(root, args.id, "resume"):
         item = store.load(args.id)
+        if item.get("status") == "cancelled":
+            raise RuntimeError("Задача отменена; продолжить её нельзя. Создай новую задачу.")
         if item.get("pause_requested"):
             if item.get("status") in {"planning", "executing", "reviewing"}:
                 raise RuntimeError(
