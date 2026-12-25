@@ -73,7 +73,7 @@ Scope (branch `executor-1/e1-2026-12-25-161-f05-minimal`, coordination/** + `tes
 
 Size/scope: 10 files, +417/−34 at `b576c35` — under ADR-0002 (≤800 changed lines, ≤20 files); the PR #183 registration commit adds ~60 lines (state.json + docs), still under the gate; no `ai_team/**` sources touched.
 
-**PR #183 registration (follow-up commit, 2026-12-25T03:55Z):** registers PR #183 in `state.json` (NIGHT prs `[46, 99, 108, 183]`, open-PR inventory 16, PR record head `b576c35` with `last_verified_snapshot`/self-record lag). The PR head advances with this commit; re-fetch before merge/scope-check. Re-ran validator 0 errors/8 warnings, coordination tests 35 passed, full suite 1177/433.
+**PR #183 registration (follow-up commit, 2026-12-25T03:55Z):** registers PR #183 in `state.json` (NIGHT prs `[46, 99, 108, 183]`, open-PR inventory 16, PR record head `b576c35` with `last_verified_snapshot`/self-record lag). NIGHT-GPT1-COORD-001 status set to `review` (not done) per PROTOCOL, awaiting PR #183 review; full refresh follow-up pending. The PR head advances with this commit; re-fetch before merge/scope-check. Re-ran validator 0 errors/8 warnings, coordination tests 35 passed, full suite 1177/433.
 
 Checks run on the exact branch head:
 - `python -m coordination.validate` → 0 errors / 8 documented warnings (legacy/handoff exceptions only).

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-25T03:45:32Z",
+  "updated_at": "2026-12-25T03:47:52Z",
   "main": {
     "ref": "main",
     "sha": "595f2bbf62432545a3ba5d1be302131f61b2b3c0",
@@ -719,7 +719,7 @@
       "title": "Coordination Hub — restore unified Task Registry and ownership for PR #46–73 (split 2026-12-25)",
       "priority": "P0",
       "assignee": "GPT-1",
-      "status": "done",
+      "status": "review",
       "expected_result": "Refresh live main/PR #46–#73 metadata; repair state.json/TASKS.md/STATUS/OWNERSHIP/LOG/DECISIONS; register all six NIGHT task IDs; add validator rules and deterministic regression tests; update PR #46 without merging; provide a dependency map and safe integration order for GPT-2.",
       "allowed_scope": [
         "coordination/**",
@@ -751,7 +751,7 @@
       "commit": "faa167247b85f79bfa8321d3e5fc4abf346b0e2b",
       "updated_at": "2026-12-25T03:42:40Z",
       "lock": null,
-      "notes": "Claim request 8000478553 in Hub #45 matches live main 7c800d5a and PR #46 head ddb1cfa. GPT-1 confirms the exclusive coordination scope. Actual model: Solar Mini 4.5 FREE (upstage/solar-mini-4-5:free); no DeepSeek/paid fallback. GitHub Actions BLOCKED/UNAVAILABLE (billing). CLOSE 2026-12-25T03:50Z: split per GPT-2 disposition (PR #171 review) — minimal F-05 slice records TASK-CONTROL-S1-131 and open PRs #99/#108/#148/#149; the full registry/docs refresh is the follow-up PR. #99 superseded by #108, both recorded open/superseded. Expired lock closed.",
+      "notes": "Claim request 8000478553 in Hub #45 matches live main 7c800d5a and PR #46 head ddb1cfa. GPT-1 confirms the exclusive coordination scope. Actual model: Solar Mini 4.5 FREE (upstage/solar-mini-4-5:free); no DeepSeek/paid fallback. GitHub Actions BLOCKED/UNAVAILABLE (billing). CLOSE 2026-12-25T03:50Z: split per GPT-2 disposition (PR #171 review) — minimal F-05 slice records TASK-CONTROL-S1-131 and open PRs #99/#108/#148/#149; the full registry/docs refresh is the follow-up PR. #99 superseded by #108, both recorded open/superseded. Expired lock closed. STATUS review 2026-12-25T04:00Z: minimal slice PR #183 opened and locally validated; awaiting GPT-2/merge-gate review; full refresh follow-up pending. Not done.",
       "branch_url": "https://github.com/zigzag523/ai-team/tree/fix/coordination-hub-registry"
     },
     {

@@ -321,7 +321,7 @@ These records are canonical in `state.json`; this page is the human-readable boa
 
 ### NIGHT-GPT1-COORD-001 — Coordination Hub — restore unified Task Registry and ownership for PR #46–73
 
-- **Priority / assignee / status:** P0 / GPT-1 / `done`
+- **Priority / assignee / status:** P0 / GPT-1 / `review`
 - **Expected result:** Refresh live main/PR #46–#73 metadata; repair state.json/TASKS.md/STATUS/OWNERSHIP/LOG/DECISIONS; register all six NIGHT task IDs; add validator rules and deterministic regression tests; update PR #46 without merging; provide a dependency map and safe integration order for GPT-2.
 - **Allowed scope:** `coordination/**`, `AGENTS.md`, `tests/test_coordination.py`
 - **Forbidden scope:** `llm_router.py`, `ai_team/provider_platform.py`, `ai_team/dispatcher.py`, `.codex/tools/ai_team_orchestrator.py`, `tests/test_ai_team_orchestrator.py`, `tests/test_autonomy3_dispatcher.py`, `tests/test_free_router_guardrails.py`, `tests/test_skills.py`, `skills/**`, `scripts/termux/**`, `scripts/health_check.py`, `ai_team/agent_result.py`
