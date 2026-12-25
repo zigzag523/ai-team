@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "repo": "zigzag523/ai-team",
-  "updated_at": "2026-12-25T00:55:00Z",
+  "updated_at": "2026-12-25T02:25:00Z",
   "main": {
     "ref": "main",
-    "sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
-    "url": "https://github.com/zigzag523/ai-team/commit/306faf54b41a181bf878b5e6d23962b2292fa5c1",
-    "checked_at": "2026-12-25T00:55:00Z"
+    "sha": "595f2bbf62432545a3ba5d1be302131f61b2b3c0",
+    "url": "https://github.com/zigzag523/ai-team/commit/595f2bbf62432545a3ba5d1be302131f61b2b3c0",
+    "checked_at": "2026-12-25T02:25:00Z"
   },
   "coordination_hub": {
     "issue": 45,
@@ -1467,8 +1467,8 @@
       "title": "Execution Guard S1 — strict single full-digest verdict",
       "priority": "P1",
       "assignee": "EXECUTION-PLANNER",
-      "status": "review",
-      "expected_result": "Strict single snapshot-bound verdict enforcement in ai_team/execution_guard.py with regression tests; PR #102 reviewed and merge-eligible.",
+      "status": "done",
+      "expected_result": "Strict single snapshot-bound verdict enforcement in ai_team/execution_guard.py with regression tests; PR #102 reviewed and merged.",
       "allowed_scope": [
         "ai_team/execution_guard.py",
         "tests/test_execution_guard.py"
@@ -1480,17 +1480,17 @@
       "prs": [
         102
       ],
-      "updated_at": "2026-12-25T00:55:00Z",
+      "updated_at": "2026-12-25T02:25:00Z",
       "lock": null,
-      "notes": "Implements #125. PR #102 head 083754ad, +97/-5, 2 files, independently verified (8/8 focused, 1097 full on head). Awaiting merge-gate/GPT-2."
+      "notes": "Implements #125. PR #102 head 083754ad, +97/−5, 2 files, independently verified (8/8 focused, 1097/235 full). MERGED 2026-12-25T02:02:43Z as 30cfee8f (squash)."
     },
     {
       "id": "TASK-STORE-104",
       "title": "Task store baseline immutability",
       "priority": "P1",
       "assignee": "EXECUTION-PLANNER",
-      "status": "review",
-      "expected_result": "Task-store baseline immutability fix with regression tests; PR #104 reviewed and merge-eligible.",
+      "status": "done",
+      "expected_result": "Task-store baseline immutability fix with regression tests; PR #104 reviewed and merged.",
       "allowed_scope": [
         "ai_team/task_store.py",
         "tests/test_task_store.py"
@@ -1502,17 +1502,17 @@
       "prs": [
         104
       ],
-      "updated_at": "2026-12-25T00:55:00Z",
+      "updated_at": "2026-12-25T02:25:00Z",
       "lock": null,
-      "notes": "Implements the task-store immutability defect. PR #104 head 04e0d8ea, +44/-10, 2 files; merge-safe on main per merge simulation."
+      "notes": "Implements the task-store immutability defect. PR #104 head 04e0d8ea, +44/−10, 2 files; merge-safe on main per merge simulation; concurrency tests preserved. MERGED 2026-12-25T02:03:51Z as fe4cb8af (squash)."
     },
     {
       "id": "PROJECT-REGISTRY-117",
       "title": "Project registry lost updates under concurrent writers",
       "priority": "P1",
       "assignee": "EXECUTION-PLANNER",
-      "status": "review",
-      "expected_result": "Fix project_registry lost updates with regression tests; PR #119 reviewed and merge-eligible.",
+      "status": "done",
+      "expected_result": "Fix project_registry lost updates with regression tests; PR #119 reviewed and merged.",
       "allowed_scope": [
         "ai_team/project_registry.py",
         "tests/test_project_registry.py"
@@ -1524,17 +1524,17 @@
       "prs": [
         119
       ],
-      "updated_at": "2026-12-25T00:55:00Z",
+      "updated_at": "2026-12-25T02:25:00Z",
       "lock": null,
-      "notes": "Implements #117. PR #119 head bfd74646, +149/-66, 2 files; merge-safe; concurrency tests preserved."
+      "notes": "Implements #117. PR #119 head bfd74646, +149/−66, 2 files; merge-safe; concurrency tests preserved. MERGED 2026-12-25T02:06:23Z as 6a5edc44 (squash)."
     },
     {
       "id": "DOCS-MODEL-CLEAN-118",
       "title": "Routines model documentation cleanup",
       "priority": "P1",
       "assignee": "GPT-2",
-      "status": "review",
-      "expected_result": "Documentation cleanup (GLOSSARY/ADR-0002..0004) consistent with current model/routine layout; PR #118 reviewed.",
+      "status": "done",
+      "expected_result": "Documentation cleanup (GLOSSARY/ADR-0002..0004) consistent with current model/routine layout; PR #118 reviewed and merged.",
       "allowed_scope": [
         "GLOSSARY.md",
         "docs/adr/0002-merge-gate-policy.md",
@@ -1548,17 +1548,17 @@
       "prs": [
         118
       ],
-      "updated_at": "2026-12-25T00:55:00Z",
+      "updated_at": "2026-12-25T02:25:00Z",
       "lock": null,
-      "notes": "Docs-only PR #118 head f17bf2d3, +90/-0, 4 files; no source/ownership impact."
+      "notes": "Docs-only PR #118 head f17bf2d3, +90/−0, 4 files; no source/ownership impact. MERGED 2026-12-25T02:06:32Z as 2b8222c4 (squash)."
     },
     {
       "id": "TASK-STATUS-S1-128",
       "title": "Task Recovery S1 — single task status dictionary, additive",
       "priority": "P1",
       "assignee": "EXECUTION-PLANNER",
-      "status": "review",
-      "expected_result": "Additive single task-status dictionary with regression tests; PR #142 reviewed and merge-eligible.",
+      "status": "done",
+      "expected_result": "Additive single task-status dictionary with regression tests; PR #142 reviewed and merged.",
       "allowed_scope": [
         "ai_team/task_status.py",
         "tests/test_task_status.py"
@@ -1570,9 +1570,9 @@
       "prs": [
         142
       ],
-      "updated_at": "2026-12-25T00:55:00Z",
+      "updated_at": "2026-12-25T02:25:00Z",
       "lock": null,
-      "notes": "Implements #128. PR #142 head f735c821, +446/-0, 2 files; independently verified."
+      "notes": "Implements #128. PR #142 head f735c821, +446/−0, 2 files; independently verified. MERGED 2026-12-25T01:59:07Z as 2aa8b779 (squash, closes #128)."
     },
     {
       "id": "TASK-CONTROL-S1-131",
@@ -1602,8 +1602,8 @@
       "title": "Supervisor hung-teardown orphan fix",
       "priority": "P1",
       "assignee": "EXECUTION-PLANNER",
-      "status": "review",
-      "expected_result": "Scoped group teardown for hung supervisor children with regression test; PR #150 reviewed; crash residual #158 remains separate.",
+      "status": "done",
+      "expected_result": "Scoped group teardown for hung supervisor children with regression test; PR #150 reviewed and merged; crash residual #158 remains separate.",
       "allowed_scope": [
         "ai_team/supervisor.py",
         "tests/test_supervisor_hung_orphan.py"
@@ -1615,17 +1615,17 @@
       "prs": [
         150
       ],
-      "updated_at": "2026-12-25T00:55:00Z",
+      "updated_at": "2026-12-25T02:25:00Z",
       "lock": null,
-      "notes": "Implements #147. PR #150 head b36da0c (+282/-18, 2 files); hang-only fix, not the SIGKILL/crash residual (#158)."
+      "notes": "Implements #147. PR #150 head b36da0c, +282/−18, 2 files; hang-only fix, not the SIGKILL/crash residual (#158). MERGED 2026-12-25T01:58:57Z as a06b4537 (squash)."
     },
     {
       "id": "ROUTE-READINESS-139",
       "title": "Capability readiness must reject connection_state=unavailable",
       "priority": "P1",
       "assignee": "GPT-3",
-      "status": "review",
-      "expected_result": "Fail-closed readiness/probe handling for connection_state=unavailable with regression tests; PR #151 reviewed and merge-eligible.",
+      "status": "done",
+      "expected_result": "Fail-closed readiness/probe handling for connection_state=unavailable with regression tests; PR #151 reviewed and merged.",
       "allowed_scope": [
         "ai_team/route_readiness.py",
         "tests/test_route_readiness.py"
@@ -1637,9 +1637,9 @@
       "prs": [
         151
       ],
-      "updated_at": "2026-12-25T00:55:00Z",
+      "updated_at": "2026-12-25T02:25:00Z",
       "lock": null,
-      "notes": "Implements #139. PR #151 head f03dce99 (+434/-4, 2 files); full suite 1101/235 clean on exact head."
+      "notes": "Implements #139. PR #151 head f03dce99, +434/−4, 2 files; full suite 1101/235 clean on exact head. MERGED 2026-12-25T01:50:34Z as 567d1925 (squash, closes #139)."
     },
     {
       "id": "SECRET-SCAN-145",
@@ -1668,8 +1668,8 @@
       "title": "Pre-dispatch slice: reject unavailable before selection/dispatch; positive not_sent release",
       "priority": "P1",
       "assignee": "GPT-3",
-      "status": "review",
-      "expected_result": "Fail-closed pre-dispatch connection_state handling and explicit not_sent reservation release with regression tests; PR #156 reviewed.",
+      "status": "done",
+      "expected_result": "Fail-closed pre-dispatch connection_state handling and explicit not_sent reservation release with regression tests; PR #156 reviewed and merged.",
       "allowed_scope": [
         "ai_team/provider_platform.py",
         "ai_team/router_budget.py",
@@ -1683,17 +1683,17 @@
       "prs": [
         156
       ],
-      "updated_at": "2026-12-25T00:55:00Z",
+      "updated_at": "2026-12-25T02:25:00Z",
       "lock": null,
-      "notes": "Implements #144. PR #156 head a4eb86c (+423/-16, 4 files); focused 13 passed, full 1100/232 with known #90 flakes deselected."
+      "notes": "Implements #144. PR #156 head a4eb86c, +423/−16, 4 files; focused 13 passed, full 1100/232 with known #90 flakes deselected. MERGED 2026-12-25T01:48:42Z as c4817b6a (squash, closes #144)."
     },
     {
       "id": "FREE-FAILCLOSED-168",
       "title": "approved_routes_for_role: fail closed on invalid free policy",
       "priority": "P1",
       "assignee": "GPT-3",
-      "status": "review",
-      "expected_result": "Fail-closed invalid/missing/corrupt free policy while keeping valid empty + paid combination; PR #170 reviewed.",
+      "status": "done",
+      "expected_result": "Fail-closed invalid/missing/corrupt free policy while keeping valid empty + paid combination; PR #170 reviewed and merged.",
       "allowed_scope": [
         "ai_team/router_policy.py",
         "tests/test_router_policy_free_failclosed.py"
@@ -1705,9 +1705,9 @@
       "prs": [
         170
       ],
-      "updated_at": "2026-12-25T00:55:00Z",
+      "updated_at": "2026-12-25T02:25:00Z",
       "lock": null,
-      "notes": "Implements #168. PR #170 head 84982b3 (+226/-10, 3 files). Includes GPT-4-owned tests/test_universal_router.py via integration_scope_deferred exception (owner unchanged). TOCTOU fix 84982b3 verified by executor-2 follow-up."
+      "notes": "Implements #168. PR #170 head 84982b3, +226/−10, 3 files. Includes GPT-4-owned tests/test_universal_router.py via integration_scope_deferred exception (owner unchanged). TOCTOU fix 84982b3 verified by executor-2 follow-up. MERGED 2026-12-25T01:46:30Z as c59d7d53 (squash, closes #168)."
     },
     {
       "id": "HISTORY-100",
@@ -3027,10 +3027,10 @@
       "state": "open",
       "merged": false,
       "base": "main",
-      "base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
+      "base_sha": "2b8222c48f79a745f6cf0d1b29bdeca7db898eb5",
       "head": "executor-1/e1-2026-12-25-161-coord-registry",
-      "head_sha": "89357bc7114a42adc4acc609f32794a145eb4113",
-      "head_sha_checked_at": "2026-12-25T01:30:00Z",
+      "head_sha": "077ac69a5d2d7bd29efe6db810a3189aa75efea2",
+      "head_sha_checked_at": "2026-12-25T02:25:00Z",
       "head_sha_semantics": "live_head",
       "changed_files": [
         "coordination/DECISIONS.md",
@@ -3062,9 +3062,9 @@
       "ownership_checked": true,
       "task_id": "COORD-REGISTRY-REFRESH",
       "url": "https://github.com/zigzag523/ai-team/pull/171",
-      "merge_base_sha": "306faf54b41a181bf878b5e6d23962b2292fa5c1",
-      "behind_main": 0,
-      "note": "Implements #161; executor-1 self-claim per OWNER DIRECTIVE 2026-12-24 (Hub 8051484658); GPT-1/GPT-2 reconciliation required before merge. Cumulative with unmerged #108 (superseded); +3284/−746, 11 files. This registry record commit advances the PR head — merge-gate must re-fetch the live head."
+      "merge_base_sha": "2b8222c48f79a745f6cf0d1b29bdeca7db898eb5",
+      "behind_main": 1,
+      "note": "Implements #161; executor-1 self-claim per OWNER DIRECTIVE 2026-12-24 (Hub 8051484658); GPT-1/GPT-2 reconciliation required before merge. Cumulative with unmerged #108 (superseded); +3307/−735 vs merge base 2b8222c, 11 files. Head 077ac69 includes the registry reconciliation for nine merged gate PRs (#170/#156/#151/#150/#142/#102/#104/#119/#118) and merge of main d422a98; main is 595f2bb (1 commit ahead). Merge-gate must re-fetch the live head before scope-check/merge."
     },
     {
       "number": 108,

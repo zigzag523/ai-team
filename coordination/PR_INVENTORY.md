@@ -38,7 +38,7 @@ Registered in `coordination/state.json` (23 PRs). Open PRs are not part of `main
 
 ## Key facts
 
-- main is 9594b4ee3d703aa985d88e29113932154a413682 (merge PR #46). #46 is merged; its PR head `f91a54ff158c65f7354044a9359858e846606564` is a last-verified snapshot for the merged record.
+- main is 595f2bbf62432545a3ba5d1be302131f61b2b3c0 (2026-12-25, after #118/#119/#94 and the gate merges #170/#156/#151/#150/#142/#102/#104). #46 is merged; its PR head `f91a54ff158c65f7354044a9359858e846606564` is a last-verified snapshot for the merged record.
 - #25/#26 are 221 commits behind on `integration/validate-pr23-pr24` — read-only triage only.
 - #44/#47/#49/#50 are 74 commits behind; #70–#73/#86/#91–#93 are 58 commits behind.
 - #49 is CONFLICTING/DIRTY and frozen; #93 is FAIL_LOCAL and must not be relabeled PASS; #95 has 0 reviews and no valid CI signal.
@@ -63,18 +63,19 @@ Registered in `coordination/state.json` (23 PRs). Open PRs are not part of `main
 
 | PR | Issue | State | Head | Files | Owners | Disposition |
 |---|---|---|---|---|---|---|
-| #102 | #125 | open | `083754adc70d6aefbb079cdfa450642978637ae4` | 2 | EXECUTION-PLANNER | Merge candidate; verified 1097/235 on head. |
-| #104 | task-store immutability | open | `04e0d8ea5c2be6d75cc66bf17924f2c527c10f9d` | 2 | EXECUTION-PLANNER | Merge-safe; concurrency tests preserved. |
-| #118 | docs cleanup | open | `f17bf2d34be20787c60ca08efe815da427320bbf` | 4 | GPT-2 | Docs-only. |
-| #119 | #117 | open | `bfd74646aaf67a4541ec732ef42fe4143a5ce0cc` | 2 | EXECUTION-PLANNER | Merge-safe; concurrency tests preserved. |
-| #142 | #128 | open | `f735c82104f8aaa4226d421514b0c5d472ca5e12` | 2 | EXECUTION-PLANNER | Merge candidate; verified. |
+| #102 | #125 | merged | `083754adc70d6aefbb079cdfa450642978637ae4` | 2 | EXECUTION-PLANNER | MERGED 2026-12-25T02:02:43Z as 30cfee8f (squash). Verified 1097/235 on head. |
+| #104 | task-store immutability | merged | `04e0d8ea5c2be6d75cc66bf17924f2c527c10f9d` | 2 | EXECUTION-PLANNER | MERGED 2026-12-25T02:03:51Z as fe4cb8af (squash). Concurrency tests preserved. |
+| #118 | docs cleanup | merged | `f17bf2d34be20787c60ca08efe815da427320bbf` | 4 | GPT-2 | MERGED 2026-12-25T02:06:32Z as 2b8222c4 (squash). Docs-only. |
+| #119 | #117 | merged | `bfd74646aaf67a4541ec732ef42fe4143a5ce0cc` | 2 | EXECUTION-PLANNER | MERGED 2026-12-25T02:06:23Z as 6a5edc44 (squash). Concurrency tests preserved. |
+| #142 | #128 | merged | `f735c82104f8aaa4226d421514b0c5d472ca5e12` | 2 | EXECUTION-PLANNER | MERGED 2026-12-25T01:59:07Z as 2aa8b779 (squash, closes #128). Verified. |
 | #148 | #131 (duplicate) | open | `9f994a7c1a2fafe4c092c484cf801c6270a2c5d6` | 2 | EXECUTION-PLANNER | SUPERSEDED by #149; do not merge. |
 | #149 | #131 (canonical) | open | `67cd0991c74a0980256a65c0ddd84a034ca2189c` | 2 | EXECUTION-PLANNER | Canonical; size >800 needs ADR-0002 disposition/split. |
-| #150 | #147 | open | `b36da0c42e42a1fa7cbb821db3ade4ddb2d7ef7a` | 2 | EXECUTION-PLANNER | Hang-only fix; crash residual #158 separate. |
-| #151 | #139 | open | `f03dce99aa56a139b7ee861b23b34a70436accd8` | 2 | GPT-3 | Merge candidate; 1101/235 clean. |
+| #150 | #147 | merged | `b36da0c42e42a1fa7cbb821db3ade4ddb2d7ef7a` | 2 | EXECUTION-PLANNER | MERGED 2026-12-25T01:58:57Z as a06b4537 (squash, closes #147). Hang-only fix; crash residual #158 separate. |
+| #151 | #139 | merged | `f03dce99aa56a139b7ee861b23b34a70436accd8` | 2 | GPT-3 | MERGED 2026-12-25T01:50:34Z as 567d1925 (squash, closes #139). 1101/235 clean. |
 | #155 | #145 | open | `6a66412ab026eb7724c187a91923cbb3bbe8555f` | 2 | GPT-11 | Merge candidate; 1099/242 clean. |
-| #156 | #144 | open | `a4eb86c0066c341825da082abed649b5023a8c0e` | 4 | GPT-3 | Merge candidate; 1100/232 with known #90 deselected. |
-| #170 | #168 | open | `84982b30abecc8460c30cdf632c3b538859695b6` | 3 | GPT-3 + GPT-4 exception | Fail-closed fix; TOCTOU fix verified. |
+| #156 | #144 | merged | `a4eb86c0066c341825da082abed649b5023a8c0e` | 4 | GPT-3 | MERGED 2026-12-25T01:48:42Z as c4817b6a (squash, closes #144). 1100/232 with known #90 deselected. |
+| #170 | #168 | merged | `84982b30abecc8460c30cdf632c3b538859695b6` | 3 | GPT-3 + GPT-4 exception | MERGED 2026-12-25T01:46:30Z as c59d7d53 (squash, closes #168). Fail-closed fix; TOCTOU fix verified. |
+| #171 | #161 (coordination) | open | `077ac69a5d2d7bd29efe6db810a3189aa75efea2` | 11 | GPT-1 | Registry reconciliation for the nine merged gate PRs; awaiting GPT-2 ADR-0002 size disposition (+3307/−735, 11 files). Not merged. |
 | #99 | registry refresh | open | `63f34cb87c4c91014014a9a67086a4eb9210a2fc` (last verified) | 11 | GPT-1 | Superseded by #108. |
 | #108 | registry refresh | open | `faa167247b85f79bfa8321d3e5fc4abf346b0e2b` | 11 | GPT-1 | Superseded by #161; cumulative base. |
 | #100 | #109 | merged | `b227a70348e7ea0c8c702ae7fd7ef1a3b70bdc94` | 3 | EXECUTION-PLANNER (historical) | MERGED 2026-12-24T15:23:32Z. |

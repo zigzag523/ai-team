@@ -565,43 +565,43 @@ These records are canonical in `state.json`; this page is the human-readable boa
 
 ### COORD-REGISTRY-REFRESH-161 — Batch registry refresh for the merge-candidate PRs (executor-1 self-claim, 2026-12-25T00:55Z)
 
-- **Priority / assignee / status:** P1 / GPT-1 (canonical coordination owner) / `review` (PR #171 open, head 89357bc; this registry update advances the head; self-claim lock released at review) — executor-1 self-claim per OWNER DIRECTIVE 2026-12-24 (Hub CLAIM/START 8051484658); the lock was released when the task moved to review (validator rule: only in_progress tasks hold an active lock). Branch `executor-1/e1-2026-12-25-161-coord-registry` (cumulative with PR #108; #108 and #99 superseded). Scope `coordination/**`, `AGENTS.md`, `tests/test_coordination.py` only; no source outside it. No merge.
+- **Priority / assignee / status:** P1 / GPT-1 (canonical coordination owner) / `review` (PR #171 open, head 077ac69a5d2d7bd29efe6db810a3189aa75efea2 — reconciliation commit 2026-12-25T02:25Z; self-claim lock released at review) — executor-1 self-claim per OWNER DIRECTIVE 2026-12-24 (Hub CLAIM/START 8051484658); the lock was released when the task moved to review (validator rule: only in_progress tasks hold an active lock). Branch `executor-1/e1-2026-12-25-161-coord-registry` (cumulative with PR #108; #108 and #99 superseded; +3307/−735, 11 files vs merge base 2b8222c). The nine gate PRs #170/#156/#151/#150/#142/#102/#104/#119/#118 merged 2026-12-25T01:46:30–02:06:32Z; this follow-up reconciles them in the registry. Scope `coordination/**`, `AGENTS.md`, `tests/test_coordination.py` only; no source outside it. No merge.
 - **Expected result:** Refresh state.json/TASKS.md/OWNERSHIP.md/STATUS.md/LOG.md/DECISIONS.md for live PRs #147–#151, #155, #156, #170, #102/#104/#118/#119 and merged #100/#101; add exclusive owner rows for the supervisor/task-control/route-readiness/task-status/execution-guard components and their tests; extend the validator with an open-PR inventory and unowned-file failures; add a synthetic fixture; record the #148/#149 duplicate and #108/#99 supersession. Validate: 0 errors, documented warnings only; `pytest tests/test_coordination.py -q` green.
 - **Allowed scope:** `coordination/**`, `AGENTS.md`, `tests/test_coordination.py`
 - **Forbidden scope:** `ai_team/**`, `llm_router.py`, `.codex/**`, all other `tests/**`
 - **Dependencies:** none
-- **Evidence / notes:** Registry now 58 tasks / 39 PRs / 98 ownership entries / 12 decisions / open_pr_inventory 28. New owner rows: EXECUTION-PLANNER (execution_guard, task_store, project_registry, task_status, task_control, supervisor + tests) and GPT-3 (route_readiness + tests, route_dispatch_safety, router_policy_free_failclosed), GPT-2 (GLOSSARY, docs/adr/**). PR records added: #102, #104, #118, #119, #142, #148 (superseded), #149 (canonical), #150, #151, #155, #156, #170 (with GPT-4 exception for test_universal_router.py), #99/#108 (coordination refresh, GPT-1), merged #100/#101. Validator additions: self-claim locks (`confirmed_by: OWNER_DIRECTIVE`, `self_claim: true`) and `open_pr_inventory` set equality (missing record/non-open/untracked). New tasks: EXEC-GUARD-S1-125, TASK-STORE-104, PROJECT-REGISTRY-117, DOCS-MODEL-CLEAN-118, TASK-STATUS-S1-128, TASK-CONTROL-S1-131, SUPERVISOR-HUNG-147, ROUTE-READINESS-139, SECRET-SCAN-145, PREDISPATCH-SAFETY-144, FREE-FAILCLOSED-168, HISTORY-100, HISTORY-101, COORD-REGISTRY-REFRESH. PR #171 opened 2026-12-25T01:03Z @ 89357bc (+3284/−746, 11 files); its vehicle record + open_pr_inventory entry (now 29) and task record `prs: [171]` / `branch` / `commit` were added in this follow-up commit. Re-validated: 0 errors / 9 documented warnings (8 legacy/handoff + 1 #170 GPT-4 exception); 35 passed. Awaiting GPT-1/GPT-2 reconciliation and ADR-0002 size disposition; merge order #171 before #170.
+- **Evidence / notes:** Registry now 58 tasks / 39 PRs / 98 ownership entries / 12 decisions / open_pr_inventory 28. New owner rows: EXECUTION-PLANNER (execution_guard, task_store, project_registry, task_status, task_control, supervisor + tests) and GPT-3 (route_readiness + tests, route_dispatch_safety, router_policy_free_failclosed), GPT-2 (GLOSSARY, docs/adr/**). PR records added: #102, #104, #118, #119, #142, #148 (superseded), #149 (canonical), #150, #151, #155, #156, #170 (with GPT-4 exception for test_universal_router.py), #99/#108 (coordination refresh, GPT-1), merged #100/#101. Validator additions: self-claim locks (`confirmed_by: OWNER_DIRECTIVE`, `self_claim: true`) and `open_pr_inventory` set equality (missing record/non-open/untracked). New tasks: EXEC-GUARD-S1-125, TASK-STORE-104, PROJECT-REGISTRY-117, DOCS-MODEL-CLEAN-118, TASK-STATUS-S1-128, TASK-CONTROL-S1-131, SUPERVISOR-HUNG-147, ROUTE-READINESS-139, SECRET-SCAN-145, PREDISPATCH-SAFETY-144, FREE-FAILCLOSED-168, HISTORY-100, HISTORY-101, COORD-REGISTRY-REFRESH. PR #171 opened 2026-12-25T01:03Z @ 89357bc (+3284/−746, 11 files); its vehicle record + open_pr_inventory entry (now 29) and task record `prs: [171]` / `branch` / `commit` were added in this follow-up commit. Re-validated: 0 errors / 9 documented warnings (8 legacy/handoff + 1 #170 GPT-4 exception); 35 passed. Awaiting GPT-1/GPT-2 reconciliation and ADR-0002 size disposition; merge order #171 before #170. **Post-nine-merges reconciliation 02:25Z:** nine task records `review`→`done` (with squash SHAs/times), `open_pr_inventory` 29→20, metadata main 595f2bb, PR #171 record head 077ac69 / merge base 2b8222c / `behind_main` 1; PR_INVENTORY/LOG/TASKS/STATUS/VALIDATION_REPORT updated; validator OK 0/9; 35 passed; full 1177/433. Remaining: GPT-2 explicit ADR-0002 size disposition for +3307/−735 (>800, cumulative with unmerged #108) or split decision, then merge-gate/GPT-2 merge. No merge.
 - **Acceptance:** `python coordination/validate.py` → 0 errors / 9 documented warnings (8 legacy/handoff + 1 #170 GPT-4 exception; self-claim lock released at review); `pytest tests/test_coordination.py -q` green (35 tests); synthetic fixtures fail on a missing PR record and an unowned open-PR file; diff limited to coordination/** + tests/test_coordination.py; no merge. PR #171 is open (not merged); this follow-up re-validated 0 errors / 9 documented warnings and 35 passed.
 
-### EXEC-GUARD-S1-125 — Execution Guard S1: strict single full-digest verdict (P1, EXECUTION-PLANNER, review)
+### EXEC-GUARD-S1-125 — Execution Guard S1: strict single full-digest verdict (P1, EXECUTION-PLANNER, done)
 
 - **Expected result:** `ai_team/execution_guard.py` accepts exactly one binding VERDICT line for the exact task and requires full 64-hex snapshot equality; contradictory/duplicate/short/prefix inputs fail closed. Regression tests in `tests/test_execution_guard.py`.
 - **Allowed scope:** `ai_team/execution_guard.py`, `tests/test_execution_guard.py` · **Forbidden:** none · **Dependencies:** none
-- **Branch / PR:** `fix/verdict-binding` / [#102](https://github.com/zigzag523/ai-team/pull/102) @ `083754ad` (+97/−5, 2 files). Independently verified 8/8 focused, 1097/235 full on head. Merge candidate (size OK); awaiting merge-gate/GPT-2.
+- **Branch / PR:** `fix/verdict-binding` / [#102](https://github.com/zigzag523/ai-team/pull/102) @ `083754ad` (+97/−5, 2 files). Independently verified 8/8 focused, 1097/235 full on head. **MERGED 2026-12-25T02:02:43Z as 30cfee8f (squash, closes #125).**
 
-### TASK-STORE-104 — Task store baseline immutability (P1, EXECUTION-PLANNER, review)
+### TASK-STORE-104 — Task store baseline immutability (P1, EXECUTION-PLANNER, done)
 
 - **Expected result:** `ai_team/task_store.py` baseline immutability fix with regressions in `tests/test_task_store.py`.
 - **Allowed scope:** `ai_team/task_store.py`, `tests/test_task_store.py` · **Dependencies:** none
-- **Branch / PR:** `fix/task-store-baseline-immutability` / [#104](https://github.com/zigzag523/ai-team/pull/104) @ `04e0d8ea` (+44/−10, 2 files). Merge-safe on main per three-way/squash simulation; concurrency tests preserved.
+- **Branch / PR:** `fix/task-store-baseline-immutability` / [#104](https://github.com/zigzag523/ai-team/pull/104) @ `04e0d8ea` (+44/−10, 2 files). Merge-safe on main per three-way/squash simulation; concurrency tests preserved. **MERGED 2026-12-25T02:03:51Z as fe4cb8af (squash, closes #104).**
 
-### PROJECT-REGISTRY-117 — Project registry lost updates under concurrent writers (P1, EXECUTION-PLANNER, review)
+### PROJECT-REGISTRY-117 — Project registry lost updates under concurrent writers (P1, EXECUTION-PLANNER, done)
 
 - **Expected result:** Fix `ai_team/project_registry.py` lost updates with regressions in `tests/test_project_registry.py`.
 - **Allowed scope:** `ai_team/project_registry.py`, `tests/test_project_registry.py` · **Dependencies:** none
-- **Branch / PR:** `fix/project-registry-lock-20261224` / [#119](https://github.com/zigzag523/ai-team/pull/119) @ `bfd74646` (+149/−66, 2 files). Merge-safe; concurrency tests preserved.
+- **Branch / PR:** `fix/project-registry-lock-20261224` / [#119](https://github.com/zigzag523/ai-team/pull/119) @ `bfd74646` (+149/−66, 2 files). Merge-safe; concurrency tests preserved. **MERGED 2026-12-25T02:06:23Z as 6a5edc44 (squash, closes #117).**
 
-### DOCS-MODEL-CLEAN-118 — Routines model documentation cleanup (P2, GPT-2, review)
+### DOCS-MODEL-CLEAN-118 — Routines model documentation cleanup (P2, GPT-2, done)
 
 - **Expected result:** Bring `GLOSSARY.md` and ADR-0002/0003/0004 in line with the current routines/model documentation.
 - **Allowed scope:** `GLOSSARY.md`, `docs/adr/0002-merge-gate-policy.md`, `docs/adr/0003-routine-consolidation.md`, `docs/adr/0004-throughput-metrics.md` · **Dependencies:** none
-- **Branch / PR:** `docs/routines-model-clean` / [#118](https://github.com/zigzag523/ai-team/pull/118) @ `f17bf2d3` (+90/−0, 4 docs files). Docs-only; no source/ownership impact.
+- **Branch / PR:** `docs/routines-model-clean` / [#118](https://github.com/zigzag523/ai-team/pull/118) @ `f17bf2d3` (+90/−0, 4 docs files). Docs-only; no source/ownership impact. **MERGED 2026-12-25T02:06:32Z as 2b8222c4 (squash, closes #118).**
 
-### TASK-STATUS-S1-128 — Task Recovery S1: single additive task-status dictionary (P1, EXECUTION-PLANNER, review)
+### TASK-STATUS-S1-128 — Task Recovery S1: single additive task-status dictionary (P1, EXECUTION-PLANNER, done)
 
 - **Expected result:** Additive `ai_team/task_status.py` dictionary and `tests/test_task_status.py` regressions; no rename/removal of existing statuses.
 - **Allowed scope:** `ai_team/task_status.py`, `tests/test_task_status.py` · **Dependencies:** none
-- **Branch / PR:** `executor-1/e1-2026-12-25-128-task-status` / [#142](https://github.com/zigzag523/ai-team/pull/142) @ `f735c821` (+446/−0, 2 files). Independently verified; merge candidate.
+- **Branch / PR:** `executor-1/e1-2026-12-25-128-task-status` / [#142](https://github.com/zigzag523/ai-team/pull/142) @ `f735c821` (+446/−0, 2 files). Independently verified; **MERGED 2026-12-25T01:59:07Z as 2aa8b779 (squash, closes #128).**
 
 ### TASK-CONTROL-S1-131 — Task Control S1: task_control.py with injectable runner (P1, EXECUTION-PLANNER, review)
 
@@ -609,17 +609,17 @@ These records are canonical in `state.json`; this page is the human-readable boa
 - **Allowed scope:** `ai_team/task_control.py`, `tests/test_task_control.py` · **Dependencies:** none
 - **Branch / PR:** canonical [#149](https://github.com/zigzag523/ai-team/pull/149) @ `67cd0991` (+1549/−0, 2 files); duplicate/superseded [#148](https://github.com/zigzag523/ai-team/pull/148) @ `9f994a7` (+976/−0) must not be merged. **Size >800 lines requires explicit ADR-0002 disposition or split before merge.**
 
-### SUPERVISOR-HUNG-147 — Supervisor hung-teardown orphan fix (P1, EXECUTION-PLANNER, review)
+### SUPERVISOR-HUNG-147 — Supervisor hung-teardown orphan fix (P1, EXECUTION-PLANNER, done)
 
 - **Expected result:** Scoped group teardown for hung supervisor children with `tests/test_supervisor_hung_orphan.py`; crash/SIGKILL residual remains #158.
 - **Allowed scope:** `ai_team/supervisor.py`, `tests/test_supervisor_hung_orphan.py` · **Dependencies:** #158 (separate, blocked)
-- **Branch / PR:** `executor-1/e1-2026-12-25-147-supervisor-hung-orphan` / [#150](https://github.com/zigzag523/ai-team/pull/150) @ `b36da0c` (+282/−18, 2 files). Hang-only fix; not #158.
+- **Branch / PR:** `executor-1/e1-2026-12-25-147-supervisor-hung-orphan` / [#150](https://github.com/zigzag523/ai-team/pull/150) @ `b36da0c` (+282/−18, 2 files). Hang-only fix; not #158. **MERGED 2026-12-25T01:58:57Z as a06b4537 (squash, closes #147).**
 
-### ROUTE-READINESS-139 — Capability readiness must reject connection_state=unavailable (P1, GPT-3, review)
+### ROUTE-READINESS-139 — Capability readiness must reject connection_state=unavailable (P1, GPT-3, done)
 
 - **Expected result:** Fail-closed readiness/probe handling for `connection_state=unavailable` in `ai_team/route_readiness.py` with `tests/test_route_readiness.py`.
 - **Allowed scope:** `ai_team/route_readiness.py`, `tests/test_route_readiness.py` · **Dependencies:** none
-- **Branch / PR:** `executor-2/e2-2026-12-25-139-capability-readiness` / [#151](https://github.com/zigzag523/ai-team/pull/151) @ `f03dce99` (+434/−4, 2 files). Full 1101/235 clean on exact head.
+- **Branch / PR:** `executor-2/e2-2026-12-25-139-capability-readiness` / [#151](https://github.com/zigzag523/ai-team/pull/151) @ `f03dce99` (+434/−4, 2 files). Full 1101/235 clean on exact head. **MERGED 2026-12-25T01:50:34Z as 567d1925 (squash, closes #139).**
 
 ### SECRET-SCAN-145 — secret_scan residual false negatives (BH-21 delta) (P1, GPT-11, review)
 
@@ -627,17 +627,17 @@ These records are canonical in `state.json`; this page is the human-readable boa
 - **Allowed scope:** `ai_team/secret_scan.py`, `tests/test_appsec_redaction.py` · **Dependencies:** none
 - **Branch / PR:** `security/145-secret-scan-residual` / [#155](https://github.com/zigzag523/ai-team/pull/155) @ `6a66412` (+157/−6, 2 files). Focused 15 passed, full 1099/242 clean. Residual #164 separate.
 
-### PREDISPATCH-SAFETY-144 — Pre-dispatch safety: unavailable before selection; positive not_sent release (P1, GPT-3, review)
+### PREDISPATCH-SAFETY-144 — Pre-dispatch safety: unavailable before selection; positive not_sent release (P1, GPT-3, done)
 
 - **Expected result:** Fail-closed pre-dispatch `connection_state` handling in `llm_router.py`/`provider_platform.py`/`router_budget.py` and positive-only `not_sent` release with `tests/test_route_dispatch_safety.py`.
 - **Allowed scope:** `ai_team/provider_platform.py`, `ai_team/router_budget.py`, `llm_router.py`, `tests/test_route_dispatch_safety.py` · **Dependencies:** #151 (compatible)
-- **Branch / PR:** `executor-1/e1-2026-12-25-144-route-dispatch-safety` / [#156](https://github.com/zigzag523/ai-team/pull/156) @ `a4eb86c` (+423/−16, 4 files). Focused 13 passed, full 1100/232 with known #90 flakes deselected.
+- **Branch / PR:** `executor-1/e1-2026-12-25-144-route-dispatch-safety` / [#156](https://github.com/zigzag523/ai-team/pull/156) @ `a4eb86c` (+423/−16, 4 files). Focused 13 passed, full 1100/232 with known #90 flakes deselected. **MERGED 2026-12-25T01:48:42Z as c4817b6a (squash, closes #144).**
 
-### FREE-FAILCLOSED-168 — approved_routes_for_role fail-closed on invalid free policy (P1, GPT-3, review)
+### FREE-FAILCLOSED-168 — approved_routes_for_role fail-closed on invalid free policy (P1, GPT-3, done)
 
 - **Expected result:** Reject invalid/missing/corrupt free policy with `RouterPolicyError`; keep valid empty policy + explicitly approved paid combination; regression tests in `tests/test_router_policy_free_failclosed.py`.
 - **Allowed scope:** `ai_team/router_policy.py`, `tests/test_router_policy_free_failclosed.py` · **Forbidden:** none · **Dependencies:** none
-- **Branch / PR:** `executor-2/e2-2026-12-25-168-router-policy` / [#170](https://github.com/zigzag523/ai-team/pull/170) @ `84982b3` (+226/−10, 3 files). Includes GPT-4-owned `tests/test_universal_router.py` via `integration_scope_deferred` exception (owner unchanged, deferred_by GPT-4). TOCTOU fix verified.
+- **Branch / PR:** `executor-2/e2-2026-12-25-168-router-policy` / [#170](https://github.com/zigzag523/ai-team/pull/170) @ `84982b3` (+226/−10, 3 files). Includes GPT-4-owned `tests/test_universal_router.py` via `integration_scope_deferred` exception (owner unchanged, deferred_by GPT-4). TOCTOU fix verified. **MERGED 2026-12-25T01:46:30Z as c59d7d53 (squash, closes #168).**
 
 ### HISTORY-100 — Track merged PR #100 — lease acquire race serialization (P3, GPT-1, done)
 

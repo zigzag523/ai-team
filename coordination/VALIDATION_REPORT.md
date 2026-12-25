@@ -111,4 +111,16 @@ Registry delta: 44 → 58 tasks, 20 → 39 PR records, 80 → 98 ownership rows,
 | Registry delta | PR #171 record added (task COORD-REGISTRY-REFRESH, 11 file_owners GPT-1); `open_pr_inventory` 28 → 29; task `status` in_progress → review (self-claim lock released), `prs` [] → [171], `branch`/`commit` set |
 | Scope | `coordination/**` + `tests/test_coordination.py` only; no `ai_team/**` source edits |
 
-The follow-up commit records the vehicle PR and advances the PR head (89357bc → new commit); merge-gate must re-fetch the live head before scope-check/merge. Remaining: GPT-1/GPT-2 self-claim reconciliation, ADR-0002 size disposition (+3284/−746), merge order #171 before #170, close/supersede #99/#108/#148. No merge.
+The follow-up commit records the vehicle PR and advances the PR head (89357bc → 077ac69); merge-gate must re-fetch the live head before scope-check/merge. The 02:25Z reconciliation below supersedes this remaining list: nine gate PRs merged, #171 head 077ac69, size disposition still open. No merge.
+
+## Registry update validation — 2026-12-25T02:25:00Z (nine gate merges / #171 reconciliation)
+
+| Check | Result |
+|---|---|
+| `python3 coordination/validate.py` | OK — 0 errors, 9 documented warnings (8 legacy/handoff + 1 #170 GPT-4 exception) |
+| `pytest tests/test_coordination.py -q` | 35 passed |
+| `python3 -m pytest -q` | 1177 passed, 433 subtests passed (77.25s) |
+| Registry delta | nine gate PRs (#170/#156/#151/#150/#142/#102/#104/#119/#118) → `state: merged` with squash commits; pruned from `open_pr_inventory` (29→20); nine task records `review`→`done`; PR #171 record/head updated to 077ac69, merge base 2b8222c, `behind_main` 1; metadata main 595f2bb |
+| Scope | `coordination/**` + `tests/test_coordination.py` only; no `ai_team/**` source edits |
+
+Remaining: GPT-2 explicit ADR-0002 size disposition for PR #171 (+3307/−735 > 800, cumulative with unmerged #108) or split decision, then merge-gate/GPT-2 merge. #125 remains OPEN/Ready although PR #102 merged and does not close it — closure recommended to GPT-2/owner. No merge by executor-1.

@@ -10,18 +10,20 @@
 - GOVERNANCE GAP: the four roles are not registered participants/owners; published tasks are not formally accepted. No merge, no main commit, no force-push, no deploy/release; no paid/live API calls; no secrets.
 
 
-**Snapshot updated:** 2026-12-25T00:55:00Z (UTC)
+**Snapshot updated:** 2026-12-25T02:25:00Z (UTC) — current block; sections above and below are historical snapshots.
 **Repository:** [zigzag523/ai-team](https://github.com/zigzag523/ai-team)
-**Current main:** [`306faf54b41a181bf878b5e6d23962b2292fa5c1`](https://github.com/zigzag523/ai-team/commit/306faf54b41a181bf878b5e6d23962b2292fa5c1) (advanced 2026-12-25 from merge PR #46 `9594b4e`)
+**Current main:** [`595f2bbf62432545a3ba5d1be302131f61b2b3c0`](https://github.com/zigzag523/ai-team/commit/595f2bbf62432545a3ba5d1be302131f61b2b3c0) (advanced 2026-12-25 from merge PR #46 `9594b4e`; includes #118/#119/#94 and gate merges #170/#156/#151/#150/#142/#102/#104)
 **Coordination Hub:** [Issue #45](https://github.com/zigzag523/ai-team/issues/45)
-**Registry:** `coordination/state.json` — 58 tasks, 39 registered PRs, 98 ownership entries, 12 decisions. Validator: `python3 coordination/validate.py`.
+**Registry:** `coordination/state.json` — 58 tasks, 40 registered PRs, 98 ownership entries, 13 decisions. Validator: `python3 coordination/validate.py`.
 
 - **PR #46 — MERGED** 2026-12-23T17:39:01Z via merge commit `9594b4ee3d703aa985d88e29113932154a413682`; PR head `f91a54ff158c65f7354044a9359858e846606564`; 14 files; last verified 2026-12-24T02:50:00Z.
+- **Merged gate batch (2026-12-25):** #170→c59d7d53 (01:46:30Z), #156→c4817b6a (01:48:42Z), #151→567d1925 (01:50:34Z), #150→a06b4537 (01:58:57Z), #142→2aa8b779 (01:59:07Z), #102→30cfee8f (02:02:43Z), #104→fe4cb8af (02:03:51Z), #119→6a5edc44 (02:06:23Z), #118→2b8222c4 (02:06:32Z). #128/#139/#144/#147/#168 closed by their PRs.
+- **Open PR #171** (coordination registry refresh, head `077ac69a5d2d7bd29efe6db810a3189aa75efea2`, base merge `2b8222c4`, 1 commit behind main `595f2bb`): registry reconciliation for the nine merged gate PRs; awaiting GPT-2 ADR-0002 size disposition (+3307/−735, 11 files) before merge-gate/GPT-2 merge. Not merged.
 - **Open PR #95** (head `438149a5f07c83beadebf272086f2afb9194a016`, 100 files, +36556/−512, MERGEABLE, 0 reviews) is **NOT merged and NOT merge-approved**: P1 quota fallback defect, P2 defects, scope/ownership violations, zero independent review, CI BLOCKED_BILLING (zero-step jobs — not a test result). See D-0008 and #96.
 - **Open PR #94** (CI workflow candidate, head `5dc95668`, 3 files) and **#69** (integration snapshot, head `6546ff5a`, 34 files) are **not registered** in `state.json`: integration/cross-owner diffs cannot satisfy the per-file ownership contract without fabricated transfers. Full facts: `coordination/PR_INVENTORY.md` ("not registered" section). Disposition: deferred ownership review; no merge.
 - **#70–#73, #86, #91–#93** are open source candidates on separate branches, not merged; their successor tasks are owned by GPT-7/GPT-8/GPT-9/GPT-5/GPT-2/GPT-3/GPT-6/GPT-4 respectively.
-- **Registry refresh:** performed 2026-12-24 by the Commander in GPT-1's registry scope under owner directive 8016283580 §8 (registry updates are administrative follow-up, not a gate). Branch `fix/coordination-hub-registry-2026-12-24`, PR pending. No merge.
-- **Not verified:** GitHub Actions (BLOCKED_BILLING), physical Android reboot/Termux:Boot, live Telegram/provider behavior, production/payments, #86/#95 merges, QA-73-02 consumer/resolve API, registry freshness until the refresh PR is merged.
+- **Registry refresh:** performed 2026-12-24 by the Commander in GPT-1's registry scope under owner directive 8016283580 §8; refreshed again 2026-12-25T02:25Z for the nine merges (PR #171 branch, not merged). No merge.
+- **Not verified:** GitHub Actions beyond the green PR checks, physical Android reboot/Termux:Boot, live Telegram/provider behavior, production/payments, #86/#95 merges, QA-73-02 consumer/resolve API, registry freshness until the #171 merge.
 
 # AI Team — Current Status
 
