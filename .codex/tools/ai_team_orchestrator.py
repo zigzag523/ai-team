@@ -952,7 +952,11 @@ def _router_generate_ex(
                     continue
                 settle_router_budget(ticket, None, attempts)
                 settled = True
-                raise RouterPausedError(f"Router остановлен ({exc.__class__.__name__}); Codex fallback запрещён.") from None
+                detail = " ".join(str(exc).split())[:400]
+                raise RouterPausedError(
+                    f"Router остановлен ({exc.__class__.__name__}): {detail}; "
+                    "Codex fallback запрещён."
+                ) from None
             tool_calls = tuple(getattr(result, "tool_calls", ()) or ())
             if ((not isinstance(result.text, str) or not result.text.strip())
                     and not tool_calls) or contains_secret_like_text(result.text or ""):
