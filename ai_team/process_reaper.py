@@ -124,6 +124,35 @@ def find_processes(predicate) -> list[ProcStat]:
     return [stat for stat in _snapshot().values() if stat.state != "Z" and predicate(stat)]
 
 
+def lock_holders(lock_path: Path) -> list[int]:
+    """PIDs with an open file description on *lock_path* (Linux /proc lock-holder scan)."""
+    try:
+        target = os.path.realpath(str(lock_path))
+    except OSError:
+        return []
+    try:
+        entries = list(PROC.iterdir())
+    except OSError:
+        return []
+    holders: list[int] = []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            descriptors = list((PROC / entry.name / "fd").iterdir())
+        except OSError:
+            continue
+        for descriptor in descriptors:
+            try:
+                if os.path.realpath(str(descriptor.readlink())) == target:
+                    holders.append(pid)
+                    break
+            except OSError:
+                continue
+    return holders
+
+
 def _protected_pids() -> set[int]:
     protected = {os.getpid(), os.getppid()}
     return {pid for pid in protected if pid > 1}
