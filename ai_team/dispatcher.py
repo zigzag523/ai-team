@@ -48,6 +48,7 @@ from ai_team.supervision import (  # noqa: E402
     write_heartbeat,
 )
 from ai_team.task_store import TaskStore, TaskStoreError  # noqa: E402
+from ai_team import process_reaper  # noqa: E402
 
 ORCHESTRATOR_PATH = _TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py"
 DISPATCHER_LOCK = "dispatcher.lock"
@@ -174,6 +175,7 @@ class Dispatcher:
         self._lock_stream: Any = None
         self._stop = threading.Event()
         self._child: subprocess.Popen[bytes] | None = None
+        self._child_starttime: str | None = None
         self._lease_task: str | None = None
         self._heartbeat_stop = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
@@ -542,6 +544,7 @@ class Dispatcher:
             except OSError as exc:
                 print(f"Не удалось запустить оркестратор: {type(exc).__name__}: {exc}")
                 return 127
+            self._child_starttime = process_reaper.starttime_of(self._child.pid)
             while True:
                 try:
                     code = self._child.wait(timeout=1.0)
@@ -562,22 +565,38 @@ class Dispatcher:
 
     def _terminate_child(self) -> None:
         child = self._child
-        if child is None or child.poll() is not None:
-            self._child = None
+        if child is None:
             return
-        try:
-            child.terminate()
-        except OSError:
-            pass
-        try:
-            child.wait(timeout=10)
-        except subprocess.TimeoutExpired:
+        if child.poll() is not None:
+            self._child = None
+            self._child_starttime = None
+            return
+        # #159/#180: reap the runner's whole tree, not just the direct child,
+        # so grandchildren (codex/executors) cannot keep writing the worktree
+        # after the dispatcher returns on timeout/stop.
+        outcome = process_reaper.reap_tree(
+            child.pid, expected_starttime=self._child_starttime,
+        )
+        if not outcome.success:
+            # Never leave the direct child running even when the tree reap is
+            # ambiguous, but do not claim the tree was reaped.
             try:
-                child.kill()
-                child.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
+                child.terminate()
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    child.kill()
+                    child.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            except OSError:
                 pass
+        try:
+            child.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
         self._child = None
+        self._child_starttime = None
 
     def _execute(self, item: dict[str, Any], decision: Decision,
                  now: float) -> int | None:

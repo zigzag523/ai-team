@@ -143,31 +143,60 @@ def acquire_lease(root: Path, task_id: str, stage: str = "",
         return lease
 
 
-def refresh_lease(root: Path, task_id: str, pid: int | None = None) -> None:
+def refresh_lease(root: Path, task_id: str, pid: int | None = None, *,
+                  identity: str | None = None) -> None:
     owner_pid = os.getpid() if pid is None else int(pid)
     with _mutations_lock(root):
         lease = read_lease(root, task_id)
         if lease is None or lease.get("pid") != owner_pid:
             return
+        if identity is not None and lease.get("identity") != identity:
+            # A recycled PID must not refresh a lease it no longer owns (#179).
+            return
         lease["heartbeat_at"] = iso_from_ts(time_now())
         write_json_file(lease_path(root, task_id), lease)
 
 
-def release_lease(root: Path, task_id: str, pid: int | None = None) -> bool:
-    """Release the lease; refuses to drop a lease owned by another live process."""
+def release_lease(root: Path, task_id: str, pid: int | None = None, *,
+                  identity: str | None = None,
+                  acquired_at: str | None = None) -> bool:
+    """Release the lease; refuses to drop a lease owned by another live process.
+
+    With *identity* and/or *acquired_at* the stored record must still equal the
+    observed owner: a recycled PID or a re-acquired lease is never deleted (#179).
+    """
     owner_pid = os.getpid() if pid is None else int(pid)
     with _mutations_lock(root):
         path = lease_path(root, task_id)
         lease = read_lease(root, task_id)
         if lease is None:
             return False
-        if lease.get("pid") != owner_pid and lease_owner_alive(lease):
+        if identity is not None:
+            if lease.get("identity") != identity or lease.get("pid") != owner_pid:
+                return False
+        elif lease.get("pid") != owner_pid and lease_owner_alive(lease):
+            return False
+        if acquired_at is not None and lease.get("acquired_at") != acquired_at:
             return False
         try:
             path.unlink()
         except FileNotFoundError:
             return False
         return True
+
+
+def release_recorded_lease(root: Path, task_id: str, lease: dict[str, Any]) -> bool:
+    """Release exactly the observed lease record (pid + identity + acquired_at #179)."""
+    if not isinstance(lease, dict):
+        return False
+    lease_pid = lease.get("pid")
+    if isinstance(lease_pid, bool) or not isinstance(lease_pid, int):
+        return False
+    return release_lease(
+        root, task_id, pid=lease_pid,
+        identity=lease.get("identity"),
+        acquired_at=lease.get("acquired_at"),
+    )
 
 
 def scan_leases(root: Path) -> list[dict[str, Any]]:
