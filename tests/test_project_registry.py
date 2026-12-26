@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -123,6 +125,42 @@ class ProjectRegistryTests(unittest.TestCase):
                                               Path(self.temp.name) / "p")
         with self.assertRaises(ProjectRegistryError):
             project_registry.update_project(record["id"], remote="https://evil")
+
+    def test_concurrent_updates_to_different_projects_are_not_lost(self):
+        """Two processes writing different projects must not lose updates (BH-17)."""
+        iterations = 120
+        alpha = project_registry.add_project("https://github.com/concurrent/alpha",
+                                            Path(self.temp.name) / "alpha")
+        beta = project_registry.add_project("https://github.com/concurrent/beta",
+                                           Path(self.temp.name) / "beta")
+
+        repo_root = Path(project_registry.__file__).resolve().parent.parent
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
+        child = (
+            "import sys\n"
+            "from ai_team import project_registry\n"
+            "project_id, prefix, iterations = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+            "for index in range(iterations):\n"
+            "    project_registry.update_project(\n"
+            "        project_id, name=f'{prefix}-{index}', last_sync_at=f'sync-{index}')\n"
+        )
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", child, alpha["id"], "alpha", str(iterations)],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE),
+            subprocess.Popen(
+                [sys.executable, "-c", child, beta["id"], "beta", str(iterations)],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE),
+        ]
+        for proc in procs:
+            _stdout, stderr = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, stderr.decode())
+
+        records = {item["id"]: item for item in project_registry.list_projects()}
+        for project_id, prefix in ((alpha["id"], "alpha"), (beta["id"], "beta")):
+            self.assertEqual(records[project_id]["name"], f"{prefix}-{iterations - 1}")
+            self.assertEqual(records[project_id]["last_sync_at"], f"sync-{iterations - 1}")
 
 
 if __name__ == "__main__":
