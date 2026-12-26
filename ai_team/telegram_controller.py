@@ -738,6 +738,10 @@ class Controller:
         self._model_choices: dict[str, dict[str, str]] = {}
         self.offset_path = state_base() / "ai-team" / "telegram-controller" / "offset.json"
         self.offset = self._load_offset()
+        # Heartbeat thread handle (#124): owned so it can be stopped on shutdown
+        # and in tests before the state directory is removed.
+        self._heartbeat_stop: threading.Event | None = None
+        self._heartbeat_thread: threading.Thread | None = None
         self.inbox_path = state_base() / "ai-team" / "telegram-controller" / "inbox.json"
         self._inbox: dict[str, dict[str, Any]] = self._load_inbox()
         self.monitor = RuntimeMonitor(TaskStore(root).directory)
@@ -3707,19 +3711,36 @@ class Controller:
 
     def _start_heartbeat(self) -> None:
         """Heartbeat для hang-детекта Supervisor (AUTONOMY 3.0)."""
+        self._stop_heartbeat()
+        stop = threading.Event()
+        self._heartbeat_stop = stop
+
         def beat() -> None:
-            while True:
+            # Event.wait instead of time.sleep: stoppable without leaking a
+            # writer into a directory that is being removed (#124).
+            while not stop.wait(15):
                 try:
                     write_heartbeat(self.root, "telegram", os.getpid())
                 except Exception:  # noqa: BLE001 — heartbeat не должен ломать polling
                     pass
-                time.sleep(15)
         try:
             write_heartbeat(self.root, "telegram", os.getpid())
         except Exception:  # noqa: BLE001
             return
-        threading.Thread(target=beat, name="ai-team-telegram-heartbeat",
-                         daemon=True).start()
+        self._heartbeat_thread = threading.Thread(target=beat, name="ai-team-telegram-heartbeat",
+                                                  daemon=True)
+        self._heartbeat_thread.start()
+
+    def _stop_heartbeat(self, timeout: float = 2.0) -> None:
+        """Stop the heartbeat thread so no writer outlives the state directory."""
+        stop = self._heartbeat_stop
+        thread = self._heartbeat_thread
+        if stop is not None:
+            stop.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        self._heartbeat_stop = None
+        self._heartbeat_thread = None
 
     def run(self) -> None:
         self._start_heartbeat()

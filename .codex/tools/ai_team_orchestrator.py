@@ -49,6 +49,11 @@ from ai_team.runtime_monitor import (
 from ai_team.project_intelligence import analyze_project, format_profile, save_profile
 from ai_team.project_memory import ProjectMemoryStore, ProjectMemoryError, extract_memory_proposals
 
+
+def _sleep(seconds: float) -> None:
+    """Sleep indirection: tests patch _sleep instead of the global time.sleep (#90)."""
+    time.sleep(seconds)
+
 if TYPE_CHECKING:
     from ai_team.tool_runtime import PermissionPolicy
 
@@ -468,7 +473,7 @@ class FileLock:
                         except BlockingIOError:
                             if time.monotonic() >= deadline:
                                 raise LockBusyError(self.message) from None
-                            time.sleep(0.1)
+                            _sleep(0.1)
                 else:
                     fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except LockBusyError:
@@ -3324,7 +3329,7 @@ def watch_task(args: argparse.Namespace) -> int:
                             status = "interrupted"
                 except LockBusyError:
                     # A live task owns the lock; do not classify it as a crash.
-                    time.sleep(poll_seconds)
+                    _sleep(poll_seconds)
                     continue
             if status in terminal:
                 print(f"Watcher остановлен: задача {args.id} завершилась со статусом {status}.")
@@ -3347,7 +3352,7 @@ def watch_task(args: argparse.Namespace) -> int:
                     return 2
                 if delay > 0:
                     print(f"Задача {args.id}: {reason} Ожидание {int(delay)} сек.")
-                    time.sleep(delay)
+                    _sleep(delay)
                     continue
 
             try:
@@ -3366,7 +3371,7 @@ def watch_task(args: argparse.Namespace) -> int:
                 if latest.get("status") not in {"quota_paused", "router_paused"}:
                     print("Автоматические повторы остановлены: требуется ручная проверка причины.")
                     return 2
-                time.sleep(poll_seconds)
+                _sleep(poll_seconds)
     except KeyboardInterrupt:
         print(f"Watcher остановлен пользователем. Задача {args.id} сохранена; повтори watch {args.id} для продолжения.")
         return 130
@@ -3642,7 +3647,7 @@ def watch_all_task(args: argparse.Namespace) -> int:
                         if futures:
                             wait(tuple(futures), timeout=5, return_when=FIRST_COMPLETED)
                         else:
-                            time.sleep(5)
+                            _sleep(5)
                 return 0
             finally:
                 try:
