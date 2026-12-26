@@ -22,7 +22,10 @@ MAX_CHANGED_LINES = 1_200
 PATCHABLE_SUFFIXES = {".py", ".md", ".toml", ".txt", ".json", ".yaml", ".yml", ".js", ".html", ".css", ".sql"}
 # Канонические паттерны (ai_team.secret_scan): единый источник вместо
 # локальной копии, которая разошлась (здесь отсутствовал xox-паттерн).
-from ai_team.secret_scan import SECRET_PATTERNS as _SECRET_PATTERNS
+from ai_team.secret_scan import (
+    SECRET_PATTERNS as _SECRET_PATTERNS,
+    contains_secret_like_text,
+)
 
 
 class RouterPatchError(RuntimeError):
@@ -30,7 +33,10 @@ class RouterPatchError(RuntimeError):
 
 
 def _secret_like(text: str) -> bool:
-    return any(pattern.search(text) for pattern in _SECRET_PATTERNS)
+    # Shared canonical detector (#165) plus the raw patterns.
+    return contains_secret_like_text(text) or any(
+        pattern.search(text) for pattern in _SECRET_PATTERNS
+    )
 
 
 def _safe_relpath(value: str) -> str:

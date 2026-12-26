@@ -26,6 +26,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from ai_team.secret_scan import contains_secret_like_text
+
 PASS = "PASS"
 FAIL = "FAIL"
 WARNING = "WARNING"
@@ -588,6 +590,8 @@ def _find_secret(text: str) -> str | None:
         match = pattern.search(text)
         if match:
             return match.group(0)[:12] + "…"
+    if contains_secret_like_text(text):
+        return "<secret-like>"
     return None
 
 

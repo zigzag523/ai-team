@@ -24,6 +24,18 @@ class UnifiedSecretPatternsTests(unittest.TestCase):
         self.assertIs(runtime_patterns, SECRET_PATTERNS)
         self.assertIs(router_patch_module._SECRET_PATTERNS, SECRET_PATTERNS)
 
+    def test_consumers_use_shared_detector(self):
+        # #165: every redaction path must consult the shared key-aware detector,
+        # not only the raw pattern tuple.
+        self.assertIs(router_patch_module.contains_secret_like_text, contains_secret_like_text)
+        import ai_team.project_memory as project_memory
+        import ai_team.task_store as task_store
+        import ai_team.acceptance as acceptance
+        import ai_team.runtime_monitor as runtime_monitor
+
+        for module in (project_memory, task_store, acceptance, runtime_monitor):
+            self.assertIs(module.contains_secret_like_text, contains_secret_like_text)
+
     def test_canonical_covers_previously_missing_shapes(self):
         # Недостающие раньше формы из локальных копий:
         pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----"

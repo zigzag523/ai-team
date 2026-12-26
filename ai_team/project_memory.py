@@ -20,6 +20,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
+from ai_team.secret_scan import contains_secret_like_text
+
 SCHEMA_VERSION = 1
 MAX_ENTRIES = 500
 MAX_CONTENT_CHARS = 2_000
@@ -77,7 +79,11 @@ def _parse_time(value: str) -> datetime:
 
 
 def _has_secret(value: str) -> bool:
-    return any(pattern.search(value) for pattern in _SECRET_PATTERNS)
+    # Shared canonical detector (#165) plus the local legacy patterns
+    # (github_pat_, CLIENT_SECRET/PASSWD/AUTH_TOKEN assignments).
+    return contains_secret_like_text(value) or any(
+        pattern.search(value) for pattern in _SECRET_PATTERNS
+    )
 
 
 def _clean_text(value: str, limit: int, field: str) -> str:
