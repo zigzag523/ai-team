@@ -1,0 +1,206 @@
+name: CI
+
+# Safe-by-default for pull requests:
+# - pull_request (not pull_request_target) so fork PRs get a read-only token
+#   and no repository secrets;
+# - workflow-level permissions are read-only;
+# - no secrets are referenced and no merge/auto-merge step exists.
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+      - "routine/**"
+      - "ci/**"
+      - "integration/**"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUNBUFFERED: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  syntax:
+    name: syntax / compileall
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Compileall
+        run: python -m compileall -q ai_team llm_router.py scripts .codex/tools tests
+
+  lint:
+    name: lint / ruff (E9,F821)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install ruff
+        run: python -m pip install "ruff==0.17.8"
+      # Focused gate: syntax errors and undefined names. The repository has
+      # many pre-existing style findings, so full-ruff is not made blocking here.
+      - name: Ruff check
+        run: ruff check --select E9,F821 --output-format=github .
+
+  tests:
+    name: unit / compatibility matrix / py${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # Project-supported interpreters (see the existing test workflow).
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install test dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Full suite (unit + regression + security + integration)
+        run: |
+          mkdir -p reports
+          python -m pytest -q --junitxml=reports/junit-py${{ matrix.python-version }}.xml
+      - name: Upload JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-py${{ matrix.python-version }}
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 7
+
+  regression:
+    name: regression / py3.13
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Regression tests
+        run: |
+          mkdir -p reports
+          python -m pytest -q tests/test_completion_regressions.py --junitxml=reports/junit-regression.xml
+      - name: Upload JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-regression
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 7
+
+  security:
+    name: security / py3.13
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Security tests
+        run: |
+          mkdir -p reports
+          python -m pytest -q \
+            tests/test_provider_platform_security.py \
+            tests/test_release_security_regressions.py \
+            tests/test_secret_patterns_unified.py \
+            --junitxml=reports/junit-security.xml
+      - name: Upload JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-security
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 7
+
+  integration:
+    name: integration / py3.13
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Integration tests
+        run: |
+          mkdir -p reports
+          python -m pytest -q \
+            tests/test_autonomy3_integration.py \
+            tests/test_project_memory_integration.py \
+            --junitxml=reports/junit-integration.xml
+      - name: Upload JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-integration
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 7
+
+  qa-harness:
+    name: QA harness / offline acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Offline QA Harness acceptance
+        # No --live and no --full: this must not touch paid/approved live routes.
+        run: |
+          mkdir -p acceptance
+          python .codex/tools/ai_team_orchestrator.py acceptance --zip --out "$GITHUB_WORKSPACE/acceptance"
+      - name: Show acceptance report
+        if: always()
+        run: |
+          if [ -f acceptance/acceptance-report.txt ]; then cat acceptance/acceptance-report.txt; fi
+      - name: Upload acceptance diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-acceptance
+          path: acceptance/
+          if-no-files-found: warn
+          retention-days: 7

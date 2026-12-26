@@ -1,0 +1,488 @@
+"""One bounded Router request: eligibility, fallback, cooldown, budget, typed pause.
+
+Slice 1 of ticket #111. The module composes the existing policy, cooldown and
+budget primitives behind injected callables; it does not modify ModelRouter,
+the orchestrator or the policy/cooldown/budget implementations in this slice.
+
+All decisions are offline: :func:`plan` performs no provider call and only reads
+the catalogue/policy through the injected readiness callable (default: an
+offline ProviderRegistry check). :func:`execute` takes an injected transport and
+is the only place a route can be dispatched.
+"""
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from enum import Enum
+from typing import Any, Protocol, runtime_checkable
+
+from ai_team.router_budget import (
+    RouterBudgetError,
+    release_router_budget,
+    reserve_router_budget,
+    settle_router_budget,
+)
+from ai_team.router_cooldowns import route_retry_at
+from ai_team.router_policy import approved_paid_routes, load_policy
+from ai_team.router_selection import classify_task_complexity, rank_free_routes
+
+VALID_CAPABILITIES = frozenset(
+    {"chat", "streaming", "structured_output", "tools", "vision", "json_mode", "reasoning", "fast"}
+)
+
+DEFAULT_MAX_OUTPUT_TOKENS = 512
+
+
+class PauseCause(str, Enum):
+    NO_ELIGIBLE_ROUTE = "no_eligible_route"
+    ROUTE_COOLDOWN = "route_cooldown"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+    PAID_CONSENT_REQUIRED = "paid_consent_required"
+    CAPABILITY_UNSUPPORTED = "capability_unsupported"
+    TRANSPORT_UNAVAILABLE = "transport_unavailable"
+
+
+Readiness = Callable[..., tuple[bool, tuple[str, ...], str | None]]
+BudgetReserve = Callable[[int, int, int], dict]
+BudgetSettle = Callable[[dict, int | None, int], None]
+BudgetRelease = Callable[[dict, str], None]
+
+
+@dataclass(frozen=True)
+class TransportResponse:
+    text: str
+    usage: Mapping[str, Any] = field(default_factory=dict)
+
+
+@runtime_checkable
+class Transport(Protocol):
+    def complete(
+        self,
+        route: Mapping[str, str],
+        prompt: str,
+        system: str,
+        max_output_tokens: int,
+    ) -> TransportResponse:
+        """Complete one bounded request on ``route``; must not retry internally."""
+        ...
+
+
+@dataclass(frozen=True)
+class RouteRequest:
+    """The bounded unit: one role/prompt and at most ``max_attempts`` routes."""
+
+    role: str
+    prompt: str
+    system: str = ""
+    max_attempts: int = 3
+    max_output_tokens: int | None = None
+    required_capabilities: tuple[str, ...] = ("chat",)
+    allow_paid: bool = False
+    config: Mapping[str, Any] | None = None
+    policy: Mapping[str, Any] | None = None
+    clock: Callable[[], float] = time.time
+    cooldown_lookup: Callable[[str, str], float | None] | None = None
+    readiness: Readiness | None = None
+    budget_reserve: BudgetReserve | None = None
+    budget_settle: BudgetSettle | None = None
+    budget_release: BudgetRelease | None = None
+    transport: Transport | None = None
+    task_id: str | None = None
+
+
+@dataclass(frozen=True)
+class RouteDecision:
+    """Outcome of :func:`plan`: ordered candidates, selected routes and typed pause."""
+
+    status: str  # "planned" | "paused"
+    cause: PauseCause | None = None
+    routes: tuple[dict[str, str], ...] = ()
+    selected: tuple[dict[str, str], ...] = ()
+    skipped: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
+    retry_at: float | None = None
+    budget_ticket: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class RouteResult:
+    text: str
+    route: dict[str, str]
+    attempts: int
+    usage: dict[str, Any]
+    decision: RouteDecision
+
+
+@dataclass(frozen=True)
+class RouteFailure:
+    reasons: tuple[str, ...]
+    attempts: int
+    decision: RouteDecision
+
+
+@dataclass(frozen=True)
+class RouteOutcome:
+    status: str  # "ok" | "paused" | "failed"
+    decision: RouteDecision
+    result: RouteResult | None = None
+    failure: RouteFailure | None = None
+
+
+def _config_routes(request: RouteRequest) -> list[dict[str, str]]:
+    from llm_router import load_config
+
+    config = request.config if request.config is not None else load_config()
+    roles = config.get("roles", {}) if isinstance(config, dict) else {}
+    entries = roles.get(request.role, [])
+    routes: list[dict[str, str]] = []
+    for item in entries or []:
+        if isinstance(item, dict) and isinstance(item.get("provider"), str) and isinstance(item.get("model"), str):
+            routes.append({"provider": item["provider"], "model": item["model"]})
+    return routes
+
+
+def _policy_free_routes(request: RouteRequest) -> list[dict[str, str]]:
+    policy = request.policy if request.policy is not None else load_policy()
+    entries = (policy.get("router_free_routes") or {}).get(request.role, [])
+    routes: list[dict[str, str]] = []
+    for item in entries or []:
+        if isinstance(item, dict) and isinstance(item.get("provider"), str) and isinstance(item.get("model"), str):
+            routes.append({"provider": item["provider"], "model": item["model"]})
+    return routes
+
+
+def _candidate_routes(
+    request: RouteRequest,
+) -> tuple[list[dict[str, str]], tuple[str, ...], bool]:
+    """Return (ranked-input candidates, reasons, all_configured_blocked_by_consent)."""
+    configured = _config_routes(request)
+    free = _policy_free_routes(request)
+    free_pairs = {(route["provider"], route["model"]) for route in free}
+    selected = [route for route in configured if (route["provider"], route["model"]) in free_pairs]
+    unapproved = [route for route in configured if (route["provider"], route["model"]) not in free_pairs]
+    reasons: list[str] = []
+
+    if request.allow_paid:
+        try:
+            paid = [dict(route) for route in approved_paid_routes(request.role, request.config)]
+        except Exception as exc:  # noqa: BLE001 — policy/registry failure fails closed
+            reasons.append(f"paid routes unavailable: {exc}")
+            paid = []
+        paid_pairs = {(route["provider"], route["model"]) for route in paid}
+        for route in paid:
+            if route not in selected:
+                selected.append(route)
+        for route in unapproved:
+            if (route["provider"], route["model"]) in paid_pairs:
+                continue
+            reasons.append(
+                f"{route['provider']}/{route['model']}: not approved for paid use by the role/provider"
+            )
+    else:
+        for route in unapproved:
+            reasons.append(
+                f"{route['provider']}/{route['model']}: route requires per-call paid consent "
+                "or explicit owner approval"
+            )
+
+    deduped: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for route in selected:
+        pair = (route["provider"], route["model"])
+        if pair in seen:
+            continue
+        seen.add(pair)
+        deduped.append(route)
+    blocked_only = bool(unapproved) and not deduped
+    return deduped, tuple(reasons), blocked_only
+
+
+def _normalized_capabilities(request: RouteRequest) -> tuple[str, ...]:
+    caps: list[str] = []
+    for item in request.required_capabilities:
+        if item not in caps:
+            caps.append(item)
+    if "chat" not in caps:
+        caps.insert(0, "chat")
+    return tuple(caps)
+
+
+def _validate(request: RouteRequest) -> None:
+    from llm_router import ROLES
+
+    if not isinstance(request.role, str) or request.role not in ROLES:
+        raise ValueError(f"Неизвестная роль {request.role!r}; выбери: {', '.join(ROLES)}")
+    if not isinstance(request.prompt, str) or not request.prompt.strip():
+        raise ValueError("prompt не должен быть пустым")
+    if not isinstance(request.system, str):
+        raise TypeError("system must be a string")
+    if type(request.max_attempts) is not int or request.max_attempts < 1:
+        raise ValueError("max_attempts must be an integer >= 1")
+    if request.max_output_tokens is not None and (
+        type(request.max_output_tokens) is not int or request.max_output_tokens < 1
+    ):
+        raise ValueError("max_output_tokens must be an integer >= 1 or None")
+    if type(request.allow_paid) is not bool:
+        raise TypeError("allow_paid must be boolean")
+    if not isinstance(request.required_capabilities, (tuple, list)):
+        raise TypeError("required_capabilities must be a sequence of capability names")
+    caps: list[str] = []
+    for item in request.required_capabilities:
+        if not isinstance(item, str) or item not in VALID_CAPABILITIES:
+            raise ValueError(f"Unknown required model capability: {item!r}")
+        if item not in caps:
+            caps.append(item)
+    if not caps:
+        caps.append("chat")
+
+
+def _default_readiness(request: RouteRequest) -> Readiness:
+    """Offline catalogue check: enabled/billing, paid approval, capabilities, adapter."""
+
+    def check(
+        provider: str,
+        model: str,
+        required: tuple[str, ...],
+    ) -> tuple[bool, tuple[str, ...], str | None]:
+        try:
+            from ai_team.provider_platform import ProviderRegistry
+
+            registry = ProviderRegistry()
+            provider_def = registry.provider(provider)
+            if provider_def.get("enabled") is not True:
+                return False, (f"{provider}/{model}: provider is disabled",), "unavailable"
+            billing = provider_def.get("billing_type", "unknown")
+            if billing == "unknown":
+                return False, (f"{provider}/{model}: billing type is unknown",), "unavailable"
+            if billing == "paid":
+                if request.allow_paid is not True:
+                    return (
+                        False,
+                        (f"{provider}/{model}: paid route requires per-call allow_paid=True",),
+                        "paid_consent",
+                    )
+                if provider_def.get("allow_paid") is not True:
+                    return (
+                        False,
+                        (f"{provider}/{model}: paid provider is not owner-approved",),
+                        "paid_consent",
+                    )
+                paid_roles = (request.config or {}).get("paid_roles", [])
+                if request.role not in paid_roles:
+                    return (
+                        False,
+                        (f"{provider}/{model}: role is not in paid_roles",),
+                        "paid_consent",
+                    )
+            spec = registry.model(provider, model)
+            missing = set(required) - set(spec.capabilities)
+            if missing:
+                return (
+                    False,
+                    (f"{provider}/{model}: missing capabilities {', '.join(sorted(missing))}",),
+                    "capability",
+                )
+            if not registry.supports_request_capabilities(provider, required):
+                return (
+                    False,
+                    (f"{provider}/{model}: adapter cannot execute all requested capabilities",),
+                    "capability",
+                )
+            return True, (), None
+        except Exception as exc:  # noqa: BLE001 — a broken catalogue must fail closed
+            return False, (f"{provider}/{model}: readiness unavailable ({type(exc).__name__})",), "unavailable"
+
+    return check
+
+
+def _default_cooldown(provider: str, model: str) -> float | None:
+    try:
+        return route_retry_at(provider, model)
+    except Exception:  # noqa: BLE001 — cooldown state is optional; fail open to plan
+        return None
+
+
+def _pick_cause(
+    consent: list[tuple[str, str, float | None]],
+    capability: list[tuple[str, str, float | None]],
+    cooldown: list[tuple[str, str, float | None]],
+) -> tuple[PauseCause, float | None]:
+    if consent:
+        return PauseCause.PAID_CONSENT_REQUIRED, min((retry for _, _, retry in consent if retry is not None), default=None)
+    if capability:
+        return PauseCause.CAPABILITY_UNSUPPORTED, min((retry for _, _, retry in capability if retry is not None), default=None)
+    if cooldown:
+        return PauseCause.ROUTE_COOLDOWN, min(retry for _, _, retry in cooldown if retry is not None)
+    return PauseCause.NO_ELIGIBLE_ROUTE, None
+
+
+def plan(request: RouteRequest) -> RouteDecision:
+    """Select one bounded route request without dispatching or touching budget state."""
+    _validate(request)
+    now = request.clock()
+    candidates, candidate_reasons, blocked_only = _candidate_routes(request)
+    if blocked_only and not request.allow_paid:
+        return RouteDecision(
+            status="paused",
+            cause=PauseCause.PAID_CONSENT_REQUIRED,
+            reasons=candidate_reasons
+            or ("every configured route requires per-call paid consent or explicit owner approval",),
+        )
+    if not candidates:
+        return RouteDecision(
+            status="paused",
+            cause=PauseCause.NO_ELIGIBLE_ROUTE,
+            reasons=candidate_reasons or ("no configured route is approved for this role",),
+        )
+
+    try:
+        complexity = classify_task_complexity(request.role, request.prompt, request.system)
+        ranked = rank_free_routes(
+            request.role,
+            complexity,
+            candidates,
+            allowed_providers={route["provider"] for route in candidates},
+        )
+    except Exception:  # noqa: BLE001 — configured order is a safe fallback
+        ranked = candidates
+
+    readiness = request.readiness or _default_readiness(request)
+    cooldown = request.cooldown_lookup or _default_cooldown
+    required = _normalized_capabilities(request)
+
+    ready: list[dict[str, str]] = []
+    skipped: list[str] = []
+    consent: list[tuple[str, str, float | None]] = []
+    capability: list[tuple[str, str, float | None]] = []
+    cooldown_hits: list[tuple[str, str, float | None]] = []
+
+    for route in ranked:
+        pair = (route["provider"], route["model"])
+        ok, reasons, kind = readiness(route["provider"], route["model"], required)
+        if not ok:
+            label = f"{pair[0]}/{pair[1]}: " + "; ".join(reasons)
+            skipped.append(label)
+            if kind == "paid_consent":
+                consent.append((pair[0], pair[1], None))
+            elif kind == "capability":
+                capability.append((pair[0], pair[1], None))
+            continue
+        retry_at = cooldown(pair[0], pair[1])
+        if retry_at is not None and now < retry_at:
+            skipped.append(f"{pair[0]}/{pair[1]}: active cooldown ({retry_at - now:.0f}s)")
+            cooldown_hits.append((pair[0], pair[1], retry_at))
+            continue
+        ready.append(route)
+
+    if not ready:
+        cause, retry_at = _pick_cause(consent, capability, cooldown_hits)
+        details = tuple(skipped) or candidate_reasons
+        return RouteDecision(
+            status="paused",
+            cause=cause,
+            routes=tuple(ranked),
+            skipped=tuple(skipped),
+            reasons=details,
+            retry_at=retry_at,
+        )
+
+    selected = tuple(ready[: max(1, request.max_attempts)])
+    return RouteDecision(
+        status="planned",
+        routes=tuple(ranked),
+        selected=selected,
+        skipped=tuple(skipped),
+        reasons=candidate_reasons,
+    )
+
+
+def _usage_total(usage: Mapping[str, Any] | None) -> int | None:
+    if not isinstance(usage, Mapping):
+        return None
+    for key in ("total_tokens", "totalTokens"):
+        value = usage.get(key)
+        if isinstance(value, (int, float)) and value >= 0:
+            return int(value)
+    prompt = usage.get("prompt_tokens", usage.get("input_tokens"))
+    completion = usage.get("completion_tokens", usage.get("output_tokens"))
+    if isinstance(prompt, (int, float)) and isinstance(completion, (int, float)):
+        return int(max(0, prompt) + max(0, completion))
+    return None
+
+
+def execute(request: RouteRequest, transport: Transport | None = None) -> RouteOutcome:
+    """Plan and execute at most ``max_attempts`` routes with one budget reservation."""
+    _validate(request)
+    decision = plan(request)
+    if decision.status == "paused":
+        return RouteOutcome(status="paused", decision=decision)
+
+    transport = transport if transport is not None else request.transport
+    reserve = request.budget_reserve or reserve_router_budget
+    settle = request.budget_settle or settle_router_budget
+    release = request.budget_release or release_router_budget
+
+    prompt_tokens = max(1, (len(request.prompt) + len(request.system) + 1) // 2)
+    output_tokens = request.max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS
+    ticket: dict | None = None
+    sent = False
+    attempts = 0
+    failures: list[str] = []
+
+    try:
+        try:
+            ticket = reserve(prompt_tokens, output_tokens, len(decision.selected))
+        except RouterBudgetError as exc:
+            paused = replace(
+                decision,
+                status="paused",
+                cause=PauseCause.BUDGET_EXHAUSTED,
+                reasons=(str(exc),) + decision.reasons,
+            )
+            return RouteOutcome(status="paused", decision=paused)
+
+        if transport is None:
+            paused = replace(
+                decision,
+                status="paused",
+                cause=PauseCause.TRANSPORT_UNAVAILABLE,
+                reasons=("transport is not configured",) + decision.reasons,
+            )
+            return RouteOutcome(status="paused", decision=paused)
+
+        for route in decision.selected:
+            attempts += 1
+            sent = True
+            try:
+                response = transport.complete(route, request.prompt, request.system, output_tokens)
+            except Exception as exc:  # noqa: BLE001 — fall through to the next route
+                failures.append(f"{route['provider']}/{route['model']}: {type(exc).__name__}: {exc}")
+                continue
+            usage = dict(getattr(response, "usage", None) or {})
+            actual = _usage_total(usage)
+            if ticket is not None:
+                settle(ticket, actual, attempts)
+            return RouteOutcome(
+                status="ok",
+                decision=decision,
+                result=RouteResult(
+                    text=response.text,
+                    route=route,
+                    attempts=attempts,
+                    usage=usage,
+                    decision=decision,
+                ),
+            )
+
+        return RouteOutcome(
+            status="failed",
+            decision=decision,
+            failure=RouteFailure(reasons=tuple(failures), attempts=attempts, decision=decision),
+        )
+    finally:
+        if ticket is not None and not sent:
+            try:
+                release(ticket, "not_sent")
+            except Exception:  # noqa: BLE001, S110 — never mask the original outcome
+                pass

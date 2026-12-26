@@ -5,9 +5,15 @@ import json
 import os
 import tempfile
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback (single-process lock)
+    fcntl = None  # type: ignore[assignment]
 
 AGENT_ROLES = ("general", "planner", "coder", "reviewer", "tester")
 AGENT_LABELS = {
@@ -28,6 +34,43 @@ AGENT_STAGE_MAP = {"plan": "planner", "execute": "coder", "review": "reviewer"}
 STATE_SCHEMA_VERSION = 1
 _MAX_STATE_BYTES = 128 * 1024
 _LOCK = threading.RLock()
+
+
+@contextmanager
+def _state_lock(path: Path) -> Iterator[None]:
+    """Serialize cross-process read-modify-write of the agent state file.
+
+    A threading lock only protects threads inside one process.  The Telegram
+    controller and a local worker can both update the same counters concurrently;
+    without an inter-process lock the second read-modify-write loses the first
+    update (both read the same old value and the last writer wins).
+    """
+    if fcntl is None:  # pragma: no cover - non-POSIX fallback
+        with _LOCK:
+            yield
+        return
+    lock_path = path.with_name(path.name + ".lock")
+    parent = lock_path.parent
+    if parent.is_symlink():
+        raise RuntimeError("Небезопасный путь состояния агентов.")
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if parent.is_symlink():
+        raise RuntimeError("Небезопасный путь состояния агентов.")
+    os.chmod(parent, 0o700)
+    descriptor = os.open(
+        lock_path,
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.fchmod(descriptor, 0o600)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
 
 
 def agent_state_path() -> Path:
@@ -145,7 +188,7 @@ def set_agent_paused(role: str, paused: bool, reason: str = "") -> dict[str, Any
     _validate_role(role)
     if not isinstance(paused, bool):
         raise ValueError("Параметр paused должен быть bool.")
-    with _LOCK:
+    with _state_lock(agent_state_path()):
         state = load_agent_state()
         agent = state["agents"][role]
         agent["paused"] = paused
@@ -163,7 +206,7 @@ def is_agent_paused(role: str) -> bool:
 
 def record_agent_result(role: str, success: bool, error: str = "") -> dict[str, Any]:
     _validate_role(role)
-    with _LOCK:
+    with _state_lock(agent_state_path()):
         state = load_agent_state()
         agent = state["agents"][role]
         key = "successes" if success else "failures"
