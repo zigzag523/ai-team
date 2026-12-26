@@ -300,6 +300,22 @@ def _validate(request: RouteRequest) -> None:
         caps.append("chat")
 
 
+_READY_CONNECTION_STATES = frozenset({"configured", "available"})
+
+
+def _connection_state_blocked(value: Any) -> bool:
+    """True when connection_state is not a known-ready value (#136)."""
+    if not isinstance(value, str) or not value.strip():
+        return True
+    return value.strip().lower() not in _READY_CONNECTION_STATES
+
+
+def _connection_state_label(value: Any) -> str:
+    if isinstance(value, str) and value.strip():
+        return value.strip().lower()
+    return "invalid/missing"
+
+
 def _default_readiness(request: RouteRequest) -> Readiness:
     """Offline catalogue check: enabled/billing, paid approval, capabilities, adapter."""
 
@@ -315,6 +331,18 @@ def _default_readiness(request: RouteRequest) -> Readiness:
             provider_def = registry.provider(provider)
             if provider_def.get("enabled") is not True:
                 return False, (f"{provider}/{model}: provider is disabled",), "unavailable"
+            # #136: provider/model connection_state must be explicitly ready;
+            # unavailable, unknown or malformed states fail closed.
+            provider_state = provider_def.get("connection_state", "configured")
+            if _connection_state_blocked(provider_state):
+                return (
+                    False,
+                    (
+                        f"{provider}/{model}: provider connection_state="
+                        f"{_connection_state_label(provider_state)} (unavailable)",
+                    ),
+                    "unavailable",
+                )
             billing = provider_def.get("billing_type", "unknown")
             if billing == "unknown":
                 return False, (f"{provider}/{model}: billing type is unknown",), "unavailable"
@@ -339,6 +367,16 @@ def _default_readiness(request: RouteRequest) -> Readiness:
                         "paid_consent",
                     )
             spec = registry.model(provider, model)
+            model_state = getattr(spec, "connection_state", "configured")
+            if _connection_state_blocked(model_state):
+                return (
+                    False,
+                    (
+                        f"{provider}/{model}: model connection_state="
+                        f"{_connection_state_label(model_state)} (unavailable)",
+                    ),
+                    "unavailable",
+                )
             missing = set(required) - set(spec.capabilities)
             if missing:
                 return (
@@ -369,6 +407,7 @@ def _pick_cause(
     consent: list[tuple[str, str, float | None]],
     capability: list[tuple[str, str, float | None]],
     cooldown: list[tuple[str, str, float | None]],
+    unavailable: list[tuple[str, str, float | None]] | None = None,
 ) -> tuple[PauseCause, float | None]:
     if consent:
         return PauseCause.PAID_CONSENT_REQUIRED, min((retry for _, _, retry in consent if retry is not None), default=None)
@@ -378,6 +417,8 @@ def _pick_cause(
         return PauseCause.ROUTE_COOLDOWN, min(
             (retry for _, _, retry in cooldown if retry is not None), default=None
         )
+    if unavailable:
+        return PauseCause.TRANSPORT_UNAVAILABLE, None
     return PauseCause.NO_ELIGIBLE_ROUTE, None
 
 
@@ -427,6 +468,7 @@ def plan(request: RouteRequest) -> RouteDecision:
     consent: list[tuple[str, str, float | None]] = []
     capability: list[tuple[str, str, float | None]] = []
     cooldown_hits: list[tuple[str, str, float | None]] = []
+    unavailable: list[tuple[str, str, float | None]] = []
 
     for route in ranked:
         pair = (route["provider"], route["model"])
@@ -438,6 +480,8 @@ def plan(request: RouteRequest) -> RouteDecision:
                 consent.append((pair[0], pair[1], None))
             elif kind == "capability":
                 capability.append((pair[0], pair[1], None))
+            elif kind == "unavailable":
+                unavailable.append((pair[0], pair[1], None))
             continue
         try:
             retry_at = cooldown(pair[0], pair[1])
@@ -452,7 +496,7 @@ def plan(request: RouteRequest) -> RouteDecision:
         ready.append(route)
 
     if not ready:
-        cause, retry_at = _pick_cause(consent, capability, cooldown_hits)
+        cause, retry_at = _pick_cause(consent, capability, cooldown_hits, unavailable)
         details = tuple(skipped) or candidate_reasons
         return RouteDecision(
             status="paused",
@@ -535,7 +579,42 @@ def execute(request: RouteRequest, transport: Transport | None = None) -> RouteO
             )
             return RouteOutcome(status="paused", decision=paused)
 
+        # #137: revalidate every selected route immediately before dispatch so a
+        # route that became unavailable between plan() and execute() is skipped.
+        readiness = request.readiness or _default_readiness(request)
+        cooldown = request.cooldown_lookup or _default_cooldown
+        required = _normalized_capabilities(request)
+        now = request.clock()
+        revalidation_skips: list[str] = []
+        saw_unavailable = False
+
         for route in decision.selected:
+            pair = (route["provider"], route["model"])
+            label = f"{pair[0]}/{pair[1]}"
+            try:
+                ok, reasons, kind = readiness(pair[0], pair[1], required)
+            except Exception as exc:  # noqa: BLE001 — readiness failure fails closed
+                ok = False
+                reasons = (f"readiness unavailable ({_safe_exception_text(exc)})",)
+                kind = "unavailable"
+            if not ok:
+                detail = "; ".join(reasons) or "route is no longer ready"
+                revalidation_skips.append(f"{label}: {detail}")
+                if kind == "unavailable":
+                    saw_unavailable = True
+                continue
+            try:
+                retry_at = cooldown(pair[0], pair[1])
+            except Exception as exc:  # noqa: BLE001 — unreadable cooldown fails closed
+                revalidation_skips.append(
+                    f"{label}: cooldown state unavailable ({_safe_exception_text(exc)})"
+                )
+                continue
+            if retry_at is not None and now < retry_at:
+                revalidation_skips.append(
+                    f"{label}: active cooldown ({retry_at - now:.0f}s)"
+                )
+                continue
             attempts += 1
             sent = True
             try:
@@ -574,6 +653,23 @@ def execute(request: RouteRequest, transport: Transport | None = None) -> RouteO
                     decision=result_decision,
                 ),
             )
+
+        if attempts == 0:
+            # Every selected route was skipped by revalidation: nothing was sent,
+            # so the reservation is released in finally as proven not-sent.
+            cause = (
+                PauseCause.TRANSPORT_UNAVAILABLE if saw_unavailable
+                else PauseCause.NO_ELIGIBLE_ROUTE
+            )
+            paused = replace(
+                decision,
+                status="paused",
+                cause=cause,
+                selected=(),
+                skipped=decision.skipped + tuple(revalidation_skips),
+                reasons=tuple(revalidation_skips) or decision.reasons,
+            )
+            return RouteOutcome(status="paused", decision=paused)
 
         return RouteOutcome(
             status="failed",
