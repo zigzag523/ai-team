@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from ai_team.secret_scan import contains_secret_like_text
+
 SCHEMA_VERSION = 1
 MAX_TASK_CHARS = 50_000
 MAX_TASK_FILE_BYTES = 2 * 1024 * 1024
@@ -84,7 +86,10 @@ def _git_head_commit(root: Path) -> str | None:
 
 
 def _secret_like(value: str) -> bool:
-    return any(pattern.search(value) for pattern in _SECRET_PATTERNS)
+    # Shared canonical detector (#165) plus the local legacy patterns.
+    return contains_secret_like_text(value) or any(
+        pattern.search(value) for pattern in _SECRET_PATTERNS
+    )
 
 
 def _valid_id(value: Any) -> bool:

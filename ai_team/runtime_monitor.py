@@ -25,7 +25,10 @@ CANDIDATE_STATUSES = frozenset({
 })
 # Канонические паттерны (ai_team.secret_scan): единый источник вместо
 # локальной копии, которая разошлась (здесь отсутствовали PEM/AKIA).
-from ai_team.secret_scan import SECRET_PATTERNS as _SECRET_PATTERNS
+from ai_team.secret_scan import (
+    SECRET_PATTERNS as _SECRET_PATTERNS,
+    contains_secret_like_text,
+)
 
 
 def utc_now() -> str:
@@ -55,16 +58,29 @@ def redact(value: Any, key: str = "") -> Any:
         return "[секрет скрыт]"
     if isinstance(value, dict):
         return {str(k): redact(v, str(k)) for k, v in value.items()}
-    if isinstance(value, list):
-        return [redact(v, key) for v in value[:100]]
+    if isinstance(value, (list, tuple, set, frozenset)):
+        # tuple/set/frozenset must not fall through to str(value) (#165).
+        return [redact(v, key) for v in list(value)[:100]]
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        # Binary values are decoded (lossily) instead of leaking via str() (#165).
+        value = bytes(value).decode("utf-8", errors="replace")
     if isinstance(value, str):
-        result = value[:4000]
-        for pattern in _SECRET_PATTERNS:
-            result = pattern.sub("[секрет скрыт]", result)
-        return result
+        return _redact_string(value)
     if value is None or isinstance(value, (bool, int, float)):
         return value
-    return str(value)[:500]
+    return _redact_string(repr(value))
+
+
+def _redact_string(value: str) -> str:
+    """Redact one string with both the raw patterns and the shared detector."""
+    result = value[:4000]
+    for pattern in _SECRET_PATTERNS:
+        result = pattern.sub("[секрет скрыт]", result)
+    if contains_secret_like_text(result):
+        # Key-aware shapes ("api_key: super secret value", spaced passphrases)
+        # are not spelled out in SECRET_PATTERNS; fail closed (#165).
+        return "[секрет скрыт]"
+    return result
 
 
 def _ensure_directory(directory: Path) -> Path:
