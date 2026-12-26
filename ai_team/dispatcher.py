@@ -52,6 +52,9 @@ from ai_team import process_reaper  # noqa: E402
 
 ORCHESTRATOR_PATH = _TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py"
 DISPATCHER_LOCK = "dispatcher.lock"
+# A live-but-stopped lease holder (or a holder whose lease heartbeat is older
+# than this window) may be reaped after attribution checks (#166/#182).
+DEFAULT_HUNG_HOLDER_SECONDS = 300
 DISPATCHER_STATE_FILE = "dispatcher-state.json"
 
 DEFAULT_INTERVAL_SECONDS = 30.0
@@ -479,10 +482,76 @@ class Dispatcher:
 
     # -- orphaned active stages ----------------------------------------------
 
+    def _hung_holder_window(self) -> float:
+        raw = os.environ.get("AI_TEAM_HUNG_HOLDER_SECONDS", "")
+        try:
+            value = float(raw)
+        except ValueError:
+            return float(DEFAULT_HUNG_HOLDER_SECONDS)
+        return value if value > 0 else float(DEFAULT_HUNG_HOLDER_SECONDS)
+
+    def _reap_hung_lease_holder(self, task_id: str) -> "process_reaper.ReapOutcome | None":
+        """Bounded, attribution-safe reaper for a live-but-stalled lease holder (#166/#182).
+
+        A holder qualifies only when the lease identity still matches the live
+        process (pid + starttime), the process is stopped (T/t) or its lease
+        heartbeat is older than the hang window, the lease owner is not this
+        dispatcher, and no other process holds the task lock. Reaping is single
+        process scope; the lease is released only after a successful reap and
+        only through the identity-checked release path. Ambiguity never signals.
+        """
+        lease = leases_mod.read_lease(self.root, task_id)
+        if not isinstance(lease, dict):
+            return None
+        pid = lease.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+            return None
+        stat = process_reaper.read_stat(pid)
+        if stat is None or stat.state == "Z":
+            return None
+        if stat.starttime != lease.get("identity"):
+            # A recycled PID is not the recorded holder: never signal it.
+            return None
+        now = self._now()
+        heartbeat = ts_from_iso(lease.get("heartbeat_at"))
+        stopped = stat.state in {"T", "t"}
+        stale = heartbeat is not None and (now - heartbeat) >= self._hung_holder_window()
+        if not (stopped or stale):
+            return None
+        lock_path = leases_mod.task_lock_path(self.root, task_id)
+        holders = [holder for holder in process_reaper.lock_holders(lock_path) if holder != pid]
+        if holders:
+            outcome = process_reaper.ReapOutcome(
+                "process", "intervention_required",
+                f"task lock held by another process {sorted(holders)}",
+            )
+            self._notify(
+                "hung_holder",
+                f"AI Team: задача {task_id} ({lease.get('stage') or '—'}) удерживается "
+                f"процессом {pid}, но lock держит {sorted(holders)}; вмешательство требуется.",
+            )
+            return outcome
+        outcome = process_reaper.reap_process(
+            pid, expected_starttime=lease.get("identity"), grace=3.0, kill_grace=2.0,
+        )
+        if outcome.success:
+            leases_mod.release_recorded_lease(self.root, task_id, lease)
+        else:
+            self._notify(
+                "hung_holder",
+                f"AI Team: задача {task_id}: процесс {pid} не удалось снять "
+                f"({outcome.outcome}: {outcome.reason}); lease оставлен, вмешательство требуется.",
+            )
+        return outcome
+
     def _handle_active_stage(self, item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         """Return ("busy"|"changed"|"ready", item). Marks orphaned stages interrupted."""
         task_id = str(item["id"])
         try:
+            if leases_mod.task_lock_busy(self.root, task_id) or leases_mod.lease_active(self.root, task_id):
+                reap = self._reap_hung_lease_holder(task_id)
+                if reap is None or not reap.success:
+                    return "busy", item
             if leases_mod.task_lock_busy(self.root, task_id):
                 return "busy", item
             if leases_mod.lease_active(self.root, task_id):
@@ -503,9 +572,27 @@ class Dispatcher:
                 }.get(status, "unknown")
                 fresh["status"] = "interrupted"
                 fresh["interrupted_stage"] = stage
-                paths = orchestrator.git_status_paths(self.root)
+                # #146: an isolated task's recovery snapshot belongs to its
+                # verified worktree, not to the project root.
+                workspace_root = self.root
+                if fresh.get("worktree") is not None or (
+                    fresh.get("isolate") is True and stage != "plan"
+                ):
+                    resolve = getattr(orchestrator, "resolve_task_workspace")
+                    try:
+                        workspace_root, fresh = resolve(self.root, self.store, fresh)
+                    except Exception as exc:  # noqa: BLE001 — never record a root snapshot for a broken binding
+                        fresh["recovery_paths"] = []
+                        fresh["recovery_hashes"] = {}
+                        fresh["error"] = (
+                            "Диспетчер обнаружил осиротевший этап, но не смог подтвердить "
+                            f"worktree задачи ({exc}); автоматическое продолжение запрещено."
+                        )
+                        self.store.save(fresh)
+                        return "ready", fresh
+                paths = orchestrator.git_status_paths(workspace_root)
                 fresh["recovery_paths"] = paths
-                fresh["recovery_hashes"] = orchestrator.hash_dirty_paths(self.root, paths)
+                fresh["recovery_hashes"] = orchestrator.hash_dirty_paths(workspace_root, paths)
                 fresh["error"] = (
                     "Диспетчер обнаружил осиротевший этап (worker-процесс завершился). "
                     "Перед продолжением проверяются Git-состояние и завершённость этапа.")
@@ -606,7 +693,15 @@ class Dispatcher:
         try:
             leases_mod.acquire_lease(self.root, task_id, stage=stage)
         except (leases_mod.LeaseError, SupervisionError):
-            return None  # a live foreign owner holds the lease
+            # A live foreign holder owns the lease: only a proven hung holder
+            # may be reaped, then the lease can be re-acquired once (#166).
+            reap = self._reap_hung_lease_holder(task_id)
+            if reap is None or not reap.success:
+                return None  # a live foreign owner holds the lease
+            try:
+                leases_mod.acquire_lease(self.root, task_id, stage=stage)
+            except (leases_mod.LeaseError, SupervisionError):
+                return None
         self._lease_task = task_id
         status_before = str(item.get("status"))
         try:
