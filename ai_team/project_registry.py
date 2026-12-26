@@ -10,11 +10,14 @@ closed with a clear error instead of being silently recreated.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import re
 import secrets
 import stat
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -178,7 +181,6 @@ def slug_for(remote: str) -> str:
 def add_project(remote: str, local_path: str | Path, *, branch: str | None = None,
                 default_branch: str | None = None, status: str = "connected",
                 name: str | None = None) -> dict[str, Any]:
-    data = load()
     remote = remote.strip()
     match = REMOTE_RE.fullmatch(remote)
     if not match:
@@ -190,36 +192,39 @@ def add_project(remote: str, local_path: str | Path, *, branch: str | None = Non
     local = Path(local_path).expanduser().resolve()
     if not local.is_absolute():
         raise ProjectRegistryError("Путь проекта должен быть абсолютным.")
-    for item in data["projects"]:
-        if item["remote"] == normalized or item["local_path"] == str(local):
-            raise ProjectRegistryError("Этот репозиторий уже подключён.")
-    if len(data["projects"]) >= MAX_RECORDS:
-        raise ProjectRegistryError("Достигнут предел подключённых проектов.")
-    project_id = slug_for(normalized)
-    while any(item["id"] == project_id for item in data["projects"]):
-        project_id = f"{project_id[:50]}-{secrets.token_hex(2)}"
-    record = {
-        "id": project_id,
-        "name": (name or f"{match.group(1)}/{match.group(2)}")[:100],
-        "remote": normalized,
-        "host": "github",
-        "owner": match.group(1),
-        "repo": match.group(2),
-        "local_path": str(local),
-        "branch": branch,
-        "default_branch": default_branch,
-        "last_sync_at": None,
-        "status": status,
-        "checkout_state": None,
-        "created_at": _now(),
-        "updated_at": _now(),
-    }
-    record = _validate_record(record)
-    data["projects"].append(record)
-    if data.get("active_id") is None:
-        data["active_id"] = project_id
-    save(data)
-    return record
+
+    def mutate(data: dict[str, Any]) -> dict[str, Any]:
+        for item in data["projects"]:
+            if item["remote"] == normalized or item["local_path"] == str(local):
+                raise ProjectRegistryError("Этот репозиторий уже подключён.")
+        if len(data["projects"]) >= MAX_RECORDS:
+            raise ProjectRegistryError("Достигнут предел подключённых проектов.")
+        project_id = slug_for(normalized)
+        while any(item["id"] == project_id for item in data["projects"]):
+            project_id = f"{project_id[:50]}-{secrets.token_hex(2)}"
+        record = {
+            "id": project_id,
+            "name": (name or f"{match.group(1)}/{match.group(2)}")[:100],
+            "remote": normalized,
+            "host": "github",
+            "owner": match.group(1),
+            "repo": match.group(2),
+            "local_path": str(local),
+            "branch": branch,
+            "default_branch": default_branch,
+            "last_sync_at": None,
+            "status": status,
+            "checkout_state": None,
+            "created_at": _now(),
+            "updated_at": _now(),
+        }
+        record = _validate_record(record)
+        data["projects"].append(record)
+        if data.get("active_id") is None:
+            data["active_id"] = project_id
+        return record
+
+    return _mutate(mutate)
 
 
 def list_projects() -> list[dict[str, Any]]:
@@ -243,50 +248,90 @@ def active_project() -> dict[str, Any] | None:
     return None
 
 
+@contextlib.contextmanager
+def _registry_lock() -> Iterator[None]:
+    """Serialise read-modify-write cycles against other processes/threads.
+
+    flock is tied to the open file description, so separate os.open() calls
+    (including in forked children) contend. The lock file is empty and is
+    never replaced, so it cannot race with the atomic replace of the data.
+    """
+    path = registry_path()
+    _ensure_secure_dir(path.parent)
+    lock_path = path.parent / "projects.json.lock"
+    if lock_path.is_symlink():
+        raise ProjectRegistryError("Файл блокировки реестра проектов является ссылкой.")
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(descriptor, 0o600)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
+def _mutate(mutator: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
+    """Reload, apply the mutation and persist it while holding the lock."""
+    with _registry_lock():
+        data = load()
+        result = mutator(data)
+        save(data)
+        return result
+
+
 def set_active(project_id: str) -> dict[str, Any]:
-    data = load()
-    target = next((item for item in data["projects"] if item["id"] == project_id), None)
-    if target is None:
-        raise ProjectRegistryError("Проект не найден в реестре.")
-    if target["status"] == "disconnected":
-        raise ProjectRegistryError("Проект отключён; подключи его заново.")
-    data["active_id"] = project_id
-    target["updated_at"] = _now()
-    save(data)
-    return dict(target)
+    def mutate(data: dict[str, Any]) -> dict[str, Any]:
+        target = next((item for item in data["projects"] if item["id"] == project_id), None)
+        if target is None:
+            raise ProjectRegistryError("Проект не найден в реестре.")
+        if target["status"] == "disconnected":
+            raise ProjectRegistryError("Проект отключён; подключи его заново.")
+        target["updated_at"] = _now()
+        data["active_id"] = project_id
+        idx = next(i for i, item in enumerate(data["projects"]) if item["id"] == project_id)
+        data["projects"][idx] = _validate_record(target)
+        return dict(data["projects"][idx])
+
+    return _mutate(mutate)
 
 
 def update_project(project_id: str, **fields: Any) -> dict[str, Any]:
-    data = load()
-    target = next((item for item in data["projects"] if item["id"] == project_id), None)
-    if target is None:
-        raise ProjectRegistryError("Проект не найден в реестре.")
     allowed = {"branch", "default_branch", "last_sync_at", "status", "checkout_state",
                "name", "local_path"}
     if set(fields) - allowed:
         raise ProjectRegistryError("Недопустимое поле проекта.")
-    for key, value in fields.items():
-        if key == "status" and value not in STATUS_VALUES:
-            raise ProjectRegistryError("Недопустимый статус проекта.")
-        target[key] = value
-    target["updated_at"] = _now()
-    idx = next(i for i, item in enumerate(data["projects"]) if item["id"] == project_id)
-    data["projects"][idx] = _validate_record(target)
-    save(data)
-    return dict(data["projects"][idx])
+
+    def mutate(data: dict[str, Any]) -> dict[str, Any]:
+        target = next((item for item in data["projects"] if item["id"] == project_id), None)
+        if target is None:
+            raise ProjectRegistryError("Проект не найден в реестре.")
+        for key, value in fields.items():
+            if key == "status" and value not in STATUS_VALUES:
+                raise ProjectRegistryError("Недопустимый статус проекта.")
+            target[key] = value
+        target["updated_at"] = _now()
+        idx = next(i for i, item in enumerate(data["projects"]) if item["id"] == project_id)
+        data["projects"][idx] = _validate_record(target)
+        return dict(data["projects"][idx])
+
+    return _mutate(mutate)
 
 
 def disconnect(project_id: str) -> dict[str, Any]:
     """Помечает проект отключённым; локальные файлы не удаляются."""
-    data = load()
-    target = next((item for item in data["projects"] if item["id"] == project_id), None)
-    if target is None:
-        raise ProjectRegistryError("Проект не найден в реестре.")
-    target["status"] = "disconnected"
-    target["updated_at"] = _now()
-    if data.get("active_id") == project_id:
-        data["active_id"] = None
-    idx = next(i for i, item in enumerate(data["projects"]) if item["id"] == project_id)
-    data["projects"][idx] = target
-    save(data)
-    return dict(target)
+    def mutate(data: dict[str, Any]) -> dict[str, Any]:
+        target = next((item for item in data["projects"] if item["id"] == project_id), None)
+        if target is None:
+            raise ProjectRegistryError("Проект не найден в реестре.")
+        target["status"] = "disconnected"
+        target["updated_at"] = _now()
+        if data.get("active_id") == project_id:
+            data["active_id"] = None
+        idx = next(i for i, item in enumerate(data["projects"]) if item["id"] == project_id)
+        data["projects"][idx] = _validate_record(target)
+        return dict(data["projects"][idx])
+
+    return _mutate(mutate)
