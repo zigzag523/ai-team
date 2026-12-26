@@ -87,11 +87,23 @@ class TelegramAutonomyTests(unittest.TestCase):
         self.assertIn("/supervisor", text)
 
     def test_heartbeat_is_written_for_supervisor_monitoring(self):
+        self.addCleanup(self.controller._stop_heartbeat)
         self.controller._start_heartbeat()
         beat = sup.read_heartbeat(self.root, "telegram")
         self.assertIsNotNone(beat)
         self.assertEqual(beat["pid"], os.getpid())
         self.assertIsNotNone(sup.heartbeat_age(self.root, "telegram"))
+
+    def test_stop_heartbeat_joins_thread_before_teardown(self):
+        # FLAKE-2026-12-24-01 (#124): no heartbeat writer may outlive the test
+        # temp directory.
+        self.controller._start_heartbeat()
+        thread = self.controller._heartbeat_thread
+        self.assertIsNotNone(thread)
+        self.assertTrue(thread.is_alive())
+        self.controller._stop_heartbeat()
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(self.controller._heartbeat_thread)
 
     def test_changes_required_offers_manual_resume_button(self):
         task = {"id": "0123456789", "status": "changes_required"}
