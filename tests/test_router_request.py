@@ -558,6 +558,135 @@ class TestHardening:
         assert any("cooldown state unavailable" in reason for reason in outcome.decision.reasons)
 
 
+class TestConnectionStateReadiness:
+    """#134/#136/#137: connection_state readiness and pre-dispatch revalidation."""
+
+    def _install_registry(self, monkeypatch, *, provider_state="configured",
+                          model_state="configured"):
+        from types import SimpleNamespace
+
+        from ai_team import provider_platform
+
+        class FakeRegistry:
+            def provider(self, provider_id):
+                return {
+                    "enabled": True,
+                    "billing_type": "free",
+                    "connection_state": provider_state,
+                }
+
+            def model(self, provider, model):
+                return SimpleNamespace(
+                    capabilities=frozenset({"chat"}),
+                    connection_state=model_state,
+                )
+
+            def supports_request_capabilities(self, provider, required):
+                return True
+
+        monkeypatch.setattr(provider_platform, "ProviderRegistry", FakeRegistry)
+
+    def test_provider_unavailable_pauses_with_typed_cause(self, monkeypatch):
+        self._install_registry(monkeypatch, provider_state="unavailable")
+        budget = fake_budget()
+        transport = FakeTransport([TransportResponse("never")])
+        outcome = execute(request(readiness=None, budget=budget), transport=transport)
+        assert outcome.status == "paused"
+        assert outcome.decision.cause is PauseCause.TRANSPORT_UNAVAILABLE
+        joined = " ".join(outcome.decision.reasons)
+        assert "connection_state=unavailable" in joined
+        assert transport.calls == []
+        assert budget.reserve_calls == []
+
+    def test_model_unavailable_and_unknown_states_fail_closed(self, monkeypatch):
+        for provider_state, model_state in (
+            ("configured", "unavailable"),
+            ("configured", "weird-state"),
+            (None, "configured"),
+            ("configured", None),
+        ):
+            self._install_registry(monkeypatch, provider_state=provider_state,
+                                   model_state=model_state)
+            decision = plan(request(readiness=None))
+            assert decision.status == "paused", (provider_state, model_state)
+            assert decision.cause is PauseCause.TRANSPORT_UNAVAILABLE, (provider_state, model_state)
+            assert decision.selected == (), (provider_state, model_state)
+            assert any("connection_state=" in reason for reason in decision.reasons), (
+                provider_state, model_state, decision.reasons,
+            )
+
+    def test_ready_state_still_plans(self, monkeypatch):
+        self._install_registry(monkeypatch, provider_state="available", model_state="available")
+        decision = plan(request(readiness=None))
+        assert decision.status == "planned"
+        assert decision.selected
+
+    def test_route_becoming_unavailable_before_dispatch_is_skipped(self):
+        calls: list[tuple[str, str]] = []
+
+        def flaky_readiness(provider, model, capabilities):
+            calls.append((provider, model))
+            if len(calls) <= 2:
+                return True, (), None
+            return False, (f"{provider}/{model}: provider connection_state=unavailable (unavailable)",), "unavailable"
+
+        budget = fake_budget()
+        transport = FakeTransport([TransportResponse("never")])
+        outcome = execute(
+            request(max_attempts=2, readiness=flaky_readiness, budget=budget),
+            transport=transport,
+        )
+        assert outcome.status == "paused"
+        assert outcome.decision.cause is PauseCause.TRANSPORT_UNAVAILABLE
+        assert transport.calls == []
+        assert budget.reserve_calls, "a reservation was taken before dispatch"
+        assert len(budget.released) == 1 and budget.released[0][2] is True
+        assert budget.settled == []
+        assert any("connection_state=unavailable" in reason for reason in outcome.decision.reasons)
+
+    def test_first_route_unavailable_second_dispatched_and_settled(self):
+        calls: list[tuple[str, str]] = []
+
+        def readiness(provider, model, capabilities):
+            calls.append((provider, model))
+            if len(calls) <= 2:
+                return True, (), None  # plan()
+            if len(calls) == 3:  # first route became unavailable after plan
+                return False, (f"{provider}/{model}: provider connection_state=unavailable (unavailable)",), "unavailable"
+            return True, (), None
+
+        budget = fake_budget()
+        transport = FakeTransport([TransportResponse("second route ok", {"total_tokens": 42})])
+        outcome = execute(
+            request(max_attempts=2, readiness=readiness, budget=budget),
+            transport=transport,
+        )
+        assert outcome.status == "ok"
+        assert outcome.result.attempts == 1
+        assert len(transport.calls) == 1
+        assert budget.settled[0][1:] == (42, 1)
+        assert budget.released == []
+
+    def test_successful_first_route_does_not_revalidate_later_routes(self):
+        calls: list[tuple[str, str]] = []
+
+        def readiness(provider, model, capabilities):
+            calls.append((provider, model))
+            return True, (), None
+
+        transport = FakeTransport([TransportResponse("first ok", {"total_tokens": 7})])
+        outcome = execute(
+            request(max_attempts=2, readiness=readiness, budget=fake_budget()),
+            transport=transport,
+        )
+        assert outcome.status == "ok"
+        assert len(transport.calls) == 1
+        # Plan checks the 3 ranked routes; execute revalidates only the first
+        # selected route before dispatching it.
+        assert len(calls) == 4
+        assert calls[3] == calls[0]
+
+
 class TestLegacyCompatibility:
     def test_modelrouter_generate_signature_is_unchanged(self):
         from llm_router import ModelRouter
