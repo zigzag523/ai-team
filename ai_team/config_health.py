@@ -223,6 +223,13 @@ def provider_key_status(provider_id: str) -> tuple[bool, str]:
     return bool(isinstance(value, str) and value.strip()), env_name
 
 
+def _health_policy() -> dict[str, Any]:
+    """Strict policy read for diagnostics: a missing policy file is an error (#172)."""
+    from ai_team.router_policy import _load_policy_strict
+
+    return _load_policy_strict()
+
+
 def role_route_health(role: str) -> dict[str, Any]:
     """Честная проверка бесплатного маршрута роли без сетевых запросов.
 
@@ -248,14 +255,15 @@ def role_route_health(role: str) -> dict[str, Any]:
         "policy_error": "",
     }
     try:
-        from ai_team.router_policy import load_policy
-        policy = load_policy()
+        policy = _health_policy()
         result["policy_ok"] = True
         entries = policy.get("router_free_routes", {}).get(role, [])
         result["policy_routes"] = [dict(item) for item in entries if isinstance(item, dict)]
     except Exception as exc:  # noqa: BLE001
         result["policy_error"] = f"{type(exc).__name__}: {exc}"
-        result["problems"].append(f"policy недоступна ({type(exc).__name__}): {exc}")
+        result["problems"].append(
+            f"policy отсутствует или невалидна ({type(exc).__name__}): {exc}"
+        )
 
     try:
         from llm_router import load_config
@@ -394,8 +402,7 @@ def preflight_report() -> dict[str, Any]:
         if isinstance(os.environ.get(name), str) and os.environ.get(name, "").strip()
     )
     try:
-        from ai_team.router_policy import load_policy
-        load_policy()
+        _health_policy()
         report["policy_ok"] = True
     except Exception as exc:  # noqa: BLE001
         report["policy_error"] = f"{type(exc).__name__}: {exc}"

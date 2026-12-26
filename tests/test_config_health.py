@@ -448,6 +448,27 @@ class DiagnosticsHonestyTests(ConfigRepairFixture):
 # ---------------------------------------------------------------------------
 
 class PreflightTests(ConfigRepairFixture):
+    def test_missing_policy_is_reported_as_error(self):
+        # #172: a missing policy file must not read as policy_ok=True.
+        policy_path = self.config_dir / "ai-team-policy.json"
+        if policy_path.exists():
+            policy_path.unlink()
+        report = config_health.preflight_report()
+        self.assertFalse(report["policy_ok"])
+        self.assertTrue(report["policy_error"])
+        self.assertEqual(report["verdict"], "errors")
+        text = "\n".join(config_health.format_preflight(report))
+        self.assertIn("policy: ОШИБКА", text)
+
+    def test_role_health_names_missing_policy(self):
+        policy_path = self.config_dir / "ai-team-policy.json"
+        if policy_path.exists():
+            policy_path.unlink()
+        health = config_health.role_route_health("planner")
+        self.assertFalse(health["ready"])
+        self.assertFalse(health["policy_ok"])
+        self.assertTrue(any("policy отсутствует" in p for p in health["problems"]))
+
     def test_broken_policy_is_reported_as_error(self):
         (self.config_dir / "ai-team-policy.json").write_text(json.dumps({
             "schema_version": 1,
