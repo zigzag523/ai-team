@@ -265,6 +265,41 @@ class DefaultLauncher(Launcher):
             self._groups.pop(pid, None)
         return outcome
 
+    def reap_group_after_crash(self, pid: int, identity: str | None = None,
+                               grace: float = DEFAULT_TERMINATE_GRACE_SECONDS) -> str | None:
+        """Reap a recorded group whose leader already died (#158).
+
+        Only a group started by this launcher is signalled. The dead-leader
+        allowance is safe because a pgid is not reused while live members hold
+        it; if the recorded leader PID was reused by a foreign process, the
+        group is forgotten without any signal.
+        """
+        group = self._groups.get(pid)
+        handle = None
+        for candidate in self._handles.values():
+            if candidate.pid == pid:
+                handle = candidate
+                break
+        if group is None or group <= 1 or group == os.getpgrp():
+            self._groups.pop(pid, None)
+            return None
+        from ai_team import process_reaper
+
+        leader = process_reaper.read_stat(pid)
+        if (
+            leader is not None
+            and leader.state != "Z"
+            and identity is not None
+            and leader.starttime != identity
+        ):
+            # A live process now owns this PID with another identity: the PID
+            # was reused and this group mapping is stale. Never signal it.
+            self._groups.pop(pid, None)
+            return "forbidden"
+        outcome = self._terminate_group(group, grace, handle)
+        self._groups.pop(pid, None)
+        return outcome
+
     def forget(self, name: str) -> None:
         self._handles.pop(name, None)
         stream = self._streams.pop(name, None)
@@ -362,6 +397,9 @@ class Supervisor:
                     reason = f"процесс убит сигналом {-exit_code}"
                 else:
                     reason = f"процесс завершился с кодом {exit_code}"
+                # Reap the recorded group before forgetting the launcher: the
+                # orchestrator/descendants may still hold the task lock (#158).
+                self._reap_crashed_group(record)
                 self.launcher.forget(name)
                 self._record_crash(record, name, reason, now, events)
             return
@@ -378,6 +416,7 @@ class Supervisor:
                     alive_wrong_identity = False
                 reason = ("PID повторно использован другой системой"
                           if alive_wrong_identity else "процесс завершился")
+                self._reap_crashed_group(record)
                 self.launcher.forget(name)
                 self._record_crash(record, name, reason, now, events)
                 return
@@ -462,6 +501,19 @@ class Supervisor:
         record["next_retry_at"] = None
         record["last_exit_reason"] = reason
         events.append({"event": "graceful_exit", "component": name, "reason": reason})
+
+    def _reap_crashed_group(self, record: dict[str, Any]) -> None:
+        """Reap the recorded process group of a crashed leader (#158)."""
+        reaper = getattr(self.launcher, "reap_group_after_crash", None)
+        if reaper is None:
+            return
+        pid = record.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+            return
+        try:
+            reaper(pid, record.get("identity"))
+        except Exception:  # noqa: BLE001 — reaping must not break crash recording
+            pass
 
     def _record_crash(self, record: dict[str, Any], name: str, reason: str,
                       now: float, events: list[dict[str, Any]]) -> None:
