@@ -99,8 +99,10 @@ def fake_budget(fail=False):
         def settle(self, ticket, actual_tokens, attempts):
             self.settled.append((ticket, actual_tokens, attempts))
 
-        def release(self, ticket, reason):
-            self.released.append((ticket, reason))
+        def release(self, ticket, reason, *, not_sent=False):
+            if reason == "not_sent" and not_sent is not True:
+                raise ValueError("release допустим только при доказанном not-sent; передай not_sent=True.")
+            self.released.append((ticket, reason, not_sent))
 
     return FakeBudget()
 
@@ -363,6 +365,197 @@ class TestExecution:
         status = router_budget_status()
         assert "токенов: 250/без лимита" in status
         assert "Попытки: 1/без лимита" in status
+
+
+class TestHardening:
+    """Regressions for #198 (release proof), #199 (typed config pause),
+    #184 (terminal uncertain/typed failures) and #205 (redacted public reasons)."""
+
+    def _write_config(self, tmp_path, name, content):
+        target = tmp_path / "ai-team"
+        target.mkdir(parents=True, exist_ok=True)
+        (target / name).write_text(content, encoding="utf-8")
+
+    def test_corrupt_router_json_pauses_with_config_invalid(self, tmp_path, monkeypatch):
+        import json
+
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        self._write_config(tmp_path, "router.json", "{not json")
+        self._write_config(tmp_path, "ai-team-policy.json", json.dumps(POLICY))
+        budget = fake_budget()
+        transport = FakeTransport([TransportResponse("never")])
+        outcome = execute(request(config=None, policy=None, budget=budget), transport=transport)
+        assert outcome.status == "paused"
+        assert outcome.decision.cause is PauseCause.CONFIG_INVALID
+        assert "router.json" in outcome.decision.reasons[0]
+        assert transport.calls == []
+        assert budget.reserve_calls == []
+        assert budget.released == []
+
+    def test_corrupt_policy_pauses_with_config_invalid(self, tmp_path, monkeypatch):
+        import json
+
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        self._write_config(tmp_path, "router.json", json.dumps({
+            "schema_version": 1,
+            "roles": {"general": [{"provider": "gemini", "model": "gemini-2.0-flash"}]},
+        }))
+        self._write_config(tmp_path, "ai-team-policy.json", "{broken")
+        budget = fake_budget()
+        transport = FakeTransport([TransportResponse("never")])
+        outcome = execute(request(config=None, policy=None, budget=budget), transport=transport)
+        assert outcome.status == "paused"
+        assert outcome.decision.cause is PauseCause.CONFIG_INVALID
+        assert "ai-team-policy.json" in outcome.decision.reasons[0]
+        assert transport.calls == []
+        assert budget.released == []
+
+    def test_unsupported_schema_and_explicit_paid_consent_still_pause(self, tmp_path, monkeypatch):
+        import json
+
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        self._write_config(tmp_path, "router.json", json.dumps({"schema_version": 2}))
+        self._write_config(tmp_path, "ai-team-policy.json", json.dumps(POLICY))
+        transport = FakeTransport([TransportResponse("never")])
+        outcome = execute(request(config=None, policy=None, allow_paid=True), transport=transport)
+        assert outcome.status == "paused"
+        assert outcome.decision.cause is PauseCause.CONFIG_INVALID
+        assert transport.calls == []
+
+    def test_missing_transport_releases_real_reservation(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+        monkeypatch.delenv("AI_TEAM_ROUTER_MAX_DAILY_REQUESTS", raising=False)
+        monkeypatch.delenv("AI_TEAM_ROUTER_MAX_DAILY_TOKENS", raising=False)
+        real_request = RouteRequest(
+            role="general",
+            prompt="explain this small thing",
+            config=CONFIG,
+            policy=POLICY,
+            readiness=allow_all(),
+            max_attempts=1,
+        )
+        outcome = execute(real_request, transport=None)
+        assert outcome.status == "paused"
+        assert outcome.decision.cause is PauseCause.TRANSPORT_UNAVAILABLE
+        status = router_budget_status()
+        assert "токенов: 0/" in status
+        assert "Попытки: 0/" in status
+
+    def test_broken_release_keeps_pause_and_reports_reason(self):
+        class BrokenReleaseBudget:
+            def reserve(self, prompt_tokens, output_tokens, attempts):
+                return {"reserved": (prompt_tokens + output_tokens) * attempts}
+
+            def settle(self, ticket, actual_tokens, attempts):
+                raise AssertionError("settle must not be called")
+
+            def release(self, ticket, reason, *, not_sent=False):
+                raise ValueError("ledger is unreadable")
+
+        outcome = execute(request(max_attempts=1, budget=BrokenReleaseBudget()), transport=None)
+        assert outcome.status == "paused"
+        assert outcome.decision.cause is PauseCause.TRANSPORT_UNAVAILABLE
+        assert any("budget release failed" in reason for reason in outcome.decision.reasons)
+
+    def test_uncertain_transport_outcome_is_terminal_without_fallback(self):
+        from ai_team.router_errors import RouterTransientError
+
+        budget = fake_budget()
+        transport = FakeTransport(
+            [
+                RouterTransientError("openrouter", 503, uncertain_result=True),
+                TransportResponse("must not be reached"),
+            ]
+        )
+        outcome = execute(request(max_attempts=2, budget=budget), transport=transport)
+        assert outcome.status == "failed"
+        assert outcome.failure.attempts == 1
+        assert len(transport.calls) == 1
+        assert budget.settled == []
+        assert budget.released == []
+
+    def test_auth_error_is_terminal_without_fallback(self):
+        from ai_team.router_errors import RouterAuthError
+
+        budget = fake_budget()
+        transport = FakeTransport([RouterAuthError("bad key", status=401), TransportResponse("nope")])
+        outcome = execute(request(max_attempts=2, budget=budget), transport=transport)
+        assert outcome.status == "failed"
+        assert len(transport.calls) == 1
+        assert budget.released == []
+
+    def test_definite_rate_limit_still_falls_back(self):
+        from ai_team.router_errors import RouterTransientError
+
+        budget = fake_budget()
+        transport = FakeTransport([RouterTransientError("gemini", 429), TransportResponse("second")])
+        outcome = execute(request(max_attempts=2, budget=budget), transport=transport)
+        assert outcome.status == "ok"
+        assert outcome.result.attempts == 2
+        assert len(transport.calls) == 2
+
+    def test_public_reasons_are_redacted_for_budget_and_transport_failures(self):
+        token = "Bearer " + "A" * 36
+        passphrase = "sk-" + "b" * 24
+
+        class SecretBudget:
+            def reserve(self, prompt_tokens, output_tokens, attempts):
+                raise RouterBudgetError(f"quota exhausted for api_key={passphrase}")
+
+            def settle(self, ticket, actual_tokens, attempts):
+                raise AssertionError("settle must not be called")
+
+            def release(self, ticket, reason, *, not_sent=False):
+                raise AssertionError("release must not be called")
+
+        paused = execute(request(max_attempts=1, budget=SecretBudget()), transport=FakeTransport([]))
+        assert paused.status == "paused"
+        joined = " ".join(paused.decision.reasons)
+        assert passphrase not in joined
+        assert "redacted" in joined
+
+        budget = fake_budget()
+        transport = FakeTransport([RuntimeError(f"upstream said: {token}")])
+        failed = execute(request(max_attempts=1, budget=budget), transport=transport)
+        assert failed.status == "failed"
+        joined = " ".join(failed.failure.reasons)
+        assert token not in joined
+        assert "redacted" in joined
+        assert "RuntimeError" in joined
+
+    def test_settle_failure_keeps_successful_response(self):
+        class FailingSettleBudget:
+            def __init__(self):
+                self.tickets = 0
+
+            def reserve(self, prompt_tokens, output_tokens, attempts):
+                self.tickets += 1
+                return {"reserved": prompt_tokens + output_tokens}
+
+            def settle(self, ticket, actual_tokens, attempts):
+                raise RuntimeError("ledger write failed")
+
+            def release(self, ticket, reason, *, not_sent=False):
+                raise AssertionError("release must not be called")
+
+        budget = FailingSettleBudget()
+        transport = FakeTransport([TransportResponse("answer", {"total_tokens": 10})])
+        outcome = execute(request(max_attempts=1, budget=budget), transport=transport)
+        assert outcome.status == "ok"
+        assert outcome.result.text == "answer"
+        assert any("budget settle failed" in reason for reason in outcome.decision.reasons)
+
+    def test_unreadable_cooldown_state_pauses_conservatively(self):
+        def broken_cooldown(provider, model):
+            raise RuntimeError("cooldown store unreadable")
+
+        outcome = execute(
+            request(max_attempts=1, cooldown_lookup=broken_cooldown),
+            transport=FakeTransport([TransportResponse("never")]),
+        )
+        assert outcome.status == "paused"
+        assert outcome.decision.cause is PauseCause.ROUTE_COOLDOWN
+        assert any("cooldown state unavailable" in reason for reason in outcome.decision.reasons)
 
 
 class TestLegacyCompatibility:
