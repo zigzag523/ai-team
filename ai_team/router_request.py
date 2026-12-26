@@ -8,6 +8,14 @@ All decisions are offline: :func:`plan` performs no provider call and only reads
 the catalogue/policy through the injected readiness callable (default: an
 offline ProviderRegistry check). :func:`execute` takes an injected transport and
 is the only place a route can be dispatched.
+
+Failure contract:
+- unreadable/invalid ``router.json`` or ``ai-team-policy.json`` pauses with
+  :attr:`PauseCause.CONFIG_INVALID` instead of raising (#199);
+- a reservation is released only with proven ``not_sent=True`` (#198);
+- an uncertain or terminal transport outcome (uncertain 5xx/timeout, auth,
+  billing) never falls back to another route (#184);
+- every public reason/failure string is redacted before it is stored (#205).
 """
 from __future__ import annotations
 
@@ -24,8 +32,15 @@ from ai_team.router_budget import (
     settle_router_budget,
 )
 from ai_team.router_cooldowns import route_retry_at
+from ai_team.router_errors import (
+    RouterRateLimitError,
+    RouterTransientError,
+    classify_router_error,
+    is_uncertain_router_error,
+)
 from ai_team.router_policy import approved_paid_routes, load_policy
 from ai_team.router_selection import classify_task_complexity, rank_free_routes
+from ai_team.secret_scan import contains_secret_like_text
 
 VALID_CAPABILITIES = frozenset(
     {"chat", "streaming", "structured_output", "tools", "vision", "json_mode", "reasoning", "fast"}
@@ -41,12 +56,48 @@ class PauseCause(str, Enum):
     PAID_CONSENT_REQUIRED = "paid_consent_required"
     CAPABILITY_UNSUPPORTED = "capability_unsupported"
     TRANSPORT_UNAVAILABLE = "transport_unavailable"
+    CONFIG_INVALID = "config_invalid"
 
 
 Readiness = Callable[..., tuple[bool, tuple[str, ...], str | None]]
 BudgetReserve = Callable[[int, int, int], dict]
 BudgetSettle = Callable[[dict, int | None, int], None]
-BudgetRelease = Callable[[dict, str], None]
+# A release is only valid for a proven not-sent reservation: the callable must
+# accept ``not_sent=True`` (the real primitive is keyword-only).
+BudgetRelease = Callable[..., None]
+
+_REDACTED = "<redacted: secret-like diagnostic>"
+
+
+class _ConfigLoadError(Exception):
+    """External router configuration could not be read or validated (#199)."""
+
+
+def _safe_exception_text(exc: BaseException, limit: int = 300) -> str:
+    """Bounded exception text with secret-like content removed (#205)."""
+    try:
+        raw = str(exc)
+    except Exception:  # noqa: BLE001 — a broken __str__ must not leak or crash
+        raw = ""
+    if raw and contains_secret_like_text(raw):
+        raw = _REDACTED
+    text = f"{type(exc).__name__}: {raw}" if raw else type(exc).__name__
+    return text[:limit]
+
+
+def _is_terminal_route_error(exc: BaseException) -> bool:
+    """True when a transport failure must stop all further dispatch (#184).
+
+    Uncertain outcomes (post-send 5xx/408/409/425, timeout, network-uncertain)
+    and typed safety failures (auth, billing, quota, configuration) are
+    terminal. A definite 429 is the only HTTP failure that may fall back.
+    """
+    if is_uncertain_router_error(exc):
+        return True
+    classified = classify_router_error(exc)
+    if isinstance(classified, (RouterRateLimitError, RouterTransientError)):
+        return False
+    return classified is not None
 
 
 @dataclass(frozen=True)
@@ -130,9 +181,15 @@ class RouteOutcome:
 
 
 def _config_routes(request: RouteRequest) -> list[dict[str, str]]:
-    from llm_router import load_config
+    if request.config is not None:
+        config = request.config
+    else:
+        from llm_router import load_config
 
-    config = request.config if request.config is not None else load_config()
+        try:
+            config = load_config()
+        except Exception as exc:  # noqa: BLE001 — any unreadable config becomes a typed pause
+            raise _ConfigLoadError(f"router.json: {_safe_exception_text(exc)}") from exc
     roles = config.get("roles", {}) if isinstance(config, dict) else {}
     entries = roles.get(request.role, [])
     routes: list[dict[str, str]] = []
@@ -143,7 +200,13 @@ def _config_routes(request: RouteRequest) -> list[dict[str, str]]:
 
 
 def _policy_free_routes(request: RouteRequest) -> list[dict[str, str]]:
-    policy = request.policy if request.policy is not None else load_policy()
+    if request.policy is not None:
+        policy = request.policy
+    else:
+        try:
+            policy = load_policy()
+        except Exception as exc:  # noqa: BLE001 — any unreadable policy becomes a typed pause
+            raise _ConfigLoadError(f"ai-team-policy.json: {_safe_exception_text(exc)}") from exc
     entries = (policy.get("router_free_routes") or {}).get(request.role, [])
     routes: list[dict[str, str]] = []
     for item in entries or []:
@@ -167,7 +230,7 @@ def _candidate_routes(
         try:
             paid = [dict(route) for route in approved_paid_routes(request.role, request.config)]
         except Exception as exc:  # noqa: BLE001 — policy/registry failure fails closed
-            reasons.append(f"paid routes unavailable: {exc}")
+            reasons.append(f"paid routes unavailable: {_safe_exception_text(exc)}")
             paid = []
         paid_pairs = {(route["provider"], route["model"]) for route in paid}
         for route in paid:
@@ -297,10 +360,9 @@ def _default_readiness(request: RouteRequest) -> Readiness:
 
 
 def _default_cooldown(provider: str, model: str) -> float | None:
-    try:
-        return route_retry_at(provider, model)
-    except Exception:  # noqa: BLE001 — cooldown state is optional; fail open to plan
-        return None
+    # Unreadable cooldown state is not silently treated as "not cooling" (#184):
+    # the error propagates and plan() pauses conservatively.
+    return route_retry_at(provider, model)
 
 
 def _pick_cause(
@@ -313,7 +375,9 @@ def _pick_cause(
     if capability:
         return PauseCause.CAPABILITY_UNSUPPORTED, min((retry for _, _, retry in capability if retry is not None), default=None)
     if cooldown:
-        return PauseCause.ROUTE_COOLDOWN, min(retry for _, _, retry in cooldown if retry is not None)
+        return PauseCause.ROUTE_COOLDOWN, min(
+            (retry for _, _, retry in cooldown if retry is not None), default=None
+        )
     return PauseCause.NO_ELIGIBLE_ROUTE, None
 
 
@@ -321,7 +385,14 @@ def plan(request: RouteRequest) -> RouteDecision:
     """Select one bounded route request without dispatching or touching budget state."""
     _validate(request)
     now = request.clock()
-    candidates, candidate_reasons, blocked_only = _candidate_routes(request)
+    try:
+        candidates, candidate_reasons, blocked_only = _candidate_routes(request)
+    except _ConfigLoadError as exc:
+        return RouteDecision(
+            status="paused",
+            cause=PauseCause.CONFIG_INVALID,
+            reasons=(f"invalid router configuration: {exc}",),
+        )
     if blocked_only and not request.allow_paid:
         return RouteDecision(
             status="paused",
@@ -368,7 +439,12 @@ def plan(request: RouteRequest) -> RouteDecision:
             elif kind == "capability":
                 capability.append((pair[0], pair[1], None))
             continue
-        retry_at = cooldown(pair[0], pair[1])
+        try:
+            retry_at = cooldown(pair[0], pair[1])
+        except Exception as exc:  # noqa: BLE001 — unreadable cooldown state fails closed
+            skipped.append(f"{pair[0]}/{pair[1]}: cooldown state unavailable ({_safe_exception_text(exc)})")
+            cooldown_hits.append((pair[0], pair[1], None))
+            continue
         if retry_at is not None and now < retry_at:
             skipped.append(f"{pair[0]}/{pair[1]}: active cooldown ({retry_at - now:.0f}s)")
             cooldown_hits.append((pair[0], pair[1], retry_at))
@@ -438,16 +514,24 @@ def execute(request: RouteRequest, transport: Transport | None = None) -> RouteO
                 decision,
                 status="paused",
                 cause=PauseCause.BUDGET_EXHAUSTED,
-                reasons=(str(exc),) + decision.reasons,
+                reasons=(_safe_exception_text(exc),) + decision.reasons,
             )
             return RouteOutcome(status="paused", decision=paused)
 
         if transport is None:
+            reasons = ["transport is not configured"] + list(decision.reasons)
+            if ticket is not None:
+                try:
+                    release(ticket, "not_sent", not_sent=True)
+                except Exception as exc:  # noqa: BLE001 — never mask the pause, keep the reservation
+                    reasons.append(f"budget release failed: {_safe_exception_text(exc)}")
+                finally:
+                    ticket = None
             paused = replace(
                 decision,
                 status="paused",
                 cause=PauseCause.TRANSPORT_UNAVAILABLE,
-                reasons=("transport is not configured",) + decision.reasons,
+                reasons=tuple(reasons),
             )
             return RouteOutcome(status="paused", decision=paused)
 
@@ -456,22 +540,38 @@ def execute(request: RouteRequest, transport: Transport | None = None) -> RouteO
             sent = True
             try:
                 response = transport.complete(route, request.prompt, request.system, output_tokens)
-            except Exception as exc:  # noqa: BLE001 — fall through to the next route
-                failures.append(f"{route['provider']}/{route['model']}: {type(exc).__name__}: {exc}")
+            except Exception as exc:  # noqa: BLE001 — classify, then fall back or stop
+                failures.append(f"{route['provider']}/{route['model']}: {_safe_exception_text(exc)}")
+                if _is_terminal_route_error(exc):
+                    # Uncertain or terminal outcome: never dispatch another route (#184).
+                    # The reservation stays retained because a request was sent.
+                    return RouteOutcome(
+                        status="failed",
+                        decision=decision,
+                        failure=RouteFailure(reasons=tuple(failures), attempts=attempts, decision=decision),
+                    )
                 continue
             usage = dict(getattr(response, "usage", None) or {})
             actual = _usage_total(usage)
+            result_decision = decision
             if ticket is not None:
-                settle(ticket, actual, attempts)
+                try:
+                    settle(ticket, actual, attempts)
+                except Exception as exc:  # noqa: BLE001 — keep the successful response
+                    result_decision = replace(
+                        decision,
+                        reasons=decision.reasons
+                        + (f"budget settle failed: {_safe_exception_text(exc)}",),
+                    )
             return RouteOutcome(
                 status="ok",
-                decision=decision,
+                decision=result_decision,
                 result=RouteResult(
                     text=response.text,
                     route=route,
                     attempts=attempts,
                     usage=usage,
-                    decision=decision,
+                    decision=result_decision,
                 ),
             )
 
@@ -483,6 +583,6 @@ def execute(request: RouteRequest, transport: Transport | None = None) -> RouteO
     finally:
         if ticket is not None and not sent:
             try:
-                release(ticket, "not_sent")
+                release(ticket, "not_sent", not_sent=True)
             except Exception:  # noqa: BLE001, S110 — never mask the original outcome
                 pass
