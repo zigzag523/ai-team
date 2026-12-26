@@ -106,6 +106,12 @@ class DefaultLauncher(Launcher):
     def __init__(self) -> None:
         self._handles: dict[str, subprocess.Popen[bytes]] = {}
         self._streams: dict[str, Any] = {}
+        # Process groups started by this launcher (start_new_session=True). The
+        # dispatcher runs the orchestrator as an untracked child in the same
+        # group, so signalling only the leader PID would leave the orchestrator
+        # alive holding the task lock (#147). Groups stay registered until
+        # teardown or until the group is fully reaped.
+        self._groups: dict[int, int] = {}
 
     def start(self, root: Path, name: str, log_path: Path) -> dict[str, Any]:
         env = dict(os.environ)
@@ -129,6 +135,7 @@ class DefaultLauncher(Launcher):
             raise
         self._handles[name] = process
         self._streams[name] = stream
+        self._groups[process.pid] = os.getpgid(process.pid)
         return {"pid": process.pid, "identity": pid_identity(process.pid)}
 
     def poll(self, name: str) -> int | None:
@@ -138,8 +145,71 @@ class DefaultLauncher(Launcher):
         code = handle.poll()
         if code is None:
             return None
+        group = self._groups.get(handle.pid)
+        if group is None or not self._group_alive(group):
+            # No live descendants: the group mapping has no further use.
+            self._groups.pop(handle.pid, None)
         self.forget(name)
         return code
+
+    @staticmethod
+    def _group_alive(group: int) -> bool:
+        """True while any live (non-zombie) process belongs to ``group``."""
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            closing = stat_text.rfind(")")
+            if closing < 0:
+                continue
+            fields = stat_text[closing + 2:].split()
+            # After the comm field: state(3), ppid(4), pgrp(5) -> indices 0, 1, 2.
+            if len(fields) >= 3 and fields[0] != "Z" and fields[2] == str(group):
+                return True
+        return False
+
+    def _wait_group_exit(self, group: int, timeout: float,
+                         handle: subprocess.Popen[bytes] | None) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
+        while time.monotonic() < deadline:
+            if handle is not None:
+                # Reap the leader so a zombie cannot mask the group.
+                handle.poll()
+            if not self._group_alive(group):
+                return True
+            time.sleep(0.05)
+        if handle is not None:
+            handle.poll()
+        return not self._group_alive(group)
+
+    def _terminate_group(self, group: int, grace: float,
+                         handle: subprocess.Popen[bytes] | None) -> str | None:
+        """Signal the whole group with TERM→KILL escalation.
+
+        Returns None when the group cannot be signalled, so the caller can fall
+        back to the legacy single-PID path.
+        """
+        try:
+            os.killpg(group, signal.SIGTERM)
+        except ProcessLookupError:
+            return "already-dead"
+        except OSError:
+            return None
+        outcome = "terminated"
+        if not self._wait_group_exit(group, grace, handle):
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                pass
+            outcome = "killed"
+            if not self._wait_group_exit(group, 2.0, handle):
+                outcome = "stuck"
+        return outcome
 
     def terminate(self, pid: int, identity: str | None,
                   grace: float = DEFAULT_TERMINATE_GRACE_SECONDS) -> str:
@@ -148,31 +218,41 @@ class DefaultLauncher(Launcher):
             if candidate_handle.pid == pid:
                 name, handle = candidate, candidate_handle
                 break
-        outcome = "already-dead"
-        if process_matches(pid, identity):
-            try:
-                os.kill(pid, signal.SIGTERM)
-                outcome = "terminated"
-            except OSError:
-                outcome = "already-dead"
-            deadline = time.monotonic() + max(0.0, grace)
-            while outcome != "already-dead" and time.monotonic() < deadline:
-                if not process_matches(pid, identity):
-                    break
-                time.sleep(0.05)
+        group = self._groups.get(pid)
+        # Only reap a group this launcher started and that is still alive (or
+        # whose leader still matches): never signal an unrelated process group
+        # after PID reuse.
+        owned_group = group is not None and (
+            process_matches(pid, identity)
+            or (handle is not None and handle.poll() is None)
+        )
+        outcome = self._terminate_group(group, grace, handle) if owned_group else None
+        if outcome is None:
+            outcome = "already-dead"
             if process_matches(pid, identity):
                 try:
-                    os.kill(pid, signal.SIGKILL)
-                    outcome = "killed"
+                    os.kill(pid, signal.SIGTERM)
+                    outcome = "terminated"
                 except OSError:
-                    pass
-                kill_deadline = time.monotonic() + 2.0
-                while time.monotonic() < kill_deadline:
+                    outcome = "already-dead"
+                deadline = time.monotonic() + max(0.0, grace)
+                while outcome != "already-dead" and time.monotonic() < deadline:
                     if not process_matches(pid, identity):
                         break
                     time.sleep(0.05)
                 if process_matches(pid, identity):
-                    outcome = "stuck"
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                        outcome = "killed"
+                    except OSError:
+                        pass
+                    kill_deadline = time.monotonic() + 2.0
+                    while time.monotonic() < kill_deadline:
+                        if not process_matches(pid, identity):
+                            break
+                        time.sleep(0.05)
+                    if process_matches(pid, identity):
+                        outcome = "stuck"
         # Reap our own child so no zombie keeps the PID "alive" for checks.
         if handle is not None:
             try:
@@ -181,6 +261,8 @@ class DefaultLauncher(Launcher):
                 pass
             if name is not None:
                 self.forget(name)
+        if group is not None:
+            self._groups.pop(pid, None)
         return outcome
 
     def forget(self, name: str) -> None:

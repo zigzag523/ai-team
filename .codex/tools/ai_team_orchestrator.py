@@ -24,7 +24,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from typing import Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 # Direct execution via `python3 .codex/tools/ai_team_orchestrator.py` sets
 # sys.path[0] to .codex/tools, not the repository root. Make the new package
@@ -48,6 +48,10 @@ from ai_team.runtime_monitor import (
 )
 from ai_team.project_intelligence import analyze_project, format_profile, save_profile
 from ai_team.project_memory import ProjectMemoryStore, ProjectMemoryError, extract_memory_proposals
+
+if TYPE_CHECKING:
+    from ai_team.tool_runtime import PermissionPolicy
+
 
 SCHEMA_VERSION = 1
 CODEX_MIN_REMAINING_PERCENT = 20.0

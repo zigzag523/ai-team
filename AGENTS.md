@@ -34,3 +34,7 @@
 python scripts/health_check.py
 python -m pytest -q
 ```
+
+## Обязательная координация GPT/Arena
+
+Перед любой работой прочитай `coordination/STATUS.md`, `TASKS.md`, `DECISIONS.md`, `OWNERSHIP.md`, `PROTOCOL.md` и `LOG.md`. Следуй `coordination/PROTOCOL.md`: найди назначенный Task ID, проверь актуальные PR и ownership, запроси подтверждённый GPT-1/GPT-2 claim в [Coordination Hub #45](https://github.com/zigzag523/ai-team/issues/45) и не редактируй файл до подтверждения. Не считай открытые PR частью main; не меняй main, не выполняй merge без GPT-2 и не публикуй секреты. После реализации обнови task record, открой/обнови PR, выполни проверки и отправь REPORT в Hub. GPT-2 сохраняет окончательные полномочия по архитектуре, приоритетам, критическим передачам и merge.

@@ -37,6 +37,10 @@ from ai_team.supervision import (
 LEASE_SCHEMA_VERSION = 1
 LEASE_TTL_SECONDS = 300.0
 TASK_ID_RE = re.compile(r"^[a-f0-9]{10}$")
+# Serializes read-check-write cycles on a single lease.  Without it two
+# executors can both observe "no lease" and both write one, so the lease no
+# longer prevents duplicate execution (see the concurrency regression test).
+MUTATION_LOCK_NAME = ".mutations.lock"
 
 
 class LeaseError(RuntimeError):
@@ -63,6 +67,31 @@ def lease_path(root: Path, task_id: str) -> Path:
     if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id):
         raise LeaseError("Некорректный ID задачи для lease.")
     return leases_dir(root) / f"{task_id}.json"
+
+
+@contextmanager
+def _mutations_lock(root: Path) -> Iterator[None]:
+    """Exclusive flock serializing check-and-write cycles for all leases.
+
+    ``acquire_lease``/``release_lease``/``refresh_lease``/read-modify-write
+    the lease file.  Without this lock two executors can both observe "no
+    lease" and both create one, defeating the single-owner guarantee.
+    """
+    lock_path = leases_dir(root) / MUTATION_LOCK_NAME
+    descriptor = os.open(
+        lock_path,
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.fchmod(descriptor, 0o600)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
 
 
 def read_lease(root: Path, task_id: str) -> dict[str, Any] | None:
@@ -94,47 +123,51 @@ def acquire_lease(root: Path, task_id: str, stage: str = "",
     """Take the lease for *task_id*; refuses when a live foreign owner holds it."""
     owner_pid = os.getpid() if pid is None else int(pid)
     owner_identity = pid_identity(owner_pid) if identity is None else identity
-    existing = read_lease(root, task_id)
-    if (existing is not None and existing.get("pid") != owner_pid
-            and lease_owner_alive(existing)):
-        raise LeaseHeldError(
-            f"Задача {task_id} уже выполняется процессом {existing.get('pid')}.")
-    lease = {
-        "schema_version": LEASE_SCHEMA_VERSION,
-        "task_id": task_id,
-        "pid": owner_pid,
-        "identity": owner_identity,
-        "stage": str(stage)[:40],
-        "acquired_at": iso_from_ts(time_now()),
-        "heartbeat_at": iso_from_ts(time_now()),
-    }
-    write_json_file(lease_path(root, task_id), lease)
-    return lease
+    with _mutations_lock(root):
+        existing = read_lease(root, task_id)
+        if (existing is not None and existing.get("pid") != owner_pid
+                and lease_owner_alive(existing)):
+            raise LeaseHeldError(
+                f"Задача {task_id} уже выполняется процессом {existing.get('pid')}."
+            )
+        lease = {
+            "schema_version": LEASE_SCHEMA_VERSION,
+            "task_id": task_id,
+            "pid": owner_pid,
+            "identity": owner_identity,
+            "stage": str(stage)[:40],
+            "acquired_at": iso_from_ts(time_now()),
+            "heartbeat_at": iso_from_ts(time_now()),
+        }
+        write_json_file(lease_path(root, task_id), lease)
+        return lease
 
 
 def refresh_lease(root: Path, task_id: str, pid: int | None = None) -> None:
     owner_pid = os.getpid() if pid is None else int(pid)
-    lease = read_lease(root, task_id)
-    if lease is None or lease.get("pid") != owner_pid:
-        return
-    lease["heartbeat_at"] = iso_from_ts(time_now())
-    write_json_file(lease_path(root, task_id), lease)
+    with _mutations_lock(root):
+        lease = read_lease(root, task_id)
+        if lease is None or lease.get("pid") != owner_pid:
+            return
+        lease["heartbeat_at"] = iso_from_ts(time_now())
+        write_json_file(lease_path(root, task_id), lease)
 
 
 def release_lease(root: Path, task_id: str, pid: int | None = None) -> bool:
     """Release the lease; refuses to drop a lease owned by another live process."""
     owner_pid = os.getpid() if pid is None else int(pid)
-    path = lease_path(root, task_id)
-    lease = read_lease(root, task_id)
-    if lease is None:
-        return False
-    if lease.get("pid") != owner_pid and lease_owner_alive(lease):
-        return False
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        return False
-    return True
+    with _mutations_lock(root):
+        path = lease_path(root, task_id)
+        lease = read_lease(root, task_id)
+        if lease is None:
+            return False
+        if lease.get("pid") != owner_pid and lease_owner_alive(lease):
+            return False
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return False
+        return True
 
 
 def scan_leases(root: Path) -> list[dict[str, Any]]:
@@ -162,18 +195,19 @@ def reclaim_stale_leases(root: Path, now: float | None = None) -> list[dict[str,
     """
     del now  # reserved for future TTL-based policies; owner liveness is authoritative
     reclaimed: list[dict[str, Any]] = []
-    for lease in scan_leases(root):
-        if lease_owner_alive(lease):
-            continue
-        path = lease_path(root, str(lease.get("task_id", ""))) if TASK_ID_RE.fullmatch(
-            str(lease.get("task_id", ""))) else None
-        if path is None:
-            continue
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            continue
-        reclaimed.append(lease)
+    with _mutations_lock(root):
+        for lease in scan_leases(root):
+            if lease_owner_alive(lease):
+                continue
+            path = lease_path(root, str(lease.get("task_id", ""))) if TASK_ID_RE.fullmatch(
+                str(lease.get("task_id", ""))) else None
+            if path is None:
+                continue
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                continue
+            reclaimed.append(lease)
     return reclaimed
 
 
