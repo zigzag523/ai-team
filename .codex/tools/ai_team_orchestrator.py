@@ -2233,6 +2233,10 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
             ensure_implementation_action_allowed(item, "auto-pipeline")
         if item.get("auto_pipeline_complete") is True:
             return 0
+        if item.get("status") == "cancelled":
+            # Cancel is terminal (#160): never run another stage for it.
+            print(f"Задача {item_id}: отменена; автоматический конвейер остановлен.")
+            return 1
         if item.get("pause_requested") is True:
             print(
                 f"Задача {item_id}: запрос паузы сохранён; контрольная точка достигнута, "
@@ -3158,6 +3162,14 @@ def resume_task(args: argparse.Namespace) -> int:
     store = TaskStore(root)
     with task_lock(root, args.id), worker_slot(root, args.id, "resume"):
         item = store.load(args.id)
+        if item.get("status") == "cancelled":
+            # Cancel is terminal (#160): resume is rejected explicitly instead
+            # of silently clearing pause_requested and exiting 0.
+            print(
+                f"Задача {args.id}: отменена; resume запрещён. "
+                "Создай новую задачу для повторной попытки."
+            )
+            return 2
         if item.get("pause_requested"):
             if item.get("status") in {"planning", "executing", "reviewing"}:
                 raise RuntimeError(

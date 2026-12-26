@@ -1,5 +1,7 @@
 import importlib.util
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import io
 import threading
 import json
 import os
@@ -1544,6 +1546,29 @@ class GitStatusUnicodePathsTests(unittest.TestCase):
             (root / "новый файл.txt").write_text("changed", encoding="utf-8")
             after = team.hash_dirty_paths(root, team.git_status_paths(root))
             self.assertNotEqual(after.get("новый файл.txt"), digest)
+
+    def test_cancelled_task_resume_is_rejected_and_pipeline_stops(self):
+        # #160: cancel is terminal - resume must not silently clear the flag,
+        # and the auto pipeline must not run another stage.
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Cancelled", "Stop me", [])
+            item.update(status="cancelled", pause_requested=True)
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(team.resume_task(args), 2)
+            self.assertIn("отменена", out.getvalue())
+            reloaded = store.load(item["id"])
+            self.assertEqual(reloaded["status"], "cancelled")
+            self.assertTrue(reloaded["pause_requested"])
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(team.continue_auto_pipeline(root, item["id"], "unused", 10), 1)
+            self.assertIn("отменена", out.getvalue())
+            self.assertNotIn("запрос паузы сохранён", out.getvalue())
 
 
 if __name__ == "__main__":

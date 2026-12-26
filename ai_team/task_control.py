@@ -793,6 +793,10 @@ def _module_main(argv: list[str] | None = None) -> int:
                             ),
                         )
                     item["status"] = "cancelled"
+                    # Cancel is terminal (#160): clear resume/pause intent in the
+                    # same revision-checked update so the task is never treated
+                    # as "pause saved".
+                    item["pause_requested"] = False
                     item["error"] = "Cancelled by the owner via Task Control."
                     store.save(item)
                     return _envelope(True, 0, task=item)

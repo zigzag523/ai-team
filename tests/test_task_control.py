@@ -666,6 +666,9 @@ def test_default_subprocess_pause_cancel_delete(
     cancelled = control.cancel(item["id"], revision=loaded["revision"])
     assert cancelled.ok
     assert cancelled.task is not None and cancelled.task["status"] == "cancelled"
+    # #160: cancel clears pause/resume intent in the same update.
+    assert cancelled.task["pause_requested"] is False
+    assert store.load(item["id"])["pause_requested"] is False
 
     deleted = control.delete(item["id"], revision=store.load(item["id"])["revision"])
     assert deleted.ok

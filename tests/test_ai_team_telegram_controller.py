@@ -485,10 +485,14 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         store = MODULE.TaskStore(self.root)
         item = store.create("Demo", "Test cancellation", [])
         item["status"] = "planned"
+        item["pause_requested"] = True
         store.save(item)
         controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
         controller._cancel_task(12345, None, item["id"])
-        self.assertEqual(store.load(item["id"])["status"], "cancelled")
+        reloaded = store.load(item["id"])
+        self.assertEqual(reloaded["status"], "cancelled")
+        # #160: cancel is terminal and clears the saved pause intent.
+        self.assertFalse(reloaded["pause_requested"])
 
     def test_cancel_refuses_active_task_state(self):
         store = MODULE.TaskStore(self.root)
