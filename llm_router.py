@@ -1768,10 +1768,22 @@ class ModelRouter:
                         is_uncertain_router_error(exc)
                         or bool(getattr(classified, "uncertain_result", False) is True)
                     )
-                    # Defense in depth: a transient HTTP response other than
-                    # definite 429 is terminal even if a custom/stub _call
-                    # forgot the uncertain flag. This runs before any
-                    # same-route retry (retry_attempts) or next-route break.
+                    # An empty completion (no text, no tool calls) is not a
+                    # transport-uncertain outcome: the request produced no
+                    # content to lose, so retrying this route and then moving
+                    # to the next approved free route is safe. Transport
+                    # timeouts/5xx/unknown remain terminal and never fall
+                    # through (see the guard below).
+                    empty_no_content = (
+                        exc.category in {"empty_response", "invalid_response"}
+                        and exc.status is None
+                        and getattr(exc, "uncertain_result", False) is True
+                        and billing == "free"
+                    )
+                    if empty_no_content:
+                        if retry_index < retry_attempts:
+                            continue
+                        break
                     terminal_transient_http = (
                         exc.status is not None
                         and exc.status != 429
@@ -1850,6 +1862,14 @@ class ModelRouter:
             if route_index >= max_fallbacks:
                 break
         if last_provider_error is not None:
+            if (
+                last_provider_error.category in {"empty_response", "invalid_response"}
+                and last_provider_error.status is None
+                and getattr(last_provider_error, "uncertain_result", False) is True
+            ):
+                # No content and no alternative route: keep the original,
+                # specific error instead of a generic transient wrapper.
+                raise last_provider_error from None
             classified = classify_router_error(last_provider_error)
             if isinstance(classified, (RouterRateLimitError, RouterTransientError)):
                 raise classified from None
