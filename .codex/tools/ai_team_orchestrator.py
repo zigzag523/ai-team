@@ -748,11 +748,14 @@ def _router_generate_ex(
     messages: list[dict[str, Any]] | None = None,
     tools: list[dict[str, Any]] | None = None,
     timeout_seconds: int | None = None,
+    allow_paid: bool = False,
 ) -> tuple[str, str, tuple, int | None, int | None]:
     """Router call that can also return normalized tool calls (Phase D).
 
     The Router only *requests* tool calls; execution belongs to the Agent
-    Tool Runtime. Paid routes and Codex fallback rules are unchanged.
+    Tool Runtime. FREE_FIRST: ``allow_paid`` defaults to False and is the only
+    source of per-call paid consent; role membership in ``paid_roles`` alone
+    never opts in (#120/#173).
     """
     from ai_team.router_budget import reserve_router_budget, settle_router_budget
     from ai_team.router_cooldowns import RouterCooldownError, format_retry_time, mark_route_failed, mark_route_success, route_retry_at
@@ -762,7 +765,9 @@ def _router_generate_ex(
         router_error_record, safe_error_summary,
     )
     from ai_team.router_diagnostics import normalize_error as normalize_router_diagnostic
-    from ai_team.router_policy import approved_routes_for_role, restrict_router_config
+    from ai_team.router_policy import (
+        approved_routes_for_role, confirmed_free_route, restrict_router_config,
+    )
     from llm_router import ModelRouter, load_config
 
     failure_diagnostics: list[dict[str, Any]] = []
@@ -824,10 +829,18 @@ def _router_generate_ex(
     failures: list[str] = []
     try:
         base_config = load_config()
+        if type(allow_paid) is not bool:
+            raise TypeError("allow_paid must be boolean")
         allowed = approved_routes_for_role(role, base_config)
-        role_paid_enabled = role in base_config.get("paid_roles", [])
+        if not allow_paid:
+            # Role membership in paid_roles is not per-call consent (#120/#173).
+            # Without explicit consent only confirmed-free routes may be used.
+            allowed = [
+                route for route in allowed
+                if confirmed_free_route(route["provider"], route["model"])
+            ]
         config = restrict_router_config(
-            base_config, role, allowed, allow_paid=role_paid_enabled,
+            base_config, role, allowed, allow_paid=allow_paid,
         )
         ready, waiting = [], []
         for route in config["roles"][role]:
@@ -860,7 +873,7 @@ def _router_generate_ex(
             one["roles"][role] = [route]
             try:
                 generate_kwargs: dict[str, Any] = {
-                    "allow_paid": role_paid_enabled,
+                    "allow_paid": allow_paid,
                     "messages": messages,
                     "tools": tools,
                 }
