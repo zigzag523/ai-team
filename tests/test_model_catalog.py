@@ -444,7 +444,7 @@ def test_provider_billing_and_quota_changes_recompute_model_cost(tmp_path: Path)
         assert catalog.model("p", "m1")["cost_class"] == "PAID"
 
 
-def test_configure_model_validates_limits_and_applies_explicit_billing(tmp_path: Path) -> None:
+def test_configure_model_validates_limits_and_rejects_explicit_cost_class(tmp_path: Path) -> None:
     source = FakeSource({"p": ["m1"]})
     with make_catalog(tmp_path, source) as catalog:
         add_free_provider(catalog, provider_id="p")
@@ -453,12 +453,16 @@ def test_configure_model_validates_limits_and_applies_explicit_billing(tmp_path:
             catalog.configure_model("p", "m1", context_window=0)
         with pytest.raises(ValueError):
             catalog.configure_model("p", "m1", max_output_tokens=-1)
-        updated = catalog.configure_model("p", "m1", billing={"class": "PAID"})
-        assert updated is not None
-        assert updated["cost_class"] == "PAID"
-        assert updated["billing"]["class"] == "PAID"
+        # A caller-supplied cost class must never override the derived class.
+        with pytest.raises(CatalogError):
+            catalog.configure_model("p", "m1", billing={"class": "PAID"})
+        with pytest.raises(CatalogError):
+            catalog.configure_model("p", "m1", billing={"class": "PERMANENT_FREE"})
         with pytest.raises(CatalogError):
             catalog.configure_model("p", "m1", billing={"class": "BOGUS"})
+        # The derived class is unchanged by the rejected override: the free
+        # provider with a confirmed daily quota stays DAILY_FREE.
+        assert catalog.model("p", "m1")["cost_class"] == "DAILY_FREE"
 
 
 def test_mark_unavailable_applies_requested_block(tmp_path: Path) -> None:

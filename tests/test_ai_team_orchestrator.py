@@ -1126,17 +1126,21 @@ class OrchestratorTests(unittest.TestCase):
             self.assertIn("read-only", saved["error"])
 
 
-    def test_cli_defaults_to_isolation_and_watch_all_workers_two(self):
+    def test_cli_isolation_defaults_off_but_flag_still_enables(self):
         parser = team.build_parser()
-        self.assertTrue(parser.parse_args(["run", "change module"]).isolate)
+        # T5: isolation is opt-in by default (with an explicit limitation warning).
+        self.assertFalse(parser.parse_args(["run", "change module"]).isolate)
         self.assertTrue(parser.parse_args(["run", "change module", "--isolate"]).isolate)
-        self.assertTrue(parser.parse_args(["plan", "--title", "read", "--task-file", "TASK.md"]).isolate)
+        self.assertFalse(parser.parse_args(["plan", "--title", "read", "--task-file", "TASK.md"]).isolate)
         self.assertTrue(parser.parse_args([
             "plan", "--title", "change module", "--task-file", "TASK.md", "--isolate",
         ]).isolate)
+        # `execute` has no default isolate; only an explicit flag prepares a worktree.
+        self.assertFalse(parser.parse_args(["execute", "0123456789"]).isolate)
         self.assertTrue(parser.parse_args(["execute", "0123456789", "--isolate"]).isolate)
         self.assertEqual(parser.parse_args(["watch-all"]).workers, 2)
         self.assertEqual(parser.parse_args(["watch-all", "--workers", "3"]).workers, 3)
+        # --no-isolate is not a valid flag; isolation is enabled via --isolate.
         with self.assertRaises(SystemExit):
             parser.parse_args(["run", "change module", "--no-isolate"])
         with self.assertRaises(SystemExit):

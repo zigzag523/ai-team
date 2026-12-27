@@ -286,16 +286,15 @@ class DefaultLauncher(Launcher):
         from ai_team import process_reaper
 
         leader = process_reaper.read_stat(pid)
-        if (
-            leader is not None
-            and leader.state != "Z"
-            and identity is not None
-            and leader.starttime != identity
-        ):
-            # A live process now owns this PID with another identity: the PID
-            # was reused and this group mapping is stale. Never signal it.
-            self._groups.pop(pid, None)
-            return "forbidden"
+        if leader is not None and leader.state != "Z":
+            # A live process owns this PID. Only signal its group when we can
+            # positively prove it is still the launched leader. With no
+            # recorded identity (or a mismatching starttime) we cannot rule out
+            # PID reuse, so fail closed and never signal the (possibly
+            # recycled) process group.
+            if identity is None or leader.starttime != identity:
+                self._groups.pop(pid, None)
+                return "forbidden"
         outcome = self._terminate_group(group, grace, handle)
         self._groups.pop(pid, None)
         return outcome

@@ -122,6 +122,41 @@ def request(role: str = "coder", prompt: str = "do a task", **kwargs) -> Selecti
     return SelectionRequest(role=role, prompt=prompt, **kwargs)
 
 
+def test_route_guard_blocks_unallowlisted_free_candidate(tmp_path: Path) -> None:
+    """An owner-policy guard supplied to the manager must block an un-allow-listed
+    free candidate before it is executed. The guard is optional (None keeps the
+    old behaviour); when set it is authoritative."""
+    models = {"free-b": ["m-b1"]}
+    catalog, ledger, _plain, runner = build_env(tmp_path, models=models)
+    # Without a guard the only free route is selectable.
+    assert _plain.select_route(request()).key == ("free-b", "m-b1")
+
+    def guard(provider: str, model: str, cost_class: str) -> None:
+        if (provider, model) == ("free-b", "m-b1"):
+            raise RuntimeError("free-b/m-b1 not on owner allow-list")
+
+    guarded = SmartModelManager(
+        catalog,
+        ledger=ledger,
+        default_concurrency=2,
+        max_fallbacks=2,
+        max_total_attempts=4,
+        route_guard=guard,
+    )
+    with pytest.raises(NoEligibleRoute):
+        guarded.select_route(request())
+    assert runner.calls == []
+
+
+def test_route_guard_none_preserves_previous_behaviour(tmp_path: Path) -> None:
+    catalog, ledger, manager, runner = build_env(tmp_path)
+    runner.behaviors = {("free-a", "m-a1"): "429", ("free-a", "m-a2"): "429",
+                       ("free-b", "m-b1"): "ok"}
+    result = manager.complete(request(), runner)
+    assert result.route.key == ("free-b", "m-b1")
+    assert runner.calls == [("free-a", "m-a1"), ("free-a", "m-a2"), ("free-b", "m-b1")]
+
+
 def test_free_first_uses_best_free_model_not_paid(tmp_path: Path) -> None:
     catalog, ledger, manager, runner = build_env(tmp_path)
     runner.behaviors = {("paid-p", "m-p1"): "ok"}

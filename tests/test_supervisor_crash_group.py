@@ -142,3 +142,41 @@ def test_crash_path_reaps_dispatcher_group_before_recording_crash(tmp_path, monk
                 os.killpg(dispatcher_pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
+
+
+def test_live_leader_without_identity_is_never_signalled(tmp_path):
+    """A recorded group whose leader is still alive but whose identity is
+    unknown (recorded as None) must never be signalled: without a positive
+    starttime match we cannot rule out PID reuse, so the reap fails closed.
+    """
+    from ai_team.supervisor import DefaultLauncher
+    from ai_team.supervision import pid_identity
+
+    # Spawn a fresh session leader so pgid == child pid and != our own pgrp.
+    child = subprocess.Popen(
+        ["sleep", "30"],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert pid_identity(child.pid) is not None, "precondition: live child has an identity"
+        launcher = DefaultLauncher()
+        launcher._groups[child.pid] = os.getpgid(child.pid)
+
+        outcome = launcher.reap_group_after_crash(child.pid, identity=None)
+
+        assert outcome == "forbidden", outcome
+        assert child.poll() is None, \
+            "a live process without a positive identity must not be signalled"
+    finally:
+        child.poll()
+        if child.poll() is None:
+            try:
+                os.killpg(os.getpgid(child.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass

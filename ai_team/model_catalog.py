@@ -1081,7 +1081,19 @@ class ModelCatalog:
                 now = _now(self._clock)
                 for quota in quotas:
                     self._upsert_quota_row(conn, "model", provider_id, model_id, quota, now)
-            if billing is None and (
+            if billing is not None:
+                # A caller must never override the derived cost class: letting
+                # `billing={"class": "PERMANENT_FREE"}` set the class directly
+                # would bypass classify_cost and let a priced model be marked
+                # free. Fail closed on any explicit class override.
+                billing_copy = dict(billing)
+                if "class" in billing_copy or "cost_class" in billing_copy:
+                    raise CatalogError(
+                        "cost_class выводится из billing_type провайдера, цен, "
+                        "квоты и pricing_source; прямой класс не задаётся."
+                    )
+                data["billing"] = {**data.get("billing", {}), **billing_copy}
+            if (
                 pricing_source is not None
                 or input_price_per_million is not None
                 or output_price_per_million is not None
@@ -1093,7 +1105,7 @@ class ModelCatalog:
                 )
                 provider_rows = self._quota_dicts(conn, "provider", provider_id, "")
                 primary = _primary_quota(_merge_quota_rows(model_rows, provider_rows))
-                data["cost_class"], data["billing"] = classify_cost(
+                data["cost_class"], derived = classify_cost(
                     str(provider.get("billing_type") or "unknown"),
                     input_price_per_million=data.get("input_price_per_million"),
                     output_price_per_million=data.get("output_price_per_million"),
@@ -1101,18 +1113,10 @@ class ModelCatalog:
                     quota=primary,
                     provider_confirmed_free=False,
                 )
-            if billing is not None:
-                billing_copy = dict(billing)
-                requested_class = billing_copy.get("class", billing_copy.get("cost_class"))
-                if requested_class is not None:
-                    requested_class = str(requested_class)
-                    if requested_class not in COST_CLASSES:
-                        raise CatalogError(f"Unknown cost class: {requested_class}")
-                    billing_copy["class"] = requested_class
-                    data["cost_class"] = requested_class
-                else:
-                    billing_copy.setdefault("class", "UNKNOWN")
-                data["billing"] = billing_copy
+                # Derived evidence is authoritative for the class decision;
+                # any owner-supplied billing metadata is preserved but never
+                # reclassifies the model.
+                data["billing"] = {**data.get("billing", {}), **derived}
             if terms is not None:
                 data["terms"] = _safe_text(terms, 2000)
             if limitations is not None:
