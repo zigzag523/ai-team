@@ -1001,14 +1001,31 @@ def cmd_restart(args: argparse.Namespace) -> int:
     return cmd_start(args)
 
 
+def _require_project_root(root: Path, command: str) -> bool:
+    """Fail with a clear message instead of reporting a bogus unhealthy state."""
+    if root.is_dir():
+        return True
+    print(
+        f"Каталог целевого проекта не существует или недоступен: {root}\n"
+        f"Проверь путь: запусти `{command} --project-root <существующий каталог>` "
+        "или перейди в каталог проекта (AI_TEAM_PROJECT_ROOT).",
+        file=sys.stderr,
+    )
+    return False
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     root = Path(args.root).expanduser().resolve()
+    if not _require_project_root(root, "scripts/ai-team-service status"):
+        return 2
     status = collect_autonomy_status(root)
     print(format_autonomy_report(status))
     print(f"\nКаталог состояния: {status.get('state_directory')}")
     unhealthy = False
     if status.get("desired") == "running":
         supervisor_alive = status.get("supervisor", {}).get("alive")
+        if not supervisor_alive:
+            print("Supervisor не запущен — запусти: scripts/ai-team-service start")
         components = status.get("components", {})
         unhealthy = (not supervisor_alive) or any(
             not record.get("alive") and record.get("status") != "not_configured"
@@ -1036,8 +1053,11 @@ def _print_log_tail(path: Path, lines: int) -> None:
 
 def cmd_logs(args: argparse.Namespace) -> int:
     root = Path(args.root).expanduser().resolve()
+    if not _require_project_root(root, "scripts/ai-team-service logs"):
+        return 2
     lines = int(getattr(args, "lines", 50) or 50)
-    component = getattr(args, "component", None)
+    # Accept both `logs telegram` and `logs --component telegram`.
+    component = getattr(args, "component", None) or getattr(args, "component_name", None)
     if component:
         if component not in MANAGED_COMPONENTS:
             print(f"Неизвестный компонент {component}; доступны: {', '.join(MANAGED_COMPONENTS)}",
@@ -1063,6 +1083,8 @@ def _installed_termux_boot_hook(home: Path | None = None) -> Path | None:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     root = Path(args.root).expanduser().resolve()
+    if not _require_project_root(root, "scripts/ai-team-service doctor"):
+        return 2
     checks: list[tuple[str, bool, str]] = []
 
     checks.append(("Python", sys.version_info >= (3, 11),
@@ -1227,6 +1249,8 @@ def build_parser() -> argparse.ArgumentParser:
     _accept_root_after_subcommand(logs)
     logs.add_argument("--lines", type=int, default=50)
     logs.add_argument("--component", choices=MANAGED_COMPONENTS)
+    logs.add_argument("component_name", nargs="?", choices=MANAGED_COMPONENTS,
+                      help="имя компонента (альтернатива --component)")
     logs.set_defaults(func=cmd_logs)
     return parser
 
