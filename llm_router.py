@@ -905,6 +905,11 @@ def _safe_finish_reason(value) -> str | None:
     return value or None
 
 
+_EMPTY_NO_CONTENT_CATEGORIES = frozenset(
+    {"empty_response", "invalid_response", "missing_choices"}
+)
+
+
 class ModelRouter:
     def __init__(self, config: dict | None = None, keys: dict[str, str] | None = None,
                  opener: Callable | None = None, ledger: BudgetLedger | None = None,
@@ -1775,7 +1780,7 @@ class ModelRouter:
                     # timeouts/5xx/unknown remain terminal and never fall
                     # through (see the guard below).
                     empty_no_content = (
-                        exc.category in {"empty_response", "invalid_response"}
+                        exc.category in _EMPTY_NO_CONTENT_CATEGORIES
                         and exc.status is None
                         and getattr(exc, "uncertain_result", False) is True
                         and billing == "free"
@@ -1863,7 +1868,7 @@ class ModelRouter:
                 break
         if last_provider_error is not None:
             if (
-                last_provider_error.category in {"empty_response", "invalid_response"}
+                last_provider_error.category in _EMPTY_NO_CONTENT_CATEGORIES
                 and last_provider_error.status is None
                 and getattr(last_provider_error, "uncertain_result", False) is True
             ):
