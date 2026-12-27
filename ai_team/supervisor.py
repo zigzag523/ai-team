@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -518,6 +519,9 @@ class Supervisor:
                       now: float, events: list[dict[str, Any]]) -> None:
         record["restart_count"] = int(record.get("restart_count", 0) or 0) + 1
         record["last_exit_reason"] = str(reason)[:300]
+        # Preserve the child's own last log line (redacted) so `status` can say
+        # WHY the component died instead of only reporting the exit code.
+        record["last_error"] = _component_crash_hint(self.root, name)
         record["last_exit_at"] = iso_from_ts(now)
         record["status"] = "crashed"
         record["pid"] = None
@@ -669,6 +673,51 @@ class Supervisor:
             supervisor_record["identity"] = None
 
 
+def _component_crash_hint(root: Path, name: str) -> str:
+    """Last non-empty log line of a crashed component, redacted (≤300 chars).
+
+    Before this helper a crash only recorded the exit code ("процесс завершился
+    с кодом 2"); the actual reason printed by the child (for example
+    "RuntimeError: Не найден файл настроек …/telegram-controller.json. Сначала
+    запусти scripts/configure_telegram.py") stayed buried in the component log
+    and `status` could not tell the owner what to fix.
+    """
+    path = component_log_path(root, name)
+    if not path.is_file() or path.is_symlink():
+        return ""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as stream:
+            stream.seek(max(0, size - 4096))
+            tail = stream.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    for raw_line in reversed(tail.splitlines()):
+        line = raw_line.strip()
+        if not line:
+            continue
+        # Surgical redaction first (keep the useful part of the diagnostic);
+        # fail closed to the generic marker if anything still looks secret.
+        try:
+            from ai_team import secret_scan
+            # Collapse `token=...` / `api_key: ...` style assignments without spaces.
+            line = re.sub(
+                r"(?i)(?<![A-Za-z0-9])((?:[A-Za-z0-9]+[_-])?(?:api[_-]?key|access[_-]?token|"
+                r"refresh[_-]?token|secret|password|passwd|private[_-]?key|cookie|"
+                r"auth[_-]?token|token))\s*[:=]\s*[^\s,;]+",
+                r"\1=[скрыто]",
+                line,
+            )
+            for pattern in secret_scan.SECRET_PATTERNS:
+                line = pattern.sub("[секрет скрыт]", line)
+            if secret_scan.contains_secret_like_text(line):
+                line = "[секрет скрыт]"
+        except Exception:  # noqa: BLE001 — redaction must never break crash recording
+            line = "[секрет скрыт]"
+        return line[:300]
+    return ""
+
+
 def _pid_exists(pid: Any) -> bool:
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
@@ -696,6 +745,7 @@ def format_autonomy_report(status: dict[str, Any]) -> str:
     components = status.get("components", {})
     if not components:
         lines.append("Компоненты: данные ещё не записаны")
+    intervention_reasons: list[str] = []
     for name, record in components.items():
         label = "Диспетчер" if name == "dispatcher" else "Telegram" if name == "telegram" else name
         mark = "🟢" if record.get("alive") else "⚪"
@@ -703,15 +753,29 @@ def format_autonomy_report(status: dict[str, Any]) -> str:
         if record.get("alive"):
             age = record.get("heartbeat_age_seconds")
             detail += ", heartbeat " + ("нет данных" if age is None else f"{age:g} с назад")
+        elif detail == "running":
+            detail = "running, процесс не найден"
         lines.append(f"{label}: {mark} {detail}")
         if record.get("restart_count"):
             lines.append(f"  перезапусков: {record['restart_count']}")
         if record.get("last_exit_reason"):
             lines.append(f"  последнее падение: {record['last_exit_reason']}")
+        if record.get("last_error"):
+            lines.append(f"  причина: {record['last_error']}")
+        if not record.get("alive") and record.get("status") not in {"graceful", "stopped", "never_started", None}:
+            lines.append(f"  лог: scripts/ai-team-service logs {name}")
         if record.get("next_retry_at"):
             lines.append(f"  следующая попытка: {record['next_retry_at']}"
                          + (f" (через {record['next_retry_in_seconds']:g} с)"
                             if record.get("next_retry_in_seconds") is not None else ""))
+        if record.get("needs_attention"):
+            reason = f"{label}: {record.get('status', '?')}"
+            if record.get("last_error"):
+                reason += f" — {record['last_error'][:160]}"
+            elif record.get("last_exit_reason"):
+                reason += f" — {record['last_exit_reason']}"
+            reason += f" (см. scripts/ai-team-service logs {name})"
+            intervention_reasons.append(reason)
     tasks = status.get("tasks", {})
     lines.append("")
     lines.append(
@@ -720,7 +784,16 @@ def format_autonomy_report(status: dict[str, Any]) -> str:
     )
     lines.append(f"Активных процессов: {status.get('active_processes', 0)}")
     if status.get("intervention_required"):
-        lines.append("⚠️ Требуется вмешательство владельца.")
+        if tasks.get("attention", 0):
+            intervention_reasons.append(
+                f"задач(и), требующих вмешательства: {tasks.get('attention', 0)} "
+                "(scripts/ai-team-service dispatcher status)"
+            )
+        if intervention_reasons:
+            lines.append("⚠️ Требуется вмешательство владельца:")
+            lines.extend(f"  - {reason}" for reason in intervention_reasons)
+        else:
+            lines.append("⚠️ Требуется вмешательство владельца (подробности: scripts/ai-team-service doctor).")
     else:
         lines.append("Вмешательство не требуется.")
 
