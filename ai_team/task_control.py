@@ -166,9 +166,10 @@ class SubprocessRunner:
     """Run actions in a child process with a hard timeout.
 
     ``argv`` is the full command (including the interpreter). ``PYTHONPATH``
-    includes the repository root so the module can be launched with
-    ``python -m`` even when the caller's working directory is a project
-    checkout without the package installed.
+    includes the repository root; child commands also pass ``-P`` so a
+    same-named ``ai_team`` package inside the target project's working
+    directory can never shadow the installed one (``-m`` would otherwise put
+    cwd before ``PYTHONPATH``).
     """
 
     def run(
@@ -273,6 +274,7 @@ class TaskControl:
             return self._invalid(action, f"Project root is not a directory: {self.root}")
         argv = [
             sys.executable,
+            "-P",
             "-m",
             "ai_team",
             "--root",
@@ -344,6 +346,7 @@ class TaskControl:
         assert temporary is not None
         argv = [
             sys.executable,
+            "-P",
             "-m",
             "ai_team",
             "--root",
@@ -381,6 +384,7 @@ class TaskControl:
             return self._invalid(action, f"Project root is not a directory: {self.root}")
         argv = [
             sys.executable,
+            "-P",
             "-m",
             "ai_team",
             "--root",
@@ -407,6 +411,7 @@ class TaskControl:
             return self._invalid(action, f"Project root is not a directory: {self.root}")
         argv = [
             sys.executable,
+            "-P",
             "-m",
             "ai_team.task_control",
             "status",
@@ -472,6 +477,7 @@ class TaskControl:
             return self._invalid(action, f"Project root is not a directory: {self.root}")
         argv = [
             sys.executable,
+            "-P",
             "-m",
             "ai_team.task_control",
             action,

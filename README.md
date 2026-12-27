@@ -92,7 +92,7 @@ sh ~/ai-team/scripts/termux/setup.sh
 ```bash
 python scripts/health_check.py
 PYTHONPATH=. python -m pytest -q
-python -m ai_team --help
+python -P -m ai_team --help
 python llm_router.py --help
 ```
 
@@ -164,7 +164,7 @@ cd /путь/к/ai-team
         --api-key-env GEMINI_API_KEY --set-api-key
 
 Проверка конфигурации до запуска: `python llm_router.py diagnose`,
-`scripts/ai-team-service doctor`, `python -m ai_team.supervisor doctor`.
+`scripts/ai-team-service doctor`, `python -P -m ai_team.supervisor doctor` (флаг `-P` обязателен, если запускаешь из каталога проекта, где может лежать одноимённый пакет `ai_team`).
 Безопасное возобновление «зависшей» после починки конфигурации задачи
 (сначала dry-run-отчёт, затем `--apply` только при подтверждённой
 бесплатной конфигурации; история задачи не переписывается):

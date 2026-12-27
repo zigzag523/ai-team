@@ -63,13 +63,13 @@ EOF
 
 case "$CMD" in
   install-autostart)
-    exec "$PYTHON_BIN" -m ai_team.service --project-root "$TARGET_ROOT" "$CMD" "$@"
+    exec "$PYTHON_BIN" -P -m ai_team.service --project-root "$TARGET_ROOT" "$CMD" "$@"
     ;;
   start|stop|restart|status|doctor|logs|run|check-supervisor|check-dispatcher|recover)
-    exec "$PYTHON_BIN" -m ai_team.supervisor --root "$TARGET_ROOT" "$CMD" "$@"
+    exec "$PYTHON_BIN" -P -m ai_team.supervisor --root "$TARGET_ROOT" "$CMD" "$@"
     ;;
   dispatcher)
-    exec "$PYTHON_BIN" -m ai_team.dispatcher --root "$TARGET_ROOT" "$@"
+    exec "$PYTHON_BIN" -P -m ai_team.dispatcher --root "$TARGET_ROOT" "$@"
     ;;
   help|usage|-h|--help)
     usage

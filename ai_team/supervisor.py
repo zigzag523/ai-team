@@ -69,7 +69,9 @@ DEFAULT_TERMINATE_GRACE_SECONDS = 5.0
 
 def component_command(root: Path, name: str) -> list[str]:
     if name == "dispatcher":
-        return [sys.executable, "-m", "ai_team.dispatcher", "--root", str(root), "run"]
+        # -P: never import a same-named `ai_team` package from the target
+        # project's working directory (cwd shadows PYTHONPATH for `-m`).
+        return [sys.executable, "-P", "-m", "ai_team.dispatcher", "--root", str(root), "run"]
     if name == "telegram":
         return [sys.executable, str(_TEAM_ROOT / "ai_team" / "telegram_controller.py"),
                 "--root", str(root)]
@@ -891,7 +893,7 @@ def _spawn_detached_supervisor(root: Path) -> None:
     stream = open(log_path, "ab")
     try:
         subprocess.Popen(
-            [sys.executable, "-m", "ai_team.supervisor", "run", "--root", str(root)],
+            [sys.executable, "-P", "-m", "ai_team.supervisor", "run", "--root", str(root)],
             cwd=str(root),
             env=env,
             stdin=subprocess.DEVNULL,

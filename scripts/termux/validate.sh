@@ -22,7 +22,7 @@ echo "== Shell syntax checks =="
 sh -n scripts/ai-team-service scripts/termux/boot/50-ai-team.sh scripts/termux/install-boot.sh scripts/termux/setup.sh scripts/termux/validate.sh
 
 echo "== CLI smoke checks =="
-"$PYTHON_BIN" -m ai_team --help >/dev/null
+"$PYTHON_BIN" -P -m ai_team --help >/dev/null
 "$PYTHON_BIN" llm_router.py --help >/dev/null
 sh scripts/ai-team-service help >/dev/null
 
