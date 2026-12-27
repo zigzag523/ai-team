@@ -1856,10 +1856,18 @@ def use_router_mode(
             except (OSError, RuntimeError, ValueError):
                 pass
         # `auto` is deliberately Router-first and never silently spends Codex quota.
+        try:
+            from ai_team.router_policy import policy_path
+            policy_file = str(policy_path())
+        except Exception:  # noqa: BLE001 — hint must never mask the original failure
+            policy_file = "${XDG_CONFIG_HOME:-~/.config}/ai-team/ai-team-policy.json"
         raise RouterPausedError(
             f"Для роли {role} нет доступного разрешённого бесплатного маршрута Router. "
-            "Codex не будет вызван автоматически. Проверь тариф и добавь проверенный маршрут "
-            "в AI Team policy либо явно выбери --planner codex/--reviewer codex."
+            "Codex не будет вызван автоматически. "
+            f"Проверь файл policy: {policy_file} "
+            f"(диагностика: scripts/ai-team-router diagnose; добавить подтверждённую бесплатную пару: "
+            f"scripts/ai-team-router allow-route --role {role} --provider <provider> --model <model>, "
+            "затем scripts/ai-team-router sync-routes), либо явно выбери --planner codex/--reviewer codex."
         ) from None
     return True
 
