@@ -6,6 +6,7 @@ crash/hang/duplicate paths.
 """
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -132,6 +133,28 @@ class SupervisorFixture(unittest.TestCase):
             else:
                 os.environ["XDG_STATE_HOME"] = self.old_state
         self.addCleanup(restore_state)
+        # Telegram is supervised only when it is configured (2026-12-27): an
+        # absent config file is the `not_configured` state, not a crash loop.
+        # These lifecycle tests exercise the managed Telegram process, so give
+        # the fixture a valid controller config inside the isolated XDG root.
+        self.old_config = os.environ.get("XDG_CONFIG_HOME")
+        config_home = Path(self.temp.name) / "config"
+        os.environ["XDG_CONFIG_HOME"] = str(config_home)
+        def restore_config():
+            if self.old_config is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = self.old_config
+        self.addCleanup(restore_config)
+        telegram_dir = config_home / "ai-team"
+        telegram_dir.mkdir(parents=True, exist_ok=True)
+        telegram_config = telegram_dir / "telegram-controller.json"
+        telegram_config.write_text(json.dumps({
+            "schema_version": 1,
+            "bot_token": "123456:" + "A" * 30,
+            "owner_telegram_id": 42,
+        }), encoding="utf-8")
+        os.chmod(telegram_config, 0o600)
         self.root = Path(self.temp.name) / "project"
         self.root.mkdir()
         self.launcher = SleepingLauncher()

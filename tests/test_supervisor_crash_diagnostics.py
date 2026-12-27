@@ -70,29 +70,42 @@ class TestCrashDiagnostics(unittest.TestCase):
                 patch.dict(os.environ, {"XDG_STATE_HOME": td}):
             root = Path(td) / "proj"
             root.mkdir()
-            launcher = CrashingLauncher(self.MESSAGE)
-            supervisor = sup_mod.Supervisor(root, launcher=launcher, interval=0.5)
+            # A configured Telegram controller is supervised (otherwise the
+            # supervisor records `not_configured` without launching it).
+            import json
+            telegram_dir = Path(td) / "config" / "ai-team"
+            telegram_dir.mkdir(parents=True, exist_ok=True)
+            config_file = telegram_dir / "telegram-controller.json"
+            config_file.write_text(json.dumps({
+                "schema_version": 1,
+                "bot_token": "123456:" + "A" * 30,
+                "owner_telegram_id": 42,
+            }), encoding="utf-8")
+            os.chmod(config_file, 0o600)
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(Path(td) / "config")}):
+                launcher = CrashingLauncher(self.MESSAGE)
+                supervisor = sup_mod.Supervisor(root, launcher=launcher, interval=0.5)
 
-            supervisor.tick()  # launches both components (they exit immediately)
-            for process in launcher.procs.values():
-                process.wait(timeout=10)
-            supervisor.tick()  # observes exit code 2 → crash recorded
+                supervisor.tick()  # launches both components (they exit immediately)
+                for process in launcher.procs.values():
+                    process.wait(timeout=10)
+                supervisor.tick()  # observes exit code 2 → crash recorded
 
-            record = supervisor.store.load()["components"]["telegram"]
-            self.assertEqual(record["status"], "crashed")
-            self.assertEqual(record["restart_count"], 1)
-            self.assertIn("кодом 2", record["last_exit_reason"])
-            self.assertIn("RuntimeError: Не найден файл настроек", record["last_error"])
-            self.assertNotIn("ghp_supersecret", record["last_error"],
-                             "crash diagnostics must not leak secrets from component logs")
+                record = supervisor.store.load()["components"]["telegram"]
+                self.assertEqual(record["status"], "crashed")
+                self.assertEqual(record["restart_count"], 1)
+                self.assertIn("кодом 2", record["last_exit_reason"])
+                self.assertIn("RuntimeError: Не найден файл настроек", record["last_error"])
+                self.assertNotIn("ghp_supersecret", record["last_error"],
+                                 "crash diagnostics must not leak secrets from component logs")
 
-            status = sup.collect_autonomy_status(root)
-            report = sup_mod.format_autonomy_report(status)
-            self.assertIn("последнее падение", report)
-            self.assertIn("причина:", report)
-            self.assertIn("RuntimeError: Не найден файл настроек", report)
-            self.assertIn("scripts/ai-team-service logs telegram", report)
-            self.assertNotIn("ghp_supersecret", report)
+                status = sup.collect_autonomy_status(root)
+                report = sup_mod.format_autonomy_report(status)
+                self.assertIn("последнее падение", report)
+                self.assertIn("причина:", report)
+                self.assertIn("RuntimeError: Не найден файл настроек", report)
+                self.assertIn("scripts/ai-team-service logs telegram", report)
+                self.assertNotIn("ghp_supersecret", report)
 
     def test_report_explains_dead_running_component_and_intervention_reason(self):
         status = {

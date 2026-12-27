@@ -13,7 +13,7 @@ AI TEAM объединяет оркестратор задач, LLM Router, пр
 - **Защитные механизмы**: явное подтверждение выполнения, проверка защищённых путей, фиксация исходного Git-состояния, безопасная обработка diff.
 - **Учёт**: локальный дневной бюджет, cooldown после временных ошибок, учёт использования Codex.
 - **Профили агентов**: General, Planner, Coder, Reviewer, Tester.
-- **Telegram-пульт (необязательно)**: отдельный бот с allow-list владельца, паузой агентов и очередью команд. Он не запускается автоматически.
+- **Telegram-пульт (необязательно)**: отдельный бот с allow-list владельца, паузой агентов и очередью команд. Пока нет `~/.config/ai-team/telegram-controller.json` (создаёт `scripts/configure_telegram.py`), Supervisor не запускает контроллер и показывает `Telegram: ⚪ не настроен`; после настройки запускает его автоматически.
 - **Vision 1.0 (изображения)**: фото и скриншоты из Telegram сохраняются в приватное per-project хранилище вложений и попадают в задачу вместе с анализом vision-модели Router; без подтверждённой бесплатной vision-модели запрос честно отклоняется (без перехода на текстовую или платную модель).
 - **Vision 1.1 (доступность)**: `ai-team vision status [--probe]` — отчёт о готовности vision-маршрутов по каталогу и allow-list владельца, без сетевых запросов по умолчанию и без секретов в выводе; строка `Vision:` есть в Telegram-dashboard.
 - **Инструментальный контекст plan/run (AUTONOMY 2.0)**: роль planner исследует репозиторий реальными инструментами перед планом, перед Codex выполняется read-only преflight-исследование; лимиты, аудит и история — из существующего Tool Runtime; флаг `--research {auto,tools,off}`; при отсутствии tools-маршрута — честный отказ или старый текстовый режим (без имитации tool-calls).
@@ -41,12 +41,12 @@ AI TEAM объединяет оркестратор задач, LLM Router, пр
 CLI (без Telegram), для прямых проверок и живого сценария:
 
 ```bash
-/path/к/ai-team/scripts/ai-team vision status           # отчёт о готовности, без сети (0/2)
-/path/к/ai-team/scripts/ai-team vision status --probe   # +1 реальный запрос к ГОТОВОЙ модели
-/path/к/ai-team/scripts/ai-team vision --prompt "Найди ошибку" --image shot.png
-/path/к/ai-team/scripts/ai-team vision --help
-/path/к/ai-team/scripts/ai-team attachments            # список вложений
-/path/к/ai-team/scripts/ai-team attachments --cleanup  # чистка (активные задачи защищены)
+/путь/к/ai-team/scripts/ai-team vision status           # отчёт о готовности, без сети (0/2)
+/путь/к/ai-team/scripts/ai-team vision status --probe   # +1 реальный запрос к ГОТОВОЙ модели
+/путь/к/ai-team/scripts/ai-team vision --prompt "Найди ошибку" --image shot.png
+/путь/к/ai-team/scripts/ai-team vision --help
+/путь/к/ai-team/scripts/ai-team attachments            # список вложений
+/путь/к/ai-team/scripts/ai-team attachments --cleanup  # чистка (активные задачи защищены)
 ```
 
 `vision status` печатает `VISION_STATUS: READY | NOT_CONFIGURED |
@@ -109,8 +109,8 @@ python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py doctor
 
 ```bash
 cd /путь/к/целевому-проекту
-/path/к/ai-team/scripts/ai-team doctor
-/path/к/ai-team/scripts/ai-team plan --title "Проверка проекта" --task-file /путь/к/задаче.md
+/путь/к/ai-team/scripts/ai-team doctor
+/путь/к/ai-team/scripts/ai-team plan --title "Проверка проекта" --task-file /путь/к/задаче.md
 ```
 
 Обёртка всегда запускает код AI TEAM из его собственного каталога, а `--root` указывает Git-проект, который оркестратор должен исследовать. Router не импортируется из целевого проекта, даже если там есть файл с таким же именем. Для явного выбора цели можно использовать `AI_TEAM_PROJECT_ROOT=/путь/к/проекту`.
