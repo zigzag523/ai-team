@@ -303,7 +303,7 @@ python /путь/к/ai-team/.codex/tools/ai_team_orchestrator.py memory cleanup 
 
 ## Необязательный Telegram-пульт
 
-Telegram-пульт работает через отдельный Bot API token. Он не использует токен основного бота какого-либо другого приложения и не запускается вместе с оркестратором.
+Telegram-пульт работает через отдельный Bot API token. Он не использует токен основного бота какого-либо другого приложения и не запускается сам по себе, пока не выполнен `scripts/configure_telegram.py`: без файла настроек Supervisor держит компонент в состоянии `not_configured` (`Telegram: ⚪ не настроен` в `status`) и не перезапускает его.
 
 Сначала создай отдельного бота через BotFather, затем запусти локальный конфигуратор:
 
@@ -312,6 +312,15 @@ python /путь/к/ai-team/scripts/configure_telegram.py
 ```
 
 Конфигуратор запрашивает токен через скрытый ввод, Telegram ID владельца — через обычный ввод, записывает настройки в `~/.config/ai-team/telegram-controller.json` с правами `600` и не печатает токен. После этого:
+
+```bash
+# если Supervisor уже запущен — он сам подхватит конфиг на следующем тике;
+# чтобы применить сразу:
+/путь/к/ai-team/scripts/ai-team-service restart
+/путь/к/ai-team/scripts/ai-team-service status   # Telegram: 🟢 running
+```
+
+Запускать `ai_team/telegram_controller.py` вручную нужно только тогда, когда Supervisor не используется: два одновременных контроллера с одним токеном конфликтуют (Telegram Bot API отвечает 409 Conflict). Для ручного запуска:
 
 ```bash
 cd /путь/к/целевому-проекту
@@ -347,7 +356,17 @@ scripts/ai-team supervisor status           # то же самое через CL
 scripts/termux/install-boot.sh   # кладёт хук в ~/.termux/boot/50-ai-team.sh
 ```
 
-Хук выполняется при загрузке Android (нужен пакет Termux:Boot), берёт `termux-wake-lock`, если он доступен, и запускает Supervisor; после старта Supervisor сам поднимает Dispatcher и Telegram. `scripts/ai-team-service doctor` показывает heartbeat, число перезапусков, причину последнего падения и запланированную следующую попытку; `scripts/ai-team-service logs` — журналы.
+Хук выполняется при загрузке Android (нужен пакет Termux:Boot), берёт `termux-wake-lock`, если он доступен, и запускает Supervisor; после старта Supervisor сам поднимает Dispatcher и — если настроен (`scripts/configure_telegram.py`) — Telegram-пульт. `scripts/ai-team-service doctor` показывает heartbeat, число перезапусков, причину последнего падения и запланированную следующую попытку; `scripts/ai-team-service logs` — журналы.
+
+Кратко: установка и запуск на Termux.
+
+```bash
+pkg install git -y && git clone https://github.com/zigzag523/ai-team.git ~/ai-team && sh ~/ai-team/scripts/termux/setup.sh
+# Telegram-пульт (необязательно): один раз настроить бота и перезапустить сервис
+python ~/ai-team/scripts/configure_telegram.py
+~/ai-team/scripts/ai-team-service restart
+~/ai-team/scripts/ai-team-service status   # Supervisor/Диспетчер/Telegram + задачи
+```
 
 Честно об ограничениях: Android может ограничивать фоновую работу, оптимизировать батарею и принудительно останавливать приложения — **гарантированной работы 24/7 на Android не существует**. Программно обеспечивается корректный перезапуск, восстановление состояния задач и диагностика после того, как ОС разрешила процессы работать. Для длительной работы отключи оптимизацию батареи для Termux и проверяй фактическое состояние командой `doctor`.
 
