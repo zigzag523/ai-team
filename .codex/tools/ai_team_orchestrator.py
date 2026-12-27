@@ -952,9 +952,12 @@ def _router_generate_ex(
                     continue
                 settle_router_budget(ticket, None, attempts)
                 settled = True
-                detail = " ".join(str(exc).split())[:400]
+                # #235: never put raw provider/exception text into the error — it can
+                # contain credentials or request bodies.  safe_error_summary returns
+                # the classified text or the class name for unknown errors.
+                safe = safe_error_summary(exc)
                 raise RouterPausedError(
-                    f"Router остановлен ({exc.__class__.__name__}): {detail}; "
+                    f"Router остановлен ({exc.__class__.__name__}): {safe}; "
                     "Codex fallback запрещён."
                 ) from None
             tool_calls = tuple(getattr(result, "tool_calls", ()) or ())
