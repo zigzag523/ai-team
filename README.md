@@ -92,9 +92,13 @@ sh ~/ai-team/scripts/termux/setup.sh
 ```bash
 python scripts/health_check.py
 PYTHONPATH=. python -m pytest -q
-python -P -m ai_team --help
+PYTHONPATH=. python -P -m ai_team --help
 python llm_router.py --help
 ```
+
+Проверка выполняется из корня репозитория AI Team: пакет не установлен,
+поэтому `PYTHONPATH=.` подключает `ai_team`, а `-P` не подхватывает одноимённый
+пакет из cwd целевого проекта.
 
 ## Запуск оркестратора
 
@@ -164,7 +168,10 @@ cd /путь/к/ai-team
         --api-key-env GEMINI_API_KEY --set-api-key
 
 Проверка конфигурации до запуска: `python llm_router.py diagnose`,
-`scripts/ai-team-service doctor`, `python -P -m ai_team.supervisor doctor` (флаг `-P` обязателен, если запускаешь из каталога проекта, где может лежать одноимённый пакет `ai_team`).
+`scripts/ai-team-service doctor`; из корня репозитория AI Team —
+`PYTHONPATH=. python -P -m ai_team.supervisor doctor`
+(`-P` не подхватывает одноимённый пакет `ai_team` из cwd; `PYTHONPATH=.`
+нужен только при запуске из корня репозитория, где пакет не установлен).
 Безопасное возобновление «зависшей» после починки конфигурации задачи
 (сначала dry-run-отчёт, затем `--apply` только при подтверждённой
 бесплатной конфигурации; история задачи не переписывается):
