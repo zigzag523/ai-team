@@ -2750,7 +2750,10 @@ def main() -> int:
         return 0
     if args.cmd == "check-provider":
         registry = ProviderRegistry(keys=available_keys())
-        registry.health_check(args.provider)
+        ok = registry.health_check(args.provider)
+        if not ok:
+            print(f"Подключение {args.provider}: недоступно.")
+            return 1
         print(f"Подключение {args.provider}: успешно.")
         return 0
     if args.cmd == "discover-provider":

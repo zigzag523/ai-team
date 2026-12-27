@@ -2346,10 +2346,14 @@ def run_full_task(args: argparse.Namespace) -> int:
         auto_pipeline=True,
         planner_mode=args.planner,
         reviewer_mode=args.reviewer,
-        isolate=bool(getattr(args, "isolate", True)),
+        isolate=bool(getattr(args, "isolate", False)),
     )
     item_id = item["id"]
     print(f"Создана задача AI Team: {item_id}")
+    if item.get("isolate") is not True:
+        print("ВНИМАНИЕ: выполнение без изолированного worktree. Задача меняет основной "
+              "worktree, поэтому она конфликтует с параллельными задачами и с незакоммиченными "
+              "изменениями; для автономных/параллельных запусков используйте --isolate.")
     try:
         with task_lock(root, item_id), worker_slot(root, item_id, "run"):
             item = store.load(item_id)
@@ -2456,9 +2460,13 @@ def create_plan(args: argparse.Namespace) -> int:
         baseline_hashes=hash_dirty_paths(root, baseline_paths),
         planner_mode=planner_mode,
         reviewer_mode=args.reviewer,
-        isolate=bool(getattr(args, "isolate", True)),
+        isolate=bool(getattr(args, "isolate", False)),
     )
     item["analysis_only"] = bool(getattr(args, "analysis_only", False))
+    if item.get("isolate") is not True:
+        print("ВНИМАНИЕ: задача помечена без изолированного worktree. План read-only, но при "
+              "последующем execute изменяются основные файлы; для автономных/параллельных "
+              "запусков используйте --isolate.")
     if item["analysis_only"]:
         store.save(item)
     try:
@@ -4091,8 +4099,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--title", help="короткое название задачи")
     run.add_argument("--planner", choices=("auto", "codex", "router"), default="auto")
     run.add_argument("--reviewer", choices=("auto", "codex", "router"), default="auto")
-    run.add_argument("--isolate", action="store_true", help="выполнять задачу в изолированном worktree (по умолчанию включено)")
-    run.set_defaults(isolate=True)
+    run.add_argument("--isolate", action="store_true",
+                     help="выполнять задачу в изолированном worktree (по умолчанию НЕ изолировано: задача идёт в основной worktree; см. ограничения ниже)")
+    run.set_defaults(isolate=False)
     run.add_argument("--codex-bin", default="codex")
     run.add_argument("--timeout", type=int, default=3600)
     run.add_argument("--research", choices=("auto", "tools", "off"), default="auto",
@@ -4104,12 +4113,13 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--task-file", required=True)
     plan.add_argument("--planner", choices=("auto", "codex", "router"), default="auto", help="auto/router: только подтверждённый бесплатный allow-list; codex: явный выбор Codex")
     plan.add_argument("--reviewer", choices=("auto", "codex", "router"), default="auto", help="auto/router: только бесплатный allow-list; codex: явный выбор Codex")
-    plan.add_argument("--isolate", action="store_true", help="пометить задачу для изолированного выполнения (по умолчанию включено)")
+    plan.add_argument("--isolate", action="store_true",
+                     help="пометить задачу для изолированного выполнения (по умолчанию НЕ изолировано: задача идёт в основном worktree; см. ограничения ниже)")
     plan.add_argument(
         "--analysis-only", action="store_true",
         help="явно создать read-only аналитическую задачу без требований к списку изменяемых файлов; execute/patch/review запрещены",
     )
-    plan.set_defaults(isolate=True)
+    plan.set_defaults(isolate=False)
     plan.add_argument("--allow-router", action="store_true", help=argparse.SUPPRESS)  # backward-compatible alias
     plan.add_argument("--codex-bin", default="codex")
     plan.add_argument("--timeout", type=int, default=1800)

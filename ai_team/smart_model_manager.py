@@ -392,6 +392,7 @@ class SmartModelManager:
         default_concurrency: int = 1,
         event_bus: ModelEventBus | None = None,
         enable_quota: bool = True,
+        route_guard: Callable[[str, str, str], None] | None = None,
     ) -> None:
         if max_fallbacks < 0:
             raise ValueError("max_fallbacks must be >= 0")
@@ -408,6 +409,12 @@ class SmartModelManager:
         self.default_concurrency = int(default_concurrency)
         self.event_bus = event_bus
         self.enable_quota = enable_quota
+        # Optional owner-policy gate applied to every free-class candidate,
+        # independent of the injected runner. A guard raises to block; the
+        # adapter injects its Router Policy allow-list check here so that even
+        # a manager driven directly with a custom runner cannot execute an
+        # un-allow-listed free route.
+        self.route_guard = route_guard
 
     # ------------------------------------------------------------------ public
 
@@ -1284,6 +1291,17 @@ class SmartModelManager:
                 ))
                 continue
             cost_class = str(model.get("cost_class") or "UNKNOWN")
+            if cost_class in FREE_CLASSES and self.route_guard is not None:
+                try:
+                    self.route_guard(provider_id, model_id, cost_class)
+                except Exception as exc:  # noqa: BLE001 — the guard's rejection is authoritative
+                    result.append(self._blocked(
+                        model, provider, "not_approved",
+                        f"Маршрут не подтверждён бесплатной policy владельцем: "
+                        f"{_safe_text(str(exc), 200) or exc.__class__.__name__}.",
+                        None, False, False, {},
+                    ))
+                    continue
             if mode == "FREE_FIRST":
                 if cost_class not in FREE_CLASSES:
                     result.append(self._blocked(
