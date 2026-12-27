@@ -3810,7 +3810,16 @@ def doctor(args: argparse.Namespace) -> int:
     team_root = _SCRIPT_ROOT
     checks: list[tuple[str, bool, str]] = []
     codex = shutil.which(args.codex_bin) if os.path.sep not in args.codex_bin else args.codex_bin
-    checks.append(("Codex CLI", bool(codex and Path(codex).exists()), str(codex or "не найден")))
+    codex_ok = bool(codex and Path(codex).exists())
+    checks.append((
+        "Codex CLI",
+        codex_ok,
+        str(codex) if codex_ok else (
+            f"{args.codex_bin} не найден — нужен для `run`/`execute` (роль coder). "
+            "Установи и авторизуй Codex CLI (см. README → «Требования»); без него "
+            "работают plan/review/status/router/doctor."
+        ),
+    ))
     checks.append(("Каталог AI TEAM", team_root.is_dir(), str(team_root)))
     checks.append(("Основной LLM Router", (team_root / "llm_router.py").is_file(), "поставляется вместе с AI TEAM"))
     checks.append(("Router patch executor", (team_root / "ai_team" / "router_patch.py").is_file(), "локальная проверка unified diff"))
@@ -3830,6 +3839,9 @@ def doctor(args: argparse.Namespace) -> int:
         print(f"{'[OK]' if ok else '[MISSING]'} {label}: {detail}")
     missing = [label for label, ok, _ in checks if not ok]
     print("\nAPI-ключи и сетевые проверки не выполнялись.")
+    if missing:
+        print("Не найдено: " + ", ".join(missing)
+              + " — шаги установки см. README → «Требования» / «Установка и запуск в Termux».")
     return 1 if missing else 0
 
 
