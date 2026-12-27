@@ -2463,7 +2463,8 @@ def create_plan(args: argparse.Namespace) -> int:
     request = request_path.read_text(encoding="utf-8")
     baseline_paths = git_status_paths(root)
     planner_mode = "router" if args.allow_router else args.planner
-    # Planning stays read-only, but all new plans default to isolated execution.
+    # Planning stays read-only. Isolated execution is opt-in (--isolate);
+    # without it the plan runs in the main worktree (warning below).
     item = store.create(
         args.title,
         request,
