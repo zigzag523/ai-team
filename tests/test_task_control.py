@@ -100,7 +100,7 @@ def test_submit_builds_existing_cli_command(tmp_path: Path) -> None:
     assert len(fake.calls) == 1
     call = fake.calls[0]
     argv = call["argv"]
-    assert argv[:6] == [sys.executable, "-m", "ai_team", "--root", str(tmp_path), "run"]
+    assert argv[:7] == [sys.executable, "-P", "-m", "ai_team", "--root", str(tmp_path), "run"]
     assert argv[-1] == "Fix the parser"
     assert _arg_value(argv, "--title") == "Parser fix"
     assert _arg_value(argv, "--planner") == "router"
@@ -250,8 +250,8 @@ def test_resume_builds_cli_with_id_and_timeout(tmp_path: Path) -> None:
 
     assert result.ok
     argv = fake.calls[0]["argv"]
-    assert argv[:6] == [sys.executable, "-m", "ai_team", "--root", str(tmp_path), "resume"]
-    assert argv[6] == "abcdef0123"
+    assert argv[:7] == [sys.executable, "-P", "-m", "ai_team", "--root", str(tmp_path), "resume"]
+    assert argv[7] == "abcdef0123"
     assert argv[argv.index("--timeout") + 1] == "900"
 
 
@@ -278,8 +278,8 @@ def test_status_parses_task_records(tmp_path: Path) -> None:
     assert result.ok and result.exit_code == 0
     assert result.tasks == tuple(tasks)
     argv = fake.calls[0]["argv"]
-    assert argv[:4] == [sys.executable, "-m", "ai_team.task_control", "status"]
-    assert argv[4] == "--root"
+    assert argv[:5] == [sys.executable, "-P", "-m", "ai_team.task_control", "status"]
+    assert argv[5] == "--root"
 
 
 def test_status_uses_default_timeout(tmp_path: Path) -> None:
@@ -333,8 +333,8 @@ def test_pause_passes_revision_and_parses_task(tmp_path: Path) -> None:
 
     assert result.ok and result.task == task
     argv = fake.calls[0]["argv"]
-    assert argv[3] == "pause"
-    assert argv[4] == "abcdef0123"
+    assert argv[4] == "pause"
+    assert argv[5] == "abcdef0123"
     assert argv[argv.index("--revision") + 1] == "7"
 
 
@@ -346,7 +346,7 @@ def test_cancel_passes_revision_and_parses_task(tmp_path: Path) -> None:
 
     assert result.ok and result.task == task
     argv = fake.calls[0]["argv"]
-    assert argv[3] == "cancel"
+    assert argv[4] == "cancel"
     assert argv[argv.index("--revision") + 1] == "8"
 
 
@@ -358,7 +358,7 @@ def test_delete_passes_revision_and_parses_task(tmp_path: Path) -> None:
 
     assert result.ok and result.task == task
     argv = fake.calls[0]["argv"]
-    assert argv[3] == "delete"
+    assert argv[4] == "delete"
     assert argv[argv.index("--revision") + 1] == "9"
 
 
