@@ -6,12 +6,16 @@ synthetic; no real credentials are used.
 """
 from __future__ import annotations
 
+import json
 import unittest
 
+from ai_team.project_intelligence import _redact_secrets as pi_redact
+from ai_team.runtime_monitor import _redact_string as runtime_redact
 from ai_team.secret_scan import (
     contains_secret_in_payload,
     contains_secret_like_text,
 )
+from ai_team.telegram_controller import _redact_secrets as telegram_redact
 
 
 class SecretScanResidualDeltaTests(unittest.TestCase):
@@ -115,6 +119,64 @@ class SecretScanEdgeGapTests(unittest.TestCase):
     def test_prefixed_key_names_still_match(self):
         self.assertTrue(contains_secret_like_text("openai_api_key: super secret value"))
         self.assertTrue(contains_secret_like_text("client_secret: correct horse battery staple"))
+
+
+class JsonContainerRedactionTests(unittest.TestCase):
+    """S-2: JSON strings with secrets inside containers (list/dict/nested)."""
+
+    REDACTORS = {
+        "runtime_monitor": runtime_redact,
+        "telegram_controller": telegram_redact,
+        "project_intelligence": pi_redact,
+    }
+
+    def _assert_masked(self, text: str, redactor_name: str) -> None:
+        redact = self.REDACTORS[redactor_name]
+        out = redact(text)
+        self.assertNotIn("super secret value here", out, redactor_name)
+        self.assertNotEqual(out, text, redactor_name)
+        # Fail-closed redactors may hide the entire diagnostic instead of
+        # re-serializing JSON; a hidden marker is acceptable, valid JSON is better.
+        try:
+            json.loads(out)
+        except json.JSONDecodeError:
+            self.assertIn("скрыт", out, redactor_name)
+
+    def test_container_secrets_masked_in_all_redactors(self):
+        cases = [
+            '{"api_key": ["super secret value here"]}',
+            '{"api_key": {"v": "super secret value here"}}',
+            '{"meta": {"api_key": ["super secret value here"]}}',
+            '{"api_key": ["super secret value here"], "count": 42}',
+        ]
+        for text in cases:
+            for redactor_name in self.REDACTORS:
+                with self.subTest(redactor=redactor_name, case=text[:24]):
+                    self._assert_masked(text, redactor_name)
+
+    def test_plain_json_masked_in_project_intelligence(self):
+        text = '{"api_key": "super secret value here"}'
+        out = pi_redact(text)
+        self.assertNotIn("super secret value here", out)
+        self.assertNotEqual(out, text)
+
+    def test_non_json_secret_still_masked(self):
+        text = 'api_key: super secret value here'
+        for redactor_name in self.REDACTORS:
+            with self.subTest(redactor=redactor_name):
+                self.assertNotIn("super secret value here", self.REDACTORS[redactor_name](text))
+
+    def test_benign_json_unchanged(self):
+        text = '{"count": 42, "note": "hello world", "tokenizer": "12345678901234567890"}'
+        for redactor_name in self.REDACTORS:
+            with self.subTest(redactor=redactor_name):
+                self.assertEqual(self.REDACTORS[redactor_name](text), text)
+
+    def test_empty_container_under_secret_key_not_masked(self):
+        text = '{"api_key": []}'
+        for redactor_name in self.REDACTORS:
+            with self.subTest(redactor=redactor_name):
+                self.assertEqual(self.REDACTORS[redactor_name](text), text)
 
 
 if __name__ == "__main__":

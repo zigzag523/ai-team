@@ -10,6 +10,7 @@ Fail-closed detection is preferred over leaking a real passphrase.
 """
 from __future__ import annotations
 
+import json
 import re
 
 SECRET_PATTERNS = (
@@ -134,3 +135,40 @@ def contains_secret_in_payload(payload: object) -> bool:
     if payload is None or isinstance(payload, (bool, int, float)):
         return False
     return contains_secret_like_text(str(payload))
+
+
+def _mask_secrets_in_json(value: object) -> object:
+    """Recursively mask secret strings/containers in a parsed JSON value."""
+    if isinstance(value, dict):
+        masked: dict[object, object] = {}
+        for key, item in value.items():
+            if _SECRET_KEY_RE.search(str(key)) and _container_has_secret_value(item):
+                masked[key] = "[REDACTED]"
+            else:
+                masked[key] = _mask_secrets_in_json(item)
+        return masked
+    if isinstance(value, list):
+        return [_mask_secrets_in_json(item) for item in value]
+    if isinstance(value, str) and contains_secret_like_text(value):
+        return "[REDACTED]"
+    return value
+
+
+def redact_json_text(text: str) -> str:
+    """Mask secrets inside a JSON document, including containers.
+
+    Text-only redactors miss JSON like ``{"api_key": ["super secret value"]}``:
+    the assignment pattern only accepts a scalar value, while
+    ``contains_secret_in_payload`` correctly detects the container. Parse
+    first, mask recursively, and re-serialize only when a secret is present;
+    non-JSON and benign JSON are returned unchanged (no formatting churn).
+    """
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return text
+    if not isinstance(parsed, (dict, list)):
+        return text
+    if not contains_secret_in_payload(parsed):
+        return text
+    return json.dumps(_mask_secrets_in_json(parsed), ensure_ascii=False)
