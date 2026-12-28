@@ -3,7 +3,7 @@ from __future__ import annotations
 
 FREE_OUTPUT_CAPS = {
     "general": 1200,
-    "planner": 1200,
+    "planner": 4000,
     "coder": 3200,
     "reviewer": 900,
     "tester": 1200,
@@ -29,8 +29,9 @@ def cap_output_tokens(role: str, requested: int, *, configured: int | None = Non
     return min(max(1, value), cap)
 
 
-def cap_timeout_seconds(requested: int, configured: int | None = None) -> int:
-    cap = MAX_TIMEOUT_SECONDS
+def cap_timeout_seconds(requested: int, configured: int | None = None, *,
+                        role: str | None = None) -> int:
+    cap = 180 if role == "planner" else MAX_TIMEOUT_SECONDS
     if configured is not None:
         try:
             cap = min(cap, max(1, int(configured)))

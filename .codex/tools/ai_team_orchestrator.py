@@ -40,6 +40,7 @@ from ai_team.router_patch import (
     RouterPatchError, apply_router_patch, target_hashes, validate_and_stage_patch,
 )
 from ai_team.task_store import TaskStore
+from ai_team.router_limits import FREE_OUTPUT_CAPS, cap_output_tokens
 from contextlib import contextmanager
 
 from ai_team.runtime_monitor import (
@@ -847,8 +848,14 @@ def _router_generate_ex(
         config = restrict_router_config(
             base_config, role, allowed, allow_paid=allow_paid,
         )
+        routes = config["roles"][role]
+        if tools and role == "planner" and not allow_paid:
+            from ai_team.route_readiness import capability_readiness
+            report = capability_readiness(root, "tools", roles=(role,))
+            compatible = {(m["provider"], m["model"]) for m in report["models"] if m["ready"]}
+            routes = [r for r in routes if (r["provider"], r["model"]) in compatible]
         ready, waiting = [], []
-        for route in config["roles"][role]:
+        for route in routes:
             retry_at = route_retry_at(route["provider"], route["model"])
             (ready if retry_at is None else waiting).append(route if retry_at is None else retry_at)
         # Honour the configured fallback budget instead of a hardcoded slice:
@@ -870,6 +877,9 @@ def _router_generate_ex(
             message = "Нет готовых подтверждённых бесплатных маршрутов."
             if waiting: message += " Cooldown до " + format_retry_time(min(waiting))
             raise RouterCooldownError(message)
+        if role == "planner":
+            max_output_tokens = cap_output_tokens(
+                role, max_output_tokens, configured=config.get("limits", {}).get("max_output_tokens", 1200))
         ticket = reserve_router_budget(max(1, len(prompt) + len(system)), max_output_tokens, len(selected))
         for route in selected:
             attempts += 1
@@ -913,11 +923,14 @@ def _router_generate_ex(
                         f"ROUTER_STOP:{code}:uncertain_result:"
                         f"{safe_error_summary(classified or exc)}"
                     ) from None
-                # Only definite HTTP 429 (certain, classified above as a
-                # rate limit) may try a different already-approved free
-                # route. Every other transient HTTP status is terminal and
-                # was stopped by the uncertain barrier. They must be
-                # handled before RouterSafetyError (their common base class).
+                # The orchestrator sends one route per call. Only this prefiltered
+                # free chain may advance after a definite permission denial.
+                if (not allow_paid and isinstance(classified, RouterAuthError)
+                        and classified.status == 403 and attempts < len(selected)):
+                    failures.append(f"{route['provider']}/{route['model']}: HTTP 403")
+                    emit_router_event("router.fallback", "HTTP 403", attempts=attempts,
+                                      diagnostic=failure_diagnostics[-1] if failure_diagnostics else {})
+                    continue
                 if isinstance(classified, (RouterRateLimitError, RouterTransientError)):
                     status = getattr(classified, "status", 429)
                     if not isinstance(status, int) or isinstance(status, bool):
@@ -1157,7 +1170,8 @@ def run_stage_tool_loop(
             raise RuntimeError("Пустой диалог для tool-цикла.")
         try:
             text, identity, tool_calls, in_tokens, out_tokens = _router_generate_ex(
-                root, role, "", system_text, min(1600, token_budget),
+                root, role, "", system_text,
+                min(FREE_OUTPUT_CAPS["planner"] if role == "planner" else 1600, token_budget),
                 task_id=task_id, messages=msgs, tools=list(tools_schemas))
         except BaseException as exc:  # noqa: BLE001 — keep the original for the caller
             captured["exc"] = exc
@@ -1280,7 +1294,7 @@ def router_plan(root: Path, item: dict, *, research: str = "auto",
     identity = ""
     if research == "off":
         text, identity = _router_generate(
-            root, "planner", prompt, system, 1400, task_id=task_id)
+            root, "planner", prompt, system, FREE_OUTPUT_CAPS["planner"], task_id=task_id)
     else:
         outcome = run_stage_tool_loop(
             root, item, stage="plan", role="planner", system=system, task=prompt,
@@ -1306,7 +1320,7 @@ def router_plan(root: Path, item: dict, *, research: str = "auto",
                 f"({outcome['reason']}); план строится по статическому "
                 "индексу (текстовый режим).", file=sys.stderr)
             text, identity = _router_generate(
-                root, "planner", prompt, system, 1400, task_id=task_id)
+                root, "planner", prompt, system, FREE_OUTPUT_CAPS["planner"], task_id=task_id)
             research_meta.update(status="text_fallback", reason=outcome["reason"])
         elif status in {"limit", "cancelled"} and outcome["text"].strip():
             text, identity = outcome["text"], outcome["identity"]

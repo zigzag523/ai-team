@@ -1446,12 +1446,10 @@ class ModelRouter:
         complexity = classify_task_complexity(role, scan_text or prompt, system)
         requested = max_output_tokens if max_output_tokens is not None else limits["max_output_tokens"]
         max_output = cap_output_tokens(role, requested, configured=limits.get("max_output_tokens"))
-        # cap_timeout_seconds был написан, но не подключён: конфиг мог задать
-        # любой таймаут (set-limit ≥1), а MAX_TIMEOUT_SECONDS=60 не применялся.
-        # Ограничение: не выше конфига и никогда выше 60 с.
+        # Keep the configured limit within the role-specific ceiling.
         timeout = cap_timeout_seconds(
             limits["timeout_seconds"] if timeout_seconds is None else timeout_seconds,
-            configured=limits["timeout_seconds"],
+            configured=limits["timeout_seconds"], role=role,
         )
         retry_attempts = limits["retry_attempts"]
         max_fallbacks = limits["max_fallbacks"]
@@ -1571,7 +1569,18 @@ class ModelRouter:
         except Exception:
             route_retry_at = mark_route_failed = mark_route_success = None
             mark_route_network_failed = None
+        denied = None
         for route_index, route in enumerate(selected_routes):
+            if denied is not None:
+                # Standalone calls do not necessarily have an owner policy.
+                # Require exact free approval for every route after a 403.
+                from ai_team.router_policy import load_policy
+                try:
+                    approved = load_policy()["router_free_routes"].get(role, [])
+                    if route not in approved or not confirmed_free_route(route["provider"], route["model"]):
+                        continue
+                except (OSError, RuntimeError, ValueError, KeyError):
+                    raise denied from None
             provider, model = route["provider"], route["model"]
             if callable(route_retry_at):
                 try:
@@ -1749,6 +1758,12 @@ class ModelRouter:
                     failures.append(f"{provider}: {exc}")
                     last_provider_error = exc
                     classified = classify_router_error(exc)
+                    if (isinstance(classified, RouterAuthError) and classified.status == 403
+                            and not allow_paid and billing == "free"
+                            and not is_uncertain_router_error(exc)
+                            and route_index + 1 < len(selected_routes)):
+                        denied = classified
+                        break
                     if isinstance(classified, (RouterAuthError, RouterBillingError)):
                         # Credentials, permissions and billing state require owner
                         # intervention. Stop the complete request immediately: even
@@ -1861,6 +1876,8 @@ class ModelRouter:
                     raise
             if route_index >= max_fallbacks:
                 break
+        if denied is not None and last_provider_error is not None and last_provider_error.status == 403:
+            raise denied
         if last_provider_error is not None:
             if (
                 last_provider_error.category in {"empty_response", "invalid_response"}
@@ -2296,6 +2313,24 @@ def render_diagnostics(config: dict | None = None, keys: dict[str, str] | None =
             policy_error = type(exc).__name__
     approved = (policy or {}).get("router_free_routes", {}) if isinstance(policy, dict) else {}
     lines = ["Локальная диагностика Router", ""]
+    limits = cfg.get("limits", {})
+    tokens = cap_output_tokens("planner", limits.get("max_output_tokens", 1200))
+    seconds = cap_timeout_seconds(limits.get("timeout_seconds", 60), role="planner")
+    lines.append(f"Planner до ограничений модели: {tokens} токенов, {seconds} с")
+    lines.append("Последние ошибки Planner (сначала новые):")
+    try:
+        recent = read_router_errors(role="planner", limit=5, strict=True)
+    except (OSError, ValueError, TypeError):
+        lines.append("Журнал router-errors.json недоступен или повреждён.")
+    else:
+        if not recent:
+            lines.append("Нет записей Planner в локальном журнале.")
+        for row in recent:
+            lines.append(
+                f"{row['occurred_at']} {row['provider']}/{row['model']} "
+                f"task={row['task_id'] or '-'} HTTP {row['http_status'] or '-'} "
+                f"{row['error_category']} finish={row['finish_reason'] or '-'}"
+            )
     if policy_error:
         lines.append(f"AI Team policy недоступна ({policy_error}); маршруты заблокированы.")
     elif policy_missing:
