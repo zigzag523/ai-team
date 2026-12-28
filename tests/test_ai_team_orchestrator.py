@@ -1586,7 +1586,8 @@ class FreePlannerFallbackTests(unittest.TestCase):
         for direct, status, uncertain, limit, success in (
             (False, 403, False, 1, True), (True, 403, False, 1, True),
             (False, 403, False, 0, False), (False, 403, True, 1, False),
-            (False, 401, False, 1, False), (False, 402, False, 1, False),
+            (False, 401, False, 1, True), (False, 402, False, 1, True),
+            (False, 429, False, 1, True), (False, 402, False, 0, False),
         ):
             with self.subTest(direct=direct, status=status, uncertain=uncertain, limit=limit), \
                     tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {
