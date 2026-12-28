@@ -363,6 +363,17 @@ def _redact_summary_field(value: Any, limit: int) -> str:
     return _redact_secrets(str(value))[:limit]
 
 
+def _redact_cli_output(output: str, limit: int) -> str:
+    """Redact secret-like fragments in CLI output before showing it to the owner.
+
+    CLI output can contain provider errors/exception text with credentials
+    (e.g. the raw llm_router exception), so it is redacted here just like the
+    job diagnostic; otherwise a failed plan/execution would leak secrets into
+    the Telegram message.
+    """
+    return _redact_secrets(output)[:limit]
+
+
 def task_summary(item: dict[str, Any]) -> str:
     title = str(item.get("title") or "Без названия")[:180]
     lines = [f"📌 {title}", f"ID: {item.get('id')}", f"Статус: {item.get('status', '?')}"]
@@ -1863,7 +1874,7 @@ class Controller:
         code, output = _run_cli(self.root, *args, timeout=timeout)
         if agent_role:
             record_agent_result(agent_role, code == 0, "" if code == 0 else output[:500])
-        result = ("✅ Готово" if code == 0 else f"⚠️ Операция завершилась с кодом {code}") + "\n\n" + output[:1700]
+        result = ("✅ Готово" if code == 0 else f"⚠️ Операция завершилась с кодом {code}") + "\n\n" + _redact_cli_output(output, 1700)
         if task_id:
             try:
                 item = load_task(self.root, task_id)
@@ -1967,10 +1978,10 @@ class Controller:
                 if created:
                     if code and "ROUTER_STOP:" in output:
                         result += "\nДоступен /new text. Для Codex нужен явный выбор --planner codex в CLI (расход квоты)."
-                    final_text = result + "\n\n" + output[:1300] + "\n\n" + task_summary(created)[:1900]
+                    final_text = result + "\n\n" + _redact_cli_output(output, 1300) + "\n\n" + task_summary(created)[:1900]
                     self._reply(chat_id, progress_id, final_text, task_keyboard(created))
                 else:
-                    self._reply(chat_id, progress_id, result + "\n\n" + output[:3500], main_keyboard())
+                    self._reply(chat_id, progress_id, result + "\n\n" + _redact_cli_output(output, 3500), main_keyboard())
             except Exception as exc:  # noqa: BLE001 — do not misreport a completed plan
                 warning = f"План сохранён, но Telegram не доставил итоговое сообщение: {type(exc).__name__}."
                 if job is not None:
