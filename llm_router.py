@@ -1579,7 +1579,7 @@ class ModelRouter:
         for route_index, route in enumerate(selected_routes):
             if denied is not None:
                 # Standalone calls do not necessarily have an owner policy.
-                # Require exact free approval for every route after a 403.
+                # Require exact free approval for every route after an access or billing denial.
                 from ai_team.router_policy import load_policy
                 try:
                     approved = load_policy()["router_free_routes"].get(role, [])
@@ -1777,7 +1777,8 @@ class ModelRouter:
                     failures.append(f"{provider}: {exc}")
                     last_provider_error = exc
                     classified = classify_router_error(exc)
-                    if (isinstance(classified, RouterAuthError) and classified.status == 403
+                    if (isinstance(classified, (RouterAuthError, RouterBillingError))
+                            and classified.status in {401, 402, 403}
                             and not allow_paid and billing == "free"
                             and not is_uncertain_router_error(exc)
                             and route_index + 1 < len(selected_routes)):
@@ -1895,7 +1896,7 @@ class ModelRouter:
                     raise
             if route_index >= max_fallbacks:
                 break
-        if denied is not None and last_provider_error is not None and last_provider_error.status == 403:
+        if denied is not None and last_provider_error is not None and last_provider_error.status in {401, 402, 403}:
             raise denied
         if last_provider_error is not None:
             if (

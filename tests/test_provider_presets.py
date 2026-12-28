@@ -51,9 +51,10 @@ def configure():
     setup("mistral", "small", "--confirm-free", "--role", "planner", "--tools")
 
 
-def test_denied_to_text(tmp_path):
+@pytest.mark.parametrize("status", [401, 402, 403, 429])
+def test_denied_to_text(tmp_path, status):
     configure()
-    error = router.ProviderError("mistral", "private", status=403)
+    error = router.ProviderError("mistral", "private", status=status, transient=status == 429)
     with patch.object(router.ModelRouter, "_call", side_effect=[error, ("ok", 1, 1, 2, ())]) as call:
         _, meta = team.router_plan(tmp_path, {"request": "test"})
     assert meta["status"] == "text_fallback"
@@ -92,3 +93,15 @@ def test_telegram_mode_for_one_message(tmp_path):
         bot.handle_message({"text": "/new"}, 12345)
         bot.handle_message({"text": "Check"}, 12345)
         assert enqueue.call_args.args[-1] == {"request": "Check"}
+
+@pytest.mark.parametrize("status", [401, 402, 403, 429])
+def test_free_http_chain(status, monkeypatch):
+    configure()
+    setup("tookenclub", "paid", "--allow-paid")
+    monkeypatch.setenv("TOOKENCLUB_API_KEY", "test-key")
+    config = router.load_config()
+    config["roles"]["planner"].insert(1, {"provider": "tookenclub", "model": "paid"})
+    error = router.ProviderError("mistral", "private", status=status, transient=status == 429)
+    with patch.object(router.ModelRouter, "_call", side_effect=[error, ("ok", 1, 1, 2, ())]) as call:
+        router.ModelRouter(config=config).generate("planner", "test")
+    assert [c.args[0] for c in call.call_args_list] == ["mistral", "opencode"]
