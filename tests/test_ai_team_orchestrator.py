@@ -1575,5 +1575,93 @@ class GitStatusUnicodePathsTests(unittest.TestCase):
             self.assertNotIn("запрос паузы сохранён", out.getvalue())
 
 
+class FreePlannerFallbackTests(unittest.TestCase):
+    def test_free_planner_denial_and_history(self):
+        import llm_router as router
+        from ai_team.router_diagnostics import read_errors
+        routes = [
+            {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+            {"provider": "openrouter", "model": "openrouter/free"},
+        ]
+        for direct, status, uncertain, limit, success in (
+            (False, 403, False, 1, True), (True, 403, False, 1, True),
+            (False, 403, False, 0, False), (False, 403, True, 1, False),
+            (False, 401, False, 1, False), (False, 402, False, 1, False),
+        ):
+            with self.subTest(direct=direct, status=status, uncertain=uncertain, limit=limit), \
+                    tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {
+                        "XDG_CONFIG_HOME": td, "XDG_STATE_HOME": td,
+                        "GEMINI_API_KEY": "test-key", "OPENROUTER_API_KEY": "test-key",
+                    }):
+                cfg = router.default_config()
+                cfg["roles"]["planner"] = routes
+                cfg["limits"].update(max_fallbacks=limit, max_output_tokens=4000, timeout_seconds=180)
+                policy = {"schema_version": 1, "router_free_routes": {"planner": routes}}
+                directory = Path(td) / "ai-team"
+                directory.mkdir()
+                (directory / "ai-team-policy.json").write_text(json.dumps(policy))
+                failure = router.ProviderError("test", "private detail", status=status,
+                                               uncertain_result=uncertain)
+                with patch.object(router, "load_config", return_value=cfg), patch.object(
+                    router.ModelRouter, "_call", side_effect=[failure, ("plan", 1, 1, 2, ())]
+                ) as call:
+                    def run():
+                        if direct:
+                            return router.ModelRouter(config=cfg).generate(
+                                "planner", "request", task_id="0123456789").text
+                        return team._router_generate(Path(td), "planner", "request", "", 4000,
+                                                     task_id="0123456789")[0]
+                    if success:
+                        self.assertEqual(run(), "plan")
+                        self.assertNotEqual(call.call_args_list[0].args[:2], call.call_args.args[:2])
+                    else:
+                        with self.assertRaises(team.RouterPausedError):
+                            run()
+                    self.assertEqual(call.call_count, 2 if success else 1)
+                    self.assertEqual(call.call_args.args[4:6], (4000, 180))
+                    self.assertEqual(read_errors(task_id="0123456789")[0]["http_status"], status)
+                    output = router.render_diagnostics(cfg, keys={}, policy=policy)
+                    self.assertIn(f"task=0123456789 HTTP {status}", output)
+                    self.assertNotIn("private detail", output)
+
+    def test_tool_selection_precedes_fallback_budget(self):
+        import llm_router as router
+        routes = [
+            {"provider": "openrouter", "model": "openrouter/free"},
+            {"provider": "tools", "model": "first"},
+            {"provider": "tools", "model": "second"},
+        ]
+        cfg = router.default_config()
+        cfg["roles"]["planner"] = routes
+        cfg["limits"]["max_fallbacks"] = 1
+        report = {"models": [dict(r, ready=True) for r in routes[1:]]}
+        failure = router.ProviderError("tools", "denied", status=403)
+        result = SimpleNamespace(text="ok", provider="tools", model="second",
+                                 attempts=1, total_tokens=5)
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}), \
+                patch.object(router, "load_config", return_value=cfg), \
+                patch("ai_team.router_policy.approved_routes_for_role", return_value=routes), \
+                patch("ai_team.router_policy._is_confirmed_free", return_value=True), \
+                patch("ai_team.route_readiness.capability_readiness", return_value=report), \
+                patch.object(router, "ModelRouter") as factory:
+            factory.return_value.generate.side_effect = [failure, result]
+            text, *_ = team._router_generate_ex(Path(td), "planner", "request", "", 4000,
+                                                tools=[{"type": "function"}])
+            self.assertEqual(text, "ok")
+            selected = [c.kwargs["config"]["roles"]["planner"][0] for c in factory.call_args_list]
+            self.assertEqual(selected, routes[1:])
+
+    def test_corrupt_history_visible_in_diagnose(self):
+        import llm_router as router
+        from ai_team.router_diagnostics import diagnostics_path
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+            path = diagnostics_path()
+            path.parent.mkdir()
+            path.write_text("private malformed data")
+            output = router.render_diagnostics(router.default_config(), keys={}, policy={})
+            self.assertIn("повреждён", output)
+            self.assertNotIn("private malformed data", output)
+
+
 if __name__ == "__main__":
     unittest.main()

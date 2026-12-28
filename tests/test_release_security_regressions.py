@@ -1473,7 +1473,7 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
             ),
         )
 
-    def test_config_timeout_is_clamped_to_60_seconds(self):
+    def test_config_timeout_is_clamped_by_role(self):
         """cap_timeout_seconds был не подключён: set-limit timeout_seconds=3600
         уходил в HTTP-запрос как есть, MAX_TIMEOUT_SECONDS=60 не применялся."""
         seen: list[float] = []
@@ -1495,8 +1495,14 @@ class ReleaseSecurityRegressionTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 router.generate("planner", "timeout clamp probe")
         self.assertTrue(seen, "opener должен был получить таймаут запроса")
-        self.assertTrue(all(value <= 60 for value in seen), seen)
-        self.assertEqual(seen[0], 60)
+        self.assertTrue(all(value <= 180 for value in seen), seen)
+        self.assertEqual(seen[0], 180)
+        from ai_team.router_limits import cap_output_tokens, cap_timeout_seconds
+        self.assertEqual(cap_timeout_seconds(3600, role="reviewer"), 60)
+        self.assertEqual(cap_timeout_seconds(180, 60, role="planner"), 60)
+        self.assertEqual(cap_timeout_seconds(5, 180, role="planner"), 5)
+        self.assertEqual(cap_output_tokens("planner", 5000, configured=4000), 4000)
+        self.assertEqual(cap_output_tokens("planner", 4000, configured=1200), 1200)
 
     def test_network_cooldown_expires_without_sleeping(self):
         provider = "expiry-unit"
