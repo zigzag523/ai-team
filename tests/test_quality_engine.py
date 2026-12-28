@@ -132,7 +132,7 @@ class QualityEngineTestCase(unittest.TestCase):
             return text, "gemini/gemini-3.5-flash-lite"
         return fake
 
-    def _planned_task(self, *, auto_pipeline=True):
+    def _planned_task(self, *, auto_pipeline=True, generate=False):
         # Trusted baseline commit: isolated worktrees branch from it.
         # Ignore check artifacts (pytest cache) so Tester runs never look
         # like unexpected worktree changes (mirrors the real repo .gitignore).
@@ -153,7 +153,11 @@ class QualityEngineTestCase(unittest.TestCase):
             baseline_commit=team.git_head_commit(self.root),
         )
         item["status"] = "planned"
-        item["plan"] = GOOD_PLAN
+        if generate:
+            item["plan"], item["plan_source"] = team.generate_plan_for_item(
+                self.root, item, "router", "unused", 10, research="off")
+        else:
+            item["plan"] = GOOD_PLAN
         self.store.save(item)
         return item
 
@@ -195,6 +199,38 @@ class QualityEngineTestCase(unittest.TestCase):
 
 
 class TesterReviewerPipelineTests(QualityEngineTestCase):
+    def test_plan_through_repair_with_real_checks(self):
+        (self.root / "test_value.py").write_text(
+            "from new_feature import VALUE\ndef test_value(): assert VALUE == 2\n")
+        with patch.object(team, "_router_generate", return_value=(GOOD_PLAN, "fake/free")):
+            item = self._planned_task(generate=True)
+        checks = []
+        import ai_team.tool_sets as tools
+        original = tools._run_check
+
+        def record(args, ctx):
+            result = original(args, ctx)
+            checks.append(result["exit_code"])
+            return result
+
+        def check(i):
+            return ("", [{"id": str(i), "name": "run_check", "arguments": {"check": "pytest"}}])
+
+        fake, state = self._fake_ex(
+            tester_script=[check(1), (TESTER_FAIL_REPORT, []), check(2), (TESTER_PASS_REPORT, [])],
+            reviewer_script=[(REVIEW_APPROVE, [])])
+        with patch.object(tools, "_run_check", side_effect=record), \
+             patch.object(team, "_router_generate_ex", side_effect=fake), \
+             patch.object(team, "run_codex", side_effect=self._codex_fake(["VALUE = 1\n", "VALUE = 2\n"])), \
+             patch.object(team, "read_codex_usage", return_value=self._safe_usage()):
+            self.assertEqual(team.continue_auto_pipeline(self.root, item["id"], "unused", 10), 0)
+        final = self.store.load(item["id"])
+        self.assertEqual(checks, [1, 0])
+        self.assertEqual(final["repair_cycles"], 1)
+        self.assertTrue(final["auto_pipeline_complete"])
+        self.assertGreater(state["reviewer"], 0)
+        self.assertFalse((self.root / "new_feature.py").exists())
+
     # ── E: Tester finds an error; APPROVE is blocked; repair is bounded ──
     def test_tester_failure_blocks_approve_and_feeds_structured_repair(self):
         item = self._planned_task()

@@ -2440,6 +2440,49 @@ def render_diagnostics(config: dict | None = None, keys: dict[str, str] | None =
                   "Ключ и allow-list не подтверждают доступность free tier конкретного аккаунта."])
     return "\n".join(lines)
 
+def probe_free(role_filter=None) -> int:
+    """One chat request per unique authorized pair, with normal budget guards."""
+    from ai_team.router_policy import load_policy, restrict_router_config
+    from ai_team.router_cooldowns import route_retry_at, mark_route_denied, format_retry_time
+
+    config = load_config()
+    policy = load_policy()["router_free_routes"]
+    seen = set()
+    passed = 0
+    for role, routes in config["roles"].items():
+        if role_filter and role_filter != role:
+            continue
+        for route in routes:
+            pair = route["provider"], route["model"]
+            if pair in seen or route not in policy.get(role, []) or not confirmed_free_route(*pair):
+                continue
+            seen.add(pair)
+            label = "/".join(pair)
+            until = route_retry_at(*pair)
+            if until:
+                print(label, "cooldown до", format_retry_time(until))
+                continue
+            single = restrict_router_config(config, role, [route])
+            single["limits"] = dict(config["limits"], max_fallbacks=0, retry_attempts=0)
+            try:
+                result = ModelRouter(config=single).generate(
+                    role, "Reply with OK", max_output_tokens=64, timeout_seconds=25, allow_paid=False)
+                if not result.text.strip():
+                    raise ProviderError(pair[0], "empty", category="empty_response")
+            except Exception as exc:
+                status = getattr(exc, "status", None)
+                until = route_retry_at(*pair)
+                if not until and (isinstance(status, int) or isinstance(exc, ProviderError)):
+                    until = mark_route_denied(*pair)
+                reason = f"HTTP {status}" if isinstance(status, int) else type(exc).__name__
+                print(label, reason, "cooldown до " + format_retry_time(until) if until else "проверь diagnose")
+                continue
+            passed += 1
+            print(label, "OK")
+    print(f"Ответили {passed} из {len(seen)} бесплатных моделей")
+    return 0 if passed == len(seen) and passed else 1
+
+
 def diagnose() -> int:
     try:
         output = render_diagnostics()
@@ -2583,6 +2626,8 @@ def main() -> int:
     sub.add_parser("show-routes", help="показать назначения ролей и fallback-порядок")
     audit = sub.add_parser("audit-log", help="показать последние локальные изменения маршрутов")
     audit.add_argument("--limit", type=int, default=20)
+    probe = sub.add_parser("probe-free", help="реальная проверка бесплатных моделей, расходует квоту")
+    probe.add_argument("--role", choices=ROLES)
     sub.add_parser("diagnose", help="локально проверить policy, маршруты и наличие ключей без API-запросов")
     sub.add_parser("sync-routes", help="синхронизировать router.json с бесплатной policy по всем пять ролям")
     sub.add_parser("check-gemini", help="реальная проверка доступа Gemini API бесплатным GET /models (без генераций)")
@@ -2927,6 +2972,7 @@ def main() -> int:
                   f"{event['provider']}/{event['model']}{suffix}")
         print("Аудит хранится локально; ключи и промпты не записываются.")
         return 0
+    if args.cmd == "probe-free": return probe_free(args.role)
     if args.cmd == "diagnose": return diagnose()
     if args.cmd == "sync-routes":
         from ai_team.router_policy import RouterPolicyError

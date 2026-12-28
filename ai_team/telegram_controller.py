@@ -275,7 +275,9 @@ def task_keyboard(item: dict[str, Any]) -> dict[str, Any]:
     task_id = str(item.get("id", ""))
     status = str(item.get("status", ""))
     rows: list[list[dict[str, str]]] = []
-    if status == "planned":
+    if status == "planned" and item.get("analysis_only"):
+        rows.append([{"text": "📄 Скачать отчёт .md", "callback_data": f"report:{task_id}"}])
+    elif status == "planned":
         rows.append([{"text": "🧩 Получить diff через бесплатный Router", "callback_data": f"do:patch:{task_id}"}])
         rows.append([{"text": "⚠️ Подготовить запуск Codex", "callback_data": f"ask:exec:{task_id}"}])
     elif status == "patch_ready":
@@ -450,11 +452,26 @@ class TelegramAPI:
         self._token = token
         self._base = f"https://api.telegram.org/bot{token}/"
 
+    def report(self, chat_id: int, item: dict) -> None:
+        task_id = str(item["id"])
+        if (not re.fullmatch("[0-9a-f]{10}", task_id) or item.get("analysis_only") is not True
+                or item.get("status") != "planned" or not item.get("plan")):
+            raise RuntimeError("Нет готового отчёта.")
+        boundary = secrets.token_hex(24)
+        data = (f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{int(chat_id)}\r\n'
+                f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="analysis-{task_id}.md"\r\n'
+                'Content-Type: text/markdown; charset=utf-8\r\n\r\n'
+                + _redact_secrets(item["plan"]) + f'\r\n--{boundary}--\r\n').encode()
+        self._post("sendDocument", data, "multipart/form-data; boundary=" + boundary, 45)
+
     def call(self, method: str, payload: dict[str, Any] | None = None, timeout: int = 45) -> Any:
         body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+        return self._post(method, body, "application/json", timeout)
+
+    def _post(self, method, body, content_type, timeout):
         request = urllib.request.Request(
             self._base + method, data=body,
-            headers={"Content-Type": "application/json"}, method="POST",
+            headers={"Content-Type": content_type}, method="POST",
         )
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -1930,9 +1947,12 @@ class Controller:
                     )
                 print(f"Telegram progress notification failed: {type(exc).__name__}.")
             mode = (job or {}).get("payload", {}).get("mode", "auto")
+            from ai_team.analysis_context import analysis_request
+            if mode == "auto" and analysis_request(request):
+                mode = "analysis"
             extra = {"auto": (), "tools": ("--research", "tools"),
                      "text": ("--research", "off"),
-                     "analysis": ("--analysis-only", "--research", "off")}[mode]
+                     "analysis": ("--analysis-only", "--research", "auto")}[mode]
             code, output = _run_cli(
                 self.root, "plan", "--title", title, "--task-file", str(task_file),
                 "--planner", "router", "--reviewer", "router", *extra, timeout=1800,
@@ -1942,7 +1962,10 @@ class Controller:
                 job["exit_code"] = code
                 job["diagnostic"] = _redact_secrets(output)[:600] if code else ""
             current = list_tasks(self.root)
-            created = next((item for item in current if item["id"] not in before), None)
+            match = re.search(r"^План готов. ID задачи: ([a-f0-9]{10}) ", output, re.M)
+            candidates = [item for item in current if item["id"] not in before]
+            created = next((i for i in candidates if i["id"] == match[1]), None) if match else (
+                candidates[0] if len(candidates) == 1 else None)
             if created:
                 # Vision 1.0: staged images become part of the task record so
                 # they survive restarts and remain available to agents.
@@ -1956,7 +1979,11 @@ class Controller:
                         print(f"Image warning notification failed: {type(notify_exc).__name__}.")
             result = ("✅ Планирование завершено" if code == 0 else f"⚠️ Планирование остановлено (код {code})")
             try:
-                if created:
+                if created and not code and created.get("analysis_only") and created.get("request") == request.strip():
+                    self._reply(chat_id, progress_id, "✅ Анализ завершён\n" + task_summary(created)[:1700],
+                                task_keyboard(created))
+                    self.api.report(chat_id, created)
+                elif created:
                     if code and "ROUTER_STOP:" in output:
                         result += "\nДоступен /new text. Для Codex нужен явный выбор --planner codex в CLI (расход квоты)."
                     final_text = result + "\n\n" + output[:1300] + "\n\n" + task_summary(created)[:1900]
@@ -3453,6 +3480,8 @@ class Controller:
                 self._pause_agent(chat_id, message_id, parts[2])
             elif len(parts) == 3 and parts[0] == "agent" and parts[1] == "resume":
                 self._resume_agent(chat_id, message_id, parts[2])
+            elif len(parts) == 2 and parts[0] == "report":
+                self.api.report(chat_id, load_task(self.root, parts[1]))
             elif len(parts) == 2 and parts[0] == "task":
                 self._show_task(chat_id, message_id, parts[1])
             elif len(parts) == 4 and parts[0] == "logs":

@@ -105,3 +105,18 @@ def test_free_http_chain(status, monkeypatch):
     with patch.object(router.ModelRouter, "_call", side_effect=[error, ("ok", 1, 1, 2, ())]) as call:
         router.ModelRouter(config=config).generate("planner", "test")
     assert [c.args[0] for c in call.call_args_list] == ["mistral", "opencode"]
+
+
+def test_free_probe_excludes_bad_and_paid(monkeypatch):
+    configure()
+    setup("tookenclub", "paid", "--allow-paid")
+    monkeypatch.setenv("TOOKENCLUB_API_KEY", "test-key")
+    cfg = router.load_config()
+    cfg["roles"]["planner"].insert(0, {"provider": "tookenclub", "model": "paid"})
+    failure = router.ProviderError("mistral", "private", status=402)
+    with patch.object(router, "load_config", return_value=cfg), patch.object(
+            router.ModelRouter, "_call", side_effect=[failure, ("OK", 1, 1, 2, ()), ("OK", 1, 1, 2, ())]) as call:
+        assert router.probe_free("planner") == 1
+        assert route_retry_at("mistral", "small")
+        assert router.probe_free("planner") == 1
+    assert [c.args[0] for c in call.call_args_list] == ["mistral", "opencode", "opencode"]
