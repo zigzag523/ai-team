@@ -59,6 +59,34 @@ def test_blocker_plural_stem_does_not_match_lock():
     assert critical is False
 
 
+NEGATED_WITH_GAP_CASES = [
+    "This is not a blocker.",
+    "This is not a blocker, just noise.",
+    "Этот файл не является блокером.",
+    "Он не будет блокером в пайплайне.",
+    "This is definitely not a blocker.",
+    "Это совсем не критичный баг.",
+    "This is not a critical issue.",
+    "This is not a data loss.",
+]
+
+
+def test_negation_with_intermediate_words_is_not_critical_defect():
+    # Negation may be separated from the noun by a copula/modal, a determiner
+    # or an adverb ("not a blocker", "не является блокером", "совсем не критичный").
+    for text in NEGATED_WITH_GAP_CASES:
+        kind, _severity, critical = _kind(text)
+        assert kind != "critical_defect", text
+        assert critical is False, text
+
+
+def test_negation_does_not_hide_a_later_real_blocker():
+    text = "This is not a blocker, but the deploy has a real blocker in it."
+    kind, _severity, critical = _kind(text)
+    assert kind == "critical_defect", text
+    assert critical is True, text
+
+
 RUSSIAN_HARD_RULES = [
     "Никогда не делай force push, не переписывай историю.",
     "Не менять origin, Git-историю или рабочее дерево другого проекта.",

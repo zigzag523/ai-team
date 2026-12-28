@@ -661,17 +661,45 @@ def _dedupe_warnings(warnings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [by_key[key] for key in order]
 
 
-def _has_unnegated(text: str, patterns: tuple[str, ...]) -> bool:
-    """True if a pattern matches without a negation directly in front of it.
+# Words allowed between a negation and the keyword it negates: copulas/modals,
+# determiners and emphasising adverbs ("not a blocker", "не является
+# блокером", "совсем не критичный"). A content word in between means the
+# negation does not apply to this keyword ("not only a blocker").
+_NEGATION_GAP_WORDS = (
+    r"becomes?|became|being|been|be|will|would|shall|should|could|can|"
+    r"may|might|seems?|appears?|"
+    r"является|будут|будет|быть|был|была|было|были|считается|выступает|"
+    r"становится|окажется|"
+    r"really|actually|literally|definitely|certainly|seemingly|apparently|"
+    r"possibly|perhaps|maybe|весьма|довольно|совсем|совершенно|"
+    r"действительно|вероятно|скорее"
+)
+_NEGATION_GAP_DETERMINERS = (
+    r"a|an|the|этот|эта|это|этого|этому|эти|этих|этим|"
+    r"тот|такая|такое|такие|того|тому|тем|такой|такого|такому|таким"
+)
+_NEGATION_GAP = (
+    rf"(?:(?:{_NEGATION_GAP_WORDS})\s+)*(?:(?:{_NEGATION_GAP_DETERMINERS})\s+)*"
+)
 
-    Doc lines say things like "review не блокирует мерж" or "режим не сломан";
-    a keyword preceded by "не"/"not" describes an absence, not a blocker or a
-    defect, so it must not raise the severity.
+
+def _has_unnegated(text: str, patterns: tuple[str, ...]) -> bool:
+    """True if a pattern matches without a negation in front of it.
+
+    Doc lines say things like "review не блокирует мерж", "режим не сломан",
+    "this is not a blocker" or "не является блокером"; a negated keyword
+    describes an absence, not a blocker or a defect, so it must not raise the
+    severity. The negation may be separated from the keyword by a copula/modal,
+    a determiner or an adverb, but not by a content word.
     """
     for pattern in patterns:
         for match in re.finditer(pattern, text):
-            window = text[max(0, match.start() - 20):match.start()]
-            if re.search(r"(?:^|\s)(?:не|нет|без|not|no)\s*$", window, re.I):
+            window = text[max(0, match.start() - 60):match.start()]
+            if re.search(
+                rf"(?:^|\s)(?:не|нет|без|not|no|never)\s+{_NEGATION_GAP}$",
+                window,
+                re.I,
+            ):
                 continue
             return True
     return False
