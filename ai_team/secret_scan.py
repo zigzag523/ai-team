@@ -137,12 +137,48 @@ def contains_secret_in_payload(payload: object) -> bool:
     return contains_secret_like_text(str(payload))
 
 
+def _nonempty(value: object) -> bool:
+    """Fail-closed: any non-empty JSON value under a secret key is a secret.
+
+    Empty containers/strings stay untouched; numbers/bools under a secret key
+    are masked too (conservative, no false negatives).
+    """
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value)
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        return len(value) > 0
+    return True
+
+
+def _json_has_secret_key(payload: object) -> bool:
+    """True when a non-empty value sits under a secret-looking key.
+
+    Deliberately independent of ``contains_secret_in_payload``: that detector
+    requires a long/spaced value, while fail-closed redaction must also catch
+    short placeholders such as ``{"api_key": "***"}`` (#251 note).
+    """
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if _SECRET_KEY_RE.search(str(key)) and _nonempty(value):
+                return True
+            if _json_has_secret_key(value):
+                return True
+        return False
+    if isinstance(payload, (list, tuple)):
+        return any(_json_has_secret_key(item) for item in payload)
+    return False
+
+
 def _mask_secrets_in_json(value: object) -> object:
     """Recursively mask secret strings/containers in a parsed JSON value."""
     if isinstance(value, dict):
         masked: dict[object, object] = {}
         for key, item in value.items():
-            if _SECRET_KEY_RE.search(str(key)) and _container_has_secret_value(item):
+            if _SECRET_KEY_RE.search(str(key)) and _nonempty(item):
+                # Fail-closed: the key itself is enough; do not trust the
+                # value length/detector for a placeholder under a secret key.
                 masked[key] = "[REDACTED]"
             else:
                 masked[key] = _mask_secrets_in_json(item)
@@ -154,21 +190,86 @@ def _mask_secrets_in_json(value: object) -> object:
     return value
 
 
+def _redact_embedded_json(text: str) -> str:
+    """Mask secrets in JSON objects/arrays embedded in a larger string.
+
+    ``json.loads`` only handles a whole document, but real diagnostics contain
+    ``task done: {...} ok`` or a BOM-prefixed payload. Scan with
+    ``raw_decode`` and replace only spans that contain a secret; benign JSON
+    and all surrounding text stay byte-for-byte unchanged.
+    """
+    decoder = json.JSONDecoder()
+    parts: list[str] = []
+    last = 0
+    i = 0
+    n = len(text)
+    changed = False
+    while i < n:
+        if text[i] not in "{[":
+            i += 1
+            continue
+        start = i
+        try:
+            parsed, end = decoder.raw_decode(text, i)
+        except ValueError:
+            i += 1
+            continue
+        # RecursionError is intentionally not caught here: the caller fails
+        # closed for deeply nested input instead of returning the original.
+        if isinstance(parsed, (dict, list)) and (
+            _json_has_secret_key(parsed)
+            or contains_secret_in_payload(parsed)
+        ):
+            parts.append(text[last:start])
+            parts.append(
+                json.dumps(_mask_secrets_in_json(parsed), ensure_ascii=False)
+            )
+            last = end
+            i = end
+            changed = True
+            continue
+        i = end  # skip a benign JSON candidate; it contains no secret
+
+    if not changed:
+        return text
+    parts.append(text[last:])
+    return "".join(parts)
+
+
 def redact_json_text(text: str) -> str:
-    """Mask secrets inside a JSON document, including containers.
+    """Mask secrets inside JSON documents/containers, including embedded ones.
 
     Text-only redactors miss JSON like ``{"api_key": ["super secret value"]}``:
-    the assignment pattern only accepts a scalar value, while
+    the assignment pattern only accepts a scalar, while
     ``contains_secret_in_payload`` correctly detects the container. Parse
     first, mask recursively, and re-serialize only when a secret is present;
     non-JSON and benign JSON are returned unchanged (no formatting churn).
+    Embedded JSON (prefix/suffix/BOM/trailing text) is handled separately.
+    Deep nesting fails closed with a single redaction marker instead of
+    raising or leaking the original.
     """
+    if not isinstance(text, str):
+        return text
     try:
         parsed = json.loads(text)
+    except RecursionError:
+        # Too deep to parse safely: mask the whole input (fail closed).
+        return "[REDACTED]"
     except (TypeError, ValueError):
-        return text
-    if not isinstance(parsed, (dict, list)):
-        return text
-    if not contains_secret_in_payload(parsed):
-        return text
-    return json.dumps(_mask_secrets_in_json(parsed), ensure_ascii=False)
+        parsed = None
+    if isinstance(parsed, (dict, list)):
+        try:
+            has_secret = _json_has_secret_key(parsed) or contains_secret_in_payload(
+                parsed
+            )
+        except RecursionError:
+            return "[REDACTED]"
+        if has_secret:
+            try:
+                return json.dumps(_mask_secrets_in_json(parsed), ensure_ascii=False)
+            except RecursionError:
+                return "[REDACTED]"
+    try:
+        return _redact_embedded_json(text)
+    except RecursionError:
+        return "[REDACTED]"

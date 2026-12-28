@@ -14,6 +14,7 @@ from ai_team.runtime_monitor import _redact_string as runtime_redact
 from ai_team.secret_scan import (
     contains_secret_in_payload,
     contains_secret_like_text,
+    redact_json_text,
 )
 from ai_team.telegram_controller import _redact_secrets as telegram_redact
 
@@ -177,6 +178,68 @@ class JsonContainerRedactionTests(unittest.TestCase):
         for redactor_name in self.REDACTORS:
             with self.subTest(redactor=redactor_name):
                 self.assertEqual(self.REDACTORS[redactor_name](text), text)
+
+    def test_embedded_json_masked_in_all_redactors(self):
+        cases = [
+            'task done: {"api_key": ["super secret value here"]} ok',
+            '\ufeff{"api_key": {"v": "super secret value here"}} trailing',
+            '{"count": 1} {"api_key": ["super secret value here"]} tail',
+            'prefix {"meta": {"api_key": ["super secret value here"]}} suffix',
+            'log {"note": "sk-abcdefghijklmnopqrstuvwxyz"} end',
+            'log {"note": "password: my secret pass phrase"} end',
+        ]
+        for text in cases:
+            for redactor_name in self.REDACTORS:
+                with self.subTest(redactor=redactor_name, case=text[:32]):
+                    out = self.REDACTORS[redactor_name](text)
+                    self.assertNotIn("super secret value here", out, redactor_name)
+                    self.assertNotEqual(out, text, redactor_name)
+
+    def test_embedded_json_keeps_surrounding_text(self):
+        text = 'task done: {"api_key": ["super secret value here"]} ok'
+        for redactor_name in self.REDACTORS:
+            with self.subTest(redactor=redactor_name):
+                out = self.REDACTORS[redactor_name](text)
+                self.assertIn("task done:", out)
+                self.assertIn(" ok", out)
+
+    def test_embedded_benign_json_unchanged(self):
+        text = 'note: {"count": 42, "note": "hello world"} ok'
+        for redactor_name in self.REDACTORS:
+            with self.subTest(redactor=redactor_name):
+                self.assertEqual(self.REDACTORS[redactor_name](text), text)
+
+    def test_short_value_under_secret_key_masked(self):
+        # #251 note: any non-empty value under a secret key is masked,
+        # including short placeholders such as "***" (previously leaked).
+        text = '{"api_key": "***"}'
+        for redactor_name in self.REDACTORS:
+            with self.subTest(redactor=redactor_name):
+                out = self.REDACTORS[redactor_name](text)
+                self.assertNotEqual(out, text, redactor_name)
+                self.assertNotIn("***", out, redactor_name)
+                try:
+                    json.loads(out)
+                except json.JSONDecodeError:
+                    self.assertIn("скрыт", out, redactor_name)
+
+    def test_deep_nesting_fails_closed_without_crash(self):
+        secret = "super secret value here"
+        deep = '{"k": ' + "[" * 600 + json.dumps(secret) + "]" * 600 + "}"
+        for redactor_name in self.REDACTORS:
+            with self.subTest(redactor=redactor_name):
+                out = self.REDACTORS[redactor_name](deep)
+                self.assertNotIn(secret, out, redactor_name)
+                self.assertNotEqual(out, deep, redactor_name)
+
+    def test_redact_json_text_embedded_and_deep(self):
+        self.assertEqual(
+            redact_json_text('x {"api_key": ["super secret value here"]} y'),
+            'x {"api_key": "[REDACTED]"} y',
+        )
+        deep = '{"api_key": ' + "[" * 600 + '"x"' + "]" * 600 + "}"
+        # Fail-closed: the whole deep value under the secret key is masked.
+        self.assertEqual(redact_json_text(deep), '{"api_key": "[REDACTED]"}')
 
 
 if __name__ == "__main__":
