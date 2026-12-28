@@ -29,7 +29,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from ai_team.router_selection import classify_task_complexity, rank_free_routes
 from ai_team.router_policy import confirmed_free_route
 from ai_team.router_errors import (
-    RouterAuthError, RouterBillingError, RouterConfigError,
+    PlannerTokenLimit, RouterAuthError, RouterBillingError, RouterConfigError,
     RouterRateLimitError, RouterTransientError, classify_router_error,
     is_uncertain_router_error,
 )
@@ -43,6 +43,7 @@ from ai_team.provider_platform import (
 )
 from ai_team.router_diagnostics import (
     format_error as format_router_error,
+    local_tpm_label,
     read_errors as read_router_errors,
     record_router_error,
 )
@@ -352,6 +353,10 @@ class ProviderRateLimitExceeded(RuntimeError):
     """A local provider/model RPM or TPM limit has been reached."""
 
 
+class TokensPerMinuteExceeded(ProviderRateLimitExceeded):
+    """The rolling local token window, independent of the request count."""
+
+
 class BudgetLedger:
     """Atomic per-UTC-day request/token reservations; prompts are never logged."""
     def __init__(self, path: Path | None = None):
@@ -424,7 +429,7 @@ class BudgetLedger:
                     for item in recent
                 )
                 if tokens_per_minute and recent_tokens + estimate_tokens > tokens_per_minute:
-                    raise ProviderRateLimitExceeded(
+                    raise TokensPerMinuteExceeded(
                         f"{provider}/{model} достиг локального лимита {tokens_per_minute} токенов в минуту."
                     )
             event = {
@@ -1569,6 +1574,7 @@ class ModelRouter:
         except Exception:
             route_retry_at = mark_route_failed = mark_route_success = None
             mark_route_network_failed = None
+        local_tpm = None
         denied = None
         for route_index, route in enumerate(selected_routes):
             if denied is not None:
@@ -1668,6 +1674,12 @@ class ModelRouter:
                     continue
                 billing = "free"
             route_output = min(max_output, spec.max_output_tokens) if spec and spec.max_output_tokens else max_output
+            # A later tools turn includes earlier tool results. Never truncate
+            # instructions or history. Reduce only the maximum response size.
+            planner_tpm = (spec.tokens_per_minute if spec and role == "planner"
+                           and not allow_paid and billing == "free" else None)
+            if planner_tpm:
+                route_output = min(route_output, max(512, planner_tpm - prompt_estimate))
             estimated_cost = (
                 spec.cost_usd(prompt_estimate, route_output)
                 if spec is not None and billing == "paid" else None
@@ -1686,6 +1698,13 @@ class ModelRouter:
                     )
                 except (CostBudgetExceeded, ProviderRateLimitExceeded) as exc:
                     failures.append(f"{provider}/{model}: {exc}")
+                    if isinstance(exc, TokensPerMinuteExceeded) and planner_tpm:
+                        refusal = PlannerTokenLimit(provider, model, prompt_estimate + route_output,
+                                                    planner_tpm)
+                        if local_tpm is None or not refusal.oversized:
+                            local_tpm = refusal
+                        record_router_error(refusal, provider=provider, model=model,
+                                            role=role, task_id=task_id, phase="local_budget")
                     # Another explicitly approved fallback may fit the budget.
                     break
                 attempts += 1
@@ -1892,6 +1911,8 @@ class ModelRouter:
                 raise classified from None
         detail = "; ".join(failures[-6:]) or "нет доступных настроенных провайдеров"
         if attempts == 0:
+            if local_tpm is not None:
+                raise local_tpm
             # Nothing was sent to any provider (only local skips/configuration
             # failures): surface a typed configuration error so callers do not
             # mistake this certain pre-send failure for an uncertain result.
@@ -2326,6 +2347,9 @@ def render_diagnostics(config: dict | None = None, keys: dict[str, str] | None =
         if not recent:
             lines.append("Нет записей Planner в локальном журнале.")
         for row in recent:
+            if local_tpm_label(row):
+                lines.append(format_router_error(row))
+                continue
             lines.append(
                 f"{row['occurred_at']} {row['provider']}/{row['model']} "
                 f"task={row['task_id'] or '-'} HTTP {row['http_status'] or '-'} "

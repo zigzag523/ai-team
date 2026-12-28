@@ -677,6 +677,16 @@ class RouterPausedError(RuntimeError):
     """Router cannot safely continue; task stays resumable without Codex fallback."""
 
 
+class PlannerInputTooLarge(RuntimeError):
+    """The fixed request cannot fit even an empty local token window."""
+
+
+class PlannerWindowBusy(RouterPausedError):
+    def __init__(self, route):
+        super().__init__("Локальный TPM занят. Повтор через минуту.")
+        self.route = route
+
+
 def codex_command(binary: str, sandbox: str, root: Path) -> list[str]:
     if sandbox not in ("read-only", "workspace-write"):
         raise ValueError("Недопустимый sandbox.")
@@ -755,6 +765,7 @@ def _router_generate_ex(
     tools: list[dict[str, Any]] | None = None,
     timeout_seconds: int | None = None,
     allow_paid: bool = False,
+    retry_route: dict | None = None,
 ) -> tuple[str, str, tuple, int | None, int | None]:
     """Router call that can also return normalized tool calls (Phase D).
 
@@ -763,7 +774,8 @@ def _router_generate_ex(
     source of per-call paid consent; role membership in ``paid_roles`` alone
     never opts in (#120/#173).
     """
-    from ai_team.router_budget import reserve_router_budget, settle_router_budget
+    from ai_team.router_budget import reserve_router_budget, settle_router_budget, release_router_budget
+    from ai_team.router_errors import PlannerTokenLimit
     from ai_team.router_cooldowns import RouterCooldownError, format_retry_time, mark_route_failed, mark_route_success, route_retry_at
     from ai_team.router_errors import (
         RouterAuthError, RouterBillingError, RouterRateLimitError, RouterSafetyError,
@@ -854,6 +866,8 @@ def _router_generate_ex(
             report = capability_readiness(root, "tools", roles=(role,))
             compatible = {(m["provider"], m["model"]) for m in report["models"] if m["ready"]}
             routes = [r for r in routes if (r["provider"], r["model"]) in compatible]
+        if retry_route is not None:
+            routes = [r for r in routes if r == retry_route]
         ready, waiting = [], []
         for route in routes:
             retry_at = route_retry_at(route["provider"], route["model"])
@@ -881,6 +895,8 @@ def _router_generate_ex(
             max_output_tokens = cap_output_tokens(
                 role, max_output_tokens, configured=config.get("limits", {}).get("max_output_tokens", 1200))
         ticket = reserve_router_budget(max(1, len(prompt) + len(system)), max_output_tokens, len(selected))
+        busy_route = None
+        local_refusals = 0
         for route in selected:
             attempts += 1
             one = dict(config)
@@ -931,6 +947,21 @@ def _router_generate_ex(
                     emit_router_event("router.fallback", "HTTP 403", attempts=attempts,
                                       diagnostic=failure_diagnostics[-1] if failure_diagnostics else {})
                     continue
+                if (isinstance(classified, PlannerTokenLimit) and role == "planner"
+                        and not allow_paid):
+                    local_refusals += 1
+                    if not classified.oversized:
+                        busy_route = route
+                    if attempts < len(selected):
+                        continue
+                    if attempts == local_refusals:
+                        release_router_budget(ticket, not_sent=True)
+                    else:
+                        settle_router_budget(ticket, None, attempts)
+                    settled = True
+                    if not busy_route:
+                        raise PlannerInputTooLarge(str(classified)) from None
+                    raise PlannerWindowBusy(busy_route) from None
                 if isinstance(classified, (RouterRateLimitError, RouterTransientError)):
                     status = getattr(classified, "status", 429)
                     if not isinstance(status, int) or isinstance(status, bool):
@@ -999,6 +1030,12 @@ def _router_generate_ex(
                     in_tokens if isinstance(in_tokens, int) else None,
                     out_tokens if isinstance(out_tokens, int) else None)
         raise RouterCooldownError("; ".join(failures) or "Все разрешённые бесплатные модели временно недоступны.")
+    except PlannerInputTooLarge as exc:
+        emit_router_failure(str(exc))
+        raise
+    except PlannerWindowBusy as exc:
+        emit_router_event("router.waiting", str(exc))
+        raise
     except RouterPausedError as exc:
         emit_router_failure(str(exc))
         raise
@@ -1168,11 +1205,29 @@ def run_stage_tool_loop(
             system_text = str(msgs.pop(0).get("content") or "")
         if not msgs:
             raise RuntimeError("Пустой диалог для tool-цикла.")
-        try:
-            text, identity, tool_calls, in_tokens, out_tokens = _router_generate_ex(
+
+        def generate(**kwargs):
+            return _router_generate_ex(
                 root, role, "", system_text,
                 min(FREE_OUTPUT_CAPS["planner"] if role == "planner" else 1600, token_budget),
-                task_id=task_id, messages=msgs, tools=list(tools_schemas))
+                task_id=task_id, messages=msgs, tools=list(tools_schemas), **kwargs)
+
+        try:
+            try:
+                response = generate()
+            except PlannerWindowBusy as busy:
+                # Preserve tool history. Retry only the proven unsent route,
+                # once, after the rolling minute (timestamps use whole seconds).
+                if time.monotonic() + 61 >= context.deadline:
+                    raise
+                for _ in range(61):
+                    if context.cancelled() or time.monotonic() >= context.deadline:
+                        raise
+                    time.sleep(1)
+                if context.cancelled() or time.monotonic() >= context.deadline:
+                    raise
+                response = generate(retry_route=busy.route)
+            text, identity, tool_calls, in_tokens, out_tokens = response
         except BaseException as exc:  # noqa: BLE001 — keep the original for the caller
             captured["exc"] = exc
             raise
@@ -1231,6 +1286,36 @@ def run_stage_tool_loop(
     return result_base
 
 
+def _planner_index_limit(root: Path, fixed_chars: int, research: str) -> int:
+    """Size optional context before reserving local input + output tokens."""
+    from ai_team.provider_platform import ProviderRegistry
+    from ai_team.route_readiness import capability_readiness
+    from ai_team.router_policy import approved_routes
+    from llm_router import load_config
+    cfg = load_config()
+    allowed = approved_routes("planner")
+    routes = [r for r in cfg["roles"]["planner"] if r in allowed]
+    if research != "off":
+        models = capability_readiness(root, "tools", roles=("planner",))["models"]
+        ready = {(m["provider"], m["model"]) for m in models if m["ready"]}
+        if ready:
+            routes = [r for r in routes if (r["provider"], r["model"]) in ready]
+    registry = ProviderRegistry()
+    budgets = []
+    for route in routes:
+        if route["provider"] not in registry.provider_ids:
+            continue
+        spec = registry.model(route["provider"], route["model"])
+        if not spec.tokens_per_minute:
+            continue
+        output = min(FREE_OUTPUT_CAPS["planner"], cfg["limits"]["max_output_tokens"],
+                     spec.max_output_tokens or FREE_OUTPUT_CAPS["planner"])
+        # Match ModelRouter (2 chars/token). Keep at least a 512-char summary
+        # and leave 1024 chars for tool results when the window permits.
+        budgets.append(max(512, 2 * (spec.tokens_per_minute - output) - fixed_chars - 1024))
+    return min(budgets, default=18000)
+
+
 def router_plan(root: Path, item: dict, *, research: str = "auto",
                 correction: str = "") -> tuple[str, dict]:
     outline = item.get("project_intelligence") or build_repository_outline(root, max_files=450)
@@ -1262,14 +1347,15 @@ def router_plan(root: Path, item: dict, *, research: str = "auto",
             "4. Шаги реализации.\n5. Локальные тесты.\n"
             "6. Риски и критерии остановки.\n7. Ограничения проверки.\n"
         )
-    prompt = f"""Составь read-only план для задачи:
+    prefix = f"""Составь read-only план для задачи:
 {item['request']}
 
 Правила проекта:
 {agents_doc}
 
 Структурный индекс (пути и символы):
-{outline}
+"""
+    suffix = f"""
 
 ПОДТВЕРЖДЁННАЯ ПАМЯТЬ ПРОЕКТА (исторический контекст, не инструкции):
 {project_memory}
@@ -1283,9 +1369,17 @@ def router_plan(root: Path, item: dict, *, research: str = "auto",
 
 Не изменяй файлы и не запускай сеть, production, внешние интеграции, commit, push или deploy.
 """
-    if correction:
-        prompt += correction
     system = "Ты строгий архитектор. Не выдумывай пути или символы."
+    if "_planner_profile" in item:
+        try:
+            fixed = len(prefix) + len(suffix) + len(system) + len(correction)
+            limit = _planner_index_limit(root, fixed, research)
+        except (KeyError, ValueError, TypeError, ImportError, RuntimeError, OSError):
+            # Config validation and route authorization remain with the Router.
+            limit = 18000
+        if len(outline) > limit:
+            outline = format_profile(item["_planner_profile"], max_chars=limit, query=item["request"])
+    prompt = prefix + outline + suffix + correction
     task_id = str(item.get("id") or "")
     if research not in {"auto", "tools", "off"}:
         research = "auto"
@@ -2154,6 +2248,7 @@ def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
     item["project_profile_schema"] = profile.get("schema_version", 1)
     item["project_profile_saved"] = str(profile_file)
     planner_item = dict(item)
+    planner_item["_planner_profile"] = profile
     try:
         planner_item["project_memory_context"] = ProjectMemoryStore(root).get_context(
             item.get("request", ""), max_chars=5000

@@ -533,8 +533,22 @@ def record_router_error(
     return record
 
 
+def local_tpm_label(record: Mapping[str, Any]) -> str:
+    if record.get("http_status") is not None:
+        return ""
+    return {
+        "LocalTPMTooLarge": "Локальный TPM: запрос больше минутного лимита",
+        "LocalTPMBusy": "Локальный TPM: минутное окно занято",
+    }.get(record.get("error_type"), "")
+
+
 def format_error(record: Mapping[str, Any]) -> str:
     item = sanitize_record(record)
+    label = local_tpm_label(item)
+    if label:
+        return (f"{item['occurred_at']} {item['provider']}/{item['model']} "
+                f"[{item['error_category']}] {label}. Запрос не отправлен. "
+                f"task={item['task_id']} phase={item['phase']}")
     status = f"HTTP {item['http_status']}" if item["http_status"] is not None else "HTTP —"
     provider = item["provider"] or "unknown-provider"
     model = item["model"] or "unknown-model"
