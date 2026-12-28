@@ -67,6 +67,9 @@ MAX_OUTPUT_CHARS = 80_000
 MAX_ROUTER_CONTEXT_CHARS = 55_000
 MAX_ROUTER_DIFF_CHARS = 35_000
 READ_ONLY_FILES_SENTINEL = "Нет файлов для изменения (read-only исследование)"
+# Status-free "no content produced" completions: safe to retry / fall through
+# across approved free routes (no response payload can be lost).
+_NO_CONTENT_CATEGORIES = frozenset({"empty_response", "invalid_response", "missing_choices"})
 SAFE_REVIEW_SUFFIXES = {".py", ".md", ".toml", ".txt", ".json", ".yaml", ".yml", ".js", ".html", ".css", ".sql"}
 SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
@@ -252,9 +255,14 @@ def _plan_section_terminator(line: str) -> bool:
     if re.match(r"^#{1,6}\s+\S", stripped):
         return True
     numbered = re.match(r"^\**\s*\d{1,2}[.)]\s+(.*)$", stripped)
-    if numbered is None:
-        return False
-    return _single_path_token(numbered.group(1)) is None
+    if numbered is not None:
+        return _single_path_token(numbered.group(1)) is None
+    # Bold heading without a number (e.g. "**Этапы реализации:**"): ends the
+    # allowed-files section unless the bold text is itself a single path.
+    bold = re.fullmatch(r"\*\*([^*]{1,120}?)\*\*:?", stripped)
+    if bold is not None:
+        return _single_path_token(bold.group(1)) is None
+    return False
 
 
 def allowed_plan_paths(plan: str) -> list[str]:
@@ -285,7 +293,9 @@ def allowed_plan_paths(plan: str) -> list[str]:
             continue
         if stripped.startswith(("-", "*", "•")):
             bullet = stripped.lstrip("-*• ").strip()
-            if bullet.casefold() == READ_ONLY_FILES_SENTINEL.casefold():
+            # Both the plan prompt and the regeneration note print the
+            # read-only sentinel ending with a period; accept either spelling.
+            if bullet.rstrip(" .").casefold() == READ_ONLY_FILES_SENTINEL.casefold():
                 if read_only_declared:
                     raise RuntimeError("В плане повторяется read-only маркер.")
                 read_only_declared = True
@@ -903,7 +913,7 @@ def _router_generate_ex(
         if not selected:
             if remaining_routes is not None:
                 raise ToolsDenied(0, "нет доступной текстовой альтернативы")
-            if role == "planner" and tools and waiting and not allow_paid and len(messages or []) == 1:
+            if role == "planner" and tools and waiting and not allow_paid:
                 raise ToolsDenied(raw_fallbacks + 1, "cooldown")
             message = "Нет готовых подтверждённых бесплатных маршрутов."
             if waiting: message += " Cooldown до " + format_retry_time(min(waiting))
@@ -958,6 +968,29 @@ def _router_generate_ex(
                 if is_uncertain_router_error(exc) or bool(
                     getattr(classified, "uncertain_result", False) is True
                 ):
+                    # A status-free empty/no-content completion on a confirmed
+                    # free route carries no lost content, so it is safe to try
+                    # the next approved free route exactly like
+                    # ModelRouter.generate does for empty_response /
+                    # invalid_response / missing_choices. Transport, timeout
+                    # and 5xx uncertainty stays terminal below.
+                    no_content = (
+                        not allow_paid
+                        and getattr(exc, "status", None) is None
+                        and getattr(exc, "category", None) in _NO_CONTENT_CATEGORIES
+                        and getattr(exc, "uncertain_result", False) is True
+                    )
+                    if no_content:
+                        failures.append(
+                            f"{route['provider']}/{route['model']}: "
+                            f"{getattr(exc, 'category', 'empty_response')}"
+                        )
+                        emit_router_event(
+                            "router.fallback", str(getattr(exc, "category", "empty_response")),
+                            attempts=attempts,
+                            diagnostic=failure_diagnostics[-1] if failure_diagnostics else {},
+                        )
+                        continue
                     record = router_error_record(classified or exc) or {}
                     code = str(record.get("code") or "uncertain_result")
                     settle_router_budget(ticket, None, attempts)
@@ -979,7 +1012,10 @@ def _router_generate_ex(
                             mark_route_failed(route["provider"], route["model"], 429,
                                               retry_after=getattr(classified, "retry_after", None))
                         if (tools and attempts == len(selected) == denied_count
-                                and retry_route is None and len(messages or []) == 1):
+                                and retry_route is None):
+                            # A mid-loop HTTP refusal (e.g. turn-2 403) must
+                            # still allow the research="auto" text fallback
+                            # instead of stalling the planner forever.
                             raise ToolsDenied(raw_fallbacks + 1 - attempts, f"HTTP {status}") from None
                         if not tools and attempts == len(selected) and status == 403:
                             raise RouterPausedError("ROUTER_STOP:planner_denied: HTTP 403, проверь права Planner.") from None
@@ -1673,6 +1709,9 @@ def apply_saved_router_patch(args: argparse.Namespace) -> int:
     )
     item["status"] = "executed"
     item["active_stage"] = ""
+    # Reviewer scope must come from the same validated plan paths that the
+    # Router patch was allowed to touch (same field execute_task persists).
+    item["allowed_paths"] = list(allowed)
     item["execution_source"] = "router_patch"
     item["execution_report"] = (
         "Исполнитель: Router patch; источник: " + str(item.get("router_patch_source", "unknown"))
@@ -1894,6 +1933,12 @@ FINDING: file=<путь> | location=<место> | error=<описание ош�
         return {**base, "status": "unavailable",
                 "reason": outcome.get("reason", ""), "report": ""}
     if status == "error":
+        original = outcome.get("error")
+        if isinstance(original, RouterPausedError):
+            # Router pause/cooldown is not a Tester verdict: surface it so the
+            # review stage pauses as router_paused and resumes the Tester later
+            # instead of fabricating a verdict/repair cycle from the error text.
+            raise original
         # Provider/quota problems surface through the review stage's own
         # error handling; the Tester never silently pretends to have passed.
         return {**base, "status": "error",
@@ -2523,6 +2568,11 @@ def run_full_task(args: argparse.Namespace) -> int:
         reviewer_mode=args.reviewer,
         isolate=bool(getattr(args, "isolate", False)),
     )
+    # Persist the planning options on the task record (same contract as
+    # create_plan): a later resume/retry must keep --research/--analysis-only.
+    item["planner_research"] = getattr(args, "research", "auto")
+    item["analysis_only"] = bool(getattr(args, "analysis_only", False))
+    store.save(item)
     item_id = item["id"]
     print(f"Создана задача AI Team: {item_id}")
     if item.get("isolate") is not True:
@@ -2541,7 +2591,7 @@ def run_full_task(args: argparse.Namespace) -> int:
                 plan, source = generate_plan_for_item(
                     root, item, item.get("planner_mode", args.planner),
                     args.codex_bin, args.timeout,
-                    research=getattr(args, "research", "auto"),
+                    research=item.get("planner_research", getattr(args, "research", "auto")),
                 )
                 research_meta = item.get("plan_research")
                 item = store.load(item_id)
@@ -2596,18 +2646,31 @@ def run_full_task(args: argparse.Namespace) -> int:
     except Exception as exc:
         current_item = store.load(item_id)
         if current_item.get("status") in {"planning", "executing", "reviewing"}:
+            active_stage = current_item.get("active_stage") or {
+                "planning": "plan", "executing": "execute", "reviewing": "review",
+            }.get(current_item.get("status"), "plan")
             if isinstance(exc, CodexQuotaBlocked):
                 current_item["status"] = "quota_paused"
-                current_item["pause_stage"] = current_item.get("active_stage") or "plan"
+                current_item["pause_stage"] = active_stage
             elif isinstance(exc, RouterPausedError):
                 current_item["status"] = "router_paused"
-                current_item["pause_stage"] = current_item.get("active_stage") or "plan"
-            else:
-                active_stage = current_item.get("active_stage") or "plan"
+                current_item["pause_stage"] = active_stage
+            elif isinstance(exc, subprocess.TimeoutExpired) or active_stage != "plan":
+                # Same classification as create_plan/execute_task/review_task:
+                # only an interrupted execute/review or a timeout is recoverable
+                # state; a non-timeout planning failure is plan_failed.
                 current_item["status"] = "interrupted"
                 current_item["interrupted_stage"] = active_stage
                 current_item["recovery_paths"] = git_status_paths(root)
                 current_item["recovery_hashes"] = hash_dirty_paths(root, current_item["recovery_paths"])
+                current_item["pause_stage"] = ""
+            else:
+                current_item["status"] = "plan_failed"
+                current_item["pause_stage"] = ""
+                current_item["interrupted_stage"] = ""
+            # A terminal/error status must never keep active_stage set: stale
+            # `plan` metadata made resume/retry re-classify completed failures.
+            current_item["active_stage"] = ""
             current_item["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
             store.save(current_item)
         raise
@@ -2853,6 +2916,10 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
         else:
             item["status"] = "execution_failed"
             item["pause_stage"] = ""
+        # A finished/failed/paused stage must not leave active_stage="execute"
+        # behind: recovery and resume must read the truthful stage from
+        # pause_stage/interrupted_stage, not a stale active marker.
+        item["active_stage"] = ""
         store.save(item)
         raise
 
@@ -2876,6 +2943,20 @@ def perform_review_with_tester(
     """
     try:
         tester_result = run_tester_stage(root, item, workspace_root)
+    except RouterPausedError as exc:
+        # A Router pause/cooldown during the Tester stage is not a verdict:
+        # persist an honest tester_status="error" (so resume re-runs the
+        # Tester, never fakes a pass) and let review pause as router_paused.
+        attach_tester_results(item, {
+            "status": "error", "reason": f"{type(exc).__name__}: {exc}"[:600],
+            "report": "", "checks": [], "findings": [],
+            "files": list(item.get("new_or_changed_paths") or [])[:100],
+            "snapshot": _snapshot_fingerprint(workspace_root),
+            "iterations": 0, "tools_used": [],
+        })
+        item["review_snapshot"] = dict(item.get("tester_snapshot") or {})
+        store.save_checkpoint(item, checkpoint=stage_checkpoint)
+        raise
     except Exception as exc:  # noqa: BLE001 — tester infra must not kill review
         tester_result = {
             "status": "error", "reason": f"{type(exc).__name__}: {exc}"[:600],
@@ -2965,6 +3046,8 @@ def _review_task_unlocked(args: argparse.Namespace) -> int:
         else:
             item["status"] = "review_failed"
             item["pause_stage"] = ""
+        # Status is terminal/paused now; clear the active stage marker.
+        item["active_stage"] = ""
         store.save(item)
         raise
 
@@ -3351,6 +3434,7 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             if active_stage == "execute" and latest.get("status") in {"quota_paused", "router_paused"}:
                 latest["after_paths"] = git_status_paths(workspace_root)
                 latest["after_hashes"] = hash_dirty_paths(workspace_root, latest["after_paths"])
+            latest["active_stage"] = ""
             latest["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
             store.save(latest)
         raise
@@ -3546,6 +3630,14 @@ def watch_task(args: argparse.Namespace) -> int:
                     # A live task owns the lock; do not classify it as a crash.
                     _sleep(poll_seconds)
                     continue
+            if item.get("auto_pipeline_complete") is True:
+                print(f"Watcher остановлен: задача {args.id} уже завершена автоматическим конвейером.")
+                return 0
+            if item.get("pause_requested") is True:
+                # continue_auto_pipeline stops at a checkpoint without changing
+                # state; without this check watch_task would spin forever.
+                print(f"Watcher остановлен: для задачи {args.id} запрошена пауза; контрольная точка достигнута.")
+                return 0
             if status in terminal:
                 print(f"Watcher остановлен: задача {args.id} завершилась со статусом {status}.")
                 return 0 if status == "reviewed" else 1

@@ -284,7 +284,9 @@ class Dispatcher:
             if status == "router_paused":
                 return self._router_decision(item, now, task_id, stage)
 
-        if status in CONTINUE_STATUSES and item.get("auto_pipeline"):
+        if (status in CONTINUE_STATUSES and item.get("auto_pipeline")
+                and item.get("auto_pipeline_complete") is not True
+                and item.get("pause_requested") is not True):
             return Decision(
                 True,
                 ["watch", task_id, "--poll-seconds", str(self.poll_seconds),
