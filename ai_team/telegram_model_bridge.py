@@ -54,8 +54,11 @@ def _data_line(data: Mapping[str, Any]) -> str | None:
 
 def _redact_text(text: str) -> str:
     try:
-        from ai_team.secret_scan import SECRET_PATTERNS
+        from ai_team.secret_scan import SECRET_PATTERNS, redact_json_text
 
+        # JSON containers and embedded JSON are not covered by SECRET_PATTERNS
+        # (scalar values only), so mask the JSON shape first (#251 gap).
+        text = redact_json_text(text)
         for pattern in SECRET_PATTERNS:
             text = pattern.sub("[redacted]", text)
     except Exception:
