@@ -99,7 +99,7 @@ def _load_policy_source(source: Path, *, missing_ok: bool) -> dict[str, Any]:
             if not isinstance(provider, str) or not isinstance(model, str):
                 raise RouterPolicyError("Некорректная пара provider/model.")
             provider, model = provider.strip(), model.strip()
-            if not model or len(model) > 180 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}", model):
+            if not model or len(model) > 180 or not re.fullmatch(r"(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}|@(?:cf|hf)/[A-Za-z0-9][A-Za-z0-9._:/-]{0,175})", model):
                 raise RouterPolicyError("Недопустимый ID модели.")
             if provider in PAID_PROVIDERS:
                 raise RouterPolicyError(
@@ -272,7 +272,7 @@ def _validated_pair(provider: Any, model: Any) -> tuple[str, str]:
     if not isinstance(provider, str) or not isinstance(model, str):
         raise RouterPolicyError("Некорректная пара provider/model.")
     provider, model = provider.strip(), model.strip()
-    if not model or len(model) > 180 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}", model):
+    if not model or len(model) > 180 or not re.fullmatch(r"(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}|@(?:cf|hf)/[A-Za-z0-9][A-Za-z0-9._:/-]{0,175})", model):
         raise RouterPolicyError("Недопустимый ID модели.")
     if provider in PAID_PROVIDERS:
         raise RouterPolicyError(

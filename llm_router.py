@@ -1995,7 +1995,7 @@ def _normalize_route(role: str, provider: str, model: str) -> dict[str, str]:
     model = model.strip()
     if provider == "gemini" and model.startswith("models/"):
         model = model[len("models/"):]
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}", model):
+    if not re.fullmatch(r"(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}|@(?:cf|hf)/[A-Za-z0-9][A-Za-z0-9._:/-]{0,175})", model):
         raise RuntimeError("Недопустимый ID модели")
     if provider not in PROVIDERS:
         try:
@@ -2420,7 +2420,18 @@ def render_diagnostics(config: dict | None = None, keys: dict[str, str] | None =
             if cooldown_note:
                 lines.append(f"  не готов{cooldown_note}: {provider}/{route['model']}")
             elif key in available:
-                lines.append(f"  готов: {provider}/{route['model']}")
+                note = ""
+                if role == "planner":
+                    note = " (только текст)"
+                    if provider not in PROVIDERS and registry:
+                        try:
+                            spec = registry.model(provider, route["model"])
+                            if {"chat", "tools"} <= spec.capabilities and registry.supports_request_capabilities(provider, {"tools"}):
+                                note = " (tools по каталогу)"
+                        except ProviderPlatformError:
+                            lines.append(f"  модель недоступна: {provider}/{route['model']}")
+                            continue
+                lines.append(f"  готов: {provider}/{route['model']}{note}")
             else:
                 lines.append(f"  нет ключа ({key or 'api_key_env не указан'}): "
                              f"{provider}/{route['model']}")
@@ -2611,6 +2622,18 @@ def main() -> int:
     ask.add_argument("--require-capability", action="append", default=[], choices=("chat", "streaming", "structured_output", "tools", "vision", "json_mode", "reasoning", "fast"))
     ask.add_argument("--project-id")
     ask.add_argument("--task-id")
+    from ai_team.provider_presets import PRESETS
+    preset = sub.add_parser("setup-provider", help="подключить модель из профиля без сетевых запросов")
+    preset.add_argument("provider", choices=PRESETS)
+    preset.add_argument("--model", required=True)
+    preset.add_argument("--role", choices=ROLES)
+    preset.add_argument("--tools", action="store_true")
+    preset.add_argument("--save-key", action="store_true")
+    preset.add_argument("--account-id")
+    billing = preset.add_mutually_exclusive_group(required=True)
+    billing.add_argument("--confirm-free", action="store_true")
+    billing.add_argument("--allow-paid", action="store_true")
+
     add_provider = sub.add_parser("add-provider", help="зарегистрировать новый API-провайдер")
     add_provider.add_argument("--id", required=True)
     add_provider.add_argument("--label", required=True)
@@ -2718,6 +2741,16 @@ def main() -> int:
             print(f"{model.provider}/{model.model_id} — {model.display_name}; protocol={model.protocol}; capabilities={caps}; context={context}; max_output={output}; {api_limits}; {prices}; state={model.connection_state}")
         if not listed:
             print("В каталоге пока нет моделей.")
+        return 0
+    if args.cmd == "setup-provider":
+        from ai_team.provider_presets import setup
+        key = setup(args, ProviderRegistry())
+        if args.role:
+            from ai_team.router_policy import allow_route
+            allow_route(args.role, args.provider, args.model)
+            set_primary_route(args.role, args.provider, args.model)
+        print(f"{args.provider}/{args.model}: профиль настроен, переменная {key}. "
+              "Доступ к API не проверялся.")
         return 0
     if args.cmd == "add-provider":
         registry = ProviderRegistry(keys=available_keys())

@@ -300,6 +300,8 @@ class Dispatcher:
             return Decision(False, [], None,
                             "не удалось определить роль Router для паузы", True)
         error_text = str(item.get("error", "")).lower()
+        if any(x in error_text for x in ("router_stop:tools_denied", "router_stop:planner_denied")):
+            return Decision(False, [], None, "Planner: доступ отклонён, нужен ручной повтор", True)
         permanent = (
             "http 402" in error_text
             or "billing" in error_text

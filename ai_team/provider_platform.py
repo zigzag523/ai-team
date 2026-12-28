@@ -35,7 +35,7 @@ MAX_PROVIDERS = 100
 MAX_MODELS_PER_PROVIDER = 500
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 PROVIDER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
-MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}$")
+MODEL_ID_RE = re.compile(r"^(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}|@(?:cf|hf)/[A-Za-z0-9][A-Za-z0-9._:/-]{0,175})$")
 ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,79}$")
 BILLING_TYPES = frozenset({"free", "paid", "unknown"})
 # Provider IDs owned by the legacy Router adapters; the catalogue must never
