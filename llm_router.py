@@ -349,6 +349,10 @@ class CostBudgetExceeded(RuntimeError):
     """A paid route estimate exceeds the configured daily USD budget."""
 
 
+class DailyBudgetExceeded(RuntimeError):
+    """A local daily request/token limit is exhausted (free-router budget)."""
+
+
 class ProviderRateLimitExceeded(RuntimeError):
     """A local provider/model RPM or TPM limit has been reached."""
 
@@ -387,9 +391,9 @@ class BudgetLedger:
             day.setdefault("reserved_cost_usd", 0.0)
             req_limit, token_limit = limits["daily_request_limit"], limits["daily_token_limit"]
             if req_limit and day["requests"] >= req_limit:
-                raise RuntimeError(f"Достигнут дневной лимит запросов: {req_limit}")
+                raise DailyBudgetExceeded(f"Достигнут дневной лимит запросов: {req_limit}")
             if token_limit and day["used_tokens"] + day["reserved_tokens"] + estimate_tokens > token_limit:
-                raise RuntimeError(f"Запрос превысит дневной лимит токенов: {token_limit}")
+                raise DailyBudgetExceeded(f"Запрос превысит дневной лимит токенов: {token_limit}")
             if daily_budget_usd and cost_estimate_usd is not None:
                 if day["used_cost_usd"] + day["reserved_cost_usd"] + cost_estimate_usd > daily_budget_usd:
                     raise CostBudgetExceeded(f"Запрос превысит дневной бюджет Router: ${daily_budget_usd:.4f}")

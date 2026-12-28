@@ -841,7 +841,13 @@ def _router_generate_ex(
     from ai_team.router_policy import (
         approved_routes_for_role, confirmed_free_route, restrict_router_config,
     )
-    from llm_router import ModelRouter, load_config
+    try:
+        from llm_router import ModelRouter, load_config, DailyBudgetExceeded
+    except ImportError:  # test stubs / older router without the new exception
+        from llm_router import ModelRouter, load_config
+
+        class DailyBudgetExceeded(RuntimeError):
+            """Fallback for router stubs that do not ship the new exception."""
 
     failure_diagnostics: list[dict[str, Any]] = []
 
@@ -983,6 +989,13 @@ def _router_generate_ex(
                     role, prompt, system=system, max_output_tokens=max_output_tokens,
                     **generate_kwargs,
                 )
+            except DailyBudgetExceeded as exc:
+                settle_router_budget(ticket, None, attempts)
+                settled = True
+                raise RouterPausedError(
+                    f"ROUTER_STOP:quota_exhausted:daily budget: {exc}; "
+                    "повыси дневной лимит или дождись сброса суток, затем resume."
+                ) from None
             except Exception as exc:
                 classified = classify_router_error(exc)
                 capture_router_diagnostic(classified or exc, route=route)
