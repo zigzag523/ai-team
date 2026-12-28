@@ -678,7 +678,7 @@ class RouterPausedError(RuntimeError):
 
 
 class ToolsDenied(RouterPausedError):
-    """All attempted tool routes returned definite 403 before the first tool."""
+    """All attempted tool routes returned definite HTTP refusals before the first tool."""
 
     def __init__(self, remaining, reason="HTTP 403"):
         self.reason = reason
@@ -966,24 +966,28 @@ def _router_generate_ex(
                         f"ROUTER_STOP:{code}:uncertain_result:"
                         f"{safe_error_summary(classified or exc)}"
                     ) from None
-                if (role == "planner" and not allow_paid and isinstance(classified, RouterAuthError)
-                        and classified.status == 403):
-                    from ai_team.router_cooldowns import mark_route_denied
-                    denied_count += 1
-                    mark_route_denied(route["provider"], route["model"])
-                    if not tools and attempts == len(selected):
-                        raise RouterPausedError("ROUTER_STOP:planner_denied: HTTP 403, проверь права Planner.") from None
-                    if (tools and attempts == len(selected) == denied_count
-                            and retry_route is None and len(messages or []) == 1):
-                        raise ToolsDenied(raw_fallbacks + 1 - attempts) from None
-                # The orchestrator sends one route per call. Only this prefiltered
-                # free chain may advance after a definite permission denial.
-                if (not allow_paid and isinstance(classified, RouterAuthError)
-                        and classified.status == 403 and attempts < len(selected)):
-                    failures.append(f"{route['provider']}/{route['model']}: HTTP 403")
-                    emit_router_event("router.fallback", "HTTP 403", attempts=attempts,
-                                      diagnostic=failure_diagnostics[-1] if failure_diagnostics else {})
-                    continue
+                # Each call has one route. Only advance within the prefiltered free chain.
+                if (not allow_paid and isinstance(classified, (RouterAuthError, RouterBillingError, RouterRateLimitError))
+                        and classified.status in {401, 402, 403, 429}):
+                    status = classified.status
+                    if role == "planner":
+                        denied_count += 1
+                        if status != 429:
+                            from ai_team.router_cooldowns import mark_route_denied
+                            mark_route_denied(route["provider"], route["model"])
+                        elif route_retry_at(route["provider"], route["model"]) is None:
+                            mark_route_failed(route["provider"], route["model"], 429,
+                                              retry_after=getattr(classified, "retry_after", None))
+                        if (tools and attempts == len(selected) == denied_count
+                                and retry_route is None and len(messages or []) == 1):
+                            raise ToolsDenied(raw_fallbacks + 1 - attempts, f"HTTP {status}") from None
+                        if not tools and attempts == len(selected) and status == 403:
+                            raise RouterPausedError("ROUTER_STOP:planner_denied: HTTP 403, проверь права Planner.") from None
+                    if attempts < len(selected) and status != 429:
+                        failures.append(f"{route['provider']}/{route['model']}: HTTP {status}")
+                        emit_router_event("router.fallback", f"HTTP {status}", attempts=attempts,
+                                          diagnostic=failure_diagnostics[-1] if failure_diagnostics else {})
+                        continue
                 if (isinstance(classified, PlannerTokenLimit) and role == "planner"
                         and not allow_paid):
                     local_refusals += 1
