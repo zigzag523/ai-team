@@ -547,6 +547,69 @@ class SupervisorReportingTests(SupervisorFixture):
         self.assertEqual(sup_mod.cmd_status(args), 1)
 
 
+class SupervisorCheckCommandTests(unittest.TestCase):
+    """Documented `check-supervisor` / `check-dispatcher` / `recover` must work."""
+
+    @staticmethod
+    def _args(root: Path, command: str):
+        return sup_mod.build_parser().parse_args(["--root", str(root), command])
+
+    def test_parser_exposes_documented_commands(self):
+        parser = sup_mod.build_parser()
+        for command in ("check-supervisor", "check-dispatcher", "recover"):
+            args = parser.parse_args(["--root", "/tmp/project", command])
+            self.assertTrue(callable(args.func), command)
+
+    def test_check_supervisor_delegates_to_doctor(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "project"
+            root.mkdir()
+            args = self._args(root, "check-supervisor")
+            with patch.object(sup_mod, "cmd_doctor", return_value=0) as doctor:
+                self.assertEqual(sup_mod.cmd_check_supervisor(args), 0)
+            doctor.assert_called_once_with(args)
+
+    def test_check_dispatcher_delegates_to_dispatcher_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "project"
+            root.mkdir()
+            args = self._args(root, "check-dispatcher")
+            with patch("ai_team.dispatcher._cmd_check", return_value=0) as check:
+                self.assertEqual(sup_mod.cmd_check_dispatcher(args), 0)
+            check.assert_called_once_with(args)
+
+    def test_recover_marks_lock_free_task_interrupted(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "project"
+            root.mkdir()
+            subprocess.run(["git", "-C", str(root), "init"], check=True,
+                           capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(root), "-c", "user.email=ai-team@test",
+                 "-c", "user.name=ai-team", "commit", "--allow-empty", "-m", "base"],
+                check=True, capture_output=True,
+            )
+            from ai_team.task_store import TaskStore
+
+            env = {
+                "XDG_STATE_HOME": str(Path(td) / "state"),
+                "XDG_CONFIG_HOME": str(Path(td) / "config"),
+            }
+            args = self._args(root, "recover")
+            with patch.dict(os.environ, env, clear=False):
+                store = TaskStore(root)
+                item = store.create("Recover me", "Do the thing", [])
+                item_id = item["id"]
+                self.assertEqual(store.load(item_id)["status"], "created")
+                code = sup_mod.cmd_recover(args)
+                self.assertEqual(code, 0)
+                recovered = store.load(item_id)
+            self.assertEqual(recovered["status"], "interrupted")
+            self.assertEqual(recovered["interrupted_stage"], "plan")
+            self.assertEqual(recovered["worker_recovery"]["reason"],
+                             "task_lock_free_owner_dead")
+
+
 class FailingStartLauncher(sup_mod.Launcher):
     """start() всегда падает — компонент запустить невозможно."""
 

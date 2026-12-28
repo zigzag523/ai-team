@@ -24,6 +24,7 @@ from ai_team import dispatcher as disp
 from ai_team import leases as leases_mod
 from ai_team import notify as notify_mod
 from ai_team import supervision as sup
+from ai_team.router_policy import FREE_ROLES
 from ai_team.task_store import TaskStore
 
 TEAM_ROOT = Path(__file__).resolve().parents[1]
@@ -137,6 +138,45 @@ class DispatcherFixture(unittest.TestCase):
         }), encoding="utf-8")
 
     FREE_ROUTE = {"provider": "gemini", "model": "gemini-3.5-flash-lite"}
+
+
+class DispatcherCheckExitCodeTests(DispatcherFixture):
+    """`dispatcher check` must treat an intentionally stopped stack as healthy.
+
+    Regression: `check-dispatcher` exited 1 on a correctly stopped Supervisor
+    only because the dispatcher heartbeat was absent; `supervisor doctor` and
+    `supervisor status` already treat desired=stopped as healthy.
+    """
+
+    def _healthy_config(self) -> None:
+        config = Path(os.environ["XDG_CONFIG_HOME"]) / "ai-team"
+        config.mkdir(parents=True, exist_ok=True)
+        (config / ".env").write_text("GEMINI_API_KEY=dummy-key\n", encoding="utf-8")
+        self.write_policy({role: [self.FREE_ROUTE] for role in FREE_ROLES})
+        spec = importlib.util.spec_from_file_location(
+            "_t_disp_llm_router", TEAM_ROOT / "llm_router.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        module.sync_routes_with_policy()
+
+    def _set_desired(self, desired: str) -> None:
+        with sup.SupervisorStateStore(self.root).update() as state:
+            state["desired"] = desired
+
+    def _check(self) -> int:
+        args = disp.build_parser().parse_args(["--root", str(self.root), "check"])
+        return disp._cmd_check(args)
+
+    def test_check_passes_when_stack_intentionally_stopped(self):
+        self._healthy_config()
+        self._set_desired("stopped")
+        self.assertEqual(self._check(), 0)
+
+    def test_check_fails_when_running_but_dispatcher_not_alive(self):
+        self._healthy_config()
+        self._set_desired("running")
+        self.assertEqual(self._check(), 1)
 
 
 # ---------------------------------------------------------------------------
