@@ -356,6 +356,13 @@ def _router_event_diagnostic_detail(payload: dict[str, Any]) -> str:
         return ""
 
 
+def _redact_summary_field(value: Any, limit: int) -> str:
+    """Task summaries are shown to the owner in Telegram; redact fail-closed."""
+    # Reuse the canonical fail-closed helper (#251): if any section carries a
+    # secret-like fragment, that section is hidden instead of leaking it.
+    return _redact_secrets(str(value))[:limit]
+
+
 def task_summary(item: dict[str, Any]) -> str:
     title = str(item.get("title") or "Без названия")[:180]
     lines = [f"📌 {title}", f"ID: {item.get('id')}", f"Статус: {item.get('status', '?')}"]
@@ -367,7 +374,7 @@ def task_summary(item: dict[str, Any]) -> str:
     if item.get("router_patch_paths"):
         lines.append("Файлы diff: " + ", ".join(str(x) for x in item["router_patch_paths"][:20]))
     if item.get("error"):
-        lines.extend(["", "⚠️ Последняя ошибка:", str(item["error"])[:900]])
+        lines.extend(["", "⚠️ Последняя ошибка:", _redact_summary_field(item["error"], 900)])
     try:
         from ai_team.router_diagnostics import format_error, read_errors
         task_id = item.get("id")
@@ -383,11 +390,11 @@ def task_summary(item: dict[str, Any]) -> str:
         # Old task files and unavailable diagnostic history remain readable.
         pass
     if item.get("plan"):
-        lines.extend(["", "План:", str(item["plan"])[:1500]])
+        lines.extend(["", "План:", _redact_summary_field(item["plan"], 1500)])
     if item.get("execution_report"):
-        lines.extend(["", "Отчёт:", str(item["execution_report"])[:1000]])
+        lines.extend(["", "Отчёт:", _redact_summary_field(item["execution_report"], 1000)])
     if item.get("review_report"):
-        lines.extend(["", "Ревью:", str(item["review_report"])[:1000]])
+        lines.extend(["", "Ревью:", _redact_summary_field(item["review_report"], 1000)])
     if item.get("repair_cycles") is not None:
         lines.append(f"Циклы исправления: {item.get('repair_cycles', 0)}")
     if item.get("pause_requested"):
