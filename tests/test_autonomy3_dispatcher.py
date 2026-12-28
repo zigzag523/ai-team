@@ -590,6 +590,38 @@ class Scenario18RepairLimitTests(DispatcherFixture):
 
 
 # ---------------------------------------------------------------------------
+# Repair cycle: the re-execution starts from the post-execution snapshot
+# ---------------------------------------------------------------------------
+
+class RepairCycleBaselineTests(DispatcherFixture):
+    def _item_with_snapshot(self, content: str) -> dict:
+        orchestrator = load_orchestrator()
+        plan = ("План\n1) Шаг\n3) Разрешённые к изменению файлы:\n- `file.txt`\n4) Проверка\n")
+        item = self.create_task("planned", plan=plan, baseline_paths=[], baseline_hashes={},
+                                after_paths=["file.txt"], repair_cycles=1)
+        (self.root / "file.txt").write_text(content, encoding="utf-8")
+        item["after_hashes"] = orchestrator.hash_dirty_paths(self.root, ["file.txt"])
+        self.store.save(item)
+        return item
+
+    def test_repair_rerun_allows_known_post_execution_snapshot(self):
+        orchestrator = load_orchestrator()
+        item = self._item_with_snapshot("baseline\nimplementation\n")
+        # The repair re-execution starts from the tree produced by the first
+        # execution; that must not be reported as plan drift.
+        orchestrator.validate_plan_baseline(item, self.root)
+
+    def test_unexpected_drift_beyond_snapshot_still_refused(self):
+        orchestrator = load_orchestrator()
+        item = self._item_with_snapshot("baseline\nimplementation\n")
+        (self.root / "file.txt").write_text(
+            "baseline\nimplementation\nuser edit\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError) as ctx:
+            orchestrator.validate_plan_baseline(item, self.root)
+        self.assertIn("Рабочее дерево изменилось", str(ctx.exception))
+
+
+# ---------------------------------------------------------------------------
 # Сценарий 19: graceful shutdown не повреждает TaskStore
 # ---------------------------------------------------------------------------
 

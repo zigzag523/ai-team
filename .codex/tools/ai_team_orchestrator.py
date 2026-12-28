@@ -381,7 +381,20 @@ def validate_plan_baseline(item: dict, root: Path) -> None:
         )
     baseline_paths = set(item.get("baseline_paths") or [])
     current_paths = set(git_status_paths(root))
-    if current_paths != baseline_paths:
+    # A repair re-run (and a resume after an interrupted/paused execute) starts
+    # from the snapshot produced by the previous execution. That tree is the
+    # expected starting point, not user drift; only unexpected changes beyond
+    # it must be refused. The baseline checks below still verify that the
+    # user files themselves were not modified.
+    after_paths = item.get("after_paths") or []
+    after_hashes = item.get("after_hashes") or {}
+    known_after_snapshot = (
+        bool(after_paths)
+        and current_paths == set(after_paths)
+        and bool(after_hashes)
+        and hash_dirty_paths(root, sorted(current_paths)) == after_hashes
+    )
+    if current_paths != baseline_paths and not known_after_snapshot:
         raise RuntimeError(
             "Рабочее дерево изменилось после формирования плана. "
             "Пересоздай план после проверки новых пользовательских изменений."
