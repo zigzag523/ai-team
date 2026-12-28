@@ -1248,6 +1248,7 @@ def run_stage_tool_loop(
     token_budget: int = 150_000,
     policy: "PermissionPolicy | None" = None,
     cancel: Callable[[], bool] | None = None,
+    route_pin: dict | None = None,
 ) -> dict:
     """Run the shared instrumental context for PLAN/RUN (O3, A3).
 
@@ -1335,6 +1336,8 @@ def run_stage_tool_loop(
             raise RuntimeError("Пустой диалог для tool-цикла.")
 
         def generate(**kwargs):
+            if route_pin is not None:
+                kwargs.setdefault("retry_route", route_pin)
             return _router_generate_ex(
                 root, role, "", system_text,
                 min(FREE_OUTPUT_CAPS["planner"] if role == "planner" else 1600, token_budget),
@@ -1898,6 +1901,27 @@ def attach_tester_results(item: dict, result: dict) -> None:
     item["tester_iterations"] = int(result.get("iterations") or 0)
 
 
+def _tester_route_candidates(root: Path) -> list[dict]:
+    """Approved free tester routes that can run tools (fallback targets).
+
+    Empty when policy/readiness is unavailable; callers then keep the
+    single-attempt behavior instead of downgrading the stage.
+    """
+    try:
+        from ai_team.router_policy import approved_routes
+        from ai_team.route_readiness import capability_readiness
+
+        readiness = capability_readiness(root, "tools", roles=("tester",))
+        if readiness.get("verdict") != "READY":
+            return []
+        ready = {(m.get("provider"), m.get("model"))
+                 for m in readiness.get("models", []) if m.get("ready")}
+        return [r for r in approved_routes("tester")
+                if (r.get("provider"), r.get("model")) in ready]
+    except Exception:  # noqa: BLE001 — diagnostics never change the stage
+        return []
+
+
 def run_tester_stage(root: Path, item: dict, workspace_root: Path) -> dict:
     """A1: independent Tester via the Tool Runtime (read-only + checks).
 
@@ -1960,56 +1984,83 @@ FINDING: file=<путь> | location=<место> | error=<описание ош�
 Если тестов, покрывающих изменения, нет — TESTER_VERDICT: FAIL и FINDING с error="нет тестов, покрывающих изменения". Не изменяй файлы проекта и не запускай сеть/production/commit/push."""
 
     from ai_team.tool_sets import policy_for_role
-    loop_item = dict(item)
-    loop_item["workspace_root"] = str(workspace_root)
-    outcome = run_stage_tool_loop(
-        root, loop_item, stage="test", role="tester",
-        system=("Ты — независимый тестировщик AI TEAM. Работай только чтением "
-                "и разрешёнными проверками; никогда не изменяй файлы."),
-        task=task, strict_tools=False,
-        max_iterations=8, max_tool_calls=16,
-        deadline_seconds=600.0, token_budget=160_000,
-        policy=policy_for_role("tester", workspace_root),
-    )
-    base = {"snapshot": snapshot, "checks": [], "findings": [],
-            "files": [str(p)[:400] for p in
-                      (item.get("new_or_changed_paths") or [])[:100]],
-            "iterations": outcome.get("iterations", 0),
-            "tools_used": outcome.get("tools_used") or []}
-    status = outcome["status"]
-    if status == "unavailable":
-        return {**base, "status": "unavailable",
-                "reason": outcome.get("reason", ""), "report": ""}
-    if status == "error":
-        original = outcome.get("error")
-        if isinstance(original, RouterPausedError):
-            # Router pause/cooldown is not a Tester verdict: surface it so the
-            # review stage pauses as router_paused and resumes the Tester later
-            # instead of fabricating a verdict/repair cycle from the error text.
-            raise original
-        # Provider/quota problems surface through the review stage's own
-        # error handling; the Tester never silently pretends to have passed.
-        return {**base, "status": "error",
-                "reason": str(outcome.get("reason") or "")[:600], "report": ""}
-    text = str(outcome.get("text") or "")
-    if status != "final" or not text.strip():
-        return {**base, "status": "incomplete",
-                "reason": (outcome.get("reason") or status)[:600],
-                "report": text[:12_000]}
-    parsed = parse_tester_report(text)
-    if parsed["verdict"] is None:
-        result_status = "incomplete"
-        reason = "отчёт тестера не содержит единственного TESTER_VERDICT"
-    elif parsed["verdict"] == "PASS" and not parsed["checks"]:
-        # B2: a PASS with zero executed checks is not a successful check.
-        result_status = "incomplete"
-        reason = "PASS без единой подтверждённой CHECK-строки"
-    else:
-        result_status = "pass" if parsed["verdict"] == "PASS" else "fail"
-        reason = ""
-    return {**base, "status": result_status, "reason": reason,
-            "report": text[:12_000], "checks": parsed["checks"],
-            "findings": parsed["findings"]}
+
+    def attempt(pin: dict | None) -> dict:
+        loop_item = dict(item)
+        loop_item["workspace_root"] = str(workspace_root)
+        outcome = run_stage_tool_loop(
+            root, loop_item, stage="test", role="tester",
+            system=("Ты — независимый тестировщик AI TEAM. Работай только чтением "
+                    "и разрешёнными проверками; никогда не изменяй файлы."),
+            task=task, strict_tools=False,
+            max_iterations=8, max_tool_calls=16,
+            deadline_seconds=600.0, token_budget=160_000,
+            policy=policy_for_role("tester", workspace_root),
+            route_pin=pin,
+        )
+        base = {"snapshot": snapshot, "checks": [], "findings": [],
+                "files": [str(p)[:400] for p in
+                          (item.get("new_or_changed_paths") or [])[:100]],
+                "iterations": outcome.get("iterations", 0),
+                "tools_used": outcome.get("tools_used") or []}
+        status = outcome["status"]
+        if status == "unavailable":
+            return {**base, "status": "unavailable",
+                    "reason": outcome.get("reason", ""), "report": ""}, False
+        if status == "error":
+            original = outcome.get("error")
+            if isinstance(original, RouterPausedError):
+                # Router pause/cooldown is not a Tester verdict: surface it so the
+                # review stage pauses as router_paused and resumes the Tester later
+                # instead of fabricating a verdict/repair cycle from the error text.
+                raise original
+            # Provider/quota problems surface through the review stage's own
+            # error handling; the Tester never silently pretends to have passed.
+            return {**base, "status": "error",
+                    "reason": str(outcome.get("reason") or "")[:600],
+                    "report": ""}, False
+        text = str(outcome.get("text") or "")
+        if status != "final":
+            # limit/cancelled/error are stage-level outcomes, not unusable
+            # model output: never spin through the other routes for them.
+            return {**base, "status": "incomplete",
+                    "reason": (outcome.get("reason") or status)[:600],
+                    "report": text[:12_000]}, False
+        if not text.strip():
+            return {**base, "status": "incomplete",
+                    "reason": "пустой ответ тестера", "report": ""}, True
+        parsed = parse_tester_report(text)
+        if parsed["verdict"] is None:
+            # Unusable answer: a route-level failure, not a task-level one.
+            return {**base, "status": "incomplete",
+                    "reason": "отчёт тестера не содержит единственного TESTER_VERDICT",
+                    "report": text[:12_000], "checks": [], "findings": []}, True
+        if parsed["verdict"] == "PASS" and not parsed["checks"]:
+            # B2: a PASS with zero executed checks is not a successful check.
+            return {**base, "status": "incomplete",
+                    "reason": "PASS без единой подтверждённой CHECK-строки",
+                    "report": text[:12_000], "checks": [], "findings": []}, True
+        return {**base,
+                "status": "pass" if parsed["verdict"] == "PASS" else "fail",
+                "reason": "", "report": text[:12_000],
+                "checks": parsed["checks"], "findings": parsed["findings"]}, False
+
+    # An unusable answer (no verdict / PASS without checks) is a route-level
+    # failure: retry the next approved free route before the review stage turns
+    # it into repair cycles (#269). limit/cancelled are not retried.
+    pins = [None] + _tester_route_candidates(root)[1:]
+    result, retryable = attempt(None)
+    for pin in pins[1:]:
+        if not retryable:
+            break
+        print(
+            "Тестер: маршрут не дал проверяемого отчёта "
+            f"({str(result.get('reason') or '')[:160]}); повтор на следующем "
+            "бесплатном маршруте.",
+            file=sys.stderr,
+        )
+        result, retryable = attempt(pin)
+    return result
 
 
 def router_review(root: Path, item: dict, current_paths: list[str],

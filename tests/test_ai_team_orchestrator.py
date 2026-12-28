@@ -1664,5 +1664,128 @@ class FreePlannerFallbackTests(unittest.TestCase):
             self.assertNotIn("private malformed data", output)
 
 
+class TesterRouteFallbackTests(unittest.TestCase):
+    """#269: an unusable Tester report is a route-level failure, not a task one.
+
+    The stage must move to the next approved free tool-capable route before the
+    review turns it into repair cycles. Single-route and unavailable/unroutable
+    cases keep the exact previous behavior (no retry, no downgrade).
+    """
+
+    def _item(self):
+        return {
+            "id": "tester-fallback-1",
+            "request": "Add multiply",
+            "execution_report": "done",
+            "new_or_changed_paths": ["app.py"],
+        }
+
+    def _make_outcome(self, text):
+        return {"status": "final", "text": text, "iterations": 1,
+                "tools_used": [], "tokens": 10, "reason": "", "error": None}
+
+    def _repo(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "repo"
+        root.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=str(root), check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"],
+                       cwd=str(root), check=True)
+        (root / "app.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(root), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(root), check=True)
+        return root
+
+    def _patch_routes(self, routes, ready=True):
+        readiness = {"verdict": "READY",
+                     "models": [{"provider": r["provider"], "model": r["model"],
+                                 "ready": ready} for r in routes]}
+        return [
+            patch("ai_team.router_policy.approved_routes", return_value=routes),
+            patch("ai_team.route_readiness.capability_readiness",
+                  return_value=readiness),
+        ]
+
+    def test_retries_next_free_route_when_report_incomplete(self):
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "first"},
+                  {"provider": "mocktwo", "model": "second"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            if len(calls) == 1:
+                return self._make_outcome("Checks look fine, no verdict.")
+            return self._make_outcome("TESTER_VERDICT: PASS\nCHECK: pytest -> PASS\n")
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.run_tester_stage(root, self._item(), root)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0])
+        self.assertEqual(calls[1], routes[1])
+        self.assertEqual(result["status"], "pass")
+        self.assertEqual(result["checks"][0]["name"], "pytest")
+
+    def test_single_route_keeps_incomplete_result(self):
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "only"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            return self._make_outcome("No verdict here.")
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.run_tester_stage(root, self._item(), root)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["status"], "incomplete")
+
+    def test_unavailable_is_not_retried(self):
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "first"},
+                  {"provider": "mocktwo", "model": "second"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            return {"status": "unavailable", "reason": "no route", "text": "",
+                    "iterations": 0, "tools_used": [], "tokens": 0,
+                    "error": None}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.run_tester_stage(root, self._item(), root)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["status"], "unavailable")
+
+    def test_candidates_exclude_routes_without_tools_capability(self):
+        root = self._repo()
+        routes = [{"provider": "mockone", "model": "tools-ok"},
+                  {"provider": "mocktwo", "model": "text-only"}]
+        readiness = {"verdict": "READY",
+                     "models": [{"provider": "mockone", "model": "tools-ok",
+                                 "ready": True},
+                                {"provider": "mocktwo", "model": "text-only",
+                                 "ready": False}]}
+        with patch("ai_team.router_policy.approved_routes", return_value=routes), \
+                patch("ai_team.route_readiness.capability_readiness",
+                      return_value=readiness):
+            candidates = team._tester_route_candidates(root)
+        self.assertEqual([r["model"] for r in candidates], ["tools-ok"])
+
+
 if __name__ == "__main__":
     unittest.main()
