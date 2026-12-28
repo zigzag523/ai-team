@@ -119,3 +119,38 @@ def test_plain_observation_stays_note():
     kind, _severity, critical = _kind("Dispatcher запускает этапы по очереди.")
     assert kind == "note"
     assert critical is False
+
+
+NEGATED_AFTER_CASES = [
+    # Regression: the negation came AFTER the keyword ("потери данных нет"),
+    # the before-only window still flagged the whole line as critical_defect.
+    "Review не блокирует мерж, ничего не сломано, потери данных нет.",
+    "потери данных нет при обычном запуске",
+    "Данных потерь нет.",
+    "Data loss does not occur.",
+    "There is no data loss in normal operation.",
+]
+
+
+def test_negation_after_keyword_is_not_critical_defect():
+    for text in NEGATED_AFTER_CASES:
+        kind, _severity, critical = _kind(text)
+        assert kind != "critical_defect", text
+        assert critical is False, text
+
+
+AFFIRMED_DEFECT_WITH_LATER_NEGATION = [
+    "Потери данных возможны, но не критичны.",
+    "Это не блокер, но потери данных возможны.",
+    "The build is not broken, but data loss occurred.",
+    "Data loss is not the only risk.",
+]
+
+
+def test_affirmed_defect_with_later_negation_stays_critical():
+    # Guards against over-correcting: a later "not" must not hide an
+    # affirmed defect earlier in the same line.
+    for text in AFFIRMED_DEFECT_WITH_LATER_NEGATION:
+        kind, _severity, critical = _kind(text)
+        assert kind == "critical_defect", text
+        assert critical is True, text
