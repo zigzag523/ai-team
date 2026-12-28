@@ -618,7 +618,9 @@ class RepairCycleBaselineTests(DispatcherFixture):
             "baseline\nimplementation\nuser edit\n", encoding="utf-8")
         with self.assertRaises(RuntimeError) as ctx:
             orchestrator.validate_plan_baseline(item, self.root)
-        self.assertIn("Рабочее дерево изменилось", str(ctx.exception))
+        # Non-isolated: the snapshot baseline is the post-execution tree, so a
+        # later edit to an existing path is content drift, reported precisely.
+        self.assertIn("Содержимое пользовательских изменений", str(ctx.exception))
 
 
 # ---------------------------------------------------------------------------

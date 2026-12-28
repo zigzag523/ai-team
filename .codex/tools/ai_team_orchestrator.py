@@ -372,35 +372,32 @@ def ensure_implementation_action_allowed(item: dict, action: str) -> None:
 
 
 def validate_plan_baseline(item: dict, root: Path) -> None:
-    """Refuse execution when the workspace has drifted since the plan was created."""
+    """Refuse execution when the workspace has drifted since the plan/execution baseline."""
     baseline_commit = item.get("baseline_commit")
     if baseline_commit is not None and git_head_commit(root) != baseline_commit:
         raise RuntimeError(
             "Git HEAD изменился после создания задачи. План привязан к другому commit; "
             "повтори планирование после проверки изменений."
         )
-    baseline_paths = set(item.get("baseline_paths") or [])
+    # Для non-isolated задач базой дрейфа служит after_paths/after_hashes —
+    # снапшот после ПОСЛЕДНЕГО выполнения (успешного или сбоя), который
+    # обновляется и в resume. Это позволяет ограниченному repair-циклу/retry
+    # в том же worktree не считать легитимные изменения агента внешним дрейфом,
+    # но по-прежнему ловит правки пользователя после последнего выполнения.
+    # Для изолированных задач каждый запуск начинается с чистого worktree от
+    # baseline_commit, поэтому остаётся исходная привязка к main-корню.
+    if item.get("isolate") is not True and item.get("after_paths"):
+        baseline_paths = set(item["after_paths"])
+        baseline_hashes = item.get("after_hashes") or {}
+    else:
+        baseline_paths = set(item.get("baseline_paths") or [])
+        baseline_hashes = item.get("baseline_hashes") or {}
     current_paths = set(git_status_paths(root))
-    # A repair re-run (and a resume after an interrupted/paused execute) starts
-    # from the snapshot produced by the previous execution. That tree is the
-    # expected starting point, not user drift; only unexpected changes beyond
-    # it must be refused. The baseline checks below still verify that the
-    # user files themselves were not modified.
-    after_paths = item.get("after_paths") or []
-    after_hashes = item.get("after_hashes") or {}
-    known_after_snapshot = (
-        bool(after_paths)
-        and current_paths == set(after_paths)
-        and bool(after_hashes)
-        and hash_dirty_paths(root, sorted(current_paths)) == after_hashes
-    )
-    if current_paths != baseline_paths and not known_after_snapshot:
+    if current_paths != baseline_paths:
         raise RuntimeError(
-            "Рабочее дерево изменилось после формирования плана. "
-            "Пересоздай план после проверки новых пользовательских изменений."
+            "Рабочее дерево изменилось после формирования плана или последнего "
+            "выполнения. Пересоздай план или проверь изменения."
         )
-
-    baseline_hashes = item.get("baseline_hashes") or {}
     if (
         not isinstance(baseline_hashes, dict)
         or any(not isinstance(path, str) or not isinstance(digest, str)
@@ -2738,8 +2735,7 @@ def create_plan(args: argparse.Namespace) -> int:
     request = request_path.read_text(encoding="utf-8")
     baseline_paths = git_status_paths(root)
     planner_mode = "router" if args.allow_router else args.planner
-    # Planning stays read-only. Isolated execution is opt-in (--isolate);
-    # without it the plan runs in the main worktree (warning below).
+    # Planning stays read-only, but all new plans default to isolated execution.
     item = store.create(
         args.title,
         request,
