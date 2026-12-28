@@ -160,6 +160,11 @@ def route_retry_at(provider: str, model: str, now: float | None = None) -> float
         return _fallback_retry_at(provider, model, current)
 
 
+def mark_route_denied(provider: str, model: str) -> float:
+    """Temporary exclusion after a definite free Planner permission denial."""
+    return _mark_route(provider, model, status="denied", retry_after=300)
+
+
 def mark_route_network_failed(provider: str, model: str) -> float:
     """Bounded cooldown after a connection-level failure (DNS, refused, reset).
 
@@ -186,7 +191,7 @@ def mark_route_failed(provider: str, model: str, status: int,
 
 
 def _validate_mark(status: int | str | None, retry_after: float | None) -> float | None:
-    if status is not None and status != "network" and not _is_cooldown_http_status(status):
+    if status is not None and status not in ("network", "denied") and not _is_cooldown_http_status(status):
         raise ValueError("Для cooldown допустима только временная HTTP-ошибка.")
     if retry_after is not None:
         if (isinstance(retry_after, bool)
@@ -199,7 +204,7 @@ def _validate_mark(status: int | str | None, retry_after: float | None) -> float
 
 
 def _mark_route(provider: str, model: str, *,
-                status: int | None, retry_after: float | None) -> float:
+                status: int | str | None, retry_after: float | None) -> float:
     """Mark a route failed, persisting when possible.
 
     Validation errors raise ValueError as before. Persistence failures
@@ -229,7 +234,7 @@ def _mark_route(provider: str, model: str, *,
 
 
 def _mark_route_persistent(provider: str, model: str, *,
-                           status: int | None, retry_after: float | None) -> tuple[float, int]:
+                           status: int | str | None, retry_after: float | None) -> tuple[float, int]:
     retry_after = _validate_mark(status, retry_after)
     stream, path, data = _read_locked()
     try:
@@ -335,7 +340,7 @@ def cooldown_status() -> str:
                 and math.isfinite(float(retry_at)) and retry_at > now
             ):
                 status = value.get("status")
-                cause = "network error" if status in ("network", None) else f"HTTP {status}"
+                cause = "network error" if status in ("network", None) else ("HTTP 403" if status == "denied" else f"HTTP {status}")
                 entries.append(
                     f"- {key}: {cause}; повтор после {format_retry_time(float(retry_at))} UTC"
                 )

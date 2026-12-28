@@ -813,6 +813,8 @@ class Controller:
                         or (payload.get("agent_role") is not None and payload.get("agent_role") not in AGENT_ROLES)):
                     raise RuntimeError("Некорректная CLI-команда в очереди Telegram.")
             elif kind == "plan":
+                if payload.get("mode", "auto") not in ("auto", "tools", "text", "analysis"):
+                    raise RuntimeError("Недопустимый режим Planner.")
                 request = payload.get("request")
                 if not isinstance(request, str) or not request.strip() or len(request) > MAX_QUEUED_PLAN_CHARS:
                     raise RuntimeError("Некорректный текст задачи в очереди Telegram.")
@@ -1866,7 +1868,12 @@ class Controller:
         self._reply(chat_id, message_id, result, main_keyboard())
         return code
 
-    def _new_task(self, chat_id: int) -> None:
+    def _new_task(self, chat_id: int, mode: str = "auto") -> None:
+        self.pending_new_task = False
+        if mode not in ("auto", "text", "tools", "analysis"):
+            self.api.send(chat_id, "Выбери /new auto, /new tools, /new text или /new analysis.")
+            return
+        self.pending_planner_mode = mode
         self.pending_task_search = False
         if is_agent_paused("planner"):
             self.api.send(chat_id, "⏸ Planner приостановлен. Возобнови агента в разделе «🤖 Агенты».", main_keyboard())
@@ -1874,13 +1881,13 @@ class Controller:
         self.pending_new_task = True
         self.api.send(
             chat_id,
-            "➕ Новая задача\n\n"
+            f"➕ Новая задача · Planner {mode}\n\n"
             "Одним сообщением опиши, что нужно сделать в проекте.\n"
             "Сначала будет создан только план через разрешённый бесплатный Router. Codex не запускается, файлы проекта не меняются.\n\n"
             "Отправь /cancel, чтобы отменить ввод. Не вставляй API-ключи, пароли и токены.",
         )
 
-    def _create_plan(self, chat_id: int, request: str, *, from_user: bool = True) -> str | None:
+    def _create_plan(self, chat_id: int, request: str, *, from_user: bool = True, mode: str = "auto") -> str | None:
         self._require_agent("planner")
         maximum = 4000 if from_user else MAX_QUEUED_PLAN_CHARS
         if not request.strip() or len(request) > maximum:
@@ -1888,7 +1895,10 @@ class Controller:
                 self.api.send(chat_id, "Текст задачи должен содержать от 1 до 4000 символов. Попробуй ещё раз или /cancel.")
                 return None
             raise RuntimeError(f"Текст повторной задачи должен содержать от 1 до {maximum} символов.")
-        return self._enqueue_job("plan", chat_id, None, "Создание плана", {"request": request})
+        payload = {"request": request}
+        if mode != "auto":
+            payload["mode"] = mode
+        return self._enqueue_job("plan", chat_id, None, "Создание плана", payload)
 
     def _create_plan_sync(self, chat_id: int, request: str,
                           job: dict[str, Any] | None = None) -> int:
@@ -1920,9 +1930,13 @@ class Controller:
                         f"Не удалось отправить сообщение о начале: {type(exc).__name__}."
                     )
                 print(f"Telegram progress notification failed: {type(exc).__name__}.")
+            mode = (job or {}).get("payload", {}).get("mode", "auto")
+            extra = {"auto": (), "tools": ("--research", "tools"),
+                     "text": ("--research", "off"),
+                     "analysis": ("--analysis-only", "--research", "off")}[mode]
             code, output = _run_cli(
                 self.root, "plan", "--title", title, "--task-file", str(task_file),
-                "--planner", "router", "--reviewer", "router", timeout=1800,
+                "--planner", "router", "--reviewer", "router", *extra, timeout=1800,
             )
             record_agent_result("planner", code == 0, "" if code == 0 else output[:500])
             if job is not None:
@@ -1944,6 +1958,8 @@ class Controller:
             result = ("✅ Планирование завершено" if code == 0 else f"⚠️ Планирование остановлено (код {code})")
             try:
                 if created:
+                    if code and "ROUTER_STOP:" in output:
+                        result += "\nДоступен /new text. Для Codex нужен явный выбор --planner codex в CLI (расход квоты)."
                     final_text = result + "\n\n" + output[:1300] + "\n\n" + task_summary(created)[:1900]
                     self._reply(chat_id, progress_id, final_text, task_keyboard(created))
                 else:
@@ -2264,7 +2280,8 @@ class Controller:
             elif command == "/doctor":
                 self._perform(chat_id, None, "Проверяю локальную установку", "doctor", timeout=60)
             elif command == "/new":
-                self._new_task(chat_id)
+                parts = text.split(maxsplit=1)
+                self._new_task(chat_id, parts[1].lower() if len(parts) > 1 else "auto")
             else:
                 self.api.send(chat_id, "Команды: /start, /help, /dashboard, /status, /events, /autonomy, /tasks, /list, /models, /agents, /github, /stats, /queue, /routes, /routercheck, /routererrors, /quota, /doctor, /new, /cancel")
             return
@@ -2299,7 +2316,7 @@ class Controller:
                 self._begin_vision_with_instruction(chat_id, text)
             else:
                 try:
-                    self._create_plan(chat_id, text)
+                    self._create_plan(chat_id, text, mode=getattr(self, "pending_planner_mode", "auto"))
                 except Exception as exc:  # noqa: BLE001
                     self.api.send(chat_id, f"Не удалось создать задачу: {type(exc).__name__}: {str(exc)[:300]}", main_keyboard())
         elif self.pending_images:
@@ -2772,7 +2789,7 @@ class Controller:
             "/status — состояние и активность\n"
             "/supervisor — автономия: Supervisor, Dispatcher, перезапуски, паузы\n"
             "/tasks или /list — список задач\n"
-            "/new — создать задачу через бесплатный Router\n"
+            "/new — авто, /new tools — только инструменты, /new text — индекс, /new analysis — отчёт без изменений\n"
             "/models — выбор основной модели и безопасное управление fallback из бесплатного allow-list\n"
             "/routes — текущие маршруты Router\n"
             "/routercheck — локальная проверка ключей, policy и маршрутов\n"

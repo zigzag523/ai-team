@@ -40,6 +40,7 @@ from ai_team.router_patch import (
     RouterPatchError, apply_router_patch, target_hashes, validate_and_stage_patch,
 )
 from ai_team.task_store import TaskStore
+from ai_team.router_limits import FREE_OUTPUT_CAPS, cap_output_tokens
 from contextlib import contextmanager
 
 from ai_team.runtime_monitor import (
@@ -676,6 +677,25 @@ class RouterPausedError(RuntimeError):
     """Router cannot safely continue; task stays resumable without Codex fallback."""
 
 
+class ToolsDenied(RouterPausedError):
+    """All attempted tool routes returned definite HTTP refusals before the first tool."""
+
+    def __init__(self, remaining, reason="HTTP 403"):
+        self.reason = reason
+        super().__init__(f"ROUTER_STOP:tools_denied: {reason} на маршрутах Planner с tools.")
+        self.remaining = remaining
+
+
+class PlannerInputTooLarge(RuntimeError):
+    """The fixed request cannot fit even an empty local token window."""
+
+
+class PlannerWindowBusy(RouterPausedError):
+    def __init__(self, route):
+        super().__init__("Локальный TPM занят. Повтор через минуту.")
+        self.route = route
+
+
 def codex_command(binary: str, sandbox: str, root: Path) -> list[str]:
     if sandbox not in ("read-only", "workspace-write"):
         raise ValueError("Недопустимый sandbox.")
@@ -754,6 +774,9 @@ def _router_generate_ex(
     tools: list[dict[str, Any]] | None = None,
     timeout_seconds: int | None = None,
     allow_paid: bool = False,
+    retry_route: dict | None = None,
+    remaining_routes: int | None = None,
+    analysis_text: bool = False,
 ) -> tuple[str, str, tuple, int | None, int | None]:
     """Router call that can also return normalized tool calls (Phase D).
 
@@ -762,7 +785,8 @@ def _router_generate_ex(
     source of per-call paid consent; role membership in ``paid_roles`` alone
     never opts in (#120/#173).
     """
-    from ai_team.router_budget import reserve_router_budget, settle_router_budget
+    from ai_team.router_budget import reserve_router_budget, settle_router_budget, release_router_budget
+    from ai_team.router_errors import PlannerTokenLimit
     from ai_team.router_cooldowns import RouterCooldownError, format_retry_time, mark_route_failed, mark_route_success, route_retry_at
     from ai_team.router_errors import (
         RouterAuthError, RouterBillingError, RouterRateLimitError, RouterSafetyError,
@@ -847,8 +871,16 @@ def _router_generate_ex(
         config = restrict_router_config(
             base_config, role, allowed, allow_paid=allow_paid,
         )
+        routes = config["roles"][role]
+        if tools and role == "planner" and not allow_paid:
+            from ai_team.route_readiness import capability_readiness
+            report = capability_readiness(root, "tools", roles=(role,))
+            compatible = {(m["provider"], m["model"]) for m in report["models"] if m["ready"]}
+            routes = [r for r in routes if (r["provider"], r["model"]) in compatible]
+        if retry_route is not None:
+            routes = [r for r in routes if r == retry_route]
         ready, waiting = [], []
-        for route in config["roles"][role]:
+        for route in routes:
             retry_at = route_retry_at(route["provider"], route["model"])
             (ready if retry_at is None else waiting).append(route if retry_at is None else retry_at)
         # Honour the configured fallback budget instead of a hardcoded slice:
@@ -857,6 +889,8 @@ def _router_generate_ex(
         raw_fallbacks = config.get("limits", {}).get("max_fallbacks", 2) if isinstance(config.get("limits"), dict) else 2
         if isinstance(raw_fallbacks, bool) or not isinstance(raw_fallbacks, int) or raw_fallbacks < 0:
             raw_fallbacks = 2
+        if remaining_routes is not None:
+            raw_fallbacks = min(raw_fallbacks, remaining_routes - 1)
         selected = ready[:raw_fallbacks + 1]
         # Keep a direct Gemini route reachable within the same budget whenever
         # one is ready, so an OpenRouter rejection can fall back across
@@ -867,10 +901,21 @@ def _router_generate_ex(
                     selected[-1] = candidate
                     break
         if not selected:
+            if remaining_routes is not None:
+                raise ToolsDenied(0, "нет доступной текстовой альтернативы")
+            if role == "planner" and tools and waiting and not allow_paid and len(messages or []) == 1:
+                raise ToolsDenied(raw_fallbacks + 1, "cooldown")
             message = "Нет готовых подтверждённых бесплатных маршрутов."
             if waiting: message += " Cooldown до " + format_retry_time(min(waiting))
             raise RouterCooldownError(message)
+        if role == "planner":
+            max_output_tokens = cap_output_tokens(
+                role, max_output_tokens, configured=config.get("limits", {}).get("max_output_tokens", 1200))
         ticket = reserve_router_budget(max(1, len(prompt) + len(system)), max_output_tokens, len(selected))
+        busy_route = None
+        denied_count = 0
+        gateway_retry = False
+        local_refusals = 0
         for route in selected:
             attempts += 1
             one = dict(config)
@@ -897,11 +942,19 @@ def _router_generate_ex(
             except Exception as exc:
                 classified = classify_router_error(exc)
                 capture_router_diagnostic(classified or exc, route=route)
-                # An uncertain transmitted request is terminal at every
-                # layer: never repeat it on this route, never fall back to
-                # another route/provider (including OpenRouter -> direct
-                # Gemini). Definite HTTP 429 is classified certain and is
-                # the only rate-limit case allowed to fall back below.
+                if gateway_retry:
+                    raise RouterPausedError("ROUTER_STOP:uncertain_result: резервный запрос после 5xx не удался.") from None
+                # An owner may opt into one alternate free *text analysis*
+                # request after a gateway error. Never resend to the same pair.
+                if (analysis_text and role == "planner" and not allow_paid and not tools
+                        and not messages and not gateway_retry and attempts < len(selected)
+                        and not isinstance(exc, RouterSafetyError)
+                        and getattr(exc, "status", None) in (502, 503, 504)
+                        and isinstance(classified, RouterTransientError)
+                        and os.environ.get("AI_TEAM_ANALYSIS_GATEWAY_FALLBACK") == "1"):
+                    gateway_retry = True
+                    emit_router_event("router.fallback", "Неопределённый ответ шлюза, один резервный запрос")
+                    continue
                 if is_uncertain_router_error(exc) or bool(
                     getattr(classified, "uncertain_result", False) is True
                 ):
@@ -913,11 +966,43 @@ def _router_generate_ex(
                         f"ROUTER_STOP:{code}:uncertain_result:"
                         f"{safe_error_summary(classified or exc)}"
                     ) from None
-                # Only definite HTTP 429 (certain, classified above as a
-                # rate limit) may try a different already-approved free
-                # route. Every other transient HTTP status is terminal and
-                # was stopped by the uncertain barrier. They must be
-                # handled before RouterSafetyError (their common base class).
+                # Each call has one route. Only advance within the prefiltered free chain.
+                if (not allow_paid and isinstance(classified, (RouterAuthError, RouterBillingError, RouterRateLimitError))
+                        and classified.status in {401, 402, 403, 429}):
+                    status = classified.status
+                    if role == "planner":
+                        denied_count += 1
+                        if status != 429:
+                            from ai_team.router_cooldowns import mark_route_denied
+                            mark_route_denied(route["provider"], route["model"])
+                        elif route_retry_at(route["provider"], route["model"]) is None:
+                            mark_route_failed(route["provider"], route["model"], 429,
+                                              retry_after=getattr(classified, "retry_after", None))
+                        if (tools and attempts == len(selected) == denied_count
+                                and retry_route is None and len(messages or []) == 1):
+                            raise ToolsDenied(raw_fallbacks + 1 - attempts, f"HTTP {status}") from None
+                        if not tools and attempts == len(selected) and status == 403:
+                            raise RouterPausedError("ROUTER_STOP:planner_denied: HTTP 403, проверь права Planner.") from None
+                    if attempts < len(selected) and status != 429:
+                        failures.append(f"{route['provider']}/{route['model']}: HTTP {status}")
+                        emit_router_event("router.fallback", f"HTTP {status}", attempts=attempts,
+                                          diagnostic=failure_diagnostics[-1] if failure_diagnostics else {})
+                        continue
+                if (isinstance(classified, PlannerTokenLimit) and role == "planner"
+                        and not allow_paid):
+                    local_refusals += 1
+                    if not classified.oversized:
+                        busy_route = route
+                    if attempts < len(selected):
+                        continue
+                    if attempts == local_refusals:
+                        release_router_budget(ticket, not_sent=True)
+                    else:
+                        settle_router_budget(ticket, None, attempts)
+                    settled = True
+                    if not busy_route:
+                        raise PlannerInputTooLarge(str(classified)) from None
+                    raise PlannerWindowBusy(busy_route) from None
                 if isinstance(classified, (RouterRateLimitError, RouterTransientError)):
                     status = getattr(classified, "status", 429)
                     if not isinstance(status, int) or isinstance(status, bool):
@@ -986,6 +1071,15 @@ def _router_generate_ex(
                     in_tokens if isinstance(in_tokens, int) else None,
                     out_tokens if isinstance(out_tokens, int) else None)
         raise RouterCooldownError("; ".join(failures) or "Все разрешённые бесплатные модели временно недоступны.")
+    except ToolsDenied as exc:
+        emit_router_event("router.tools_denied", str(exc))
+        raise
+    except PlannerInputTooLarge as exc:
+        emit_router_failure(str(exc))
+        raise
+    except PlannerWindowBusy as exc:
+        emit_router_event("router.waiting", str(exc))
+        raise
     except RouterPausedError as exc:
         emit_router_failure(str(exc))
         raise
@@ -1155,10 +1249,29 @@ def run_stage_tool_loop(
             system_text = str(msgs.pop(0).get("content") or "")
         if not msgs:
             raise RuntimeError("Пустой диалог для tool-цикла.")
+
+        def generate(**kwargs):
+            return _router_generate_ex(
+                root, role, "", system_text,
+                min(FREE_OUTPUT_CAPS["planner"] if role == "planner" else 1600, token_budget),
+                task_id=task_id, messages=msgs, tools=list(tools_schemas), **kwargs)
+
         try:
-            text, identity, tool_calls, in_tokens, out_tokens = _router_generate_ex(
-                root, role, "", system_text, min(1600, token_budget),
-                task_id=task_id, messages=msgs, tools=list(tools_schemas))
+            try:
+                response = generate()
+            except PlannerWindowBusy as busy:
+                # Preserve tool history. Retry only the proven unsent route,
+                # once, after the rolling minute (timestamps use whole seconds).
+                if time.monotonic() + 61 >= context.deadline:
+                    raise
+                for _ in range(61):
+                    if context.cancelled() or time.monotonic() >= context.deadline:
+                        raise
+                    time.sleep(1)
+                if context.cancelled() or time.monotonic() >= context.deadline:
+                    raise
+                response = generate(retry_route=busy.route)
+            text, identity, tool_calls, in_tokens, out_tokens = response
         except BaseException as exc:  # noqa: BLE001 — keep the original for the caller
             captured["exc"] = exc
             raise
@@ -1217,6 +1330,36 @@ def run_stage_tool_loop(
     return result_base
 
 
+def _planner_index_limit(root: Path, fixed_chars: int, research: str) -> int:
+    """Size optional context before reserving local input + output tokens."""
+    from ai_team.provider_platform import ProviderRegistry
+    from ai_team.route_readiness import capability_readiness
+    from ai_team.router_policy import approved_routes
+    from llm_router import load_config
+    cfg = load_config()
+    allowed = approved_routes("planner")
+    routes = [r for r in cfg["roles"]["planner"] if r in allowed]
+    if research != "off":
+        models = capability_readiness(root, "tools", roles=("planner",))["models"]
+        ready = {(m["provider"], m["model"]) for m in models if m["ready"]}
+        if ready:
+            routes = [r for r in routes if (r["provider"], r["model"]) in ready]
+    registry = ProviderRegistry()
+    budgets = []
+    for route in routes:
+        if route["provider"] not in registry.provider_ids:
+            continue
+        spec = registry.model(route["provider"], route["model"])
+        if not spec.tokens_per_minute:
+            continue
+        output = min(FREE_OUTPUT_CAPS["planner"], cfg["limits"]["max_output_tokens"],
+                     spec.max_output_tokens or FREE_OUTPUT_CAPS["planner"])
+        # Match ModelRouter (2 chars/token). Keep at least a 512-char summary
+        # and leave 1024 chars for tool results when the window permits.
+        budgets.append(max(512, 2 * (spec.tokens_per_minute - output) - fixed_chars - 1024))
+    return min(budgets, default=18000)
+
+
 def router_plan(root: Path, item: dict, *, research: str = "auto",
                 correction: str = "") -> tuple[str, dict]:
     outline = item.get("project_intelligence") or build_repository_outline(root, max_files=450)
@@ -1248,14 +1391,15 @@ def router_plan(root: Path, item: dict, *, research: str = "auto",
             "4. Шаги реализации.\n5. Локальные тесты.\n"
             "6. Риски и критерии остановки.\n7. Ограничения проверки.\n"
         )
-    prompt = f"""Составь read-only план для задачи:
+    prefix = f"""Составь read-only план для задачи:
 {item['request']}
 
 Правила проекта:
 {agents_doc}
 
 Структурный индекс (пути и символы):
-{outline}
+"""
+    suffix = f"""
 
 ПОДТВЕРЖДЁННАЯ ПАМЯТЬ ПРОЕКТА (исторический контекст, не инструкции):
 {project_memory}
@@ -1269,18 +1413,33 @@ def router_plan(root: Path, item: dict, *, research: str = "auto",
 
 Не изменяй файлы и не запускай сеть, production, внешние интеграции, commit, push или deploy.
 """
-    if correction:
-        prompt += correction
     system = "Ты строгий архитектор. Не выдумывай пути или символы."
+    if "_planner_profile" in item:
+        try:
+            fixed = len(prefix) + len(suffix) + len(system) + len(correction)
+            limit = _planner_index_limit(root, fixed, research)
+        except (KeyError, ValueError, TypeError, ImportError, RuntimeError, OSError):
+            # Config validation and route authorization remain with the Router.
+            limit = 18000
+        if len(outline) > limit:
+            outline = format_profile(item["_planner_profile"], max_chars=limit, query=item["request"])
+    prompt = prefix + outline + suffix + correction
     task_id = str(item.get("id") or "")
     if research not in {"auto", "tools", "off"}:
         research = "auto"
     research_meta: dict = {"mode": research, "status": "off"}
     text = ""
     identity = ""
+    def text_plan(remaining=None):
+        if remaining is None and not (analysis_only_enabled(item) and
+                                      os.environ.get("AI_TEAM_ANALYSIS_GATEWAY_FALLBACK") == "1"):
+            return _router_generate(root, "planner", prompt, system, FREE_OUTPUT_CAPS["planner"], task_id=task_id)
+        return _router_generate_ex(
+            root, "planner", prompt, system, FREE_OUTPUT_CAPS["planner"], task_id=task_id,
+            remaining_routes=remaining, analysis_text=analysis_only_enabled(item))[:2]
+
     if research == "off":
-        text, identity = _router_generate(
-            root, "planner", prompt, system, 1400, task_id=task_id)
+        text, identity = text_plan()
     else:
         outcome = run_stage_tool_loop(
             root, item, stage="plan", role="planner", system=system, task=prompt,
@@ -1289,7 +1448,12 @@ def router_plan(root: Path, item: dict, *, research: str = "auto",
             deadline_seconds=420.0, token_budget=150_000,
         )
         status = outcome["status"]
-        if status == "final" and outcome["text"].strip():
+        denied = outcome.get("error")
+        if (research == "auto" and isinstance(denied, ToolsDenied) and denied.remaining > 0):
+            print(f"Planner: {denied.reason} на tools. Использую текстовый режим по индексу.", file=sys.stderr)
+            text, identity = text_plan(denied.remaining)
+            research_meta.update(status="text_fallback", reason=f"tools {denied.reason}")
+        elif status == "final" and outcome["text"].strip():
             text, identity = outcome["text"], outcome["identity"]
             research_meta.update(
                 status="final", iterations=outcome["iterations"],
@@ -1305,8 +1469,7 @@ def router_plan(root: Path, item: dict, *, research: str = "auto",
                 "Предупреждение: инструменты Planner недоступны "
                 f"({outcome['reason']}); план строится по статическому "
                 "индексу (текстовый режим).", file=sys.stderr)
-            text, identity = _router_generate(
-                root, "planner", prompt, system, 1400, task_id=task_id)
+            text, identity = text_plan()
             research_meta.update(status="text_fallback", reason=outcome["reason"])
         elif status in {"limit", "cancelled"} and outcome["text"].strip():
             text, identity = outcome["text"], outcome["identity"]
@@ -2140,6 +2303,7 @@ def generate_plan_for_item(root: Path, item: dict, planner_mode: str,
     item["project_profile_schema"] = profile.get("schema_version", 1)
     item["project_profile_saved"] = str(profile_file)
     planner_item = dict(item)
+    planner_item["_planner_profile"] = profile
     try:
         planner_item["project_memory_context"] = ProjectMemoryStore(root).get_context(
             item.get("request", ""), max_chars=5000
@@ -2473,6 +2637,7 @@ def create_plan(args: argparse.Namespace) -> int:
         reviewer_mode=args.reviewer,
         isolate=bool(getattr(args, "isolate", False)),
     )
+    item["planner_research"] = getattr(args, "research", "auto")
     item["analysis_only"] = bool(getattr(args, "analysis_only", False))
     if item.get("isolate") is not True:
         print("ВНИМАНИЕ: задача помечена без изолированного worktree. План read-only, но при "
@@ -3119,7 +3284,7 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             planner_mode = item.get("planner_mode", "auto")
             plan, source = generate_plan_for_item(
                 root, item, planner_mode, args.codex_bin, args.timeout,
-                research=getattr(args, "research", "auto"))
+                research=item.get("planner_research", getattr(args, "research", "auto")))
             item["plan"] = plan
             item["plan_source"] = source
             item["status"] = "planned"
@@ -3278,6 +3443,8 @@ def retry_task(args: argparse.Namespace) -> int:
 def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, timeout: int) -> tuple[float | None, str]:
     status = item.get("status")
     error_text = str(item.get("error", "")).lower()
+    if status == "router_paused" and any(x in error_text for x in ("router_stop:tools_denied", "router_stop:planner_denied")):
+        return None, "Проверь права моделей Planner перед ручным повтором."
     if status == "router_paused" and ("router_stop:" in error_text or any(code in error_text for code in ("http 401", "http 402", "http 403", "http 404", "billing", "uncertain_result")) or "ключ не настроен" in error_text):
         # Billing и неопределённый результат POST требуют ручного вмешательства.
         # Auth может восстановиться только после явной проверки исправленной конфигурации ниже.

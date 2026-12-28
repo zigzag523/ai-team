@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -421,12 +422,16 @@ def _read_file(path: Path) -> list[dict[str, Any]]:
 
 def read_errors(
     *, limit: int = 30, provider: str | None = None, model: str | None = None,
-    role: str | None = None, task_id: str | None = None,
+    role: str | None = None, task_id: str | None = None, strict: bool = False,
 ) -> list[dict[str, Any]]:
     path = diagnostics_path()
     try:
+        if strict and path.is_symlink():
+            raise OSError("unsafe router history")
         records = _read_file(path)
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        if strict:
+            raise
         return []
     raw_filters = {
         "provider": (provider, 60),
@@ -479,6 +484,9 @@ def record_error(record: Mapping[str, Any]) -> bool:
             existing = _read_file(path)
             existing.append(safe)
             existing = existing[-MAX_RECORDS:]
+            # Never write a history that the next reader must reject.
+            while len(json.dumps(existing, ensure_ascii=False, separators=(",", ":")).encode()) + 1 > MAX_FILE_BYTES:
+                existing.pop(0)
             descriptor, temporary = tempfile.mkstemp(
                 prefix=".router-errors.", dir=str(path.parent),
             )
@@ -516,12 +524,31 @@ def record_router_error(
     record = normalize_error(
         error, provider=provider, model=model, role=role, task_id=task_id, phase=phase,
     )
-    record_error(record)
+    if not record_error(record):
+        # The journal itself cannot report a failed write. Keep stderr secret-free.
+        try:
+            print("Router: не удалось записать ошибку в router-errors.json.", file=sys.stderr)
+        except (OSError, ValueError):
+            pass
     return record
+
+
+def local_tpm_label(record: Mapping[str, Any]) -> str:
+    if record.get("http_status") is not None:
+        return ""
+    return {
+        "LocalTPMTooLarge": "Локальный TPM: запрос больше минутного лимита",
+        "LocalTPMBusy": "Локальный TPM: минутное окно занято",
+    }.get(record.get("error_type"), "")
 
 
 def format_error(record: Mapping[str, Any]) -> str:
     item = sanitize_record(record)
+    label = local_tpm_label(item)
+    if label:
+        return (f"{item['occurred_at']} {item['provider']}/{item['model']} "
+                f"[{item['error_category']}] {label}. Запрос не отправлен. "
+                f"task={item['task_id']} phase={item['phase']}")
     status = f"HTTP {item['http_status']}" if item["http_status"] is not None else "HTTP —"
     provider = item["provider"] or "unknown-provider"
     model = item["model"] or "unknown-model"

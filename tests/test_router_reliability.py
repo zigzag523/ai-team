@@ -37,7 +37,8 @@ def _http_error(status: int, retry_after: str | None = None) -> urllib.error.HTT
 
 
 class RouterReliabilityTests(unittest.TestCase):
-    def test_auth_and_billing_statuses_are_typed_and_never_fallback(self):
+    @patch("ai_team.router_policy.load_policy", return_value={"router_free_routes": {}})
+    def test_auth_and_billing_stop_without_free_policy(self, _policy):
         cases = (
             (401, RouterAuthError, "auth_required"),
             (403, RouterAuthError, "auth_required"),

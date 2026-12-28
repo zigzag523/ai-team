@@ -29,7 +29,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from ai_team.router_selection import classify_task_complexity, rank_free_routes
 from ai_team.router_policy import confirmed_free_route
 from ai_team.router_errors import (
-    RouterAuthError, RouterBillingError, RouterConfigError,
+    PlannerTokenLimit, RouterAuthError, RouterBillingError, RouterConfigError,
     RouterRateLimitError, RouterTransientError, classify_router_error,
     is_uncertain_router_error,
 )
@@ -43,6 +43,7 @@ from ai_team.provider_platform import (
 )
 from ai_team.router_diagnostics import (
     format_error as format_router_error,
+    local_tpm_label,
     read_errors as read_router_errors,
     record_router_error,
 )
@@ -352,6 +353,10 @@ class ProviderRateLimitExceeded(RuntimeError):
     """A local provider/model RPM or TPM limit has been reached."""
 
 
+class TokensPerMinuteExceeded(ProviderRateLimitExceeded):
+    """The rolling local token window, independent of the request count."""
+
+
 class BudgetLedger:
     """Atomic per-UTC-day request/token reservations; prompts are never logged."""
     def __init__(self, path: Path | None = None):
@@ -424,7 +429,7 @@ class BudgetLedger:
                     for item in recent
                 )
                 if tokens_per_minute and recent_tokens + estimate_tokens > tokens_per_minute:
-                    raise ProviderRateLimitExceeded(
+                    raise TokensPerMinuteExceeded(
                         f"{provider}/{model} достиг локального лимита {tokens_per_minute} токенов в минуту."
                     )
             event = {
@@ -1446,12 +1451,10 @@ class ModelRouter:
         complexity = classify_task_complexity(role, scan_text or prompt, system)
         requested = max_output_tokens if max_output_tokens is not None else limits["max_output_tokens"]
         max_output = cap_output_tokens(role, requested, configured=limits.get("max_output_tokens"))
-        # cap_timeout_seconds был написан, но не подключён: конфиг мог задать
-        # любой таймаут (set-limit ≥1), а MAX_TIMEOUT_SECONDS=60 не применялся.
-        # Ограничение: не выше конфига и никогда выше 60 с.
+        # Keep the configured limit within the role-specific ceiling.
         timeout = cap_timeout_seconds(
             limits["timeout_seconds"] if timeout_seconds is None else timeout_seconds,
-            configured=limits["timeout_seconds"],
+            configured=limits["timeout_seconds"], role=role,
         )
         retry_attempts = limits["retry_attempts"]
         max_fallbacks = limits["max_fallbacks"]
@@ -1571,7 +1574,19 @@ class ModelRouter:
         except Exception:
             route_retry_at = mark_route_failed = mark_route_success = None
             mark_route_network_failed = None
+        local_tpm = None
+        denied = None
         for route_index, route in enumerate(selected_routes):
+            if denied is not None:
+                # Standalone calls do not necessarily have an owner policy.
+                # Require exact free approval for every route after an access or billing denial.
+                from ai_team.router_policy import load_policy
+                try:
+                    approved = load_policy()["router_free_routes"].get(role, [])
+                    if route not in approved or not confirmed_free_route(route["provider"], route["model"]):
+                        continue
+                except (OSError, RuntimeError, ValueError, KeyError):
+                    raise denied from None
             provider, model = route["provider"], route["model"]
             if callable(route_retry_at):
                 try:
@@ -1659,6 +1674,12 @@ class ModelRouter:
                     continue
                 billing = "free"
             route_output = min(max_output, spec.max_output_tokens) if spec and spec.max_output_tokens else max_output
+            # A later tools turn includes earlier tool results. Never truncate
+            # instructions or history. Reduce only the maximum response size.
+            planner_tpm = (spec.tokens_per_minute if spec and role == "planner"
+                           and not allow_paid and billing == "free" else None)
+            if planner_tpm:
+                route_output = min(route_output, max(512, planner_tpm - prompt_estimate))
             estimated_cost = (
                 spec.cost_usd(prompt_estimate, route_output)
                 if spec is not None and billing == "paid" else None
@@ -1677,6 +1698,13 @@ class ModelRouter:
                     )
                 except (CostBudgetExceeded, ProviderRateLimitExceeded) as exc:
                     failures.append(f"{provider}/{model}: {exc}")
+                    if isinstance(exc, TokensPerMinuteExceeded) and planner_tpm:
+                        refusal = PlannerTokenLimit(provider, model, prompt_estimate + route_output,
+                                                    planner_tpm)
+                        if local_tpm is None or not refusal.oversized:
+                            local_tpm = refusal
+                        record_router_error(refusal, provider=provider, model=model,
+                                            role=role, task_id=task_id, phase="local_budget")
                     # Another explicitly approved fallback may fit the budget.
                     break
                 attempts += 1
@@ -1749,6 +1777,13 @@ class ModelRouter:
                     failures.append(f"{provider}: {exc}")
                     last_provider_error = exc
                     classified = classify_router_error(exc)
+                    if (isinstance(classified, (RouterAuthError, RouterBillingError))
+                            and classified.status in {401, 402, 403}
+                            and not allow_paid and billing == "free"
+                            and not is_uncertain_router_error(exc)
+                            and route_index + 1 < len(selected_routes)):
+                        denied = classified
+                        break
                     if isinstance(classified, (RouterAuthError, RouterBillingError)):
                         # Credentials, permissions and billing state require owner
                         # intervention. Stop the complete request immediately: even
@@ -1861,6 +1896,8 @@ class ModelRouter:
                     raise
             if route_index >= max_fallbacks:
                 break
+        if denied is not None and last_provider_error is not None and last_provider_error.status in {401, 402, 403}:
+            raise denied
         if last_provider_error is not None:
             if (
                 last_provider_error.category in {"empty_response", "invalid_response"}
@@ -1875,6 +1912,8 @@ class ModelRouter:
                 raise classified from None
         detail = "; ".join(failures[-6:]) or "нет доступных настроенных провайдеров"
         if attempts == 0:
+            if local_tpm is not None:
+                raise local_tpm
             # Nothing was sent to any provider (only local skips/configuration
             # failures): surface a typed configuration error so callers do not
             # mistake this certain pre-send failure for an uncertain result.
@@ -1957,7 +1996,7 @@ def _normalize_route(role: str, provider: str, model: str) -> dict[str, str]:
     model = model.strip()
     if provider == "gemini" and model.startswith("models/"):
         model = model[len("models/"):]
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}", model):
+    if not re.fullmatch(r"(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}|@(?:cf|hf)/[A-Za-z0-9][A-Za-z0-9._:/-]{0,175})", model):
         raise RuntimeError("Недопустимый ID модели")
     if provider not in PROVIDERS:
         try:
@@ -2296,6 +2335,27 @@ def render_diagnostics(config: dict | None = None, keys: dict[str, str] | None =
             policy_error = type(exc).__name__
     approved = (policy or {}).get("router_free_routes", {}) if isinstance(policy, dict) else {}
     lines = ["Локальная диагностика Router", ""]
+    limits = cfg.get("limits", {})
+    tokens = cap_output_tokens("planner", limits.get("max_output_tokens", 1200))
+    seconds = cap_timeout_seconds(limits.get("timeout_seconds", 60), role="planner")
+    lines.append(f"Planner до ограничений модели: {tokens} токенов, {seconds} с")
+    lines.append("Последние ошибки Planner (сначала новые):")
+    try:
+        recent = read_router_errors(role="planner", limit=5, strict=True)
+    except (OSError, ValueError, TypeError):
+        lines.append("Журнал router-errors.json недоступен или повреждён.")
+    else:
+        if not recent:
+            lines.append("Нет записей Planner в локальном журнале.")
+        for row in recent:
+            if local_tpm_label(row):
+                lines.append(format_router_error(row))
+                continue
+            lines.append(
+                f"{row['occurred_at']} {row['provider']}/{row['model']} "
+                f"task={row['task_id'] or '-'} HTTP {row['http_status'] or '-'} "
+                f"{row['error_category']} finish={row['finish_reason'] or '-'}"
+            )
     if policy_error:
         lines.append(f"AI Team policy недоступна ({policy_error}); маршруты заблокированы.")
     elif policy_missing:
@@ -2361,7 +2421,18 @@ def render_diagnostics(config: dict | None = None, keys: dict[str, str] | None =
             if cooldown_note:
                 lines.append(f"  не готов{cooldown_note}: {provider}/{route['model']}")
             elif key in available:
-                lines.append(f"  готов: {provider}/{route['model']}")
+                note = ""
+                if role == "planner":
+                    note = " (только текст)"
+                    if provider not in PROVIDERS and registry:
+                        try:
+                            spec = registry.model(provider, route["model"])
+                            if {"chat", "tools"} <= spec.capabilities and registry.supports_request_capabilities(provider, {"tools"}):
+                                note = " (tools по каталогу)"
+                        except ProviderPlatformError:
+                            lines.append(f"  модель недоступна: {provider}/{route['model']}")
+                            continue
+                lines.append(f"  готов: {provider}/{route['model']}{note}")
             else:
                 lines.append(f"  нет ключа ({key or 'api_key_env не указан'}): "
                              f"{provider}/{route['model']}")
@@ -2552,6 +2623,18 @@ def main() -> int:
     ask.add_argument("--require-capability", action="append", default=[], choices=("chat", "streaming", "structured_output", "tools", "vision", "json_mode", "reasoning", "fast"))
     ask.add_argument("--project-id")
     ask.add_argument("--task-id")
+    from ai_team.provider_presets import PRESETS
+    preset = sub.add_parser("setup-provider", help="подключить модель из профиля без сетевых запросов")
+    preset.add_argument("provider", choices=PRESETS)
+    preset.add_argument("--model", required=True)
+    preset.add_argument("--role", choices=ROLES)
+    preset.add_argument("--tools", action="store_true")
+    preset.add_argument("--save-key", action="store_true")
+    preset.add_argument("--account-id")
+    billing = preset.add_mutually_exclusive_group(required=True)
+    billing.add_argument("--confirm-free", action="store_true")
+    billing.add_argument("--allow-paid", action="store_true")
+
     add_provider = sub.add_parser("add-provider", help="зарегистрировать новый API-провайдер")
     add_provider.add_argument("--id", required=True)
     add_provider.add_argument("--label", required=True)
@@ -2659,6 +2742,16 @@ def main() -> int:
             print(f"{model.provider}/{model.model_id} — {model.display_name}; protocol={model.protocol}; capabilities={caps}; context={context}; max_output={output}; {api_limits}; {prices}; state={model.connection_state}")
         if not listed:
             print("В каталоге пока нет моделей.")
+        return 0
+    if args.cmd == "setup-provider":
+        from ai_team.provider_presets import setup
+        key = setup(args, ProviderRegistry())
+        if args.role:
+            from ai_team.router_policy import allow_route
+            allow_route(args.role, args.provider, args.model)
+            set_primary_route(args.role, args.provider, args.model)
+        print(f"{args.provider}/{args.model}: профиль настроен, переменная {key}. "
+              "Доступ к API не проверялся.")
         return 0
     if args.cmd == "add-provider":
         registry = ProviderRegistry(keys=available_keys())
