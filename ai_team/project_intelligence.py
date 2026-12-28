@@ -682,15 +682,34 @@ _NEGATION_GAP = (
     rf"(?:(?:{_NEGATION_GAP_WORDS})\s+)*(?:(?:{_NEGATION_GAP_DETERMINERS})\s+)*"
 )
 
+# Negation AFTER the keyword: "потери данных нет", "data loss does not
+# occur". The gap may contain only function words/genitives ("и данных",
+# "ь") before the negation, so an affirmed defect with a later negation
+# ("потери возможны, но не критичны") stays critical.
+_POST_NEG_NOUN_GAP = (
+    r"(?:(?:и|а|в|тех|этих|этого|эти|это|данных|данные|data|the|a|an|ь|ей)\s+){0,4}"
+)
+_POST_NEGATION = re.compile(
+    rf"^\s*{_POST_NEG_NOUN_GAP}"
+    r"(?:"
+    r"нет\b"
+    r"|не\s+(?:имеет|имеется|было|будет|существует|означает|является|"
+    r"получится|возникает|происходит|допускается)\b"
+    r"|(?:is|are|was|were|be|been|being|does|do|did|can|could|will|would)\s+not\b(?!\s+(?:the\s+)?(?:only|sole)\b)"
+    r")",
+    re.I,
+)
+
 
 def _has_unnegated(text: str, patterns: tuple[str, ...]) -> bool:
-    """True if a pattern matches without a negation in front of it.
+    """True if a pattern matches without a negation before or after it.
 
     Doc lines say things like "review не блокирует мерж", "режим не сломан",
-    "this is not a blocker" or "не является блокером"; a negated keyword
-    describes an absence, not a blocker or a defect, so it must not raise the
-    severity. The negation may be separated from the keyword by a copula/modal,
-    a determiner or an adverb, but not by a content word.
+    "this is not a blocker", "не является блокером" or "потери данных нет";
+    a negated keyword describes an absence, not a blocker or a defect, so it
+    must not raise the severity. The negation may be separated from the
+    keyword by a copula/modal, a determiner or an adverb, but not by a
+    content word.
     """
     for pattern in patterns:
         for match in re.finditer(pattern, text):
@@ -700,6 +719,9 @@ def _has_unnegated(text: str, patterns: tuple[str, ...]) -> bool:
                 window,
                 re.I,
             ):
+                continue
+            after = text[match.end():match.end() + 40]
+            if _POST_NEGATION.match(after):
                 continue
             return True
     return False
