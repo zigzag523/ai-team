@@ -712,7 +712,7 @@ def _classify_warning_text(
     critical_defect = _has_unnegated(
         lower,
         (
-            r"\bcritical\b", r"\bкритич", r"\bblocker", r"\bблокер\b",
+            r"\bcritical\b", r"\bкритич", r"\bblocker", r"\bблокер",
             r"\bdata\s+loss", r"\bпотер", r"\bvulnerab", r"\bуязвим",
             r"\bbroken\b", r"\bсломан",
         ),

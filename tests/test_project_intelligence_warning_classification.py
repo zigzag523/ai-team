@@ -40,6 +40,9 @@ def test_real_blocker_still_critical_defect():
     for text in (
         "a blocker in the deploy path",
         "это блокер в пайплайне",
+        "Один из блокеров остался открытым",
+        "Блокеры списка: два",
+        "two blockers in the deploy path",
         "risk of data loss on rollback",
         "the build is broken",
         "critical: the index is corrupted",
@@ -47,6 +50,13 @@ def test_real_blocker_still_critical_defect():
         kind, _severity, critical = _kind(text)
         assert kind == "critical_defect", text
         assert critical is True, text
+
+
+def test_blocker_plural_stem_does_not_match_lock():
+    # "блокер" as a stem must not match "блокировка/блокирует" (lock).
+    kind, _severity, critical = _kind("под той же блокировкой задачи")
+    assert kind != "critical_defect"
+    assert critical is False
 
 
 RUSSIAN_HARD_RULES = [
