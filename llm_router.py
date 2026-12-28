@@ -676,6 +676,29 @@ def _safe_rate_limit_map(value) -> dict:
     return cleaned
 
 
+class NoEligibleRouteError(RuntimeError):
+    """Every configured route was locally ineligible; nothing was sent."""
+
+
+class RouteRejectedError(RuntimeError):
+    """Certain, non-retryable provider rejection on a single-route call.
+
+    A RuntimeError subclass (backward compatible) carrying the safe route
+    metadata (provider/status/category/finish_reason) so an orchestrator can
+    advance to the next approved free route instead of aborting the request.
+    """
+
+    def __init__(self, message: str, *, provider: str | None = None,
+                 status: int | None = None, category: str | None = None,
+                 finish_reason: str | None = None) -> None:
+        super().__init__(message)
+        self.provider = provider if isinstance(provider, str) else None
+        self.status = status if isinstance(status, int) and not isinstance(status, bool) else None
+        self.category = category if isinstance(category, str) else None
+        self.finish_reason = finish_reason if isinstance(finish_reason, str) else None
+        self.uncertain_result = False
+
+
 @dataclass
 class ProviderError(Exception):
     provider: str
@@ -1540,7 +1563,7 @@ class ModelRouter:
                 rejection_reasons.append(f"{provider}/{model}: {str(exc)[:160]}")
         if not filtered:
             detail = "; ".join(rejection_reasons[-5:])
-            raise RuntimeError(
+            raise NoEligibleRouteError(
                 f"Для роли {role} нет совместимых доступных маршрутов. "
                 + (detail if detail else "Настрой провайдеров, модели и fallback.")
             )
@@ -1551,7 +1574,8 @@ class ModelRouter:
         else:
             routes = filtered
         if not routes:
-            raise RuntimeError(f"Для роли {role} нет разрешённых маршрутов с нужными возможностями.")
+            raise NoEligibleRouteError(
+                f"Для роли {role} нет разрешённых маршрутов с нужными возможностями.")
         selected_routes = routes[:max_fallbacks + 1]
         # Cross-provider reliability: within the configured fallback budget,
         # keep a direct Gemini route reachable whenever one was eligible.
@@ -1915,6 +1939,21 @@ class ModelRouter:
             classified = classify_router_error(last_provider_error)
             if isinstance(classified, (RouterRateLimitError, RouterTransientError)):
                 raise classified from None
+            if (
+                not is_uncertain_router_error(last_provider_error)
+                and getattr(last_provider_error, "status", None) is not None
+            ):
+                # Certain, non-retryable provider rejection (HTTP 400/404/413/
+                # 422/...): keep the safe route metadata on a RuntimeError
+                # subclass so the orchestrator can advance to the next approved
+                # free route instead of treating it as an opaque internal error.
+                raise RouteRejectedError(
+                    "Все маршруты исчерпаны: " + "; ".join(failures[-6:]),
+                    provider=getattr(last_provider_error, "provider", None),
+                    status=getattr(last_provider_error, "status", None),
+                    category=getattr(last_provider_error, "category", None),
+                    finish_reason=getattr(last_provider_error, "finish_reason", None),
+                ) from None
         detail = "; ".join(failures[-6:]) or "нет доступных настроенных провайдеров"
         if attempts == 0:
             if local_tpm is not None:

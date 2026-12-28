@@ -70,6 +70,27 @@ READ_ONLY_FILES_SENTINEL = "Нет файлов для изменения (read-
 # Status-free "no content produced" completions: safe to retry / fall through
 # across approved free routes (no response payload can be lost).
 _NO_CONTENT_CATEGORIES = frozenset({"empty_response", "invalid_response", "missing_choices"})
+
+
+def _certain_free_route_rejection(exc: BaseException, classified: Any) -> bool:
+    """True when one approved free route rejected the call without a result.
+
+    Covers a definite HTTP 4xx client rejection other than 401/402/403/408/
+    409/425/429 (e.g. 400 invalid_request, 404 model not found, 413, 422) and a
+    locally ineligible route (NoEligibleRouteError: disabled model/provider or
+    missing capability — nothing was sent). Such outcomes are certain and carry
+    no remote completion, so the next approved free route may be tried.
+    """
+    if classified is not None:
+        return False
+    if getattr(exc, "uncertain_result", False) is True:
+        return False
+    if isinstance(exc, RuntimeError) and exc.__class__.__name__ == "NoEligibleRouteError":
+        return True
+    status = getattr(exc, "status", None)
+    if isinstance(status, bool) or not isinstance(status, int):
+        return False
+    return 400 <= status < 500 and status not in {401, 402, 403, 408, 409, 425, 429}
 SAFE_REVIEW_SUFFIXES = {".py", ".md", ".toml", ".txt", ".json", ".yaml", ".yml", ".js", ".html", ".css", ".sql"}
 SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
@@ -964,6 +985,20 @@ def _router_generate_ex(
                         and os.environ.get("AI_TEAM_ANALYSIS_GATEWAY_FALLBACK") == "1"):
                     gateway_retry = True
                     emit_router_event("router.fallback", "Неопределённый ответ шлюза, один резервный запрос")
+                    continue
+                if not allow_paid and _certain_free_route_rejection(exc, classified):
+                    # Definite client rejection (400/404/413/422/...) or a
+                    # locally ineligible route: no result to lose, advance to
+                    # the next approved free route (same behaviour as
+                    # ModelRouter.generate over a multi-route list).
+                    status_label = getattr(exc, "status", None)
+                    label = (f"HTTP {status_label}" if isinstance(status_label, int)
+                             else exc.__class__.__name__)
+                    failures.append(f"{route['provider']}/{route['model']}: {label}")
+                    emit_router_event(
+                        "router.fallback", label, attempts=attempts,
+                        diagnostic=failure_diagnostics[-1] if failure_diagnostics else {},
+                    )
                     continue
                 if is_uncertain_router_error(exc) or bool(
                     getattr(classified, "uncertain_result", False) is True
