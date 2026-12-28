@@ -141,6 +141,55 @@ cd /путь/к/ai-team
 
 ## Настройка LLM Router
 
+### Подключение моделей через Termux
+
+Команда `setup-provider` работает локально. Выбирайте только модели с API
+Chat Completions. Проверьте точный ID, тариф и возможности в своём аккаунте.
+Флаг `--confirm-free` отмечает профиль провайдера бесплатным и требует
+проверки владельцем. Используйте отдельный ключ без платного перерасхода.
+`--role planner` добавляет пару в разрешённый список и ставит её первой.
+`--tools` указывайте лишь при поддержке вызовов функций. Ключ вводится
+скрыто в Termux, хранится в конфигурации AI Team вне Git. Уже сохранённый
+ключ не заменяется. При добавлении следующей модели опустите `--save-key`.
+
+Примеры выполняются по одному из каталога AI Team. Замените ID при необходимости.
+
+```sh
+sh scripts/ai-team-router setup-provider opencode --model flint-v1.1-free --confirm-free --role planner --save-key
+sh scripts/ai-team-router setup-provider mistral --model mistral-small-latest --tools --confirm-free --role planner --save-key
+sh scripts/ai-team-router setup-provider cloudflare --account-id ACCOUNT_ID --model @cf/meta/llama-3.1-8b-instruct --confirm-free --role planner --save-key
+```
+
+[OpenCode Console](https://opencode.ai/docs/zen/) использует OPENCODE_API_KEY,
+[Mistral](https://docs.mistral.ai/) — MISTRAL_API_KEY,
+[Workers AI](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/)
+— CLOUDFLARE_API_TOKEN и 32-значный Account ID. Для OpenCode выбирайте ID
+с окончанием `-free` и именно методом `/chat/completions`.
+
+[Tooken Club](https://tooken.club/guides/api/) использует TOOKENCLUB_API_KEY.
+Только для явной регистрации платного профиля выполните
+`sh scripts/ai-team-router setup-provider tookenclub --model MODEL_ID --allow-paid --save-key`.
+Это не назначает роль и не вызывает модель. Для ручных платных запросов
+по-прежнему нужны маршрут, разрешение роли и явное согласие на каждый вызов.
+В автоматический Planner платные модели не попадают.
+
+Проверьте `sh scripts/ai-team-router diagnose`, перезапустите сервис.
+В Telegram отправьте одну команду и затем отдельным сообщением текст задачи.
+
+- `/new` или `/new auto` — сначала инструменты. После однозначных 403 на
+  первом шаге доступен переход к тексту в пределах max_fallbacks.
+  Отклонённая пара исключается минимум на пять минут.
+- `/new tools` — инструменты обязательны.
+- `/new text` — план по индексу.
+- `/new analysis` — только текстовый отчёт без реализации.
+
+По умолчанию неопределённый результат останавливает запрос. Только для
+текстового анализа без реализации можно явно задать
+`AI_TEAM_ANALYSIS_GATEWAY_FALLBACK=1` в окружении процесса перед запуском
+или в локальном .env AI Team. Тогда при HTTP 502/503/504 возможен один
+запрос к следующей разрешённой бесплатной модели. Первый запрос мог
+выполниться и потратить квоту. Тайм-ауты без HTTP-кода не повторяются.
+
 Planner использует до 4000 выходных токенов и до 180 секунд на запрос.
 При стандартных настройках действуют 1200 токенов и 60 секунд. Меньшие
 лимиты конфигурации и модели сохраняются. Для проверки запусти
