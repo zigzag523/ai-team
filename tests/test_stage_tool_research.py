@@ -455,5 +455,99 @@ class StageToolResearchTests(unittest.TestCase):
             self.assertIn("execution_research", str(ctx2.exception))
 
 
+class PlannerTpmTests(unittest.TestCase):
+    def setUp(self):
+        import llm_router
+        self.router = llm_router
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.enterContext(patch.dict(os.environ, {
+            "XDG_CONFIG_HOME": str(self.root), "XDG_STATE_HOME": str(self.root),
+        }))
+        _configure_tools_route(self.root)
+        ProviderRegistry().update_model("fakellm", "fake-tools-1", tokens_per_minute=8000)
+        cfg = llm_router.default_config()
+        cfg["roles"]["planner"] = [{"provider": "fakellm", "model": "fake-tools-1"}]
+        cfg["limits"].update(max_output_tokens=4000, timeout_seconds=180)
+        llm_router.save_config(cfg)
+        self.item = {"id": "0123456789", "request": "Describe this project."}
+
+    def test_index_fits_and_second_turn_survives_full_window(self):
+        from ai_team.router_diagnostics import read_errors
+        (self.root / "AGENTS.md").write_text("Keep these instructions.")
+        self.item.update(project_intelligence="x" * 18000, _planner_profile={})
+        def expire_window(seconds):
+            self.assertEqual(seconds, 1)
+            path = self.router.usage_path()
+            data = json.loads(path.read_text())
+            for day in data.values():
+                for event in day["events"]:
+                    event["at"] = "2000-01-01T00:00:00+00:00"
+            path.write_text(json.dumps(data))
+
+        with patch.object(team, "format_profile", side_effect=lambda profile, max_chars, query: "z"*max_chars), \
+                patch.object(self.router.ModelRouter, "_call", side_effect=[
+                    ("", 3400, 100, 3500, ({"id":"a","name":"repo_list_dir","arguments":{}},)),
+                    (GOOD_PLAN, 3700, 100, 3800, ()),
+                ]) as send, patch.object(team.time, "sleep", side_effect=expire_window) as wait:
+            plan, meta = team.router_plan(self.root, self.item)
+        self.assertIn(GOOD_PLAN, plan)
+        self.assertEqual(meta["calls"], 1)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(wait.call_count, 61)
+        self.assertEqual(read_errors(task_id=self.item["id"])[0]["error_type"], "LocalTPMBusy")
+        for call in send.call_args_list:
+            text = "\n".join(m["content"] or "" for m in call.kwargs["messages"])
+            self.assertIn("Keep these instructions.", text)
+            self.assertIn(self.item["request"], text)
+            self.assertLessEqual((len(text)+len(call.args[3])+1)//2 + call.args[4], 8000)
+
+    def test_impossible_input_does_not_wait_or_send(self):
+        from ai_team.router_diagnostics import read_errors
+        self.item["request"] = "a " * 9000
+        with patch.object(self.router.ModelRouter, "_call") as send, patch.object(team.time, "sleep") as wait:
+            with self.assertRaisesRegex(RuntimeError, "не помещается"):
+                team.router_plan(self.root, self.item)
+        send.assert_not_called()
+        wait.assert_not_called()
+        row = read_errors(task_id=self.item["id"])[0]
+        self.assertEqual(row["phase"], "local_budget")
+        self.assertEqual(row["error_type"], "LocalTPMTooLarge")
+        self.assertEqual(row["error_category"], "rate_limit")
+        self.assertIsNone(row["http_status"])
+        from ai_team.router_diagnostics import format_error
+        self.assertIn("запрос больше минутного лимита", format_error(row))
+
+    def test_busy_first_route_falls_through_before_waiting(self):
+        from ai_team.router_diagnostics import read_errors
+        registry = ProviderRegistry()
+        registry.add_model("fakellm", "second", capabilities=("chat", "tools"))
+        cfg = self.router.load_config()
+        cfg["roles"]["planner"].append({"provider": "fakellm", "model": "second"})
+        self.router.save_config(cfg)
+        policy = self.root / "ai-team" / "ai-team-policy.json"
+        policy.write_text(json.dumps({"schema_version": 1, "router_free_routes": cfg["roles"]}))
+        ledger = self.router.BudgetLedger()
+        ticket = ledger.reserve(7900, cfg["limits"], provider="fakellm", model="fake-tools-1",
+                                catalog_provider=True)
+        ledger.settle(ticket, 7900, "success")
+        with patch.object(self.router.ModelRouter, "_call",
+                          return_value=(GOOD_PLAN, 10, 10, 20, ())) as send, \
+                patch.object(team.time, "sleep") as wait:
+            plan, _ = team.router_plan(self.root, self.item)
+        self.assertIn(GOOD_PLAN, plan)
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(send.call_args.args[1], "second")
+        wait.assert_not_called()
+        self.assertEqual(read_errors(task_id=self.item["id"])[0]["error_type"], "LocalTPMBusy")
+
+    def test_response_cap_respects_remaining_space(self):
+        with patch.object(self.router.ModelRouter, "_call",
+                          return_value=(GOOD_PLAN, 6000, 10, 6010, ())) as send:
+            self.router.ModelRouter().generate("planner", "a " * 6000, max_output_tokens=4000)
+        self.assertEqual(send.call_args.args[4], 2000)
+
+
 if __name__ == "__main__":
     unittest.main()

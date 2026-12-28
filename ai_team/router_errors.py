@@ -172,6 +172,22 @@ class RouterConfigError(RouterSafetyError, RouterPolicyError):
     code = "router_configuration"
 
 
+class PlannerTokenLimit(RouterConfigError):
+    """A local ledger refusal, before any attempt on this route."""
+    category = "rate_limit"
+    not_sent = True
+    code = "planner_local_tpm"
+
+    def __init__(self, provider, model, estimate, limit):
+        self.oversized = estimate > limit
+        reason = "запрос не помещается" if self.oversized else "окно занято"
+        super().__init__(
+            f"Локальный TPM: {reason}, нужно {estimate}, лимит {limit} токенов/мин.",
+            provider=provider, model=model,
+            error_type="LocalTPMTooLarge" if self.oversized else "LocalTPMBusy",
+        )
+
+
 class RouterAuthError(RouterSafetyError):
     """Authentication or permission failure; never retry until owner intervention."""
 
