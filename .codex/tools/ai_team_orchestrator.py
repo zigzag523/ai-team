@@ -1932,6 +1932,51 @@ def _tester_route_candidates(root: Path) -> list[dict]:
         return []
 
 
+def _reviewer_route_candidates(root: Path) -> list[dict]:
+    """Approved free reviewer routes that can run tools (fallback targets).
+
+    Empty when policy/readiness is unavailable; callers then keep the
+    single-attempt behavior instead of downgrading the stage.
+    """
+    try:
+        from ai_team.router_policy import approved_routes
+        from ai_team.route_readiness import capability_readiness
+
+        readiness = capability_readiness(root, "tools", roles=("reviewer",))
+        if readiness.get("verdict") != "READY":
+            return []
+        ready = {(m.get("provider"), m.get("model"))
+                 for m in readiness.get("models", []) if m.get("ready")}
+        return [r for r in approved_routes("reviewer")
+                if (r.get("provider"), r.get("model")) in ready]
+    except Exception:  # noqa: BLE001 — diagnostics never change the stage
+        return []
+
+
+def _reviewer_route_fallbacks(root: Path) -> list[dict]:
+    """Approved free reviewer tools-routes to try after the default route.
+
+    The default attempt is the first approved free route. When that route is
+    itself tools-capable it must not be repeated as a fallback; when the
+    default is text-only (or otherwise not a candidate), every tools-capable
+    approved route is a distinct fallback.
+    """
+    candidates = _reviewer_route_candidates(root)
+    if not candidates:
+        return []
+    try:
+        from ai_team.router_policy import approved_routes
+        approved = approved_routes("reviewer")
+    except Exception:  # noqa: BLE001 — diagnostics never change the stage
+        return candidates
+    if not approved:
+        return candidates
+    default_pair = (approved[0].get("provider"), approved[0].get("model"))
+    if any((r.get("provider"), r.get("model")) == default_pair for r in candidates):
+        return candidates[1:]
+    return candidates
+
+
 def run_tester_stage(root: Path, item: dict, workspace_root: Path) -> dict:
     """A1: independent Tester via the Tool Runtime (read-only + checks).
 
@@ -2114,42 +2159,77 @@ DIFF:
     from ai_team.tool_sets import policy_for_role
     loop_item = dict(item)
     loop_item["workspace_root"] = str(root)
-    outcome = run_stage_tool_loop(
-        runtime_root or root, loop_item, stage="review", role="reviewer",
-        system=system, task=prompt, strict_tools=False,
-        max_iterations=6, max_tool_calls=12,
-        deadline_seconds=480.0, token_budget=140_000,
-        policy=policy_for_role("reviewer", Path(root)),
-    )
-    if outcome["status"] == "final" and str(outcome.get("text") or "").strip():
-        tools_used = ", ".join(outcome.get("tools_used") or []) or "—"
-        return (
+    # An answer without a single unambiguous verdict is a route-level failure
+    # (#271): try the next approved free tool-capable reviewer route before
+    # the pipeline turns it into review_incomplete. limit/cancelled are
+    # stage-level outcomes and are not retried; the single-route behavior
+    # (including the text-only fallback) is unchanged.
+    pins = [None] + _reviewer_route_fallbacks(root)
+    fallback_text = None
+    for index, pin in enumerate(pins):
+        outcome = run_stage_tool_loop(
+            runtime_root or root, loop_item, stage="review", role="reviewer",
+            system=system, task=prompt, strict_tools=False,
+            max_iterations=6, max_tool_calls=12,
+            deadline_seconds=480.0, token_budget=140_000,
+            policy=policy_for_role("reviewer", Path(root)),
+            route_pin=pin,
+        )
+        status = outcome["status"]
+        text = str(outcome.get("text") or "")
+        if index == 0 and status == "unavailable":
+            print(
+                "Предупреждение: инструменты Reviewer недоступны "
+                f"({outcome.get('reason', '')}); используется текстовый ревьюер.",
+                file=sys.stderr,
+            )
+            text_only, identity = _router_generate(
+                root, "reviewer", prompt, system, 900, task_id=task_id,
+            )
+            return f"Ревьюер: Router ({identity}); проверены пути: {len(current_paths)}\n\n{text_only}"
+        if status == "error":
+            original = outcome.get("error")
+            if isinstance(original, RouterPausedError):
+                raise original
+            if index == 0:
+                raise original
+            # A later pinned route failed: try the next one.
+            continue
+        if status == "unavailable":
+            # A later route lacks the tools capability: try the next one.
+            continue
+        if status == "final" and parse_review_verdict(text) is not None:
+            tools_used = ", ".join(outcome.get("tools_used") or []) or "—"
+            return (
+                f"Ревьюер: Router ({outcome.get('identity') or 'unknown'}); "
+                f"проверены пути: {len(current_paths)}; инструменты: {tools_used}\n\n"
+                f"{text[:24000]}"
+            )
+        if status != "final":
+            if text.strip():
+                return (
+                    f"Ревьюер: Router ({outcome.get('identity') or 'unknown'}); "
+                    f"проверены пути: {len(current_paths)} (неполный цикл: "
+                    f"{outcome.get('reason') or outcome['status']})\n\n"
+                    f"{text[:24000]}"
+                )
+            raise RuntimeError(
+                f"Инструментальное ревью не завершилось: "
+                f"{outcome.get('reason') or outcome['status']}"
+            )
+        # Final answer without a usable verdict: keep it as the last resort
+        # and try the next route.
+        fallback_text = (
             f"Ревьюер: Router ({outcome.get('identity') or 'unknown'}); "
-            f"проверены пути: {len(current_paths)}; инструменты: {tools_used}\n\n"
-            f"{str(outcome['text'])[:24000]}"
+            f"проверены пути: {len(current_paths)}; инструменты: "
+            f"{', '.join(outcome.get('tools_used') or []) or '—'}\n\n"
+            f"{text[:24000]}"
         )
-    if outcome["status"] == "unavailable":
-        print(
-            "Предупреждение: инструменты Reviewer недоступны "
-            f"({outcome.get('reason', '')}); используется текстовый ревьюер.",
-            file=sys.stderr,
-        )
-        text, identity = _router_generate(
-            root, "reviewer", prompt, system, 900, task_id=task_id,
-        )
-        return f"Ревьюер: Router ({identity}); проверены пути: {len(current_paths)}\n\n{text}"
-    if outcome.get("error") is not None:
-        raise outcome["error"]
-    if str(outcome.get("text") or "").strip():
-        return (
-            f"Ревьюер: Router ({outcome.get('identity') or 'unknown'}); "
-            f"проверены пути: {len(current_paths)} (неполный цикл: "
-            f"{outcome.get('reason') or outcome['status']})\n\n"
-            f"{str(outcome['text'])[:24000]}"
-        )
+    if fallback_text is not None:
+        return fallback_text
     raise RuntimeError(
-        f"Инструментальное ревью не завершилось: "
-        f"{outcome.get('reason') or outcome['status']}"
+        "Инструментальное ревью не завершилось: ни один маршрут не дал "
+        "единственного вердикта."
     )
 
 
