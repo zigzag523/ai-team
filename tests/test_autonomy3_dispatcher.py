@@ -31,6 +31,37 @@ TEAM_ROOT = Path(__file__).resolve().parents[1]
 ORCHESTRATOR = TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py"
 
 
+def _spawn_owned_lease(root, task_id, holder):
+    """Spawn-owned lease whose parent and runner are *holder* (own session)."""
+    start = sup.pid_identity(holder.pid)
+    pgid = os.getpgid(holder.pid)
+    return leases_mod.acquire_lease(
+        root, task_id, stage="execute",
+        pid=holder.pid, identity=start,
+        runner_pid=holder.pid, runner_starttime=start, runner_pgid=pgid,
+        owner="spawn",
+    )
+
+
+def _dead_runner_lease(root, task_id):
+    """Spawn-owned lease for a dead runner in a clean process group (orphan)."""
+    holder = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    start = sup.pid_identity(holder.pid)
+    pgid = os.getpgid(holder.pid)
+    holder.kill()
+    holder.wait(timeout=5)
+    return leases_mod.acquire_lease(
+        root, task_id, stage="execute",
+        pid=holder.pid, identity=start,
+        runner_pid=holder.pid, runner_starttime=start, runner_pgid=pgid,
+        owner="spawn",
+    )
+
+
 def load_orchestrator():
     spec = importlib.util.spec_from_file_location(
         "ai_team_orchestrator_autonomy3", ORCHESTRATOR)
@@ -275,10 +306,7 @@ class Scenario14LeaseTests(DispatcherFixture):
     def test_scenario14_stale_lease_is_reclaimed_safely(self):
         item = self.create_task("interrupted", interrupted_stage="plan",
                                 recovery_paths=[], recovery_hashes={})
-        dead = subprocess.Popen(["true"])
-        dead.wait(timeout=5)
-        leases_mod.acquire_lease(self.root, item["id"], stage="execute",
-                                 pid=dead.pid)
+        _dead_runner_lease(self.root, item["id"])
         self.assertTrue(Path(leases_mod.lease_path(self.root, item["id"])).exists())
         reclaimed = leases_mod.reclaim_stale_leases(self.root)
         self.assertEqual([lease["task_id"] for lease in reclaimed], [item["id"]])
@@ -290,10 +318,10 @@ class Scenario14LeaseTests(DispatcherFixture):
     def test_scenario14_live_foreign_lease_blocks_double_execution(self):
         item = self.create_task("interrupted", interrupted_stage="plan",
                                 recovery_paths=[], recovery_hashes={})
-        holder = subprocess.Popen(["sleep", "60"])
+        holder = subprocess.Popen(["sleep", "60"], start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: (holder.kill(), holder.wait(timeout=5)))
-        leases_mod.acquire_lease(self.root, item["id"], stage="execute",
-                                 pid=holder.pid)
+        _spawn_owned_lease(self.root, item["id"], holder)
         # Alive owner → never reclaimed, never overtaken.
         self.assertEqual(leases_mod.reclaim_stale_leases(self.root), [])
         result = self.dispatcher.step()
@@ -707,9 +735,7 @@ class OrphanedWorkerTests(DispatcherFixture):
     def test_restarted_dispatcher_reclaims_orphan_lease_before_work(self):
         item = self.create_task("interrupted", interrupted_stage="plan",
                                 recovery_paths=[], recovery_hashes={})
-        dead = subprocess.Popen(["true"])
-        dead.wait(timeout=5)
-        leases_mod.acquire_lease(self.root, item["id"], pid=dead.pid)
+        _dead_runner_lease(self.root, item["id"])
         # Simulates run() startup: reclaim then dispatch.
         reclaimed = leases_mod.reclaim_stale_leases(self.root)
         self.assertEqual(len(reclaimed), 1)
