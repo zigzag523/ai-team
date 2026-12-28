@@ -1209,6 +1209,43 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def cmd_check_supervisor(args: argparse.Namespace) -> int:
+    """`check-supervisor` — та же офлайн-диагностика, что и `doctor`."""
+    return cmd_doctor(args)
+
+
+def cmd_check_dispatcher(args: argparse.Namespace) -> int:
+    """`check-dispatcher` — офлайн-диагностика Dispatcher и leases."""
+    # Локальный импорт: dispatcher не зависит от supervisor, но подтягивать
+    # его на каждый запуск doctor не нужно.
+    from ai_team.dispatcher import _cmd_check as dispatcher_check  # noqa: E402
+
+    return dispatcher_check(args)
+
+
+def cmd_recover(args: argparse.Namespace) -> int:
+    """`recover` — отметить осиротевшие/прерванные задачи.
+
+    Делегирует проверенной реализации оркестратора (`reconcile_task_workers`):
+    логика восстановления не дублируется, файлы проекта не изменяются.
+    """
+    root = Path(args.root).expanduser().resolve()
+    if not _require_project_root(root, "scripts/ai-team-service recover"):
+        return 2
+    orchestrator = _TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py"
+    if not orchestrator.is_file():
+        print(f"Оркестратор не найден: {orchestrator}", file=sys.stderr)
+        return 2
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(_TEAM_ROOT) + (os.pathsep + existing if existing else "")
+    result = subprocess.run(
+        [sys.executable, str(orchestrator), "--root", str(root), "recover"],
+        check=False, env=env,
+    )
+    return int(result.returncode)
+
+
 def _accept_root_after_subcommand(parser: argparse.ArgumentParser) -> None:
     """Allow `supervisor status --root X` (and the service-manager's
     `--project-root X`, used by Termux:Boot scripts and the Telegram
@@ -1246,6 +1283,21 @@ def build_parser() -> argparse.ArgumentParser:
     doctor = sub.add_parser("doctor", help="диагностика Supervisor/Dispatcher/восстановления")
     _accept_root_after_subcommand(doctor)
     doctor.set_defaults(func=cmd_doctor)
+
+    check_supervisor = sub.add_parser(
+        "check-supervisor", help="диагностика Supervisor (то же, что doctor)")
+    _accept_root_after_subcommand(check_supervisor)
+    check_supervisor.set_defaults(func=cmd_check_supervisor)
+
+    check_dispatcher = sub.add_parser(
+        "check-dispatcher", help="диагностика Dispatcher и leases (без запуска задач)")
+    _accept_root_after_subcommand(check_dispatcher)
+    check_dispatcher.set_defaults(func=cmd_check_dispatcher)
+
+    recover = sub.add_parser(
+        "recover", help="отметить осиротевшие/прерванные задачи (файлы проекта не меняются)")
+    _accept_root_after_subcommand(recover)
+    recover.set_defaults(func=cmd_recover)
 
     logs = sub.add_parser("logs", help="показать логи")
     _accept_root_after_subcommand(logs)

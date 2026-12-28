@@ -39,6 +39,7 @@ from ai_team.supervision import (  # noqa: E402
     TASK_ATTENTION_STATUSES,
     DuplicateInstanceError,
     SupervisionError,
+    SupervisorStateStore,
     collect_autonomy_status,
     iso_from_ts,
     release_lock,
@@ -997,8 +998,20 @@ def _cmd_check(args: argparse.Namespace) -> int:
         checks.append(("Leases", False, type(exc).__name__))
     record = collect_autonomy_status(root).get("components", {}).get("dispatcher", {})
     age = record.get("heartbeat_age_seconds")
-    checks.append(("Heartbeat диспетчера", record.get("alive", False),
-                   "нет данных" if age is None else f"{age} с назад"))
+    dispatcher_alive = bool(record.get("alive", False))
+    # Когда Supervisor остановлен по запросу, отсутствие heartbeat Dispatcher —
+    # ожидаемое состояние (как в `supervisor doctor`), а не дефект проверки:
+    # иначе `check-dispatcher` ложно падал на корректно остановленном стеке.
+    try:
+        desired = SupervisorStateStore(root).load().get("desired")
+    except Exception:  # noqa: BLE001 — поведение по умолчанию: running
+        desired = None
+    if dispatcher_alive or desired != "stopped":
+        checks.append(("Heartbeat диспетчера", dispatcher_alive,
+                       "нет данных" if age is None else f"{age} с назад"))
+    else:
+        checks.append(("Heartbeat диспетчера", True,
+                       "остановлен по запросу (Supervisor desired=stopped)"))
     preflight_lines: list[str] = []
     try:
         from ai_team.config_health import format_preflight, preflight_report
