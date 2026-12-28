@@ -232,6 +232,36 @@ class JsonContainerRedactionTests(unittest.TestCase):
                 self.assertNotIn(secret, out, redactor_name)
                 self.assertNotEqual(out, deep, redactor_name)
 
+    def test_secret_in_json_key_masked(self):
+        # #251 S-2 follow-up: a secret-shaped key leaks when kept verbatim.
+        secret = "sk-live-abcdefghijklmnopqrstuvwxyz123456"
+        cases = [
+            '{"' + secret + '": "benign value", "ok": 1}',
+            '{"meta": {"' + secret + '": "benign"}}',
+            '{"items": [{"' + secret + '": "x"}, {"ok": 1}]}',
+            'task done: {"' + secret + '": "x"} ok',
+        ]
+        for text in cases:
+            for redactor_name in self.REDACTORS:
+                with self.subTest(redactor=redactor_name, case=text[:24]):
+                    out = self.REDACTORS[redactor_name](text)
+                    self.assertNotIn(secret, out, redactor_name)
+                    self.assertNotEqual(out, text, redactor_name)
+                    if text.startswith("task done:"):
+                        self.assertIn("task done:", out, redactor_name)
+                        self.assertIn(" ok", out, redactor_name)
+                    else:
+                        try:
+                            json.loads(out)
+                        except json.JSONDecodeError:
+                            self.assertIn("скрыт", out, redactor_name)
+
+    def test_redact_json_text_masks_secret_key(self):
+        secret = "sk-live-abcdefghijklmnopqrstuvwxyz123456"
+        out = redact_json_text('{"' + secret + '": "x"}')
+        self.assertNotIn(secret, out)
+        self.assertIn("[REDACTED]", out)
+
     def test_redact_json_text_embedded_and_deep(self):
         self.assertEqual(
             redact_json_text('x {"api_key": ["super secret value here"]} y'),

@@ -176,7 +176,13 @@ def _mask_secrets_in_json(value: object) -> object:
     if isinstance(value, dict):
         masked: dict[object, object] = {}
         for key, item in value.items():
-            if _SECRET_KEY_RE.search(str(key)) and _nonempty(item):
+            key_text = str(key)
+            if contains_secret_like_text(key_text):
+                # Fail closed: a secret-shaped key leaks when kept verbatim
+                # (e.g. {"sk-live-...": "x"}) (#251 S-2 follow-up).
+                masked["[REDACTED]"] = "[REDACTED]"
+                continue
+            if _SECRET_KEY_RE.search(key_text) and _nonempty(item):
                 # Fail-closed: the key itself is enough; do not trust the
                 # value length/detector for a placeholder under a secret key.
                 masked[key] = "[REDACTED]"
