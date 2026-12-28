@@ -781,7 +781,7 @@ def format_autonomy_report(status: dict[str, Any]) -> str:
     else:
         lines.append("Supervisor: ⚪ не запущен"
                      + (" (желаемое состояние: остановлен)" if desired == "stopped" else ""))
-    lines.append(f"Желаемое состояние: {'работа' if desired == 'running' else 'останов'}")
+    lines.append(f"Желаемое состояние: {'работа' if desired == 'running' else 'остановлен'}")
     components = status.get("components", {})
     if not components:
         lines.append("Компоненты: данные ещё не записаны")

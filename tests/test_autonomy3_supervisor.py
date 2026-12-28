@@ -629,5 +629,21 @@ class SupervisorStartFailureTests(SupervisorFixture):
         self.assertIn("retry_budget_exhausted", events)
 
 
+class StoppedDesiredLabelTests(unittest.TestCase):
+    def test_status_report_uses_full_word_for_stopped_desired(self):
+        status = {
+            "desired": "stopped",
+            "supervisor": {"alive": False, "pid": None},
+            "components": {},
+            "tasks": {"queue": 0, "running": 0, "paused": 0, "attention": 0},
+            "active_processes": 0,
+            "intervention_required": False,
+        }
+        with patch("ai_team.router_diagnostics.provider_status_snapshot", return_value=[]):
+            report = sup_mod.format_autonomy_report(status)
+        self.assertIn("Желаемое состояние: остановлен", report)
+        self.assertNotIn("Желаемое состояние: останов\n", report)
+
+
 if __name__ == "__main__":
     unittest.main()
