@@ -1223,14 +1223,40 @@ def cmd_check_dispatcher(args: argparse.Namespace) -> int:
     return dispatcher_check(args)
 
 
+def _is_git_work_tree(path: Path) -> bool:
+    """True if `path` is inside a Git work tree (used by `recover`).
+
+    The orchestrator resolves the project with `git -C <root>`, so a non-Git
+    target must be rejected here with a message naming the root, not the
+    caller's working directory.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            check=False, capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
 def cmd_recover(args: argparse.Namespace) -> int:
     """`recover` — отметить осиротевшие/прерванные задачи.
 
     Делегирует проверенной реализации оркестратора (`reconcile_task_workers`):
     логика восстановления не дублируется, файлы проекта не изменяются.
+    Требует Git-рабочее дерево целевого проекта (иначе — понятная ошибка).
     """
     root = Path(args.root).expanduser().resolve()
     if not _require_project_root(root, "scripts/ai-team-service recover"):
+        return 2
+    if not _is_git_work_tree(root):
+        print(
+            f"recover требует Git-рабочее дерево: {root} не является Git-репозиторием "
+            "(или git недоступен). Инициализируйте репозиторий или укажи существующий "
+            "Git-каталог через --project-root.",
+            file=sys.stderr,
+        )
         return 2
     orchestrator = _TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py"
     if not orchestrator.is_file():

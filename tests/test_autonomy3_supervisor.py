@@ -6,6 +6,8 @@ crash/hang/duplicate paths.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import signal
@@ -706,6 +708,50 @@ class StoppedDesiredLabelTests(unittest.TestCase):
             report = sup_mod.format_autonomy_report(status)
         self.assertIn("Желаемое состояние: остановлен", report)
         self.assertNotIn("Желаемое состояние: останов\n", report)
+
+
+class TestRecoverGitWorkTreeGuard(unittest.TestCase):
+    """`recover` must reject a non-Git project with a message naming the root.
+
+    Historical defect (2026-12-29): `scripts/ai-team-service recover --root <non-git>`
+    delegated to the orchestrator, whose error was
+    "Текущий каталог не находится внутри Git-репозитория" although the
+    offending path was the project root, not the caller's cwd.
+    """
+
+    def _run_recover(self, root: Path) -> tuple[int, str, str]:
+        args = sup_mod.build_parser().parse_args(["--root", str(root), "recover"])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = sup_mod.cmd_recover(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_is_git_work_tree_true_inside_repo_and_subdir(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "proj"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True,
+                           capture_output=True)
+            self.assertTrue(sup_mod._is_git_work_tree(root))
+            nested = root / "a" / "b"
+            nested.mkdir(parents=True)
+            self.assertTrue(sup_mod._is_git_work_tree(nested))
+
+    def test_is_git_work_tree_false_outside_repo(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertFalse(sup_mod._is_git_work_tree(Path(td)))
+
+    def test_recover_on_non_git_root_exits_2_with_clear_message(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "proj"
+            root.mkdir()
+            with patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+                code, out, err = self._run_recover(root)
+        self.assertEqual(code, 2)
+        self.assertIn(str(root), err)
+        self.assertIn("Git", err)
+        self.assertNotIn("Текущий каталог", err)
+        self.assertEqual(out, "")
 
 
 if __name__ == "__main__":
