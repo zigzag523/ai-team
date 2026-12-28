@@ -661,6 +661,22 @@ def _dedupe_warnings(warnings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [by_key[key] for key in order]
 
 
+def _has_unnegated(text: str, patterns: tuple[str, ...]) -> bool:
+    """True if a pattern matches without a negation directly in front of it.
+
+    Doc lines say things like "review не блокирует мерж" or "режим не сломан";
+    a keyword preceded by "не"/"not" describes an absence, not a blocker or a
+    defect, so it must not raise the severity.
+    """
+    for pattern in patterns:
+        for match in re.finditer(pattern, text):
+            window = text[max(0, match.start() - 20):match.start()]
+            if re.search(r"(?:^|\s)(?:не|нет|без|not|no)\s*$", window, re.I):
+                continue
+            return True
+    return False
+
+
 def _classify_warning_text(
     text: str,
     category: str = "file",
@@ -675,6 +691,9 @@ def _classify_warning_text(
         r"\bне\s+льзя\b", r"\bзапрещ", r"\bне\s+допуск", r"\bне\s+использ",
         r"\bне\s+примен", r"\bтолько\s+разреш", r"\bтребует\s+использ",
         r"\brequired\b", r"\bconstraint", r"\bогранич",
+        r"\bникогда\s+не\b",
+        r"\bне\s+(?:меня|измен|удал|добав|пуш|мерж|подключ|копир|"
+        r"перенос|отключ|включ|перезапуск|переписыв)\w*\b",
     )
     security = has(
         r"\bsecret", r"\btoken", r"\bpassword", r"\bpasswd", r"\bcredential",
@@ -689,10 +708,14 @@ def _classify_warning_text(
         r"\bincompat", r"\bbreaking\s+change", r"\bdeprecated", r"\bустарев",
         r"\bнесовместим", r"\bremoved\b", r"\bудал",
     )
-    critical_defect = has(
-        r"\bcritical\b", r"\bкритич", r"\bblocker", r"\bблокир",
-        r"\bdata\s+loss", r"\bпотер", r"\bvulnerab", r"\bуязвим",
-        r"\bbroken\b", r"\bсломан",
+    # "блокер" (blocker) is a defect; "блокировка/блокирует" (lock/blocking) is not.
+    critical_defect = _has_unnegated(
+        lower,
+        (
+            r"\bcritical\b", r"\bкритич", r"\bblocker", r"\bблокер\b",
+            r"\bdata\s+loss", r"\bпотер", r"\bvulnerab", r"\bуязвим",
+            r"\bbroken\b", r"\bсломан",
+        ),
     )
     task_constraint = has(
         r"\bcurrent\s+task\b", r"\bthis\s+task\b", r"\bfor\s+this\s+task\b",

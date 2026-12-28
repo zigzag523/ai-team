@@ -1,0 +1,83 @@
+"""Regression: warning classification must not treat negations/locks as defects.
+
+`_classify_warning_text` drives the severity of `ai-team inspect` warnings and
+the planner's input. Doc lines routinely say "review не блокирует мерж",
+"режим не сломан" or "под той же блокировкой задачи"; matching
+"блокир/сломан/потер" there produced false `critical_defect` warnings.
+Hard Russian rules ("Никогда не...", "Не менять...") were downgraded to
+`note` because the infinitive/imperative forms were not in the prohibition
+patterns.
+"""
+from ai_team.project_intelligence import _classify_warning_text
+
+
+def _kind(text: str) -> tuple[str, str, bool]:
+    kind, severity, critical, _reasons = _classify_warning_text(text)
+    return kind, severity, critical
+
+
+NEGATED_OR_LOCK_CASES = [
+    "обязательный CI зелёный, независимое review не блокирует",
+    "восстанавливает их под той же блокировкой задачи",
+    "старый текстовый режим не сломан",
+    "the review does not block the merge",
+    "the build is not broken",
+    "при откате данные не потеряются",
+    "нет потери данных при обычном запуске",
+    "lock file блокировка не должна быть symlink",
+]
+
+
+def test_negated_or_locked_words_are_not_critical_defects():
+    for text in NEGATED_OR_LOCK_CASES:
+        kind, severity, critical = _kind(text)
+        assert kind != "critical_defect", text
+        assert critical is False, text
+
+
+def test_real_blocker_still_critical_defect():
+    # Guards against over-correcting the negation heuristic.
+    for text in (
+        "a blocker in the deploy path",
+        "это блокер в пайплайне",
+        "risk of data loss on rollback",
+        "the build is broken",
+        "critical: the index is corrupted",
+    ):
+        kind, _severity, critical = _kind(text)
+        assert kind == "critical_defect", text
+        assert critical is True, text
+
+
+RUSSIAN_HARD_RULES = [
+    "Никогда не делай force push, не переписывай историю.",
+    "Не менять origin, Git-историю или рабочее дерево другого проекта.",
+    "Не удаляй открытые PR без причины.",
+]
+
+
+def test_hard_russian_rules_are_constraints_not_notes():
+    # Regression: before the fix all three fell through to `note`.
+    for text in RUSSIAN_HARD_RULES:
+        kind, _severity, critical = _kind(text)
+        assert kind != "note", text
+        assert critical is True, text
+
+
+def test_russian_imperative_rule_is_architecture_constraint():
+    # "Никогда не"/"Не менять" hit the prohibition branch explicitly.
+    # "Не удаляй ..." can also match the loose incompatibility prefix `\bудал`;
+    # both are critical constraint kinds, only `note` was the defect.
+    for text in (
+        "Никогда не делай force push, не переписывай историю.",
+        "Не менять origin, Git-историю или рабочее дерево другого проекта.",
+    ):
+        kind, _severity, critical = _kind(text)
+        assert kind == "architecture_constraint", text
+        assert critical is True, text
+
+
+def test_plain_observation_stays_note():
+    kind, _severity, critical = _kind("Dispatcher запускает этапы по очереди.")
+    assert kind == "note"
+    assert critical is False
