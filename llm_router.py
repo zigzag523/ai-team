@@ -3123,11 +3123,17 @@ def main() -> int:
                 seen_pairs.add(pair)
         safe_config["roles"] = dict(safe_config.get("roles", {}))
         safe_config["roles"][args.role] = selected
-        result = ModelRouter(config=safe_config, provider_registry=registry).generate(
-            args.role, prompt, args.system, args.max_output_tokens,
-            required_capabilities=set(args.require_capability) | {"chat"},
-            allow_paid=args.allow_paid, project_id=args.project_id, task_id=args.task_id,
-        )
+        try:
+            result = ModelRouter(config=safe_config, provider_registry=registry).generate(
+                args.role, prompt, args.system, args.max_output_tokens,
+                required_capabilities=set(args.require_capability) | {"chat"},
+                allow_paid=args.allow_paid, project_id=args.project_id, task_id=args.task_id,
+            )
+        except ProviderError as exc:
+            # Terminal provider outcome (e.g. malformed_json) must not leak a
+            # traceback from the CLI: print a clean error and exit non-zero.
+            print(f"Ошибка маршрутизации: {exc}", file=sys.stderr)
+            return 1
         print(result.text)
         print(f"\n[route={result.provider}/{result.model}; attempts={result.attempts}; tokens={result.total_tokens if result.total_tokens is not None else 'n/a'}]", file=sys.stderr)
         return 0
