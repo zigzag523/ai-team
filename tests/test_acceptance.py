@@ -5,11 +5,13 @@ safe diagnostic ZIP build, Android-reboot honesty, full-mode summary parsing.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -175,6 +177,30 @@ class RedactionAndZipTests(AcceptanceTestCase):
         self.assertNotIn(token, txt)
         import zipfile
         with zipfile.ZipFile(self.out / "acceptance-diagnostics.zip") as archive:
+            blob = b"".join(archive.read(name) for name in archive.namelist())
+        self.assertNotIn(token.encode(), blob)
+
+    # ── E: ZIP entry is added after sanitization and must be scrubbed too ──
+    def test_zip_entry_is_redacted_after_build(self):
+        token = "sk-" + "QaProbe" + "0123456789abcdef"
+        out = self.base / token
+        out.mkdir()
+        checks = [{"id": "1", "name": "Python", "status": "PASS",
+                   "detail": "ok"}]
+        buf = io.StringIO()
+        with patch.object(acceptance, "_build_checks", return_value=checks), \
+             redirect_stdout(buf):
+            rc = acceptance.run_acceptance(self._args(zip=True, out=str(out)))
+        self.assertEqual(rc, 0)
+        self.assertNotIn(token, buf.getvalue())
+        data = json.loads((out / "acceptance-report.json").read_text(encoding="utf-8"))
+        self.assertTrue(data["zip"]["ok"])
+        self.assertTrue(data.get("redacted"))
+        self.assertNotIn(token, json.dumps(data, ensure_ascii=False))
+        txt = (out / "acceptance-report.txt").read_text(encoding="utf-8")
+        self.assertNotIn(token, txt)
+        import zipfile
+        with zipfile.ZipFile(out / "acceptance-diagnostics.zip") as archive:
             blob = b"".join(archive.read(name) for name in archive.namelist())
         self.assertNotIn(token.encode(), blob)
 
