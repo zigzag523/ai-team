@@ -3296,6 +3296,15 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             if not newly_changed.issubset(set(allowed_paths)):
                 raise RuntimeError("После прерывания появились изменения вне разрешённого плана: " + ", ".join(sorted(newly_changed - set(allowed_paths))[:20]))
             prompt = build_execution_prompt(_with_project_memory(item, root)) + "\n\nПРОДОЛЖЕНИЕ ПОСЛЕ ПРЕРЫВАНИЯ:\nСначала осмотри текущие частичные изменения внутри разрешённых файлов. Не перезаписывай уже корректно выполненную работу. Продолжи с незавершённых пунктов плана, запусти целевые тесты и отчитайся."
+            if stage == "execute" and item.get("review_report"):
+                # changes_required после исчерпания циклов: передать ревьюеру
+                # замечания, иначе кодер не знает, что именно менять.
+                prompt += (
+                    "\n\nПоследнее ревью не прошло (задача была закрыта как "
+                    "changes_required после исчерпания циклов исправления). "
+                    "Учти его замечания и устрани их:\n"
+                    + str(item["review_report"])[:8000]
+                )
             report = run_codex(prompt, workspace_root, "workspace-write", args.codex_bin, timeout=args.timeout, lock_root=root)
             if contains_secret_like_text(report):
                 raise RuntimeError("В отчёте Codex обнаружен текст, похожий на секрет; отчёт не сохранён.")
@@ -3395,6 +3404,13 @@ def retry_stage_for_status(status: str) -> str | None:
         "plan_failed": "plan",
         "execution_failed": "execute",
         "review_failed": "review",
+        # A review that produced no verdict left the work executed: re-run the
+        # review on the same snapshot instead of refusing the retry.
+        "review_incomplete": "review",
+        # The repair cycles were exhausted and the review still asks for
+        # changes: continue the implementation in the same worktree with the
+        # review feedback, then re-review.
+        "changes_required": "execute",
     }.get(status)
 
 
@@ -3404,7 +3420,7 @@ def retry_task(args: argparse.Namespace) -> int:
     store = TaskStore(root)
     with task_lock(root, args.id), worker_slot(root, args.id, "retry"):
         item = store.load(args.id)
-        if item.get("status") in {"execution_failed", "review_failed"}:
+        if item.get("status") in {"execution_failed", "review_failed", "changes_required"}:
             ensure_implementation_action_allowed(item, "retry")
         stage = retry_stage_for_status(str(item.get("status", "")))
         if stage is None:
