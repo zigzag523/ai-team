@@ -144,6 +144,42 @@ def git_head_commit(root: Path) -> str | None:
     return commit if re.fullmatch(r"[0-9a-f]{40,64}", commit) else None
 
 
+def _git_lines(root: Path, args: list[str]) -> tuple[int, list[str]]:
+    """Run a read-only git command and return (returncode, non-empty lines)."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), *args],
+            text=True, capture_output=True, timeout=20, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, []
+    return proc.returncode, [line for line in proc.stdout.splitlines() if line.strip()]
+
+
+def commits_allowed_for_manual_repair(root: Path, item: dict) -> bool:
+    """Whether commits since the task baseline are inside the approved paths.
+
+    After `changes_required` the owner may commit the fix between repair
+    cycles. Such commits must not block `resume`/review, but only commits
+    inside the task's approved paths count; anything else still does.
+    """
+    base = item.get("baseline_commit")
+    if not isinstance(base, str) or not base:
+        return False
+    allowed = {p for p in (item.get("allowed_paths") or []) if isinstance(p, str)}
+    if not allowed:
+        return False
+    code, paths = _git_lines(root, ["diff", "--name-only", base, "HEAD"])
+    if code != 0 or not paths:
+        return False
+    return all(p in allowed for p in paths)
+
+
+def manual_repair_head_allowed(root: Path, item: dict) -> bool:
+    """`changes_required` resume with an owner-committed repair in allowed paths."""
+    return item.get("status") == "changes_required" and commits_allowed_for_manual_repair(root, item)
+
+
 def git_status_paths(root: Path) -> list[str]:
     # -z keeps non-ASCII filenames raw: the line format C-quotes them
     # ("\320\275..."), which broke every comparison against plan-authored
@@ -343,7 +379,10 @@ def ensure_implementation_action_allowed(item: dict, action: str) -> None:
 def validate_plan_baseline(item: dict, root: Path) -> None:
     """Refuse execution when the workspace has drifted since the plan was created."""
     baseline_commit = item.get("baseline_commit")
-    if baseline_commit is not None and git_head_commit(root) != baseline_commit:
+    head = git_head_commit(root)
+    if (baseline_commit is not None and head != baseline_commit
+            and not (item.get("isolate") is not True
+                     and commits_allowed_for_manual_repair(root, item))):
         raise RuntimeError(
             "Git HEAD изменился после создания задачи. План привязан к другому commit; "
             "повтори планирование после проверки изменений."
@@ -1489,8 +1528,17 @@ def router_plan(root: Path, item: dict, *, research: str = "auto",
     return plan, research_meta
 def collect_router_review_evidence(root: Path, item: dict) -> str:
     baseline = set(item.get("baseline_paths") or [])
-    candidates = sorted(set(item.get("new_or_changed_paths") or []) | set(item.get("unexpected_paths") or []))
-    candidates = [p for p in candidates if p not in baseline and not is_protected_path(p)]
+    candidates = set(item.get("new_or_changed_paths") or []) | set(item.get("unexpected_paths") or [])
+    diff_base = "HEAD"
+    base = item.get("baseline_commit")
+    if commits_allowed_for_manual_repair(root, item) and isinstance(base, str) and base:
+        # Владелец мог закоммитить ручной фикс между циклами: git diff HEAD
+        # такой коммит не показывает, поэтому включаем его в ревью-контекст.
+        code, committed = _git_lines(root, ["diff", "--name-only", base, "HEAD"])
+        if code == 0:
+            candidates |= set(committed)
+            diff_base = base
+    candidates = sorted(p for p in candidates if p not in baseline and not is_protected_path(p))
     if not candidates:
         return "Во время задачи нет новых безопасных путей для анализа."
     chunks: list[str] = []
@@ -1510,7 +1558,7 @@ def collect_router_review_evidence(root: Path, item: dict) -> str:
             chunks.append(f"\n### {rel}\n[Файл больше 80 КБ; содержимое не передано]")
             continue
         diff = subprocess.run(
-            ["git", "-C", str(root), "diff", "--no-ext-diff", "--unified=3", "HEAD", "--", rel],
+            ["git", "-C", str(root), "diff", "--no-ext-diff", "--unified=3", diff_base, "--", rel],
             text=True, capture_output=True, timeout=20, check=False,
         )
         content = diff.stdout if diff.returncode == 0 else ""
@@ -3241,10 +3289,11 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
 
     baseline_commit = item.get("baseline_commit")
     if baseline_commit is not None and git_head_commit(root) != baseline_commit:
-        raise RuntimeError(
-            "Git HEAD изменился после создания задачи. Продолжение остановлено; "
-            "проверь изменения и создай новую задачу."
-        )
+        if not manual_repair_head_allowed(root, item):
+            raise RuntimeError(
+                "Git HEAD изменился после создания задачи. Продолжение остановлено; "
+                "проверь изменения и создай новую задачу."
+            )
 
     current_paths = git_status_paths(workspace_root)
     current_hashes = hash_dirty_paths(workspace_root, current_paths)

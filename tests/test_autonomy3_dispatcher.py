@@ -815,6 +815,87 @@ class ResumeChangesRequiredTests(DispatcherFixture):
         self.assertIn("Исправь обработку файла", prompts[0],
                       "контекст ревью сохраняется для исполнителя")
 
+    def test_manual_repair_head_allowed_requires_approved_paths(self):
+        orchestrator = load_orchestrator()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "T"], check=True)
+            (root / "app.py").write_text("v1\n", encoding="utf-8")
+            (root / "other.py").write_text("o1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "base"], check=True)
+            base = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+
+            (root / "app.py").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-am", "human fix"], check=True)
+            item = {"status": "changes_required", "baseline_commit": base,
+                    "allowed_paths": ["app.py"]}
+            self.assertTrue(orchestrator.manual_repair_head_allowed(root, item),
+                            "коммит в разрешённом пути — легитимный ручной фикс")
+
+            (root / "other.py").write_text("o2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-am", "out of scope"], check=True)
+            self.assertFalse(orchestrator.manual_repair_head_allowed(root, item),
+                             "коммит вне allowed_paths не должен разрешать resume")
+
+            self.assertFalse(orchestrator.manual_repair_head_allowed(
+                root, {**item, "status": "interrupted"}),
+                "дрifted HEAD не разрешается для статуса, отличного от changes_required")
+
+    def test_router_review_evidence_includes_committed_manual_fix(self):
+        orchestrator = load_orchestrator()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "T"], check=True)
+            (root / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "base"], check=True)
+            base = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+
+            (root / "app.py").write_text(
+                "def add(a, b):\n    return a + b\n\n\ndef safe_div(a, b):\n    return a / b if b else 0\n",
+                encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-am", "human fix"], check=True)
+            item = {"status": "changes_required", "baseline_commit": base,
+                    "allowed_paths": ["app.py"],
+                    "baseline_paths": [], "new_or_changed_paths": [],
+                    "unexpected_paths": []}
+            evidence = orchestrator.collect_router_review_evidence(root, item)
+            self.assertIn("safe_div", evidence,
+                          "закоммиченный ручной фикс должен попасть в ревью-контекст")
+
+    def test_validate_plan_baseline_allows_scoped_manual_commit(self):
+        orchestrator = load_orchestrator()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "T"], check=True)
+            (root / "app.py").write_text("v1\n", encoding="utf-8")
+            (root / "other.py").write_text("o1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "base"], check=True)
+            base = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+            item = {"status": "changes_required", "baseline_commit": base,
+                    "allowed_paths": ["app.py"], "isolate": False,
+                    "after_paths": [], "after_hashes": {}}
+
+            (root / "app.py").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-am", "human fix"], check=True)
+            orchestrator.validate_plan_baseline(item, root)  # scoped commit не блокирует
+
+            (root / "other.py").write_text("o2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-am", "out of scope"], check=True)
+            with self.assertRaises(RuntimeError):
+                orchestrator.validate_plan_baseline(item, root)
+
     def test_resume_rejects_unsupported_status(self):
         orchestrator = load_orchestrator()
         item = self.create_task("planned", auto_pipeline=False)
