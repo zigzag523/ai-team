@@ -1820,6 +1820,50 @@ class TesterRouteFallbackTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(result["status"], "unavailable")
 
+    def test_quota_pause_propagates_instead_of_tester_error(self):
+        # A quota/router pause in the tester tool loop must stop the task at the
+        # tester stage with a clean pause, not become a tester "error" that the
+        # pipeline carries into the reviewer (wrong pause stage, empty report).
+        root = self._repo()
+        routes = [{"provider": "mockone", "model": "only"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            # Reproduces the real tool-loop outcome: the reason carries the
+            # RouterPausedError text but the structured ``error`` field is None.
+            return {"status": "error", "text": "", "iterations": 1,
+                    "tools_used": [], "tokens": 0,
+                    "reason": "RouterPausedError: ROUTER_STOP:quota_exhausted:daily budget: limit reached",
+                    "error": None}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            with self.assertRaises(team.RouterPausedError):
+                team.run_tester_stage(root, self._item(), root)
+
+    def test_non_router_tool_error_stays_tester_error(self):
+        # Negative control: a non-router tool/runtime error keeps the previous
+        # tester "error" result (no fake pass, no re-raise of unrelated errors).
+        root = self._repo()
+        routes = [{"provider": "mockone", "model": "only"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            return {"status": "error", "text": "", "iterations": 1,
+                    "tools_used": [], "tokens": 0,
+                    "reason": "ToolRuntimeError: boom",
+                    "error": RuntimeError("boom")}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.run_tester_stage(root, self._item(), root)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["report"], "")
+
     def test_candidates_exclude_routes_without_tools_capability(self):
         root = self._repo()
         routes = [{"provider": "mockone", "model": "tools-ok"},
