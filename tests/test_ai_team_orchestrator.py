@@ -2103,6 +2103,32 @@ class ReviewerRouteFallbackTests(unittest.TestCase):
                 team.router_review(root, self._item(), ["app.py"])
         self.assertEqual(len(calls), 1)
 
+    def test_last_refusing_route_with_more_pins_still_pauses(self):
+        # A refusal on the last pin of a multi-pin list still pauses: there
+        # is no next approved free route, so the limit is not bypassed.
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "first"},
+                  {"provider": "mocktwo", "model": "second"}]
+        refusal = team.RouterPausedError(
+            "ROUTER_STOP:router_configuration:Все маршруты исчерпаны до отправки: "
+            "mockone/first: mockone/first достиг локального лимита 20 токенов в минуту.")
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            return {"status": "error", "text": "", "identity": "",
+                    "iterations": 0, "tools_used": [], "tokens": 0,
+                    "reason": "pre-send refusal", "error": refusal}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            with self.assertRaises(team.RouterPausedError):
+                team.router_review(root, self._item(), ["app.py"])
+        self.assertEqual(len(calls), 2)
+
     def test_candidates_exclude_routes_without_tools_capability(self):
         root = self._repo()
         routes = [{"provider": "mockone", "model": "tools-ok"},

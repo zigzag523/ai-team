@@ -74,12 +74,12 @@ _NO_CONTENT_CATEGORIES = frozenset({"empty_response", "invalid_response", "missi
 
 
 def _is_local_rate_limit_refusal(exc: BaseException) -> bool:
-    """True for the router's single-route local TPM/RPM pre-send refusal.
+    """True for a router pre-send local TPM/RPM refusal.
 
-    The budget rejects before the HTTP request; with a single route the router
-    surfaces it as a generic "all routes exhausted before sending" error whose
-    detail carries the local-limit marker. Certain (nothing sent) and free-safe,
-    so the next approved free route may be tried.
+    The per-model budget rejects before the HTTP request. The router surfaces
+    it as a "Все маршруты исчерпаны до отправки" error whose detail carries
+    the local-limit marker (including the single-route case); nothing was
+    sent, so the next approved free route may be tried.
     """
     text = str(exc)
     return ("локального лимита" in text and "в минуту" in text
