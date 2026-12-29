@@ -72,15 +72,31 @@ READ_ONLY_FILES_SENTINEL = "Нет файлов для изменения (read-
 _NO_CONTENT_CATEGORIES = frozenset({"empty_response", "invalid_response", "missing_choices"})
 
 
+def _is_local_rate_limit_refusal(exc: BaseException) -> bool:
+    """True for the router's single-route local TPM/RPM pre-send refusal.
+
+    The budget rejects before the HTTP request; with a single route the router
+    surfaces it as a generic "all routes exhausted before sending" error whose
+    detail carries the local-limit marker. Certain (nothing sent) and free-safe,
+    so the next approved free route may be tried.
+    """
+    text = str(exc)
+    return ("локального лимита" in text and "в минуту" in text
+            and "исчерпан" in text)
+
+
 def _certain_free_route_rejection(exc: BaseException, classified: Any) -> bool:
     """True when one approved free route rejected the call without a result.
 
     Covers a definite HTTP 4xx client rejection other than 401/402/403/408/
-    409/425/429 (e.g. 400 invalid_request, 404 model not found, 413, 422) and a
+    409/425/429 (e.g. 400 invalid_request, 404 model not found, 413, 422), a
     locally ineligible route (NoEligibleRouteError: disabled model/provider or
-    missing capability — nothing was sent). Such outcomes are certain and carry
+    missing capability — nothing was sent) and a local per-model TPM/RPM
+    pre-send refusal (nothing was sent). Such outcomes are certain and carry
     no remote completion, so the next approved free route may be tried.
     """
+    if _is_local_rate_limit_refusal(exc):
+        return True
     if classified is not None:
         return False
     if getattr(exc, "uncertain_result", False) is True:
