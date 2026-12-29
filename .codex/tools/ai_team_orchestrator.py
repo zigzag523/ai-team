@@ -2019,15 +2019,22 @@ FINDING: file=<путь> | location=<место> | error=<описание ош�
                     "reason": outcome.get("reason", ""), "report": ""}, False
         if status == "error":
             original = outcome.get("error")
+            reason = str(outcome.get("reason") or "")
             if isinstance(original, RouterPausedError):
                 # Router pause/cooldown is not a Tester verdict: surface it so the
                 # review stage pauses as router_paused and resumes the Tester later
                 # instead of fabricating a verdict/repair cycle from the error text.
                 raise original
-            # Provider/quota problems surface through the review stage's own
-            # error handling; the Tester never silently pretends to have passed.
+            if any(marker in reason for marker in
+                   ("quota_exhausted", "RouterPausedError", "RouterBudgetError")):
+                # Some tool-loop paths return a router/quota pause only as text
+                # (the structured ``error`` is None). Surface it too, otherwise
+                # the pipeline continues to the reviewer with a tester "error"
+                # and an empty report and attributes the pause to the wrong stage.
+                raise RouterPausedError(reason[:1000])
+            # Other tool/runtime errors: the Tester never silently pretends to pass.
             return {**base, "status": "error",
-                    "reason": str(outcome.get("reason") or "")[:600],
+                    "reason": reason[:600],
                     "report": ""}, False
         text = str(outcome.get("text") or "")
         if status != "final":
