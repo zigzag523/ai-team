@@ -1664,6 +1664,55 @@ class FreePlannerFallbackTests(unittest.TestCase):
             self.assertNotIn("private malformed data", output)
 
 
+class LocalRateLimitFallbackTests(unittest.TestCase):
+    """#50l: a local per-model TPM/RPM pre-send refusal on one free route must
+    fall back to the next approved free route. The router itself does this; the
+    orchestrator's single-route loop used to treat the wrapped error as
+    terminal and pause instead. Single-route behaviour must still pause."""
+
+    _REFUSAL = (
+        "Все маршруты исчерпаны до отправки: mockone/model-b: "
+        "mockone/model-b достиг локального лимита 20 токенов в минуту."
+    )
+
+    def _run(self, routes, side_effect):
+        import llm_router as router
+        cfg = router.default_config()
+        cfg["roles"]["reviewer"] = routes
+        cfg["limits"]["max_fallbacks"] = 2
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}), \
+                patch.object(router, "load_config", return_value=cfg), \
+                patch("ai_team.router_policy.approved_routes_for_role", return_value=routes), \
+                patch("ai_team.router_policy._is_confirmed_free", return_value=True), \
+                patch.object(router, "ModelRouter") as factory:
+            factory.return_value.generate.side_effect = side_effect
+            text, *_ = team._router_generate_ex(Path(td), "reviewer", "request", "", 900)
+            selected = [c.kwargs["config"]["roles"]["reviewer"][0]["model"]
+                        for c in factory.call_args_list]
+            return text, selected
+
+    def test_falls_back_to_next_free_route_on_local_tpm_refusal(self):
+        routes = [
+            {"provider": "mockone", "model": "model-b"},
+            {"provider": "mockone", "model": "model-a"},
+        ]
+        refusal = RuntimeError(self._REFUSAL)
+        result = SimpleNamespace(text="ok", provider="mockone", model="model-a",
+                                 attempts=1, total_tokens=5)
+        text, selected = self._run(routes, [refusal, result])
+        self.assertEqual(text, "ok")
+        self.assertEqual(selected, ["model-b", "model-a"])
+
+    def test_single_local_tpm_route_still_pauses(self):
+        routes = [{"provider": "mockone", "model": "model-b"}]
+        refusal = RuntimeError(self._REFUSAL)
+        # No second route: the refusal must surface as a pause/raise, never a
+        # silent success on the TPM-limited route.
+        with self.assertRaises(Exception) as ctx:
+            self._run(routes, [refusal])
+        self.assertIn("model-b", str(ctx.exception))
+
+
 class TesterRouteFallbackTests(unittest.TestCase):
     """#269: an unusable Tester report is a route-level failure, not a task one.
 
