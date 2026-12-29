@@ -26,7 +26,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from ai_team.secret_scan import contains_secret_like_text
+from ai_team.secret_scan import (
+    contains_secret_like_text,
+    redact_json_text,
+    redact_secret_like_text,
+)
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -60,6 +64,38 @@ def _redact(text: str) -> str:
     for pattern in _SECRET_PATTERNS:
         value = pattern.sub("[REDACTED]", value)
     return value[:1200]
+
+
+def _sanitize_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Canonical redaction before the report is written, printed or zipped.
+
+    Per-check details go through the narrow local ``_redact`` (key-shaped
+    patterns only); a spaced passphrase or a JSON container can survive it.
+    The report is a shareable diagnostics artifact (and the ZIP is built from
+    it), so it must be scrubbed with the canonical detector/redactor before
+    it is persisted or shown. Fails closed if cleaning is impossible.
+    """
+    raw = json.dumps(report, ensure_ascii=False, indent=2)
+    if not contains_secret_like_text(raw):
+        return report
+    try:
+        cleaned = json.loads(redact_secret_like_text(redact_json_text(raw)))
+        if not isinstance(cleaned, dict):
+            raise ValueError("report is not a JSON object")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {
+            "schema_version": 1,
+            "root": str(report.get("root", "")),
+            "generated_at": report.get("generated_at", ""),
+            "mode": report.get("mode", {"full": False, "live": False}),
+            "checks": [],
+            "overall": "FAIL",
+            "redacted": True,
+            "error": "Отчёт скрыт: в нём обнаружен секретоподобный фрагмент, "
+                     "а безопасная очистка не удалась.",
+        }
+    cleaned["redacted"] = True
+    return cleaned
 
 
 def _run(cmd: list[str], *, cwd: Path | None = None, timeout: int = 60,
@@ -670,6 +706,10 @@ def run_acceptance(args: argparse.Namespace) -> int:
         report["overall"] = "PASS"
     else:
         report["overall"] = "PASS_WITH_WARNINGS"
+
+    # The report is a shareable diagnostics artifact: scrub it with the
+    # canonical detector/redactor before the ZIP and the JSON/TXT files.
+    report = _sanitize_report(report)
 
     if want_zip:
         zip_result = build_diagnostics_zip(report, out_dir / "acceptance-diagnostics.zip")

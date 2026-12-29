@@ -125,6 +125,31 @@ class RedactionAndZipTests(AcceptanceTestCase):
             cleaned = acceptance._redact(sample)
             self.assertIsNone(acceptance._find_secret(cleaned), cleaned)
 
+    # ── E: the full report is scrubbed before write/print/zip ─────────
+    def test_full_report_is_redacted_before_write_and_zip(self):
+        secret = "api_key: my pass phrase"
+        checks = [{"id": "9", "name": "Project Intelligence", "status": "PASS",
+                   "detail": f"ok {secret}"}]
+        pytest_data = {
+            "exit_code": 0, "duration_seconds": 1.0,
+            "summary": "1 passed", "failures": [],
+            "counts": {"passed": 1, "failed": 0, "skipped": 0, "errors": 0},
+            "output_tail": [f"captured {secret}"],
+        }
+        with patch.object(acceptance, "_build_checks", return_value=checks), \
+             patch.object(acceptance, "run_full_checks", return_value=pytest_data):
+            rc = acceptance.run_acceptance(self._args(full=True, zip=True))
+        self.assertEqual(rc, 0)
+        data = json.loads((self.out / "acceptance-report.json").read_text(encoding="utf-8"))
+        self.assertTrue(data.get("redacted"))
+        self.assertNotIn("my pass phrase", json.dumps(data, ensure_ascii=False))
+        txt = (self.out / "acceptance-report.txt").read_text(encoding="utf-8")
+        self.assertNotIn("my pass phrase", txt)
+        import zipfile
+        with zipfile.ZipFile(self.out / "acceptance-diagnostics.zip") as archive:
+            blob = b"".join(archive.read(name) for name in archive.namelist())
+        self.assertNotIn(b"my pass phrase", blob)
+
     # ── E: ZIP refuses to be written when a secret would leak ────────
     def test_zip_refuses_secret_content(self):
         report = {
