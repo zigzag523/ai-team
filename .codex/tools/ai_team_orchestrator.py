@@ -40,6 +40,7 @@ from ai_team.router_patch import (
     RouterPatchError, apply_router_patch, target_hashes, validate_and_stage_patch,
 )
 from ai_team.task_store import TaskStore
+from ai_team.secret_scan import redact_json_text, redact_secret_like_text
 from ai_team.router_limits import FREE_OUTPUT_CAPS, cap_output_tokens
 from contextlib import contextmanager
 
@@ -1891,18 +1892,48 @@ def format_tester_findings_for_repair(item: dict) -> str:
     return "\n".join(lines)
 
 
+def _redact_arbitrary_text(value: Any) -> str:
+    """Redact secrets in arbitrary model/tool text before persistence.
+
+    JSON containers first (``redact_json_text``), then assignment/token shaped
+    values; benign text is returned unchanged.
+    """
+    return redact_secret_like_text(redact_json_text(str(value or "")))
+
+
+def _redact_tester_text(value: Any, limit: int) -> str:
+    return _redact_arbitrary_text(value)[:limit]
+
+
 def attach_tester_results(item: dict, result: dict) -> None:
-    """Persist bounded Tester results into the task record (A4)."""
+    """Persist bounded Tester results into the task record (A4).
+
+    Tester text is model output and can quote a secret from a tool output or a
+    project file (e.g. a test that echoes a token).  The execution and review
+    reports are gated before save; this is the same boundary here: assignment,
+    token and JSON-container secrets are redacted before the task JSON/checkpoint
+    is written.  Status, checks and findings structure are preserved so the
+    Reviewer still sees the verdict.
+    """
     status = str(result.get("status") or "error")
     item["tester_status"] = status
-    item["tester_reason"] = str(result.get("reason") or "")[:600]
-    item["tester_report"] = str(result.get("report") or "")[:12_000]
+    item["tester_reason"] = _redact_tester_text(result.get("reason"), 600)
+    item["tester_report"] = _redact_tester_text(result.get("report"), 12_000)
     item["tester_checks"] = [
-        {"name": str(entry.get("name", ""))[:300],
-         "result": str(entry.get("result", ""))[:30]}
+        {"name": _redact_tester_text(entry.get("name", ""), 300),
+         "result": _redact_tester_text(entry.get("result", ""), 30)}
         for entry in (result.get("checks") or [])[:50]
     ]
-    item["tester_findings"] = (result.get("findings") or [])[:20]
+    findings = []
+    for entry in (result.get("findings") or [])[:20]:
+        if isinstance(entry, dict):
+            findings.append({
+                key: (_redact_arbitrary_text(value) if isinstance(value, str) else value)
+                for key, value in entry.items()
+            })
+        else:
+            findings.append(entry)
+    item["tester_findings"] = findings
     item["tester_files"] = [
         str(path)[:400] for path in (result.get("files") or [])[:200]
     ]
