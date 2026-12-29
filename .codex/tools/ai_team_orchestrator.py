@@ -72,6 +72,22 @@ READ_ONLY_FILES_SENTINEL = "Нет файлов для изменения (read-
 # across approved free routes (no response payload can be lost).
 _NO_CONTENT_CATEGORIES = frozenset({"empty_response", "invalid_response", "missing_choices"})
 
+# Text-only Router pauses (no structured exception) carry one of these
+# signatures. A bare quota token inside an unrelated tool error must NOT be
+# treated as a pause: that would turn a real Tester error into a spurious
+# router_paused stage (and re-pause on every resume). Every raise site for a
+# router pause in the router call emits ROUTER_STOP:, "Router остановлен", a
+# Router*Error class name, or the all-routes-exhausted/cooldown phrase.
+_ROUTER_PAUSE_TEXT_MARKERS = (
+    "ROUTER_STOP:",
+    "Router остановлен",
+    "RouterBudgetError",
+    "RouterCooldownError",
+    "RouterQuotaError",
+    "Все маршруты исчерпаны",
+    "Все разрешённые бесплатные модели временно недоступны",
+)
+
 
 def _is_local_rate_limit_refusal(exc: BaseException) -> bool:
     """True for a router pre-send local TPM/RPM refusal.
@@ -2117,12 +2133,15 @@ FINDING: file=<путь> | location=<место> | error=<описание ош�
                 # review stage pauses as router_paused and resumes the Tester later
                 # instead of fabricating a verdict/repair cycle from the error text.
                 raise original
-            if any(marker in reason for marker in
-                   ("quota_exhausted", "RouterPausedError", "RouterBudgetError")):
+            if any(marker in reason for marker in _ROUTER_PAUSE_TEXT_MARKERS):
                 # Some tool-loop paths return a router/quota pause only as text
                 # (the structured ``error`` is None). Surface it too, otherwise
                 # the pipeline continues to the reviewer with a tester "error"
                 # and an empty report and attributes the pause to the wrong stage.
+                # The markers are router-pause signatures, NOT a bare quota
+                # token: a tool error that merely mentions "quota_exhausted"
+                # stays a Tester error (false router_paused would re-pause on
+                # every resume).
                 raise RouterPausedError(reason[:1000])
             # Other tool/runtime errors: the Tester never silently pretends to pass.
             return {**base, "status": "error",
