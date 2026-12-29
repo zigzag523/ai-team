@@ -216,6 +216,9 @@ class RouterRateLimitError(RouterSafetyError):
     generation_id: str | None = None
     rate_limits: dict[str, str] = field(default_factory=dict, compare=False, hash=False)
     uncertain_result: bool = field(default=False, compare=False, hash=False)
+    # Optional local reason (e.g. "локальный лимит: ... токенов в минуту") for
+    # typed rate-limit errors raised before any HTTP request; shown in __str__.
+    detail: str | None = None
 
     code = "rate_limited"
     retryable = True
@@ -238,7 +241,8 @@ class RouterRateLimitError(RouterSafetyError):
 
     def __str__(self) -> str:
         suffix = f"; повтор после {self.retry_after:g} с" if self.retry_after else ""
-        return f"HTTP {self.status} rate limit для {self.provider}{suffix}{_diagnostics_suffix(self)}"
+        detail = f"; {self.detail}" if self.detail else ""
+        return f"HTTP {self.status} rate limit для {self.provider}{suffix}{detail}{_diagnostics_suffix(self)}"
 
 
 @dataclass(frozen=True)

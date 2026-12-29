@@ -39,8 +39,11 @@ from ai_team.supervision import (  # noqa: E402
     TASK_ATTENTION_STATUSES,
     DuplicateInstanceError,
     SupervisionError,
+    SupervisorStateStore,
     collect_autonomy_status,
     iso_from_ts,
+    pid_identity,
+    process_matches,
     release_lock,
     supervision_dir,
     try_lock,
@@ -180,6 +183,10 @@ class Dispatcher:
         self._child: subprocess.Popen[bytes] | None = None
         self._child_starttime: str | None = None
         self._lease_task: str | None = None
+        self._lease_token: str | None = None
+        self._lease_context: dict[str, str] | None = None
+        self._child_pgid: int | None = None
+        self._parent_identity = pid_identity(os.getpid())
         self._heartbeat_stop = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
         self._quota_cache: tuple[float, tuple[bool, str, float]] | None = None
@@ -284,7 +291,9 @@ class Dispatcher:
             if status == "router_paused":
                 return self._router_decision(item, now, task_id, stage)
 
-        if status in CONTINUE_STATUSES and item.get("auto_pipeline"):
+        if (status in CONTINUE_STATUSES and item.get("auto_pipeline")
+                and item.get("auto_pipeline_complete") is not True
+                and item.get("pause_requested") is not True):
             return Decision(
                 True,
                 ["watch", task_id, "--poll-seconds", str(self.poll_seconds),
@@ -495,31 +504,46 @@ class Dispatcher:
     def _reap_hung_lease_holder(self, task_id: str) -> "process_reaper.ReapOutcome | None":
         """Bounded, attribution-safe reaper for a live-but-stalled lease holder (#166/#182).
 
-        A holder qualifies only when the lease identity still matches the live
-        process (pid + starttime), the process is stopped (T/t) or its lease
-        heartbeat is older than the hang window, the lease owner is not this
-        dispatcher, and no other process holds the task lock. Reaping is single
-        process scope; the lease is released only after a successful reap and
-        only through the identity-checked release path. Ambiguity never signals.
+        The lease owner is the *runner* for spawn-owned leases (v2) or the
+        recorded pid for worker-owned/legacy leases. A live runner whose
+        dispatcher is gone is never signalled: it may still be working
+        (pre-lock ambiguity) — the caller holds and alerts instead. A stopped
+        runner cannot work and is reaped. A running runner is reaped only when
+        the dispatcher is alive and the heartbeat is stale (the dispatcher is
+        the authority on its child) or, for worker-owned leases, when the
+        heartbeat is stale (#166/#182).
         """
         lease = leases_mod.read_lease(self.root, task_id)
         if not isinstance(lease, dict):
             return None
-        pid = lease.get("pid")
+        worker = leases_mod.lease_worker(lease)
+        if worker is None:
+            # Spawn window: no runner attached yet — never signal anything.
+            return None
+        pid, identity, _pgid = worker
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
             return None
         stat = process_reaper.read_stat(pid)
         if stat is None or stat.state == "Z":
             return None
-        if stat.starttime != lease.get("identity"):
+        if stat.starttime != identity:
             # A recycled PID is not the recorded holder: never signal it.
             return None
         now = self._now()
         heartbeat = ts_from_iso(lease.get("heartbeat_at"))
         stopped = stat.state in {"T", "t"}
         stale = heartbeat is not None and (now - heartbeat) >= self._hung_holder_window()
-        if not (stopped or stale):
-            return None
+        parent_alive = process_matches(lease.get("pid"), lease.get("identity"))
+        if leases_mod.lease_kind(lease) == "spawn":
+            # A live runner with a dead dispatcher may still be working: hold.
+            # A stopped runner cannot work -> reap. A running runner is
+            # reaped only when the dispatcher is alive and the heartbeat is stale.
+            if not (stopped or (stale and parent_alive)):
+                return None
+        else:
+            # Worker-owned (including v1 legacy): historical behaviour.
+            if not (stopped or stale):
+                return None
         lock_path = leases_mod.task_lock_path(self.root, task_id)
         holders = [holder for holder in process_reaper.lock_holders(lock_path) if holder != pid]
         if holders:
@@ -534,7 +558,7 @@ class Dispatcher:
             )
             return outcome
         outcome = process_reaper.reap_process(
-            pid, expected_starttime=lease.get("identity"), grace=3.0, kill_grace=2.0,
+            pid, expected_starttime=identity, grace=3.0, kill_grace=2.0,
         )
         if outcome.success:
             leases_mod.release_recorded_lease(self.root, task_id, lease)
@@ -547,16 +571,51 @@ class Dispatcher:
         return outcome
 
     def _handle_active_stage(self, item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-        """Return ("busy"|"changed"|"ready", item). Marks orphaned stages interrupted."""
+        """Return ("busy"|"changed"|"ready", item). Marks orphaned stages interrupted.
+
+        Ambiguity is never an interruption: a lease with a live-but-unrecorded
+        runner (or a fresh spawn window) holds the task and raises one alert.
+        """
         task_id = str(item["id"])
         try:
-            if leases_mod.task_lock_busy(self.root, task_id) or leases_mod.lease_active(self.root, task_id):
+            state = leases_mod.lease_state(self.root, task_id)
+            if state == "ambiguous":
+                self._notify(
+                    "ambiguous_lease",
+                    f"AI Team: lease задачи {task_id} неоднозначен (возможен живой "
+                    "runner до захвата lock); автоматический перезапуск приостановлен, "
+                    "чтобы не создать дубликат. Проверьте процесс вручную.",
+                    min_interval=3600.0,
+                )
+                return "busy", item
+            lease = leases_mod.read_lease(self.root, task_id)
+            if (state == "active" and isinstance(lease, dict)
+                    and leases_mod.lease_kind(lease) == "spawn"
+                    and leases_mod.lease_worker(lease) is not None
+                    and not process_matches(lease.get("pid"), lease.get("identity"))):
+                # A live runner outlived its dispatcher: hold, alert, no replacement.
+                self._notify(
+                    "orphan_runner",
+                    f"AI Team: задача {task_id} выполняется живым runner, "
+                    "но диспетчер-владелец мёртв. Автоматический перезапуск "
+                    "приостановлен, чтобы не создать дубликат.",
+                    min_interval=3600.0,
+                )
+            lock_busy = leases_mod.task_lock_busy(self.root, task_id)
+            if state == "active" or lock_busy:
                 reap = self._reap_hung_lease_holder(task_id)
                 if reap is None or not reap.success:
+                    if lock_busy and state != "active":
+                        self._notify(
+                            "lock_without_lease",
+                            f"AI Team: задача {task_id} держится lock без живого lease "
+                            f"(состояние: {state}); вмешательство требуется.",
+                            min_interval=3600.0,
+                        )
                     return "busy", item
             if leases_mod.task_lock_busy(self.root, task_id):
                 return "busy", item
-            if leases_mod.lease_active(self.root, task_id):
+            if leases_mod.lease_state(self.root, task_id) == "active":
                 return "busy", item
             with leases_mod.hold_task_lock(self.root, task_id) as acquired:
                 if not acquired:
@@ -565,7 +624,7 @@ class Dispatcher:
                 status = fresh.get("status")
                 if status not in RUNNING_STATUSES:
                     return "changed", fresh
-                if leases_mod.lease_active(self.root, task_id):
+                if leases_mod.lease_state(self.root, task_id) == "active":
                     return "busy", fresh
                 orchestrator = _orchestrator()
                 stage = fresh.get("active_stage") or {
@@ -606,6 +665,47 @@ class Dispatcher:
 
     # -- execution ------------------------------------------------------------
 
+    def _attach_child_lease(self) -> int | None:
+        """Record the runner in the spawn lease right after Popen (parent side).
+
+        The Dispatcher writes the spawn claim and keeps its token in the lease
+        context; this parent-side attach records the child as the runner. The
+        orchestrator itself is not modified (ownership: ARENA-2). If the attach
+        fails (lease reclaimed/replaced), the child is terminated and the task
+        is retried without recording a failure.
+        """
+        context = self._lease_context
+        if not context or self._child is None or not self._child_starttime:
+            return None
+        attached = leases_mod.attach_runner_lease(
+            self.root, context["task_id"], context["token"],
+            pid=self._child.pid, identity=self._child_starttime,
+            pgid=self._child_pgid,
+        )
+        if attached:
+            return None
+        print("Диспетчер: lease не подтвердила запуск runner; задача не выполнена.")
+        self._terminate_child()
+        return 75
+
+    def _release_my_lease(self, task_id: str) -> None:
+        """Release the lease this dispatcher currently holds for *task_id*."""
+        current = leases_mod.read_lease(self.root, task_id)
+        if current is None:
+            return
+        if current.get("pid") != os.getpid() or current.get("identity") != self._parent_identity:
+            return
+        try:
+            leases_mod.release_lease(
+                self.root, task_id,
+                pid=os.getpid(), identity=self._parent_identity,
+                acquired_at=current.get("acquired_at"),
+                runner_pid=current.get("runner_pid"),
+                runner_starttime=current.get("runner_starttime"),
+            )
+        except (leases_mod.LeaseError, SupervisionError):
+            pass
+
     def _default_runner(self, args: list[str], timeout: float) -> int:
         env = dict(os.environ)
         existing = env.get("PYTHONPATH", "")
@@ -634,6 +734,13 @@ class Dispatcher:
                 print(f"Не удалось запустить оркестратор: {type(exc).__name__}: {exc}")
                 return 127
             self._child_starttime = process_reaper.starttime_of(self._child.pid)
+            try:
+                self._child_pgid = os.getpgid(self._child.pid)
+            except OSError:
+                self._child_pgid = None
+            attach_code = self._attach_child_lease()
+            if attach_code is not None:
+                return attach_code
             while True:
                 try:
                     code = self._child.wait(timeout=1.0)
@@ -646,9 +753,14 @@ class Dispatcher:
                     if time.monotonic() - started > timeout:
                         self._terminate_child()
                         return 124
-                    if self._lease_task is not None:
+                    if self._lease_task is not None and self._child is not None:
                         try:
-                            leases_mod.refresh_lease(self.root, self._lease_task)
+                            leases_mod.refresh_lease(
+                                self.root, self._lease_task,
+                                pid=os.getpid(), identity=self._parent_identity,
+                                runner_pid=self._child.pid,
+                                runner_starttime=self._child_starttime,
+                            )
                         except Exception:  # noqa: BLE001
                             pass
 
@@ -692,19 +804,32 @@ class Dispatcher:
         task_id = str(item["id"])
         stage = str(item.get("active_stage") or item.get("pause_stage")
                     or item.get("interrupted_stage") or "")
+        lease: dict[str, Any] | None = None
         try:
-            leases_mod.acquire_lease(self.root, task_id, stage=stage)
+            lease = leases_mod.acquire_lease(
+                self.root, task_id, stage=stage,
+                pid=os.getpid(), identity=self._parent_identity, owner="spawn",
+            )
         except (leases_mod.LeaseError, SupervisionError):
-            # A live foreign holder owns the lease: only a proven hung holder
-            # may be reaped, then the lease can be re-acquired once (#166).
+            # A live foreign owner (or an ambiguous pre-lock runner) holds the
+            # lease: never interrupt/reclaim it, just skip this scan.
             reap = self._reap_hung_lease_holder(task_id)
             if reap is None or not reap.success:
-                return None  # a live foreign owner holds the lease
+                return None
             try:
-                leases_mod.acquire_lease(self.root, task_id, stage=stage)
+                lease = leases_mod.acquire_lease(
+                    self.root, task_id, stage=stage,
+                    pid=os.getpid(), identity=self._parent_identity, owner="spawn",
+                )
             except (leases_mod.LeaseError, SupervisionError):
                 return None
+        self._lease_token = lease.get("spawn_token")
         self._lease_task = task_id
+        self._lease_context = {
+            "root": str(self.root),
+            "task_id": task_id,
+            "token": self._lease_token or "",
+        }
         status_before = str(item.get("status"))
         try:
             try:
@@ -713,11 +838,9 @@ class Dispatcher:
                 print(f"Диспетчер: runner завершился ошибкой {type(exc).__name__}: {exc}")
                 code = 1
         finally:
+            self._lease_context = None
             self._lease_task = None
-            try:
-                leases_mod.release_lease(self.root, task_id)
-            except (leases_mod.LeaseError, SupervisionError):
-                pass
+            self._release_my_lease(task_id)
         self._after_run(task_id, status_before, code, now)
         return code
 
@@ -732,6 +855,16 @@ class Dispatcher:
         if status_after != status_before:
             # Real progress: the pipeline moved the task forward.
             self._clear_failure(state, task_id)
+        elif code == 2 and leases_mod.task_lock_busy(self.root, task_id):
+            # The orchestrator could not acquire the task lock and exits 2; the
+            # lock is still held by another live process -> contention, not a
+            # task failure (#N-4b). A real error releases its own lock, so the
+            # next attempt (lock free) records the failure normally.
+            pass
+        elif code == 75:
+            # Explicit contention exit (if a runner ever returns it): no
+            # failure/backoff; retry on the next scan.
+            pass
         elif code != 130:
             # No progress (even with exit code 0): back off instead of looping.
             self._record_failure(state, task_id, now)
@@ -995,8 +1128,20 @@ def _cmd_check(args: argparse.Namespace) -> int:
         checks.append(("Leases", False, type(exc).__name__))
     record = collect_autonomy_status(root).get("components", {}).get("dispatcher", {})
     age = record.get("heartbeat_age_seconds")
-    checks.append(("Heartbeat диспетчера", record.get("alive", False),
-                   "нет данных" if age is None else f"{age} с назад"))
+    dispatcher_alive = bool(record.get("alive", False))
+    # Когда Supervisor остановлен по запросу, отсутствие heartbeat Dispatcher —
+    # ожидаемое состояние (как в `supervisor doctor`), а не дефект проверки:
+    # иначе `check-dispatcher` ложно падал на корректно остановленном стеке.
+    try:
+        desired = SupervisorStateStore(root).load().get("desired")
+    except Exception:  # noqa: BLE001 — поведение по умолчанию: running
+        desired = None
+    if dispatcher_alive or desired != "stopped":
+        checks.append(("Heartbeat диспетчера", dispatcher_alive,
+                       "нет данных" if age is None else f"{age} с назад"))
+    else:
+        checks.append(("Heartbeat диспетчера", True,
+                       "остановлен по запросу (Supervisor desired=stopped)"))
     preflight_lines: list[str] = []
     try:
         from ai_team.config_health import format_preflight, preflight_report

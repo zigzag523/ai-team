@@ -67,6 +67,29 @@ def _ok_gemini():
     }
 
 
+def _missing_choices_openrouter():
+    return {
+        "choices": [],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3},
+    }
+
+
+class _ScriptedRouterOpener:
+    """Returns scripted payloads per provider, then repeats the last one."""
+
+    def __init__(self, openrouter_script, gemini_script):
+        self.openrouter_script = list(openrouter_script)
+        self.gemini_script = list(gemini_script)
+        self.calls = 0
+
+    def __call__(self, request, timeout=None):
+        self.calls += 1
+        is_gemini = "generateContent" in request.full_url
+        script = self.gemini_script if is_gemini else self.openrouter_script
+        payload = script[min(self.calls - 1, len(script) - 1)]
+        return _FakeResponse(payload)
+
+
 class _SequenceOpener:
     """First request returns an empty completion, second returns a usable one."""
 
@@ -129,6 +152,76 @@ class TestEmptyResponseRouting(unittest.TestCase):
             keys={"OPENROUTER_API_KEY": "unit-test-key"},
             opener=opener,
             ledger=ledger,
+        )
+
+        result = router.generate("general", "test")
+
+        self.assertEqual(result.text, "ok")
+        self.assertEqual(opener.calls, 2)
+        self.assertEqual(result.attempts, 2)
+
+    def _make_router_with_script(self, routes, openrouter_script, gemini_script,
+                                retry_attempts=0, max_fallbacks=1):
+        config = MODULE.default_config()
+        config["roles"]["general"] = routes
+        config["limits"]["max_output_tokens"] = 64
+        config["limits"]["retry_attempts"] = retry_attempts
+        config["limits"]["max_fallbacks"] = max_fallbacks
+        ledger = MODULE.BudgetLedger(
+            Path(self._state_directory.name) / "usage-script.json"
+        )
+        opener = _ScriptedRouterOpener(openrouter_script, gemini_script)
+        router = MODULE.ModelRouter(
+            config=config,
+            keys={
+                "GEMINI_API_KEY": "unit-test-key",
+                "OPENROUTER_API_KEY": "unit-test-key",
+            },
+            opener=opener,
+            ledger=ledger,
+        )
+        return router, opener
+
+    def test_missing_choices_retries_same_route(self):
+        router, opener = self._make_router_with_script(
+            [{"provider": "openrouter", "model": "openrouter/free"}],
+            [_missing_choices_openrouter(), _ok_openrouter()],
+            [],
+            retry_attempts=1,
+            max_fallbacks=0,
+        )
+
+        result = router.generate("general", "test")
+
+        self.assertEqual(result.text, "ok")
+        self.assertEqual(opener.calls, 2)
+        self.assertEqual(result.attempts, 2)
+
+    def test_missing_choices_exhaustion_preserves_original_error(self):
+        router, opener = self._make_router_with_script(
+            [{"provider": "openrouter", "model": "openrouter/free"}],
+            [_missing_choices_openrouter(), _missing_choices_openrouter()],
+            [],
+            retry_attempts=1,
+            max_fallbacks=0,
+        )
+
+        with self.assertRaises(MODULE.ProviderError) as ctx:
+            router.generate("general", "test")
+
+        self.assertEqual(ctx.exception.category, "missing_choices")
+        self.assertEqual(opener.calls, 2)
+
+    def test_missing_choices_falls_through_to_next_route(self):
+        router, opener = self._make_router_with_script(
+            [
+                {"provider": "openrouter", "model": "openrouter/free"},
+                {"provider": "openrouter", "model": "openrouter/free"},
+            ],
+            [_missing_choices_openrouter(), _ok_openrouter()],
+            [],
+            retry_attempts=0,
+            max_fallbacks=1,
         )
 
         result = router.generate("general", "test")

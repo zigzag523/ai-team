@@ -24,10 +24,42 @@ from ai_team import dispatcher as disp
 from ai_team import leases as leases_mod
 from ai_team import notify as notify_mod
 from ai_team import supervision as sup
+from ai_team.router_policy import FREE_ROLES
 from ai_team.task_store import TaskStore
 
 TEAM_ROOT = Path(__file__).resolve().parents[1]
 ORCHESTRATOR = TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py"
+
+
+def _spawn_owned_lease(root, task_id, holder):
+    """Spawn-owned lease whose parent and runner are *holder* (own session)."""
+    start = sup.pid_identity(holder.pid)
+    pgid = os.getpgid(holder.pid)
+    return leases_mod.acquire_lease(
+        root, task_id, stage="execute",
+        pid=holder.pid, identity=start,
+        runner_pid=holder.pid, runner_starttime=start, runner_pgid=pgid,
+        owner="spawn",
+    )
+
+
+def _dead_runner_lease(root, task_id):
+    """Spawn-owned lease for a dead runner in a clean process group (orphan)."""
+    holder = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    start = sup.pid_identity(holder.pid)
+    pgid = os.getpgid(holder.pid)
+    holder.kill()
+    holder.wait(timeout=5)
+    return leases_mod.acquire_lease(
+        root, task_id, stage="execute",
+        pid=holder.pid, identity=start,
+        runner_pid=holder.pid, runner_starttime=start, runner_pgid=pgid,
+        owner="spawn",
+    )
 
 
 def load_orchestrator():
@@ -139,6 +171,45 @@ class DispatcherFixture(unittest.TestCase):
     FREE_ROUTE = {"provider": "gemini", "model": "gemini-3.5-flash-lite"}
 
 
+class DispatcherCheckExitCodeTests(DispatcherFixture):
+    """`dispatcher check` must treat an intentionally stopped stack as healthy.
+
+    Regression: `check-dispatcher` exited 1 on a correctly stopped Supervisor
+    only because the dispatcher heartbeat was absent; `supervisor doctor` and
+    `supervisor status` already treat desired=stopped as healthy.
+    """
+
+    def _healthy_config(self) -> None:
+        config = Path(os.environ["XDG_CONFIG_HOME"]) / "ai-team"
+        config.mkdir(parents=True, exist_ok=True)
+        (config / ".env").write_text("GEMINI_API_KEY=dummy-key\n", encoding="utf-8")
+        self.write_policy({role: [self.FREE_ROUTE] for role in FREE_ROLES})
+        spec = importlib.util.spec_from_file_location(
+            "_t_disp_llm_router", TEAM_ROOT / "llm_router.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        module.sync_routes_with_policy()
+
+    def _set_desired(self, desired: str) -> None:
+        with sup.SupervisorStateStore(self.root).update() as state:
+            state["desired"] = desired
+
+    def _check(self) -> int:
+        args = disp.build_parser().parse_args(["--root", str(self.root), "check"])
+        return disp._cmd_check(args)
+
+    def test_check_passes_when_stack_intentionally_stopped(self):
+        self._healthy_config()
+        self._set_desired("stopped")
+        self.assertEqual(self._check(), 0)
+
+    def test_check_fails_when_running_but_dispatcher_not_alive(self):
+        self._healthy_config()
+        self._set_desired("running")
+        self.assertEqual(self._check(), 1)
+
+
 # ---------------------------------------------------------------------------
 # Сценарий 12: незавершённая задача возобновляется
 # ---------------------------------------------------------------------------
@@ -235,10 +306,7 @@ class Scenario14LeaseTests(DispatcherFixture):
     def test_scenario14_stale_lease_is_reclaimed_safely(self):
         item = self.create_task("interrupted", interrupted_stage="plan",
                                 recovery_paths=[], recovery_hashes={})
-        dead = subprocess.Popen(["true"])
-        dead.wait(timeout=5)
-        leases_mod.acquire_lease(self.root, item["id"], stage="execute",
-                                 pid=dead.pid)
+        _dead_runner_lease(self.root, item["id"])
         self.assertTrue(Path(leases_mod.lease_path(self.root, item["id"])).exists())
         reclaimed = leases_mod.reclaim_stale_leases(self.root)
         self.assertEqual([lease["task_id"] for lease in reclaimed], [item["id"]])
@@ -250,10 +318,10 @@ class Scenario14LeaseTests(DispatcherFixture):
     def test_scenario14_live_foreign_lease_blocks_double_execution(self):
         item = self.create_task("interrupted", interrupted_stage="plan",
                                 recovery_paths=[], recovery_hashes={})
-        holder = subprocess.Popen(["sleep", "60"])
+        holder = subprocess.Popen(["sleep", "60"], start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: (holder.kill(), holder.wait(timeout=5)))
-        leases_mod.acquire_lease(self.root, item["id"], stage="execute",
-                                 pid=holder.pid)
+        _spawn_owned_lease(self.root, item["id"], holder)
         # Alive owner → never reclaimed, never overtaken.
         self.assertEqual(leases_mod.reclaim_stale_leases(self.root), [])
         result = self.dispatcher.step()
@@ -522,6 +590,40 @@ class Scenario18RepairLimitTests(DispatcherFixture):
 
 
 # ---------------------------------------------------------------------------
+# Repair cycle: the re-execution starts from the post-execution snapshot
+# ---------------------------------------------------------------------------
+
+class RepairCycleBaselineTests(DispatcherFixture):
+    def _item_with_snapshot(self, content: str) -> dict:
+        orchestrator = load_orchestrator()
+        plan = ("План\n1) Шаг\n3) Разрешённые к изменению файлы:\n- `file.txt`\n4) Проверка\n")
+        item = self.create_task("planned", plan=plan, baseline_paths=[], baseline_hashes={},
+                                after_paths=["file.txt"], repair_cycles=1)
+        (self.root / "file.txt").write_text(content, encoding="utf-8")
+        item["after_hashes"] = orchestrator.hash_dirty_paths(self.root, ["file.txt"])
+        self.store.save(item)
+        return item
+
+    def test_repair_rerun_allows_known_post_execution_snapshot(self):
+        orchestrator = load_orchestrator()
+        item = self._item_with_snapshot("baseline\nimplementation\n")
+        # The repair re-execution starts from the tree produced by the first
+        # execution; that must not be reported as plan drift.
+        orchestrator.validate_plan_baseline(item, self.root)
+
+    def test_unexpected_drift_beyond_snapshot_still_refused(self):
+        orchestrator = load_orchestrator()
+        item = self._item_with_snapshot("baseline\nimplementation\n")
+        (self.root / "file.txt").write_text(
+            "baseline\nimplementation\nuser edit\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError) as ctx:
+            orchestrator.validate_plan_baseline(item, self.root)
+        # Non-isolated: the snapshot baseline is the post-execution tree, so a
+        # later edit to an existing path is content drift, reported precisely.
+        self.assertIn("Содержимое пользовательских изменений", str(ctx.exception))
+
+
+# ---------------------------------------------------------------------------
 # Сценарий 19: graceful shutdown не повреждает TaskStore
 # ---------------------------------------------------------------------------
 
@@ -667,9 +769,7 @@ class OrphanedWorkerTests(DispatcherFixture):
     def test_restarted_dispatcher_reclaims_orphan_lease_before_work(self):
         item = self.create_task("interrupted", interrupted_stage="plan",
                                 recovery_paths=[], recovery_hashes={})
-        dead = subprocess.Popen(["true"])
-        dead.wait(timeout=5)
-        leases_mod.acquire_lease(self.root, item["id"], pid=dead.pid)
+        _dead_runner_lease(self.root, item["id"])
         # Simulates run() startup: reclaim then dispatch.
         reclaimed = leases_mod.reclaim_stale_leases(self.root)
         self.assertEqual(len(reclaimed), 1)
@@ -815,6 +915,7 @@ class ResumeChangesRequiredTests(DispatcherFixture):
         self.assertIn("Исправь обработку файла", prompts[0],
                       "контекст ревью сохраняется для исполнителя")
 
+<<<<<<< HEAD
     def test_manual_repair_head_allowed_requires_approved_paths(self):
         orchestrator = load_orchestrator()
         with tempfile.TemporaryDirectory() as td:
@@ -895,6 +996,117 @@ class ResumeChangesRequiredTests(DispatcherFixture):
             subprocess.run(["git", "-C", str(root), "commit", "-q", "-am", "out of scope"], check=True)
             with self.assertRaises(RuntimeError):
                 orchestrator.validate_plan_baseline(item, root)
+    def test_resume_manual_repair_survives_workspace_reload(self):
+        """Regression: resolve_task_workspace reloads the task from the store
+        (isolated worktree), so the fresh repair budget must be re-applied after
+        the reload; otherwise a manual round is immediately capped by the old
+        cycle count and the second review stops instead of repairing."""
+        orchestrator = load_orchestrator()
+        plan = ("План\n"
+                "1) Шаг\n"
+                "3) Разрешённые к изменению файлы:\n"
+                "- `file.txt`\n"
+                "4) Проверка\n")
+        item = self.create_task(
+            "changes_required", auto_pipeline=True, repair_cycles=2, plan=plan,
+            review_report="Вердикт: CHANGES_REQUIRED",
+            review_feedback="Исправь обработку файла",
+            execution_report="прежний отчёт", allowed_paths=["file.txt"],
+            after_paths=[], after_hashes={},
+            baseline_paths=[], baseline_hashes={})
+
+        original_resolve = orchestrator.resolve_task_workspace
+
+        def reloading_resolve(root, store, current):
+            _, resolved = original_resolve(root, store, current)
+            # Simulate the store reload that happens for an isolated worktree.
+            return root, store.load(item["id"])
+
+        prompts: list[str] = []
+
+        def fake_run_codex(prompt, root, sandbox, codex_bin, timeout=None, **kwargs):
+            prompts.append(prompt)
+            return "новый отчёт исполнителя"
+
+        def fake_generate_review(root, task, current, mode, codex_bin, timeout,
+                                 lock_root=None):
+            return ("Все замечания закрыты.\nВердикт: APPROVE", "router")
+
+        with patch.object(orchestrator, "resolve_task_workspace",
+                          side_effect=reloading_resolve), \
+                patch.object(orchestrator, "run_codex",
+                             side_effect=fake_run_codex), \
+                patch.object(orchestrator, "generate_review_for_item",
+                             side_effect=fake_generate_review):
+            args = SimpleNamespace(root=str(self.root), id=item["id"],
+                                   codex_bin="codex", timeout=10)
+            code = orchestrator.resume_task(args)
+        self.assertEqual(code, 0)
+        final = self.store.load(item["id"])
+        self.assertEqual(final["status"], "reviewed")
+        self.assertEqual(final.get("repair_cycles"), 0,
+                         "свежий лимит repair после ручного ремонта должен выжить "
+                         "перезагрузку worktree")
+        self.assertTrue(prompts, "execute должен был выполниться")
+
+    def test_resume_manual_repair_allows_second_repair_cycle(self):
+        """After manual repair the budget is fresh: a CHANGES_REQUIRED review
+        on the resumed round must run another execute+review (cycles 0 -> 1)
+        instead of stopping immediately at the old limit."""
+        orchestrator = load_orchestrator()
+        plan = ("План\n"
+                "1) Шаг\n"
+                "3) Разрешённые к изменению файлы:\n"
+                "- `file.txt`\n"
+                "4) Проверка\n")
+        item = self.create_task(
+            "changes_required", auto_pipeline=True, repair_cycles=2, plan=plan,
+            review_report="Вердикт: CHANGES_REQUIRED",
+            review_feedback="Исправь обработку файла",
+            execution_report="прежний отчёт", allowed_paths=["file.txt"],
+            after_paths=[], after_hashes={},
+            baseline_paths=[], baseline_hashes={})
+
+        original_resolve = orchestrator.resolve_task_workspace
+
+        def reloading_resolve(root, store, current):
+            _, resolved = original_resolve(root, store, current)
+            # Simulate the store reload that happens for an isolated worktree.
+            return root, store.load(item["id"])
+
+        counts = {"execute": 0, "review": 0}
+
+        def fake_run_codex(prompt, root, sandbox, codex_bin, timeout=None, **kwargs):
+            counts["execute"] += 1
+            return "новый отчёт исполнителя"
+
+        def fake_generate_review(root, task, current, mode, codex_bin, timeout,
+                                 lock_root=None):
+            n = counts["review"]
+            counts["review"] += 1
+            content = ("Вердикт: CHANGES_REQUIRED" if n == 0
+                       else "Все замечания закрыты.\nВердикт: APPROVE")
+            return (content, "router")
+
+        with patch.object(orchestrator, "resolve_task_workspace",
+                          side_effect=reloading_resolve), \
+                patch.object(orchestrator, "run_codex",
+                             side_effect=fake_run_codex), \
+                patch.object(orchestrator, "generate_review_for_item",
+                             side_effect=fake_generate_review):
+            args = SimpleNamespace(root=str(self.root), id=item["id"],
+                                   codex_bin="codex", timeout=10)
+            code = orchestrator.resume_task(args)
+        final = self.store.load(item["id"])
+        self.assertEqual(code, 0)
+        self.assertEqual(final["status"], "reviewed")
+        self.assertEqual(counts["execute"], 2,
+                         "после ручного ремонта должен выполниться новый execute")
+        self.assertEqual(counts["review"], 2,
+                         "должно быть два ревью: resumed (CHANGES_REQUIRED) "
+                         "+ repair (APPROVE)")
+        self.assertEqual(final["repair_cycles"], 1,
+                         "свежий лимит даёт ровно один новый цикл")
 
     def test_resume_rejects_unsupported_status(self):
         orchestrator = load_orchestrator()

@@ -40,6 +40,7 @@ from ai_team.router_patch import (
     RouterPatchError, apply_router_patch, target_hashes, validate_and_stage_patch,
 )
 from ai_team.task_store import TaskStore
+from ai_team.secret_scan import redact_json_text, redact_secret_like_text
 from ai_team.router_limits import FREE_OUTPUT_CAPS, cap_output_tokens
 from contextlib import contextmanager
 
@@ -67,6 +68,62 @@ MAX_OUTPUT_CHARS = 80_000
 MAX_ROUTER_CONTEXT_CHARS = 55_000
 MAX_ROUTER_DIFF_CHARS = 35_000
 READ_ONLY_FILES_SENTINEL = "Нет файлов для изменения (read-only исследование)"
+# Status-free "no content produced" completions: safe to retry / fall through
+# across approved free routes (no response payload can be lost).
+_NO_CONTENT_CATEGORIES = frozenset({"empty_response", "invalid_response", "missing_choices"})
+
+# Text-only Router pauses (no structured exception) carry one of these
+# signatures. A bare quota token inside an unrelated tool error must NOT be
+# treated as a pause: that would turn a real Tester error into a spurious
+# router_paused stage (and re-pause on every resume). Every raise site for a
+# router pause in the router call emits ROUTER_STOP:, "Router остановлен", a
+# Router*Error class name, or the all-routes-exhausted/cooldown phrase.
+_ROUTER_PAUSE_TEXT_MARKERS = (
+    "ROUTER_STOP:",
+    "Router остановлен",
+    "RouterBudgetError",
+    "RouterCooldownError",
+    "RouterQuotaError",
+    "Все маршруты исчерпаны",
+    "Все разрешённые бесплатные модели временно недоступны",
+)
+
+
+def _is_local_rate_limit_refusal(exc: BaseException) -> bool:
+    """True for a router pre-send local TPM/RPM refusal.
+
+    The per-model budget rejects before the HTTP request. The router surfaces
+    it as a "Все маршруты исчерпаны до отправки" error whose detail carries
+    the local-limit marker (including the single-route case); nothing was
+    sent, so the next approved free route may be tried.
+    """
+    text = str(exc)
+    return ("локального лимита" in text and "в минуту" in text
+            and "исчерпан" in text)
+
+
+def _certain_free_route_rejection(exc: BaseException, classified: Any) -> bool:
+    """True when one approved free route rejected the call without a result.
+
+    Covers a definite HTTP 4xx client rejection other than 401/402/403/408/
+    409/425/429 (e.g. 400 invalid_request, 404 model not found, 413, 422), a
+    locally ineligible route (NoEligibleRouteError: disabled model/provider or
+    missing capability — nothing was sent) and a local per-model TPM/RPM
+    pre-send refusal (nothing was sent). Such outcomes are certain and carry
+    no remote completion, so the next approved free route may be tried.
+    """
+    if _is_local_rate_limit_refusal(exc):
+        return True
+    if classified is not None:
+        return False
+    if getattr(exc, "uncertain_result", False) is True:
+        return False
+    if isinstance(exc, RuntimeError) and exc.__class__.__name__ == "NoEligibleRouteError":
+        return True
+    status = getattr(exc, "status", None)
+    if isinstance(status, bool) or not isinstance(status, int):
+        return False
+    return 400 <= status < 500 and status not in {401, 402, 403, 408, 409, 425, 429}
 SAFE_REVIEW_SUFFIXES = {".py", ".md", ".toml", ".txt", ".json", ".yaml", ".yml", ".js", ".html", ".css", ".sql"}
 SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
@@ -288,9 +345,14 @@ def _plan_section_terminator(line: str) -> bool:
     if re.match(r"^#{1,6}\s+\S", stripped):
         return True
     numbered = re.match(r"^\**\s*\d{1,2}[.)]\s+(.*)$", stripped)
-    if numbered is None:
-        return False
-    return _single_path_token(numbered.group(1)) is None
+    if numbered is not None:
+        return _single_path_token(numbered.group(1)) is None
+    # Bold heading without a number (e.g. "**Этапы реализации:**"): ends the
+    # allowed-files section unless the bold text is itself a single path.
+    bold = re.fullmatch(r"\*\*([^*]{1,120}?)\*\*:?", stripped)
+    if bold is not None:
+        return _single_path_token(bold.group(1)) is None
+    return False
 
 
 def allowed_plan_paths(plan: str) -> list[str]:
@@ -321,7 +383,9 @@ def allowed_plan_paths(plan: str) -> list[str]:
             continue
         if stripped.startswith(("-", "*", "•")):
             bullet = stripped.lstrip("-*• ").strip()
-            if bullet.casefold() == READ_ONLY_FILES_SENTINEL.casefold():
+            # Both the plan prompt and the regeneration note print the
+            # read-only sentinel ending with a period; accept either spelling.
+            if bullet.rstrip(" .").casefold() == READ_ONLY_FILES_SENTINEL.casefold():
                 if read_only_declared:
                     raise RuntimeError("В плане повторяется read-only маркер.")
                 read_only_declared = True
@@ -377,7 +441,7 @@ def ensure_implementation_action_allowed(item: dict, action: str) -> None:
 
 
 def validate_plan_baseline(item: dict, root: Path) -> None:
-    """Refuse execution when the workspace has drifted since the plan was created."""
+    """Refuse execution when the workspace has drifted since the plan/execution baseline."""
     baseline_commit = item.get("baseline_commit")
     head = git_head_commit(root)
     if (baseline_commit is not None and head != baseline_commit
@@ -387,15 +451,25 @@ def validate_plan_baseline(item: dict, root: Path) -> None:
             "Git HEAD изменился после создания задачи. План привязан к другому commit; "
             "повтори планирование после проверки изменений."
         )
-    baseline_paths = set(item.get("baseline_paths") or [])
+    # Для non-isolated задач базой дрейфа служит after_paths/after_hashes —
+    # снапшот после ПОСЛЕДНЕГО выполнения (успешного или сбоя), который
+    # обновляется и в resume. Это позволяет ограниченному repair-циклу/retry
+    # в том же worktree не считать легитимные изменения агента внешним дрейфом,
+    # но по-прежнему ловит правки пользователя после последнего выполнения.
+    # Для изолированных задач каждый запуск начинается с чистого worktree от
+    # baseline_commit, поэтому остаётся исходная привязка к main-корню.
+    if item.get("isolate") is not True and item.get("after_paths"):
+        baseline_paths = set(item["after_paths"])
+        baseline_hashes = item.get("after_hashes") or {}
+    else:
+        baseline_paths = set(item.get("baseline_paths") or [])
+        baseline_hashes = item.get("baseline_hashes") or {}
     current_paths = set(git_status_paths(root))
     if current_paths != baseline_paths:
         raise RuntimeError(
-            "Рабочее дерево изменилось после формирования плана. "
-            "Пересоздай план после проверки новых пользовательских изменений."
+            "Рабочее дерево изменилось после формирования плана или последнего "
+            "выполнения. Пересоздай план или проверь изменения."
         )
-
-    baseline_hashes = item.get("baseline_hashes") or {}
     if (
         not isinstance(baseline_hashes, dict)
         or any(not isinstance(path, str) or not isinstance(digest, str)
@@ -836,7 +910,13 @@ def _router_generate_ex(
     from ai_team.router_policy import (
         approved_routes_for_role, confirmed_free_route, restrict_router_config,
     )
-    from llm_router import ModelRouter, load_config
+    try:
+        from llm_router import ModelRouter, load_config, DailyBudgetExceeded
+    except ImportError:  # test stubs / older router without the new exception
+        from llm_router import ModelRouter, load_config
+
+        class DailyBudgetExceeded(RuntimeError):
+            """Fallback for router stubs that do not ship the new exception."""
 
     failure_diagnostics: list[dict[str, Any]] = []
 
@@ -942,7 +1022,7 @@ def _router_generate_ex(
         if not selected:
             if remaining_routes is not None:
                 raise ToolsDenied(0, "нет доступной текстовой альтернативы")
-            if role == "planner" and tools and waiting and not allow_paid and len(messages or []) == 1:
+            if role == "planner" and tools and waiting and not allow_paid:
                 raise ToolsDenied(raw_fallbacks + 1, "cooldown")
             message = "Нет готовых подтверждённых бесплатных маршрутов."
             if waiting: message += " Cooldown до " + format_retry_time(min(waiting))
@@ -978,6 +1058,13 @@ def _router_generate_ex(
                     role, prompt, system=system, max_output_tokens=max_output_tokens,
                     **generate_kwargs,
                 )
+            except DailyBudgetExceeded as exc:
+                settle_router_budget(ticket, None, attempts)
+                settled = True
+                raise RouterPausedError(
+                    f"ROUTER_STOP:quota_exhausted:daily budget: {exc}; "
+                    "повыси дневной лимит или дождись сброса суток, затем resume."
+                ) from None
             except Exception as exc:
                 classified = classify_router_error(exc)
                 capture_router_diagnostic(classified or exc, route=route)
@@ -994,9 +1081,46 @@ def _router_generate_ex(
                     gateway_retry = True
                     emit_router_event("router.fallback", "Неопределённый ответ шлюза, один резервный запрос")
                     continue
+                if not allow_paid and _certain_free_route_rejection(exc, classified):
+                    # Definite client rejection (400/404/413/422/...) or a
+                    # locally ineligible route: no result to lose, advance to
+                    # the next approved free route (same behaviour as
+                    # ModelRouter.generate over a multi-route list).
+                    status_label = getattr(exc, "status", None)
+                    label = (f"HTTP {status_label}" if isinstance(status_label, int)
+                             else exc.__class__.__name__)
+                    failures.append(f"{route['provider']}/{route['model']}: {label}")
+                    emit_router_event(
+                        "router.fallback", label, attempts=attempts,
+                        diagnostic=failure_diagnostics[-1] if failure_diagnostics else {},
+                    )
+                    continue
                 if is_uncertain_router_error(exc) or bool(
                     getattr(classified, "uncertain_result", False) is True
                 ):
+                    # A status-free empty/no-content completion on a confirmed
+                    # free route carries no lost content, so it is safe to try
+                    # the next approved free route exactly like
+                    # ModelRouter.generate does for empty_response /
+                    # invalid_response / missing_choices. Transport, timeout
+                    # and 5xx uncertainty stays terminal below.
+                    no_content = (
+                        not allow_paid
+                        and getattr(exc, "status", None) is None
+                        and getattr(exc, "category", None) in _NO_CONTENT_CATEGORIES
+                        and getattr(exc, "uncertain_result", False) is True
+                    )
+                    if no_content:
+                        failures.append(
+                            f"{route['provider']}/{route['model']}: "
+                            f"{getattr(exc, 'category', 'empty_response')}"
+                        )
+                        emit_router_event(
+                            "router.fallback", str(getattr(exc, "category", "empty_response")),
+                            attempts=attempts,
+                            diagnostic=failure_diagnostics[-1] if failure_diagnostics else {},
+                        )
+                        continue
                     record = router_error_record(classified or exc) or {}
                     code = str(record.get("code") or "uncertain_result")
                     settle_router_budget(ticket, None, attempts)
@@ -1018,7 +1142,10 @@ def _router_generate_ex(
                             mark_route_failed(route["provider"], route["model"], 429,
                                               retry_after=getattr(classified, "retry_after", None))
                         if (tools and attempts == len(selected) == denied_count
-                                and retry_route is None and len(messages or []) == 1):
+                                and retry_route is None):
+                            # A mid-loop HTTP refusal (e.g. turn-2 403) must
+                            # still allow the research="auto" text fallback
+                            # instead of stalling the planner forever.
                             raise ToolsDenied(raw_fallbacks + 1 - attempts, f"HTTP {status}") from None
                         if not tools and attempts == len(selected) and status == 403:
                             raise RouterPausedError("ROUTER_STOP:planner_denied: HTTP 403, проверь права Planner.") from None
@@ -1061,9 +1188,13 @@ def _router_generate_ex(
                         if value:
                             diag += f"; {attr}={value}"
                     if retry_at is not None:
-                        failures.append(f"{route['provider']}/{route['model']}: HTTP {status}; cooldown до {format_retry_time(retry_at)}{diag}")
+                        detail = getattr(classified, "detail", None)
+                        suffix = f"; {detail}" if detail else ""
+                        failures.append(f"{route['provider']}/{route['model']}: HTTP {status}{suffix}; cooldown до {format_retry_time(retry_at)}{diag}")
                     else:
-                        failures.append(f"{route['provider']}/{route['model']}: HTTP {status}{diag}")
+                        detail = getattr(classified, "detail", None)
+                        suffix = f"; {detail}" if detail else ""
+                        failures.append(f"{route['provider']}/{route['model']}: HTTP {status}{suffix}{diag}")
                     continue
                 if isinstance(classified, (RouterAuthError, RouterBillingError, RouterSafetyError)):
                     record = router_error_record(classified) or {}
@@ -1203,6 +1334,7 @@ def run_stage_tool_loop(
     token_budget: int = 150_000,
     policy: "PermissionPolicy | None" = None,
     cancel: Callable[[], bool] | None = None,
+    route_pin: dict | None = None,
 ) -> dict:
     """Run the shared instrumental context for PLAN/RUN (O3, A3).
 
@@ -1290,6 +1422,8 @@ def run_stage_tool_loop(
             raise RuntimeError("Пустой диалог для tool-цикла.")
 
         def generate(**kwargs):
+            if route_pin is not None:
+                kwargs.setdefault("retry_route", route_pin)
             return _router_generate_ex(
                 root, role, "", system_text,
                 min(FREE_OUTPUT_CAPS["planner"] if role == "planner" else 1600, token_budget),
@@ -1721,6 +1855,9 @@ def apply_saved_router_patch(args: argparse.Namespace) -> int:
     )
     item["status"] = "executed"
     item["active_stage"] = ""
+    # Reviewer scope must come from the same validated plan paths that the
+    # Router patch was allowed to touch (same field execute_task persists).
+    item["allowed_paths"] = list(allowed)
     item["execution_source"] = "router_patch"
     item["execution_report"] = (
         "Исполнитель: Router patch; источник: " + str(item.get("router_patch_source", "unknown"))
@@ -1839,24 +1976,120 @@ def format_tester_findings_for_repair(item: dict) -> str:
     return "\n".join(lines)
 
 
+def _redact_arbitrary_text(value: Any) -> str:
+    """Redact secrets in arbitrary model/tool text before persistence.
+
+    JSON containers first (``redact_json_text``), then assignment/token shaped
+    values; benign text is returned unchanged.
+    """
+    return redact_secret_like_text(redact_json_text(str(value or "")))
+
+
+def _redact_tester_text(value: Any, limit: int) -> str:
+    return _redact_arbitrary_text(value)[:limit]
+
+
 def attach_tester_results(item: dict, result: dict) -> None:
-    """Persist bounded Tester results into the task record (A4)."""
+    """Persist bounded Tester results into the task record (A4).
+
+    Tester text is model output and can quote a secret from a tool output or a
+    project file (e.g. a test that echoes a token).  The execution and review
+    reports are gated before save; this is the same boundary here: assignment,
+    token and JSON-container secrets are redacted before the task JSON/checkpoint
+    is written.  Status, checks and findings structure are preserved so the
+    Reviewer still sees the verdict.
+    """
     status = str(result.get("status") or "error")
     item["tester_status"] = status
-    item["tester_reason"] = str(result.get("reason") or "")[:600]
-    item["tester_report"] = str(result.get("report") or "")[:12_000]
+    item["tester_reason"] = _redact_tester_text(result.get("reason"), 600)
+    item["tester_report"] = _redact_tester_text(result.get("report"), 12_000)
     item["tester_checks"] = [
-        {"name": str(entry.get("name", ""))[:300],
-         "result": str(entry.get("result", ""))[:30]}
+        {"name": _redact_tester_text(entry.get("name", ""), 300),
+         "result": _redact_tester_text(entry.get("result", ""), 30)}
         for entry in (result.get("checks") or [])[:50]
     ]
-    item["tester_findings"] = (result.get("findings") or [])[:20]
+    findings = []
+    for entry in (result.get("findings") or [])[:20]:
+        if isinstance(entry, dict):
+            findings.append({
+                key: (_redact_arbitrary_text(value) if isinstance(value, str) else value)
+                for key, value in entry.items()
+            })
+        else:
+            findings.append(entry)
+    item["tester_findings"] = findings
     item["tester_files"] = [
         str(path)[:400] for path in (result.get("files") or [])[:200]
     ]
     snapshot = result.get("snapshot")
     item["tester_snapshot"] = dict(snapshot) if isinstance(snapshot, dict) else None
     item["tester_iterations"] = int(result.get("iterations") or 0)
+
+
+def _tester_route_candidates(root: Path) -> list[dict]:
+    """Approved free tester routes that can run tools (fallback targets).
+
+    Empty when policy/readiness is unavailable; callers then keep the
+    single-attempt behavior instead of downgrading the stage.
+    """
+    try:
+        from ai_team.router_policy import approved_routes
+        from ai_team.route_readiness import capability_readiness
+
+        readiness = capability_readiness(root, "tools", roles=("tester",))
+        if readiness.get("verdict") != "READY":
+            return []
+        ready = {(m.get("provider"), m.get("model"))
+                 for m in readiness.get("models", []) if m.get("ready")}
+        return [r for r in approved_routes("tester")
+                if (r.get("provider"), r.get("model")) in ready]
+    except Exception:  # noqa: BLE001 — diagnostics never change the stage
+        return []
+
+
+def _reviewer_route_candidates(root: Path) -> list[dict]:
+    """Approved free reviewer routes that can run tools (fallback targets).
+
+    Empty when policy/readiness is unavailable; callers then keep the
+    single-attempt behavior instead of downgrading the stage.
+    """
+    try:
+        from ai_team.router_policy import approved_routes
+        from ai_team.route_readiness import capability_readiness
+
+        readiness = capability_readiness(root, "tools", roles=("reviewer",))
+        if readiness.get("verdict") != "READY":
+            return []
+        ready = {(m.get("provider"), m.get("model"))
+                 for m in readiness.get("models", []) if m.get("ready")}
+        return [r for r in approved_routes("reviewer")
+                if (r.get("provider"), r.get("model")) in ready]
+    except Exception:  # noqa: BLE001 — diagnostics never change the stage
+        return []
+
+
+def _reviewer_route_fallbacks(root: Path) -> list[dict]:
+    """Approved free reviewer tools-routes to try after the default route.
+
+    The default attempt is the first approved free route. When that route is
+    itself tools-capable it must not be repeated as a fallback; when the
+    default is text-only (or otherwise not a candidate), every tools-capable
+    approved route is a distinct fallback.
+    """
+    candidates = _reviewer_route_candidates(root)
+    if not candidates:
+        return []
+    try:
+        from ai_team.router_policy import approved_routes
+        approved = approved_routes("reviewer")
+    except Exception:  # noqa: BLE001 — diagnostics never change the stage
+        return candidates
+    if not approved:
+        return candidates
+    default_pair = (approved[0].get("provider"), approved[0].get("model"))
+    if any((r.get("provider"), r.get("model")) == default_pair for r in candidates):
+        return candidates[1:]
+    return candidates
 
 
 def run_tester_stage(root: Path, item: dict, workspace_root: Path) -> dict:
@@ -1921,50 +2154,94 @@ FINDING: file=<путь> | location=<место> | error=<описание ош�
 Если тестов, покрывающих изменения, нет — TESTER_VERDICT: FAIL и FINDING с error="нет тестов, покрывающих изменения". Не изменяй файлы проекта и не запускай сеть/production/commit/push."""
 
     from ai_team.tool_sets import policy_for_role
-    loop_item = dict(item)
-    loop_item["workspace_root"] = str(workspace_root)
-    outcome = run_stage_tool_loop(
-        root, loop_item, stage="test", role="tester",
-        system=("Ты — независимый тестировщик AI TEAM. Работай только чтением "
-                "и разрешёнными проверками; никогда не изменяй файлы."),
-        task=task, strict_tools=False,
-        max_iterations=8, max_tool_calls=16,
-        deadline_seconds=600.0, token_budget=160_000,
-        policy=policy_for_role("tester", workspace_root),
-    )
-    base = {"snapshot": snapshot, "checks": [], "findings": [],
-            "files": [str(p)[:400] for p in
-                      (item.get("new_or_changed_paths") or [])[:100]],
-            "iterations": outcome.get("iterations", 0),
-            "tools_used": outcome.get("tools_used") or []}
-    status = outcome["status"]
-    if status == "unavailable":
-        return {**base, "status": "unavailable",
-                "reason": outcome.get("reason", ""), "report": ""}
-    if status == "error":
-        # Provider/quota problems surface through the review stage's own
-        # error handling; the Tester never silently pretends to have passed.
-        return {**base, "status": "error",
-                "reason": str(outcome.get("reason") or "")[:600], "report": ""}
-    text = str(outcome.get("text") or "")
-    if status != "final" or not text.strip():
-        return {**base, "status": "incomplete",
-                "reason": (outcome.get("reason") or status)[:600],
-                "report": text[:12_000]}
-    parsed = parse_tester_report(text)
-    if parsed["verdict"] is None:
-        result_status = "incomplete"
-        reason = "отчёт тестера не содержит единственного TESTER_VERDICT"
-    elif parsed["verdict"] == "PASS" and not parsed["checks"]:
-        # B2: a PASS with zero executed checks is not a successful check.
-        result_status = "incomplete"
-        reason = "PASS без единой подтверждённой CHECK-строки"
-    else:
-        result_status = "pass" if parsed["verdict"] == "PASS" else "fail"
-        reason = ""
-    return {**base, "status": result_status, "reason": reason,
-            "report": text[:12_000], "checks": parsed["checks"],
-            "findings": parsed["findings"]}
+
+    def attempt(pin: dict | None) -> dict:
+        loop_item = dict(item)
+        loop_item["workspace_root"] = str(workspace_root)
+        outcome = run_stage_tool_loop(
+            root, loop_item, stage="test", role="tester",
+            system=("Ты — независимый тестировщик AI TEAM. Работай только чтением "
+                    "и разрешёнными проверками; никогда не изменяй файлы."),
+            task=task, strict_tools=False,
+            max_iterations=8, max_tool_calls=16,
+            deadline_seconds=600.0, token_budget=160_000,
+            policy=policy_for_role("tester", workspace_root),
+            route_pin=pin,
+        )
+        base = {"snapshot": snapshot, "checks": [], "findings": [],
+                "files": [str(p)[:400] for p in
+                          (item.get("new_or_changed_paths") or [])[:100]],
+                "iterations": outcome.get("iterations", 0),
+                "tools_used": outcome.get("tools_used") or []}
+        status = outcome["status"]
+        if status == "unavailable":
+            return {**base, "status": "unavailable",
+                    "reason": outcome.get("reason", ""), "report": ""}, False
+        if status == "error":
+            original = outcome.get("error")
+            reason = str(outcome.get("reason") or "")
+            if isinstance(original, RouterPausedError):
+                # Router pause/cooldown is not a Tester verdict: surface it so the
+                # review stage pauses as router_paused and resumes the Tester later
+                # instead of fabricating a verdict/repair cycle from the error text.
+                raise original
+
+            if any(marker in reason for marker in _ROUTER_PAUSE_TEXT_MARKERS):
+                # Some tool-loop paths return a router/quota pause only as text
+                # (the structured ``error`` is None). Surface it too, otherwise
+                # the pipeline continues to the reviewer with a tester "error"
+                # and an empty report and attributes the pause to the wrong stage.
+                # The markers are router-pause signatures, NOT a bare quota
+                # token: a tool error that merely mentions "quota_exhausted"
+                # stays a Tester error (false router_paused would re-pause on
+                # every resume).
+                raise RouterPausedError(reason[:1000])
+            # Other tool/runtime errors: the Tester never silently pretends to pass.
+            return {**base, "status": "error",
+                    "reason": reason[:600],
+                    "report": ""}, False
+        text = str(outcome.get("text") or "")
+        if status != "final":
+            # limit/cancelled/error are stage-level outcomes, not unusable
+            # model output: never spin through the other routes for them.
+            return {**base, "status": "incomplete",
+                    "reason": (outcome.get("reason") or status)[:600],
+                    "report": text[:12_000]}, False
+        if not text.strip():
+            return {**base, "status": "incomplete",
+                    "reason": "пустой ответ тестера", "report": ""}, True
+        parsed = parse_tester_report(text)
+        if parsed["verdict"] is None:
+            # Unusable answer: a route-level failure, not a task-level one.
+            return {**base, "status": "incomplete",
+                    "reason": "отчёт тестера не содержит единственного TESTER_VERDICT",
+                    "report": text[:12_000], "checks": [], "findings": []}, True
+        if parsed["verdict"] == "PASS" and not parsed["checks"]:
+            # B2: a PASS with zero executed checks is not a successful check.
+            return {**base, "status": "incomplete",
+                    "reason": "PASS без единой подтверждённой CHECK-строки",
+                    "report": text[:12_000], "checks": [], "findings": []}, True
+        return {**base,
+                "status": "pass" if parsed["verdict"] == "PASS" else "fail",
+                "reason": "", "report": text[:12_000],
+                "checks": parsed["checks"], "findings": parsed["findings"]}, False
+
+    # An unusable answer (no verdict / PASS without checks) is a route-level
+    # failure: retry the next approved free route before the review stage turns
+    # it into repair cycles (#269). limit/cancelled are not retried.
+    pins = [None] + _tester_route_candidates(root)[1:]
+    result, retryable = attempt(None)
+    for pin in pins[1:]:
+        if not retryable:
+            break
+        print(
+            "Тестер: маршрут не дал проверяемого отчёта "
+            f"({str(result.get('reason') or '')[:160]}); повтор на следующем "
+            "бесплатном маршруте.",
+            file=sys.stderr,
+        )
+        result, retryable = attempt(pin)
+    return result
 
 
 def router_review(root: Path, item: dict, current_paths: list[str],
@@ -2008,42 +2285,117 @@ DIFF:
     from ai_team.tool_sets import policy_for_role
     loop_item = dict(item)
     loop_item["workspace_root"] = str(root)
-    outcome = run_stage_tool_loop(
-        runtime_root or root, loop_item, stage="review", role="reviewer",
-        system=system, task=prompt, strict_tools=False,
-        max_iterations=6, max_tool_calls=12,
-        deadline_seconds=480.0, token_budget=140_000,
-        policy=policy_for_role("reviewer", Path(root)),
-    )
-    if outcome["status"] == "final" and str(outcome.get("text") or "").strip():
-        tools_used = ", ".join(outcome.get("tools_used") or []) or "—"
-        return (
+    # An answer without a single unambiguous verdict is a route-level failure
+    # (#271): try the next approved free tool-capable reviewer route before
+    # the pipeline turns it into review_incomplete. limit/cancelled are
+    # stage-level outcomes and are not retried, except a local TPM/RPM
+    # pre-send refusal (nothing was sent), which retries while a next free
+    # route exists; the single-route behavior is unchanged.
+    pins = [None] + _reviewer_route_fallbacks(root)
+    fallback_text = None
+    for index, pin in enumerate(pins):
+        outcome = run_stage_tool_loop(
+            runtime_root or root, loop_item, stage="review", role="reviewer",
+            system=system, task=prompt, strict_tools=False,
+            max_iterations=6, max_tool_calls=12,
+            deadline_seconds=480.0, token_budget=140_000,
+            policy=policy_for_role("reviewer", Path(root)),
+            route_pin=pin,
+        )
+        status = outcome["status"]
+        text = str(outcome.get("text") or "")
+        if index == 0 and status == "unavailable":
+            print(
+                "Предупреждение: инструменты Reviewer недоступны "
+                f"({outcome.get('reason', '')}); используется текстовый ревьюер.",
+                file=sys.stderr,
+            )
+            text_only, identity = _router_generate(
+                root, "reviewer", prompt, system, 900, task_id=task_id,
+            )
+            return f"Ревьюер: Router ({identity}); проверены пути: {len(current_paths)}\n\n{text_only}"
+        if status == "error":
+            original = outcome.get("error")
+            if index < len(pins) - 1 and _is_local_rate_limit_refusal(original):
+                # A pinned route refused before sending (local TPM/RPM
+                # limit): a route-level failure, not a stage pause — try
+                # the next approved free route (any pin, not only the
+                # default; the limit is never bypassed with one route).
+                continue
+            if index == 0:
+                # A runtime refusal on the reviewer tools route (HTTP 403/404/
+                # 422) or no eligible tools route must not block the review when
+                # an approved text-only free route exists: degrade to the safe
+                # text reviewer and mark the report as text mode. If the text
+                # call also fails, propagate the ORIGINAL error so the task is
+                # never reported complete without a real review, and quota/auth
+                # pauses are not masked by a text attempt.
+                error_text = str(original)
+                tools_blocked = (
+                    "HTTP 403" in error_text
+                    or "HTTP 404" in error_text
+                    or "HTTP 422" in error_text
+                    or "NoEligibleRouteError" in error_text
+                )
+                if tools_blocked:
+                    try:
+                        text_only, identity = _router_generate(
+                            root, "reviewer", prompt, system, 900, task_id=task_id,
+                        )
+                    except Exception:
+                        raise original
+                    if not str(text_only or "").strip():
+                        raise original
+                    print(
+                        "Предупреждение: инструменты Reviewer недоступны "
+                        f"({outcome.get('reason', '')}); используется текстовый ревьюер.",
+                        file=sys.stderr,
+                    )
+                    return (
+                        f"Ревьюер: Router ({identity}); проверены пути: "
+                        f"{len(current_paths)} (текстовый режим)\n\n{text_only}"
+                    )
+                raise original
+            # A later pinned route failed: quota/auth pauses are not retried;
+            # other route-level failures try the next approved free route.
+            if isinstance(original, RouterPausedError):
+                raise original
+            continue
+        if status == "unavailable":
+            # A later route lacks the tools capability: try the next one.
+            continue
+        if status == "final" and parse_review_verdict(text) is not None:
+            tools_used = ", ".join(outcome.get("tools_used") or []) or "—"
+            return (
+                f"Ревьюер: Router ({outcome.get('identity') or 'unknown'}); "
+                f"проверены пути: {len(current_paths)}; инструменты: {tools_used}\n\n"
+                f"{text[:24000]}"
+            )
+        if status != "final":
+            if text.strip():
+                return (
+                    f"Ревьюер: Router ({outcome.get('identity') or 'unknown'}); "
+                    f"проверены пути: {len(current_paths)} (неполный цикл: "
+                    f"{outcome.get('reason') or outcome['status']})\n\n"
+                    f"{text[:24000]}"
+                )
+            raise RuntimeError(
+                f"Инструментальное ревью не завершилось: "
+                f"{outcome.get('reason') or outcome['status']}"
+            )
+        # Final answer without a usable verdict: keep it as the last resort
+        # and try the next route.
+        fallback_text = (
             f"Ревьюер: Router ({outcome.get('identity') or 'unknown'}); "
-            f"проверены пути: {len(current_paths)}; инструменты: {tools_used}\n\n"
-            f"{str(outcome['text'])[:24000]}"
+            f"проверены пути: {len(current_paths)}; инструменты: "
+            f"{', '.join(outcome.get('tools_used') or []) or '—'}\n\n"
+            f"{text[:24000]}"
         )
-    if outcome["status"] == "unavailable":
-        print(
-            "Предупреждение: инструменты Reviewer недоступны "
-            f"({outcome.get('reason', '')}); используется текстовый ревьюер.",
-            file=sys.stderr,
-        )
-        text, identity = _router_generate(
-            root, "reviewer", prompt, system, 900, task_id=task_id,
-        )
-        return f"Ревьюер: Router ({identity}); проверены пути: {len(current_paths)}\n\n{text}"
-    if outcome.get("error") is not None:
-        raise outcome["error"]
-    if str(outcome.get("text") or "").strip():
-        return (
-            f"Ревьюер: Router ({outcome.get('identity') or 'unknown'}); "
-            f"проверены пути: {len(current_paths)} (неполный цикл: "
-            f"{outcome.get('reason') or outcome['status']})\n\n"
-            f"{str(outcome['text'])[:24000]}"
-        )
+    if fallback_text is not None:
+        return fallback_text
     raise RuntimeError(
-        f"Инструментальное ревью не завершилось: "
-        f"{outcome.get('reason') or outcome['status']}"
+        "Инструментальное ревью не завершилось: ни один маршрут не дал "
+        "единственного вердикта."
     )
 
 
@@ -2571,6 +2923,11 @@ def run_full_task(args: argparse.Namespace) -> int:
         reviewer_mode=args.reviewer,
         isolate=bool(getattr(args, "isolate", False)),
     )
+    # Persist the planning options on the task record (same contract as
+    # create_plan): a later resume/retry must keep --research/--analysis-only.
+    item["planner_research"] = getattr(args, "research", "auto")
+    item["analysis_only"] = bool(getattr(args, "analysis_only", False))
+    store.save(item)
     item_id = item["id"]
     print(f"Создана задача AI Team: {item_id}")
     if item.get("isolate") is not True:
@@ -2589,7 +2946,7 @@ def run_full_task(args: argparse.Namespace) -> int:
                 plan, source = generate_plan_for_item(
                     root, item, item.get("planner_mode", args.planner),
                     args.codex_bin, args.timeout,
-                    research=getattr(args, "research", "auto"),
+                    research=item.get("planner_research", getattr(args, "research", "auto")),
                 )
                 research_meta = item.get("plan_research")
                 item = store.load(item_id)
@@ -2644,18 +3001,31 @@ def run_full_task(args: argparse.Namespace) -> int:
     except Exception as exc:
         current_item = store.load(item_id)
         if current_item.get("status") in {"planning", "executing", "reviewing"}:
+            active_stage = current_item.get("active_stage") or {
+                "planning": "plan", "executing": "execute", "reviewing": "review",
+            }.get(current_item.get("status"), "plan")
             if isinstance(exc, CodexQuotaBlocked):
                 current_item["status"] = "quota_paused"
-                current_item["pause_stage"] = current_item.get("active_stage") or "plan"
+                current_item["pause_stage"] = active_stage
             elif isinstance(exc, RouterPausedError):
                 current_item["status"] = "router_paused"
-                current_item["pause_stage"] = current_item.get("active_stage") or "plan"
-            else:
-                active_stage = current_item.get("active_stage") or "plan"
+                current_item["pause_stage"] = active_stage
+            elif isinstance(exc, subprocess.TimeoutExpired) or active_stage != "plan":
+                # Same classification as create_plan/execute_task/review_task:
+                # only an interrupted execute/review or a timeout is recoverable
+                # state; a non-timeout planning failure is plan_failed.
                 current_item["status"] = "interrupted"
                 current_item["interrupted_stage"] = active_stage
                 current_item["recovery_paths"] = git_status_paths(root)
                 current_item["recovery_hashes"] = hash_dirty_paths(root, current_item["recovery_paths"])
+                current_item["pause_stage"] = ""
+            else:
+                current_item["status"] = "plan_failed"
+                current_item["pause_stage"] = ""
+                current_item["interrupted_stage"] = ""
+            # A terminal/error status must never keep active_stage set: stale
+            # `plan` metadata made resume/retry re-classify completed failures.
+            current_item["active_stage"] = ""
             current_item["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
             store.save(current_item)
         raise
@@ -2901,6 +3271,10 @@ def _execute_task_unlocked(args: argparse.Namespace) -> int:
         else:
             item["status"] = "execution_failed"
             item["pause_stage"] = ""
+        # A finished/failed/paused stage must not leave active_stage="execute"
+        # behind: recovery and resume must read the truthful stage from
+        # pause_stage/interrupted_stage, not a stale active marker.
+        item["active_stage"] = ""
         store.save(item)
         raise
 
@@ -2924,6 +3298,20 @@ def perform_review_with_tester(
     """
     try:
         tester_result = run_tester_stage(root, item, workspace_root)
+    except RouterPausedError as exc:
+        # A Router pause/cooldown during the Tester stage is not a verdict:
+        # persist an honest tester_status="error" (so resume re-runs the
+        # Tester, never fakes a pass) and let review pause as router_paused.
+        attach_tester_results(item, {
+            "status": "error", "reason": f"{type(exc).__name__}: {exc}"[:600],
+            "report": "", "checks": [], "findings": [],
+            "files": list(item.get("new_or_changed_paths") or [])[:100],
+            "snapshot": _snapshot_fingerprint(workspace_root),
+            "iterations": 0, "tools_used": [],
+        })
+        item["review_snapshot"] = dict(item.get("tester_snapshot") or {})
+        store.save_checkpoint(item, checkpoint=stage_checkpoint)
+        raise
     except Exception as exc:  # noqa: BLE001 — tester infra must not kill review
         tester_result = {
             "status": "error", "reason": f"{type(exc).__name__}: {exc}"[:600],
@@ -3013,6 +3401,8 @@ def _review_task_unlocked(args: argparse.Namespace) -> int:
         else:
             item["status"] = "review_failed"
             item["pause_stage"] = ""
+        # Status is terminal/paused now; clear the active stage marker.
+        item["active_stage"] = ""
         store.save(item)
         raise
 
@@ -3143,6 +3533,11 @@ def reconcile_task_workers(
     except (OSError, RuntimeError, ValueError):
         hung_map = {}
 
+    try:
+        from ai_team import leases as leases_mod
+    except ImportError:  # older installs without ai_team/leases.py
+        leases_mod = None
+
     for item in store.list():
         task_id = item.get("id")
         status = item.get("status")
@@ -3153,6 +3548,15 @@ def reconcile_task_workers(
             continue
         lock_held = _task_lock_held(store.directory, task_id)
         age = _age_seconds(item.get("updated_at"))
+        if not lock_held and leases_mod is not None:
+            # #272: a live lease owner is a live worker even when the task lock
+            # is free (the runner died before taking the lock, or the lock file
+            # was replaced). Interrupting it would resume the task while a live
+            # worker may still be running -> duplicate execution.
+            lease = leases_mod.read_lease(root, task_id)
+            if leases_mod.lease_owner_alive(lease):
+                result["skipped"] += 1
+                continue
         if lock_held:
             # Owner alive (flock is released by the kernel on death).
             if age is not None and age > 900:
@@ -3272,16 +3676,21 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             "router_paused или changes_required.")
     stage = item.get("pause_stage") or item.get("interrupted_stage")
     if manual_repair:
-        # Владелец подтвердил продолжение после лимита repair-циклов: новый
-        # ограниченный цикл исправлений, контекст ревью и отчёты сохраняются.
+        # Владелец подтвердил продолжение после лимита repair-циклов: это
+        # новый ограниченный цикл; свежий бюджет применяется после
+        # разрешения worktree (resolve_task_workspace перечитывает задачу).
         stage = "execute"
-        item["repair_cycles"] = 0
     if stage in {"execute", "review"}:
         ensure_implementation_action_allowed(item, stage)
     if stage not in {"plan", "execute", "review"}:
         raise RuntimeError("Не удалось определить этап для продолжения.")
 
     workspace_root, item = resolve_task_workspace(root, store, item)
+    if manual_repair:
+        # resolve_task_workspace reloads the task from the store (isolated
+        # worktree); re-apply the fresh budget so the manual round is not
+        # immediately capped by the previous cycle count.
+        item["repair_cycles"] = 0
     if item.get("worktree") is not None:
         if stage == "plan":
             raise RuntimeError("Нельзя продолжить этап plan внутри уже созданного worktree.")
@@ -3345,6 +3754,15 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             if not newly_changed.issubset(set(allowed_paths)):
                 raise RuntimeError("После прерывания появились изменения вне разрешённого плана: " + ", ".join(sorted(newly_changed - set(allowed_paths))[:20]))
             prompt = build_execution_prompt(_with_project_memory(item, root)) + "\n\nПРОДОЛЖЕНИЕ ПОСЛЕ ПРЕРЫВАНИЯ:\nСначала осмотри текущие частичные изменения внутри разрешённых файлов. Не перезаписывай уже корректно выполненную работу. Продолжи с незавершённых пунктов плана, запусти целевые тесты и отчитайся."
+            if stage == "execute" and item.get("review_report"):
+                # changes_required после исчерпания циклов: передать ревьюеру
+                # замечания, иначе кодер не знает, что именно менять.
+                prompt += (
+                    "\n\nПоследнее ревью не прошло (задача была закрыта как "
+                    "changes_required после исчерпания циклов исправления). "
+                    "Учти его замечания и устрани их:\n"
+                    + str(item["review_report"])[:8000]
+                )
             report = run_codex(prompt, workspace_root, "workspace-write", args.codex_bin, timeout=args.timeout, lock_root=root)
             if contains_secret_like_text(report):
                 raise RuntimeError("В отчёте Codex обнаружен текст, похожий на секрет; отчёт не сохранён.")
@@ -3400,6 +3818,7 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             if active_stage == "execute" and latest.get("status") in {"quota_paused", "router_paused"}:
                 latest["after_paths"] = git_status_paths(workspace_root)
                 latest["after_hashes"] = hash_dirty_paths(workspace_root, latest["after_paths"])
+            latest["active_stage"] = ""
             latest["error"] = f"{exc.__class__.__name__}: {str(exc)[:1000]}"
             store.save(latest)
         raise
@@ -3444,6 +3863,13 @@ def retry_stage_for_status(status: str) -> str | None:
         "plan_failed": "plan",
         "execution_failed": "execute",
         "review_failed": "review",
+        # A review that produced no verdict left the work executed: re-run the
+        # review on the same snapshot instead of refusing the retry.
+        "review_incomplete": "review",
+        # The repair cycles were exhausted and the review still asks for
+        # changes: continue the implementation in the same worktree with the
+        # review feedback, then re-review.
+        "changes_required": "execute",
     }.get(status)
 
 
@@ -3453,7 +3879,7 @@ def retry_task(args: argparse.Namespace) -> int:
     store = TaskStore(root)
     with task_lock(root, args.id), worker_slot(root, args.id, "retry"):
         item = store.load(args.id)
-        if item.get("status") in {"execution_failed", "review_failed"}:
+        if item.get("status") in {"execution_failed", "review_failed", "changes_required"}:
             ensure_implementation_action_allowed(item, "retry")
         stage = retry_stage_for_status(str(item.get("status", "")))
         if stage is None:
@@ -3595,6 +4021,14 @@ def watch_task(args: argparse.Namespace) -> int:
                     # A live task owns the lock; do not classify it as a crash.
                     _sleep(poll_seconds)
                     continue
+            if item.get("auto_pipeline_complete") is True:
+                print(f"Watcher остановлен: задача {args.id} уже завершена автоматическим конвейером.")
+                return 0
+            if item.get("pause_requested") is True:
+                # continue_auto_pipeline stops at a checkpoint without changing
+                # state; without this check watch_task would spin forever.
+                print(f"Watcher остановлен: для задачи {args.id} запрошена пауза; контрольная точка достигнута.")
+                return 0
             if status in terminal:
                 print(f"Watcher остановлен: задача {args.id} завершилась со статусом {status}.")
                 return 0 if status == "reviewed" else 1

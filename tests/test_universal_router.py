@@ -1071,6 +1071,49 @@ class UniversalRouterTests(unittest.TestCase):
             router.generate("planner", "y" * 100)
         self.assertEqual(len(calls), 1)
 
+    def test_non_planner_local_tpm_is_classified_rate_limit(self):
+        # A local TPM/RPM refusal on a non-planner route must be a typed,
+        # fallback-able 429 (RouterRateLimitError), not a generic pre-send
+        # config error: the orchestrator has to be able to try the next
+        # approved free route. (Repro: reviewer primary TPM=20, second free
+        # route available -> task paused instead of falling back.)
+        calls = []
+        def opener(request, timeout):
+            calls.append(request.full_url)
+            return MockResponse(
+                b'{"choices":[{"message":{"content":"token limited model"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}'
+            )
+        registry = ProviderRegistry(
+            catalog_path=self.catalog,
+            secret_resolver=MappingSecretResolver({"TPM_API_KEY": "tpm-secret"}),
+            opener=opener, load_entry_points=False,
+        )
+        registry.add_provider(
+            "tpm-api", "TPM", base_url="https://tpm.example/v1",
+            api_key_env="TPM_API_KEY", billing_type="free",
+        )
+        registry.add_model(
+            "tpm-api", "model-a", capabilities=("chat",),
+            requests_per_minute=20, tokens_per_minute=180,
+        )
+        config = self._config(("tpm-api", "model-a"))
+        config["roles"]["reviewer"] = config["roles"]["planner"]
+        router = llm_router.ModelRouter(
+            config=config, provider_registry=registry,
+            ledger=llm_router.BudgetLedger(self.usage_path),
+        )
+        from ai_team.router_errors import (
+            RouterRateLimitError, classify_router_error, is_uncertain_router_error,
+        )
+        router.generate("planner", "x" * 100)
+        with self.assertRaises(RouterRateLimitError) as caught:
+            router.generate("reviewer", "y" * 100)
+        classified = classify_router_error(caught.exception)
+        self.assertIsInstance(classified, RouterRateLimitError)
+        self.assertEqual(classified.status, 429)
+        self.assertIn("локальный лимит", str(caught.exception))
+        self.assertFalse(is_uncertain_router_error(caught.exception))
+
     def test_paid_permission_revoked_before_dispatch_stops_without_request(self):
         config = self._config(("paid-before", "model-a"), max_fallbacks=0)
         config["paid_roles"] = ["planner"]
