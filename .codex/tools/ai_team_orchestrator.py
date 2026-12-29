@@ -3628,10 +3628,10 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             "router_paused или changes_required.")
     stage = item.get("pause_stage") or item.get("interrupted_stage")
     if manual_repair:
-        # Владелец подтвердил продолжение после лимита repair-циклов: новый
-        # ограниченный цикл исправлений, контекст ревью и отчёты сохраняются.
+        # Владелец подтвердил продолжение после лимита repair-циклов: это
+        # новый ограниченный цикл; свежий бюджет применяется после
+        # разрешения worktree (resolve_task_workspace перечитывает задачу).
         stage = "execute"
-        item["repair_cycles"] = 0
     if stage in {"execute", "review"}:
         ensure_implementation_action_allowed(item, stage)
     if stage not in {"plan", "execute", "review"}:

@@ -968,6 +968,65 @@ class ResumeChangesRequiredTests(DispatcherFixture):
                          "перезагрузку worktree")
         self.assertTrue(prompts, "execute должен был выполниться")
 
+    def test_resume_manual_repair_allows_second_repair_cycle(self):
+        """After manual repair the budget is fresh: a CHANGES_REQUIRED review
+        on the resumed round must run another execute+review (cycles 0 -> 1)
+        instead of stopping immediately at the old limit."""
+        orchestrator = load_orchestrator()
+        plan = ("План\n"
+                "1) Шаг\n"
+                "3) Разрешённые к изменению файлы:\n"
+                "- `file.txt`\n"
+                "4) Проверка\n")
+        item = self.create_task(
+            "changes_required", auto_pipeline=True, repair_cycles=2, plan=plan,
+            review_report="Вердикт: CHANGES_REQUIRED",
+            review_feedback="Исправь обработку файла",
+            execution_report="прежний отчёт", allowed_paths=["file.txt"],
+            after_paths=[], after_hashes={},
+            baseline_paths=[], baseline_hashes={})
+
+        original_resolve = orchestrator.resolve_task_workspace
+
+        def reloading_resolve(root, store, current):
+            _, resolved = original_resolve(root, store, current)
+            # Simulate the store reload that happens for an isolated worktree.
+            return root, store.load(item["id"])
+
+        counts = {"execute": 0, "review": 0}
+
+        def fake_run_codex(prompt, root, sandbox, codex_bin, timeout=None, **kwargs):
+            counts["execute"] += 1
+            return "новый отчёт исполнителя"
+
+        def fake_generate_review(root, task, current, mode, codex_bin, timeout,
+                                 lock_root=None):
+            n = counts["review"]
+            counts["review"] += 1
+            content = ("Вердикт: CHANGES_REQUIRED" if n == 0
+                       else "Все замечания закрыты.\nВердикт: APPROVE")
+            return (content, "router")
+
+        with patch.object(orchestrator, "resolve_task_workspace",
+                          side_effect=reloading_resolve), \
+                patch.object(orchestrator, "run_codex",
+                             side_effect=fake_run_codex), \
+                patch.object(orchestrator, "generate_review_for_item",
+                             side_effect=fake_generate_review):
+            args = SimpleNamespace(root=str(self.root), id=item["id"],
+                                   codex_bin="codex", timeout=10)
+            code = orchestrator.resume_task(args)
+        final = self.store.load(item["id"])
+        self.assertEqual(code, 0)
+        self.assertEqual(final["status"], "reviewed")
+        self.assertEqual(counts["execute"], 2,
+                         "после ручного ремонта должен выполниться новый execute")
+        self.assertEqual(counts["review"], 2,
+                         "должно быть два ревью: resumed (CHANGES_REQUIRED) "
+                         "+ repair (APPROVE)")
+        self.assertEqual(final["repair_cycles"], 1,
+                         "свежий лимит даёт ровно один новый цикл")
+
     def test_resume_rejects_unsupported_status(self):
         orchestrator = load_orchestrator()
         item = self.create_task("planned", auto_pipeline=False)
