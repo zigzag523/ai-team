@@ -3287,6 +3287,11 @@ def reconcile_task_workers(
     except (OSError, RuntimeError, ValueError):
         hung_map = {}
 
+    try:
+        from ai_team import leases as leases_mod
+    except ImportError:  # older installs without ai_team/leases.py
+        leases_mod = None
+
     for item in store.list():
         task_id = item.get("id")
         status = item.get("status")
@@ -3297,6 +3302,15 @@ def reconcile_task_workers(
             continue
         lock_held = _task_lock_held(store.directory, task_id)
         age = _age_seconds(item.get("updated_at"))
+        if not lock_held and leases_mod is not None:
+            # #272: a live lease owner is a live worker even when the task lock
+            # is free (the runner died before taking the lock, or the lock file
+            # was replaced). Interrupting it would resume the task while a live
+            # worker may still be running -> duplicate execution.
+            lease = leases_mod.read_lease(root, task_id)
+            if leases_mod.lease_owner_alive(lease):
+                result["skipped"] += 1
+                continue
         if lock_held:
             # Owner alive (flock is released by the kernel on death).
             if age is not None and age > 900:
