@@ -154,3 +154,21 @@ def test_affirmed_defect_with_later_negation_stays_critical():
         kind, _severity, critical = _kind(text)
         assert kind == "critical_defect", text
         assert critical is True, text
+
+
+POST_NEGATED_FIX_STATE = [
+    # Regression: "is not fixed/resolved/closed" describes the keyword's state
+    # (an unfixed blocker is still a blocker), not its absence. The generic
+    # `is not` in _POST_NEGATION must not swallow these (#278).
+    "The blocker is not fixed yet.",
+    "The blocker is not fixed.",
+    "The critical issue is not fixed.",
+    "Data loss is not fixed.",
+]
+
+
+def test_post_negation_of_fix_state_stays_critical():
+    for text in POST_NEGATED_FIX_STATE:
+        kind, _severity, critical = _kind(text)
+        assert kind == "critical_defect", text
+        assert critical is True, text
