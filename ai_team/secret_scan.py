@@ -27,6 +27,9 @@ SECRET_PATTERNS = (
         r"(?:[_-][A-Z0-9]+)*\s*[:=]\s*['\"]?[^\s'\"]{12,}"
     ),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    # Telegram bot token: "<bot_id>:<35-char secret>" — bare, without a key
+    # name, so the key-aware assignment patterns miss it (#276).
+    re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b"),
 )
 
 # Secret-bearing key names. The keyword must be delimited on the left by a
