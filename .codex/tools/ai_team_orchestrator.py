@@ -2189,9 +2189,39 @@ DIFF:
             return f"Ревьюер: Router ({identity}); проверены пути: {len(current_paths)}\n\n{text_only}"
         if status == "error":
             original = outcome.get("error")
-            if isinstance(original, RouterPausedError):
-                raise original
             if index == 0:
+                # A runtime refusal on the reviewer tools route (HTTP 403/404/
+                # 422) or no eligible tools route must not block the review when
+                # an approved text-only free route exists: degrade to the safe
+                # text reviewer and mark the report as text mode. If the text
+                # call also fails, propagate the ORIGINAL error so the task is
+                # never reported complete without a real review, and quota/auth
+                # pauses are not masked by a text attempt.
+                error_text = str(original)
+                tools_blocked = (
+                    "HTTP 403" in error_text
+                    or "HTTP 404" in error_text
+                    or "HTTP 422" in error_text
+                    or "NoEligibleRouteError" in error_text
+                )
+                if tools_blocked:
+                    try:
+                        text_only, identity = _router_generate(
+                            root, "reviewer", prompt, system, 900, task_id=task_id,
+                        )
+                    except Exception:
+                        raise original
+                    if not str(text_only or "").strip():
+                        raise original
+                    print(
+                        "Предупреждение: инструменты Reviewer недоступны "
+                        f"({outcome.get('reason', '')}); используется текстовый ревьюер.",
+                        file=sys.stderr,
+                    )
+                    return (
+                        f"Ревьюер: Router ({identity}); проверены пути: "
+                        f"{len(current_paths)} (текстовый режим)\n\n{text_only}"
+                    )
                 raise original
             # A later pinned route failed: try the next one.
             continue
