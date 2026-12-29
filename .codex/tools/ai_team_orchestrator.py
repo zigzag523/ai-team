@@ -3638,6 +3638,11 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
         raise RuntimeError("Не удалось определить этап для продолжения.")
 
     workspace_root, item = resolve_task_workspace(root, store, item)
+    if manual_repair:
+        # resolve_task_workspace reloads the task from the store (isolated
+        # worktree); re-apply the fresh budget so the manual round is not
+        # immediately capped by the previous cycle count.
+        item["repair_cycles"] = 0
     if item.get("worktree") is not None:
         if stage == "plan":
             raise RuntimeError("Нельзя продолжить этап plan внутри уже созданного worktree.")
