@@ -1909,6 +1909,50 @@ class TesterRouteFallbackTests(unittest.TestCase):
         self.assertEqual(result["status"], "error")
         self.assertEqual(result["report"], "")
 
+    def test_non_router_tool_error_with_quota_token_stays_tester_error(self):
+        # v6 broadened the text-only pause markers to a bare "quota_exhausted";
+        # a non-router tool error that merely mentions that token must stay a
+        # Tester "error", not a spurious router_paused (which would re-pause on
+        # every resume).
+        root = self._repo()
+        routes = [{"provider": "mockone", "model": "only"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            return {"status": "error", "text": "", "iterations": 1,
+                    "tools_used": [], "tokens": 0,
+                    "reason": "ToolRuntimeError: upstream tool failed: quota_exhausted for account",
+                    "error": RuntimeError("quota_exhausted")}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.run_tester_stage(root, self._item(), root)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["report"], "")
+
+    def test_text_only_router_stop_still_propagates(self):
+        # Positive control: a real text-only router pause (no structured error)
+        # must still surface as RouterPausedError.
+        root = self._repo()
+        routes = [{"provider": "mockone", "model": "only"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            return {"status": "error", "text": "", "iterations": 1,
+                    "tools_used": [], "tokens": 0,
+                    "reason": "Router остановлен (RouterBudgetError): daily budget: limit reached; "
+                              "Codex fallback запрещён.",
+                    "error": None}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            with self.assertRaises(team.RouterPausedError):
+                team.run_tester_stage(root, self._item(), root)
+
     def test_candidates_exclude_routes_without_tools_capability(self):
         root = self._repo()
         routes = [{"provider": "mockone", "model": "tools-ok"},
