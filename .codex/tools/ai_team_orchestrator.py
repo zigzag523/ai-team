@@ -1149,9 +1149,13 @@ def _router_generate_ex(
                         if value:
                             diag += f"; {attr}={value}"
                     if retry_at is not None:
-                        failures.append(f"{route['provider']}/{route['model']}: HTTP {status}; cooldown до {format_retry_time(retry_at)}{diag}")
+                        detail = getattr(classified, "detail", None)
+                        suffix = f"; {detail}" if detail else ""
+                        failures.append(f"{route['provider']}/{route['model']}: HTTP {status}{suffix}; cooldown до {format_retry_time(retry_at)}{diag}")
                     else:
-                        failures.append(f"{route['provider']}/{route['model']}: HTTP {status}{diag}")
+                        detail = getattr(classified, "detail", None)
+                        suffix = f"; {detail}" if detail else ""
+                        failures.append(f"{route['provider']}/{route['model']}: HTTP {status}{suffix}{diag}")
                     continue
                 if isinstance(classified, (RouterAuthError, RouterBillingError, RouterSafetyError)):
                     record = router_error_record(classified) or {}

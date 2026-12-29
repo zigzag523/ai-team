@@ -1705,6 +1705,34 @@ class FreePlannerFallbackTests(unittest.TestCase):
             selected = [c.kwargs["config"]["roles"]["planner"][0] for c in factory.call_args_list]
             self.assertEqual(selected, routes[1:])
 
+    def test_orchestrator_falls_back_on_local_rate_limit(self):
+        # A local TPM/RPM refusal is a typed 429 (what llm_router raises for a
+        # single non-planner route after the fix); the orchestrator must try
+        # the next approved free route instead of pausing the task.
+        import llm_router as router
+        from ai_team.router_errors import RouterRateLimitError
+        routes = [
+            {"provider": "tools", "model": "first"},
+            {"provider": "tools", "model": "second"},
+        ]
+        cfg = router.default_config()
+        cfg["roles"]["reviewer"] = routes
+        cfg["limits"]["max_fallbacks"] = 2
+        failure = RouterRateLimitError("tools", status=429, model="first")
+        result = SimpleNamespace(text="ok", provider="tools", model="second",
+                                attempts=1, total_tokens=5)
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}), \
+                patch.object(router, "load_config", return_value=cfg), \
+                patch("ai_team.router_policy.approved_routes_for_role", return_value=routes), \
+                patch("ai_team.router_policy._is_confirmed_free", return_value=True), \
+                patch.object(router, "ModelRouter") as factory:
+            factory.return_value.generate.side_effect = [failure, result]
+            text, *_ = team._router_generate_ex(Path(td), "reviewer", "request", "", 4000)
+            self.assertEqual(text, "ok")
+            self.assertEqual(factory.call_count, 2)
+            selected = [c.kwargs["config"]["roles"]["reviewer"][0] for c in factory.call_args_list]
+            self.assertEqual(selected, routes)
+
     def test_corrupt_history_visible_in_diagnose(self):
         import llm_router as router
         from ai_team.router_diagnostics import diagnostics_path

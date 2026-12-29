@@ -1608,6 +1608,7 @@ class ModelRouter:
             route_retry_at = mark_route_failed = mark_route_success = None
             mark_route_network_failed = None
         local_tpm = None
+        local_rate_limit: tuple[str, str, Exception] | None = None
         denied = None
         for route_index, route in enumerate(selected_routes):
             if denied is not None:
@@ -1738,6 +1739,12 @@ class ModelRouter:
                             local_tpm = refusal
                         record_router_error(refusal, provider=provider, model=model,
                                             role=role, task_id=task_id, phase="local_budget")
+                    elif isinstance(exc, ProviderRateLimitExceeded):
+                        # Local RPM/TPM refusal: nothing was sent, and the
+                        # caller may still try the next approved free route.
+                        # Track it so a single-route call can surface a typed,
+                        # fallback-able 429 instead of a generic config error.
+                        local_rate_limit = (provider, model, exc)
                     # Another explicitly approved fallback may fit the budget.
                     break
                 attempts += 1
@@ -1962,6 +1969,17 @@ class ModelRouter:
         if attempts == 0:
             if local_tpm is not None:
                 raise local_tpm
+            if local_rate_limit is not None:
+                rprovider, rmodel, rexc = local_rate_limit
+                # Single-route callers (the orchestrator dispatches one route
+                # per call) cannot fall through inside ModelRouter: surface a
+                # typed, fallback-able 429 with the local reason so the
+                # orchestrator can try the next approved free route instead
+                # of pausing the task.
+                raise RouterRateLimitError(
+                    rprovider, model=rmodel,
+                    detail=f"локальный лимит: {str(rexc)[:200]}",
+                ) from None
             # Nothing was sent to any provider (only local skips/configuration
             # failures): surface a typed configuration error so callers do not
             # mistake this certain pre-send failure for an uncertain result.
