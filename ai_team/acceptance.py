@@ -714,9 +714,14 @@ def run_acceptance(args: argparse.Namespace) -> int:
     if want_zip:
         zip_result = build_diagnostics_zip(report, out_dir / "acceptance-diagnostics.zip")
         report["zip"] = zip_result
+        # The ZIP entry is added after the sanitization pass: scrub it too,
+        # so a token in the output path (or in the error string) cannot reach
+        # the shareable JSON/TXT/stdout.
+        report = _sanitize_report(report)
         if not zip_result.get("ok"):
             report["overall"] = "FAIL"
-            print(f"Диагностика ZIP НЕ создана: {zip_result.get('error')}",
+            print(f"Диагностика ZIP НЕ создана: "
+                  f"{redact_secret_like_text(str(zip_result.get('error')))}",
                   file=sys.stderr)
 
     json_path = out_dir / "acceptance-report.json"
@@ -726,12 +731,16 @@ def run_acceptance(args: argparse.Namespace) -> int:
     txt_path.write_text(_format_txt(report), encoding="utf-8")
 
     print(_format_txt(report))
-    print(f"Отчёт: {json_path}")
-    print(f"Текст: {txt_path}")
+    # Paths printed to stdout are scrubbed too: the report may live in a
+    # directory whose name is itself secret-like.
+    print(f"Отчёт: {redact_secret_like_text(str(json_path))}")
+    print(f"Текст: {redact_secret_like_text(str(txt_path))}")
     if report.get("zip", {}).get("ok"):
-        print(f"ZIP:   {report['zip']['path']}")
+        print(f"ZIP:   {redact_secret_like_text(str(report['zip']['path']))}")
     elif report.get("zip"):
-        print(f"ZIP:   не создана — {report['zip'].get('error', 'ошибка')}", file=sys.stderr)
+        print(f"ZIP:   не создана — "
+              f"{redact_secret_like_text(str(report['zip'].get('error', 'ошибка')))}",
+              file=sys.stderr)
     return 1 if report["overall"] == "FAIL" else 0
 
 
