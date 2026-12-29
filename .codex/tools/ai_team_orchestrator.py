@@ -2111,15 +2111,25 @@ FINDING: file=<путь> | location=<место> | error=<описание ош�
                     "reason": outcome.get("reason", ""), "report": ""}, False
         if status == "error":
             original = outcome.get("error")
+            reason = str(outcome.get("reason") or "")
             if isinstance(original, RouterPausedError):
                 # Router pause/cooldown is not a Tester verdict: surface it so the
                 # review stage pauses as router_paused and resumes the Tester later
                 # instead of fabricating a verdict/repair cycle from the error text.
                 raise original
-            # Provider/quota problems surface through the review stage's own
-            # error handling; the Tester never silently pretends to have passed.
+            if "ROUTER_STOP:" in reason:
+                # A router pause is identified by its ROUTER_STOP:<code>
+                # protocol in the tool-loop text (verified: the quota pause
+                # reaches the stage as
+                # 'RouterPausedError: ROUTER_STOP:quota_exhausted:...'). An
+                # unrelated tool error would have to contain the router's own
+                # protocol string to be mistaken for a pause, so this stays
+                # false-positive-resistant; otherwise the pipeline would
+                # continue to the reviewer with a tester "error"/empty report.
+                raise RouterPausedError(reason[:1000])
+            # Other tool/runtime errors: the Tester never silently pretends to pass.
             return {**base, "status": "error",
-                    "reason": str(outcome.get("reason") or "")[:600],
+                    "reason": reason[:600],
                     "report": ""}, False
         text = str(outcome.get("text") or "")
         if status != "final":
