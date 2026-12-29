@@ -563,6 +563,59 @@ class OrchestratorTests(unittest.TestCase):
                 self.assertEqual(team.resume_task(args), 0)
             self.assertEqual(store.load(item["id"])["status"], "executed")
 
+    def test_executor_signal_crash_mid_execute_keeps_partial_work_and_retry_completes(self):
+        # Regression: the executor is SIGKILLed after it already wrote part of the
+        # work (not a quota/router pause, not a timeout). The task must be
+        # execution_failed with the partial files preserved and a snapshot that
+        # still matches the tree, so an explicit retry can complete it once and
+        # never duplicate the work.
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "tests@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            (root / "README.md").write_text("planning baseline\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "planning baseline"], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Crash mid execute", "Add multiply", [], {})
+            item["status"] = "planned"
+            item["allowed_paths"] = ["app.py"]
+            item["plan"] = "3. Разрешённые к изменению файлы\n- `app.py`\n4. Этапы\n- Implement"
+            store.save(item)
+            partial = root / "app.py"
+
+            def killed(*args, **kwargs):
+                # The executor writes part of the work and then dies from a signal
+                # (code -9), which run_codex reports as RuntimeError — exactly the
+                # production path for an external SIGKILL/OOM during execution.
+                partial.write_text("def multiply(a: int, b: int) -> int:\n    return a * b\n", encoding="utf-8")
+                raise RuntimeError("Codex завершился с кодом -9; подробности оставлены в локальном терминале.")
+
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
+            with patch.object(team, "run_codex", side_effect=killed):
+                with self.assertRaises(RuntimeError):
+                    team.execute_task(args)
+            failed = store.load(item["id"])
+            self.assertEqual(failed["status"], "execution_failed")
+            self.assertEqual(failed.get("pause_stage"), "")
+            self.assertEqual(partial.read_text(encoding="utf-8"),
+                             "def multiply(a: int, b: int) -> int:\n    return a * b\n")
+            # The crash snapshot must match the tree on disk, otherwise a retry
+            # would refuse to run (or would run against a stale base).
+            self.assertEqual(failed["after_paths"], team.git_status_paths(root))
+            self.assertEqual(failed["after_hashes"], team.hash_dirty_paths(root, failed["after_paths"]))
+
+            def complete(*args, **kwargs):
+                return "implementation complete"
+
+            with patch.object(team, "run_codex", side_effect=complete):
+                self.assertEqual(team.retry_task(args), 0)
+            final = store.load(item["id"])
+            self.assertEqual(final["status"], "executed")
+            self.assertEqual(partial.read_text(encoding="utf-8").count("def multiply"), 1)
+
     def test_resume_rejects_git_head_advance_after_quota_pause(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
             root = Path(td) / "repo"
