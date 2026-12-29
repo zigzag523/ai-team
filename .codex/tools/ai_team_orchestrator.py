@@ -3873,6 +3873,51 @@ def retry_stage_for_status(status: str) -> str | None:
     }.get(status)
 
 
+def validate_manual_repair_tree(item: dict, workspace_root: Path) -> bool:
+    """Validate the owner's repair after `changes_required` and report whether
+    the tree actually changed (a fresh repair budget is then warranted).
+
+    Unlike `validate_plan_baseline()` this allows both committed and uncommitted
+    owner edits, but only inside the task's approved paths: out-of-scope changes
+    and modifications to pre-task user files still refuse the retry.
+    """
+    allowed = {p for p in (item.get("allowed_paths") or []) if isinstance(p, str)}
+    if not allowed:
+        raise RuntimeError(
+            "Для ручного исправления после changes_required нет разрешённого "
+            "списка путей; пересоздай план."
+        )
+    baseline_hashes = item.get("baseline_hashes") or {}
+    if not isinstance(baseline_hashes, dict):
+        raise RuntimeError("В задаче повреждён hash snapshot исходных изменений; пересоздай план.")
+    baseline_commit = item.get("baseline_commit")
+    if (isinstance(baseline_commit, str) and baseline_commit
+            and git_head_commit(workspace_root) != baseline_commit
+            and not manual_repair_head_allowed(workspace_root, item)):
+        raise RuntimeError(
+            "Git HEAD изменился вне разрешённого плана. Повтор остановлен; "
+            "проверь изменения и создай новую задачу."
+        )
+    if item.get("isolate") is not True and baseline_hashes:
+        if hash_dirty_paths(workspace_root, sorted(baseline_hashes)) != baseline_hashes:
+            raise RuntimeError(
+                "Содержимое пользовательских файлов, существовавших до задачи, "
+                "изменилось. Автоматический повтор остановлен; проверь git status/diff."
+            )
+    pre_existing = set(baseline_hashes) if item.get("isolate") is not True else set()
+    current_paths = git_status_paths(workspace_root)
+    unexpected = sorted(set(current_paths) - allowed - pre_existing)
+    if unexpected:
+        raise RuntimeError(
+            "Рабочее дерево изменилось вне разрешённого плана: "
+            + ", ".join(unexpected[:20])
+            + ". Автоматический повтор остановлен; проверь diff."
+        )
+    after_paths = list(item.get("after_paths") or [])
+    after_hashes = dict(item.get("after_hashes") or {})
+    return current_paths != after_paths or hash_dirty_paths(workspace_root, current_paths) != after_hashes
+
+
 def retry_task(args: argparse.Namespace) -> int:
     """Retry a failed stage in the same task record after validating its snapshot."""
     root = project_root(Path(args.root) if args.root else None)
@@ -3884,35 +3929,48 @@ def retry_task(args: argparse.Namespace) -> int:
         stage = retry_stage_for_status(str(item.get("status", "")))
         if stage is None:
             raise RuntimeError(
-                "Повтор доступен только для plan_failed, execution_failed или review_failed."
+                "Повтор доступен только для plan_failed, execution_failed, review_failed "
+                "или changes_required."
             )
         workspace_root = root
+        manual_repair = str(item.get("status", "")) == "changes_required"
         if stage != "plan":
             workspace_root, item = resolve_task_workspace(root, store, item)
-            validate_plan_baseline(item, root)
             if "after_paths" not in item or "after_hashes" not in item:
                 raise RuntimeError(
                     "Для безопасного повтора не сохранён snapshot файлов после неудачного этапа."
                 )
-        current_paths = git_status_paths(workspace_root)
-        current_hashes = hash_dirty_paths(workspace_root, current_paths)
-        if stage != "plan" and (
-            current_paths != item.get("after_paths", [])
-            or current_hashes != item.get("after_hashes", {})
-        ):
-            raise RuntimeError(
-                "Рабочее дерево изменилось после ошибки. Автоматический повтор остановлен; "
-                "сначала проверь diff."
-            )
-        item["status"] = "interrupted"
-        item["interrupted_stage"] = stage
-        item["active_stage"] = ""
-        item["pause_stage"] = ""
-        item["pause_requested"] = False
-        item["recovery_paths"] = current_paths
-        item["recovery_hashes"] = current_hashes
-        item["error"] = f"Владелец запросил повтор этапа {stage}; snapshot файлов проверен."
-        store.save(item)
+            if manual_repair:
+                # Manual repair: validate the owner's committed/uncommitted fix
+                # against the plan scope, then continue exactly like `resume`
+                # (fresh repair budget; scoped owner commits allowed).
+                validate_manual_repair_tree(item, workspace_root)
+            else:
+                validate_plan_baseline(item, root)
+        if manual_repair:
+            # Leave the record as changes_required: `resume_task` applies the
+            # fresh repair budget and allows scoped owner commits.
+            pass
+        else:
+            current_paths = git_status_paths(workspace_root)
+            current_hashes = hash_dirty_paths(workspace_root, current_paths)
+            if stage != "plan" and (
+                current_paths != item.get("after_paths", [])
+                or current_hashes != item.get("after_hashes", {})
+            ):
+                raise RuntimeError(
+                    "Рабочее дерево изменилось после ошибки. Автоматический повтор остановлен; "
+                    "сначала проверь diff."
+                )
+            item["status"] = "interrupted"
+            item["interrupted_stage"] = stage
+            item["active_stage"] = ""
+            item["pause_stage"] = ""
+            item["pause_requested"] = False
+            item["recovery_paths"] = current_paths
+            item["recovery_hashes"] = current_hashes
+            item["error"] = f"Владелец запросил повтор этапа {stage}; snapshot файлов проверен."
+            store.save(item)
     return resume_task(args)
 
 def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, timeout: int) -> tuple[float | None, str]:

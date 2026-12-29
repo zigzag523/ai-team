@@ -1115,6 +1115,123 @@ class ResumeChangesRequiredTests(DispatcherFixture):
         with self.assertRaises(RuntimeError):
             orchestrator.resume_task(args)
 
+    def _manual_repair_repo(self, *, commit_fix: bool, dirty_out_of_scope: bool = False):
+        """Temp repo: last execute left app.py dirty; the owner then either
+        commits a scoped fix, edits it uncommitted, or dirties an out-of-scope file."""
+        orchestrator = load_orchestrator()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.name", "T"], check=True)
+        (root / "app.py").write_text("base\n", encoding="utf-8")
+        (root / "other.py").write_text("o1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-qm", "base"], check=True)
+        base = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        store = TaskStore(root)
+        item = store.create("manual repair retry", "fix the bug", [])
+        plan = ("План\n"
+                "1) Шаг\n"
+                "3) Разрешённые к изменению файлы:\n"
+                "- `app.py`\n"
+                "4) Проверка\n")
+        item.update({
+            "status": "changes_required",
+            "auto_pipeline": True,
+            "plan": plan,
+            "baseline_commit": base,
+            "allowed_paths": ["app.py"],
+            "isolate": False,
+            "after_paths": ["app.py"],
+            "after_hashes": {},
+            "baseline_paths": [],
+            "baseline_hashes": {},
+            "repair_cycles": 2,
+        })
+        store.save(item)
+        # Last executor state: app.py modified and uncommitted (the retry snapshot).
+        (root / "app.py").write_text("v1\n", encoding="utf-8")
+        item["after_hashes"] = orchestrator.hash_dirty_paths(root, ["app.py"])
+        store.save(item)
+        if commit_fix:
+            (root / "app.py").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "human fix"], check=True)
+        if dirty_out_of_scope:
+            (root / "other.py").write_text("o2\n", encoding="utf-8")
+        args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
+        return orchestrator, store, args
+
+    def _run_retry_with_mocked_pipeline(self, orchestrator, store, args):
+        """Run retry through the real resume/execute/review path with the
+        model calls stubbed; returns (code, final item, counts)."""
+        counts = {"execute": 0, "review": 0}
+
+        def fake_run_codex(prompt, root, sandbox, codex_bin, timeout=None, **kwargs):
+            counts["execute"] += 1
+            return "новый отчёт исполнителя"
+
+        def fake_generate_review(root, task, current, mode, codex_bin, timeout,
+                                 lock_root=None):
+            counts["review"] += 1
+            return ("Все замечания закрыты.\nВердикт: APPROVE", "router")
+
+        with patch.object(orchestrator, "run_codex", side_effect=fake_run_codex), \
+                patch.object(orchestrator, "generate_review_for_item",
+                             side_effect=fake_generate_review):
+            code = orchestrator.retry_task(args)
+        return code, store.load(args.id), counts
+
+    def test_retry_changes_required_committed_fix_in_allowed_paths(self):
+        """Regression: after changes_required the owner commits a scoped fix and
+        runs `retry`; it must continue in the same workspace with a fresh budget
+        and reach reviewed (resume already allowed the commit)."""
+        orchestrator, store, args = self._manual_repair_repo(commit_fix=True)
+        code, final, counts = self._run_retry_with_mocked_pipeline(orchestrator, store, args)
+        self.assertEqual(code, 0)
+        self.assertEqual(final["status"], "reviewed")
+        self.assertEqual(final["repair_cycles"], 0,
+                         "ручной ремонт должен получить свежий лимит repair")
+        self.assertEqual(counts["execute"], 1, "должен выполниться один новый execute")
+        self.assertEqual((Path(args.root) / "app.py").read_text(encoding="utf-8"), "v2\n",
+                         "закоммиченный фикс владельца не должен потеряться")
+
+    def test_retry_changes_required_uncommitted_allowed_edit_resets_budget(self):
+        """Uncommitted owner edits are a manual repair too: retry must accept
+        them (like resume) and reset the cycle budget."""
+        orchestrator, store, args = self._manual_repair_repo(commit_fix=False)
+        (Path(args.root) / "app.py").write_text("v3\n", encoding="utf-8")
+        code, final, counts = self._run_retry_with_mocked_pipeline(orchestrator, store, args)
+        self.assertEqual(code, 0)
+        self.assertEqual(final["status"], "reviewed")
+        self.assertEqual(final["repair_cycles"], 0)
+        self.assertEqual(counts["execute"], 1)
+
+    def test_retry_changes_required_out_of_scope_change_still_refused(self):
+        """The manual-repair exemption must not open the plan scope: an
+        out-of-scope uncommitted edit or commit still refuses the retry and
+        leaves the task record unchanged."""
+        orchestrator, store, args = self._manual_repair_repo(commit_fix=True, dirty_out_of_scope=True)
+        with patch.object(orchestrator, "resume_task", return_value=0) as resume:
+            with self.assertRaises(RuntimeError):
+                orchestrator.retry_task(args)
+            resume.assert_not_called()
+        self.assertEqual(store.load(args.id)["status"], "changes_required")
+
+        # Same for an out-of-scope commit on top of the scoped fix.
+        orchestrator2, store2, args2 = self._manual_repair_repo(commit_fix=True)
+        (Path(args2.root) / "other.py").write_text("o2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(Path(args2.root)), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(Path(args2.root)), "commit", "-qm", "out of scope"], check=True)
+        with patch.object(orchestrator2, "resume_task", return_value=0) as resume2:
+            with self.assertRaises(RuntimeError):
+                orchestrator2.retry_task(args2)
+            resume2.assert_not_called()
+        self.assertEqual(store2.load(args2.id)["status"], "changes_required")
+
 
 class TaskPauseNotificationTests(DispatcherFixture):
     def test_pause_notification_sent_once_per_status(self):
