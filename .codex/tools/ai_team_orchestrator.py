@@ -2216,8 +2216,9 @@ DIFF:
     # An answer without a single unambiguous verdict is a route-level failure
     # (#271): try the next approved free tool-capable reviewer route before
     # the pipeline turns it into review_incomplete. limit/cancelled are
-    # stage-level outcomes and are not retried; the single-route behavior
-    # (including the text-only fallback) is unchanged.
+    # stage-level outcomes and are not retried, except a local TPM/RPM
+    # pre-send refusal (nothing was sent), which retries while a next free
+    # route exists; the single-route behavior is unchanged.
     pins = [None] + _reviewer_route_fallbacks(root)
     fallback_text = None
     for index, pin in enumerate(pins):
@@ -2243,6 +2244,14 @@ DIFF:
             return f"Ревьюер: Router ({identity}); проверены пути: {len(current_paths)}\n\n{text_only}"
         if status == "error":
             original = outcome.get("error")
+            if index < len(pins) - 1 and _is_local_rate_limit_refusal(original):
+                # A pinned route refused before sending (local TPM/RPM
+                # limit): a route-level failure, not a stage pause — try
+                # the next approved free route (any pin, not only the
+                # default; the limit is never bypassed with one route).
+                continue
+            if isinstance(original, RouterPausedError):
+                raise original
             if index == 0:
                 # A runtime refusal on the reviewer tools route (HTTP 403/404/
                 # 422) or no eligible tools route must not block the review when

@@ -1993,6 +1993,116 @@ class ReviewerRouteFallbackTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn("APPROVE", result)
 
+    def test_quota_pause_is_not_retried(self):
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "first"},
+                  {"provider": "mocktwo", "model": "second"}]
+        refusal = team.RouterPausedError(
+            "ROUTER_STOP:quota_exhausted:daily budget: Достигнут дневной "
+            "лимит запросов: 1; повыси дневной лимит или дождись сброса.")
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            return {"status": "error", "text": "", "identity": "",
+                    "iterations": 0, "tools_used": [], "tokens": 0,
+                    "reason": "quota", "error": refusal}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            with self.assertRaises(team.RouterPausedError):
+                team.router_review(root, self._item(), ["app.py"])
+        self.assertEqual(len(calls), 1)
+
+    def test_falls_back_when_default_route_refuses_before_send(self):
+        # A local TPM/RPM pre-send refusal on the default pinned route is a
+        # route-level failure (nothing was sent), not a stage pause: with
+        # another approved free route left, the review must move to it.
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "first"},
+                  {"provider": "mocktwo", "model": "second"}]
+        refusal = team.RouterPausedError(
+            "ROUTER_STOP:router_configuration:Все маршруты исчерпаны до отправки: "
+            "mockone/first: mockone/first достиг локального лимита 20 токенов в минуту.")
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            if len(calls) == 1:
+                return {"status": "error", "text": "", "identity": "",
+                        "iterations": 0, "tools_used": [], "tokens": 0,
+                        "reason": "pre-send refusal", "error": refusal}
+            return self._make_outcome("Вердикт: APPROVE\n\nПроверил diff: регрессий нет.\n")
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.router_review(root, self._item(), ["app.py"])
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0])
+        self.assertEqual(calls[1], routes[1])
+        self.assertIn("APPROVE", result)
+
+    def test_falls_back_past_a_second_refusing_route(self):
+        # A local pre-send refusal on a fallback route must not abort the
+        # review: the next approved free route is still used (3 routes).
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "first"},
+                  {"provider": "mocktwo", "model": "second"},
+                  {"provider": "mockthree", "model": "third"}]
+        refusal = team.RouterPausedError(
+            "ROUTER_STOP:router_configuration:Все маршруты исчерпаны до отправки: "
+            "mockone/first: mockone/first достиг локального лимита 20 токенов в минуту.")
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            if len(calls) <= 2:
+                return {"status": "error", "text": "", "identity": "",
+                        "iterations": 0, "tools_used": [], "tokens": 0,
+                        "reason": "pre-send refusal", "error": refusal}
+            return self._make_outcome("Вердикт: APPROVE\n\nПроверил diff: регрессий нет.\n")
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.router_review(root, self._item(), ["app.py"])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls, [None, routes[1], routes[2]])
+        self.assertIn("APPROVE", result)
+
+    def test_single_route_still_pauses_on_pre_send_refusal(self):
+        # Boundary guard: with one route the limit must not be bypassed — the
+        # task pauses. (Also covers removing the multi-pin condition.)
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "only"}]
+        refusal = team.RouterPausedError(
+            "ROUTER_STOP:router_configuration:Все маршруты исчерпаны до отправки: "
+            "mockone/only: mockone/only достиг локального лимита 20 токенов в минуту.")
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            return {"status": "error", "text": "", "identity": "",
+                    "iterations": 0, "tools_used": [], "tokens": 0,
+                    "reason": "pre-send refusal", "error": refusal}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            with self.assertRaises(team.RouterPausedError):
+                team.router_review(root, self._item(), ["app.py"])
+        self.assertEqual(len(calls), 1)
+
     def test_candidates_exclude_routes_without_tools_capability(self):
         root = self._repo()
         routes = [{"provider": "mockone", "model": "tools-ok"},
