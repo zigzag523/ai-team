@@ -66,6 +66,50 @@ def _redact(text: str) -> str:
     return value[:1200]
 
 
+def _contains_any_secret(text: str) -> bool:
+    """Canonical detector OR the report-local scanner.
+
+    The two intentionally differ: ``_SECRET_PATTERNS`` also matches a bare
+    Telegram bot token, which the canonical assignment/key patterns miss.
+    Sanitizing with only the canonical detector would leave such a token in
+    the shareable JSON/TXT while the ZIP scanner refuses the archive and its
+    error even echoes a prefix of it.
+    """
+    if contains_secret_like_text(text):
+        return True
+    return any(pattern.search(text) for pattern in _SECRET_PATTERNS)
+
+
+def _redact_report_text(text: str) -> str:
+    """Canonical redaction plus the report-local patterns, applied twice.
+
+    The local patterns can expose a JSON container that the canonical pass
+    wrapped differently, so the two passes alternate until both agree.
+    """
+    cleaned = redact_secret_like_text(redact_json_text(text))
+    for pattern in _SECRET_PATTERNS:
+        cleaned = pattern.sub("[REDACTED]", cleaned)
+    cleaned = redact_secret_like_text(redact_json_text(cleaned))
+    for pattern in _SECRET_PATTERNS:
+        cleaned = pattern.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
+def _report_held(report: dict[str, Any]) -> dict[str, Any]:
+    """Fail-closed replacement for a report that cannot be cleaned."""
+    return {
+        "schema_version": 1,
+        "root": str(report.get("root", "")),
+        "generated_at": report.get("generated_at", ""),
+        "mode": report.get("mode", {"full": False, "live": False}),
+        "checks": [],
+        "overall": "FAIL",
+        "redacted": True,
+        "error": "Отчёт скрыт: в нём обнаружен секретоподобный фрагмент, "
+                 "а безопасная очистка не удалась.",
+    }
+
+
 def _sanitize_report(report: dict[str, Any]) -> dict[str, Any]:
     """Canonical redaction before the report is written, printed or zipped.
 
@@ -76,24 +120,16 @@ def _sanitize_report(report: dict[str, Any]) -> dict[str, Any]:
     it is persisted or shown. Fails closed if cleaning is impossible.
     """
     raw = json.dumps(report, ensure_ascii=False, indent=2)
-    if not contains_secret_like_text(raw):
+    if not _contains_any_secret(raw):
         return report
     try:
-        cleaned = json.loads(redact_secret_like_text(redact_json_text(raw)))
+        cleaned = json.loads(_redact_report_text(raw))
         if not isinstance(cleaned, dict):
             raise ValueError("report is not a JSON object")
     except (TypeError, ValueError, json.JSONDecodeError):
-        return {
-            "schema_version": 1,
-            "root": str(report.get("root", "")),
-            "generated_at": report.get("generated_at", ""),
-            "mode": report.get("mode", {"full": False, "live": False}),
-            "checks": [],
-            "overall": "FAIL",
-            "redacted": True,
-            "error": "Отчёт скрыт: в нём обнаружен секретоподобный фрагмент, "
-                     "а безопасная очистка не удалась.",
-        }
+        return _report_held(report)
+    if _contains_any_secret(json.dumps(cleaned, ensure_ascii=False)):
+        return _report_held(report)
     cleaned["redacted"] = True
     return cleaned
 
