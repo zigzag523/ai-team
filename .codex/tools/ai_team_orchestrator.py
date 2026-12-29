@@ -2250,8 +2250,6 @@ DIFF:
                 # the next approved free route (any pin, not only the
                 # default; the limit is never bypassed with one route).
                 continue
-            if isinstance(original, RouterPausedError):
-                raise original
             if index == 0:
                 # A runtime refusal on the reviewer tools route (HTTP 403/404/
                 # 422) or no eligible tools route must not block the review when
@@ -2286,7 +2284,10 @@ DIFF:
                         f"{len(current_paths)} (текстовый режим)\n\n{text_only}"
                     )
                 raise original
-            # A later pinned route failed: try the next one.
+            # A later pinned route failed: quota/auth pauses are not retried;
+            # other route-level failures try the next approved free route.
+            if isinstance(original, RouterPausedError):
+                raise original
             continue
         if status == "unavailable":
             # A later route lacks the tools capability: try the next one.
