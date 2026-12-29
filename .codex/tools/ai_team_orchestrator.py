@@ -340,14 +340,55 @@ def ensure_implementation_action_allowed(item: dict, action: str) -> None:
         )
 
 
+def _git_lines(root: Path, args: list[str]) -> tuple[int, list[str]]:
+    """Run a read-only git command and return (returncode, non-empty lines)."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), *args],
+            text=True, capture_output=True, timeout=20, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, []
+    return proc.returncode, [line for line in proc.stdout.splitlines() if line.strip()]
+
+
+def owner_committed_repair_allowed(root: Path, item: dict) -> bool:
+    """Non-isolated task with owner commits since the plan baseline, all in allowed paths.
+
+    Status-agnostic: the same committed manual repair is a valid continuation
+    base for `retry`/`resume` after execution_failed, review_failed or
+    changes_required. Isolated tasks stay strict — their worktree is not the
+    project root where the owner commits.
+    """
+    if item.get("isolate") is True:
+        return False
+    base = item.get("baseline_commit")
+    if not isinstance(base, str) or not base:
+        return False
+    allowed = {p for p in (item.get("allowed_paths") or []) if isinstance(p, str)}
+    if not allowed:
+        return False
+    code, paths = _git_lines(root, ["diff", "--name-only", base, "HEAD"])
+    if code != 0 or not paths:
+        return False
+    return all(p in allowed for p in paths)
+
+
 def validate_plan_baseline(item: dict, root: Path) -> None:
     """Refuse execution when the workspace has drifted since the plan was created."""
     baseline_commit = item.get("baseline_commit")
-    if baseline_commit is not None and git_head_commit(root) != baseline_commit:
+    head = git_head_commit(root)
+    committed_repair = owner_committed_repair_allowed(root, item)
+    if baseline_commit is not None and head != baseline_commit and not committed_repair:
         raise RuntimeError(
             "Git HEAD изменился после создания задачи. План привязан к другому commit; "
             "повтори планирование после проверки изменений."
         )
+    # Чистый HEAD с ручным фиксом владельца (retry_base_commit выставлен
+    # retry_task) — валидная база продолжения; снапшот-дрейф не применяется.
+    if (committed_repair and item.get("retry_base_commit") == head
+            and not git_status_paths(root)):
+        return
     baseline_paths = set(item.get("baseline_paths") or [])
     current_paths = set(git_status_paths(root))
     if current_paths != baseline_paths:
@@ -1490,6 +1531,14 @@ def router_plan(root: Path, item: dict, *, research: str = "auto",
 def collect_router_review_evidence(root: Path, item: dict) -> str:
     baseline = set(item.get("baseline_paths") or [])
     candidates = sorted(set(item.get("new_or_changed_paths") or []) | set(item.get("unexpected_paths") or []))
+    diff_base = "HEAD"
+    base = item.get("baseline_commit")
+    if owner_committed_repair_allowed(root, item) and isinstance(base, str) and base:
+        # Владелец мог закоммитить ручной фикс: git diff HEAD такой коммит не показывает.
+        code, committed = _git_lines(root, ["diff", "--name-only", base, "HEAD"])
+        if code == 0:
+            candidates = sorted(set(candidates) | set(committed))
+            diff_base = base
     candidates = [p for p in candidates if p not in baseline and not is_protected_path(p)]
     if not candidates:
         return "Во время задачи нет новых безопасных путей для анализа."
@@ -1510,7 +1559,7 @@ def collect_router_review_evidence(root: Path, item: dict) -> str:
             chunks.append(f"\n### {rel}\n[Файл больше 80 КБ; содержимое не передано]")
             continue
         diff = subprocess.run(
-            ["git", "-C", str(root), "diff", "--no-ext-diff", "--unified=3", "HEAD", "--", rel],
+            ["git", "-C", str(root), "diff", "--no-ext-diff", "--unified=3", diff_base, "--", rel],
             text=True, capture_output=True, timeout=20, check=False,
         )
         content = diff.stdout if diff.returncode == 0 else ""
@@ -3241,10 +3290,16 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
 
     baseline_commit = item.get("baseline_commit")
     if baseline_commit is not None and git_head_commit(root) != baseline_commit:
-        raise RuntimeError(
-            "Git HEAD изменился после создания задачи. Продолжение остановлено; "
-            "проверь изменения и создай новую задачу."
+        head = git_head_commit(root)
+        allowed = owner_committed_repair_allowed(root, item) and (
+            item.get("retry_base_commit") == head
+            or item.get("status") == "changes_required"
         )
+        if not allowed:
+            raise RuntimeError(
+                "Git HEAD изменился после создания задачи. Продолжение остановлено; "
+                "проверь изменения и создай новую задачу."
+            )
 
     current_paths = git_status_paths(workspace_root)
     current_hashes = hash_dirty_paths(workspace_root, current_paths)
@@ -3412,16 +3467,31 @@ def retry_task(args: argparse.Namespace) -> int:
                 "Повтор доступен только для plan_failed, execution_failed или review_failed."
             )
         workspace_root = root
+        adopted_committed_base = False
         if stage != "plan":
             workspace_root, item = resolve_task_workspace(root, store, item)
+        current_paths = git_status_paths(workspace_root)
+        current_hashes = hash_dirty_paths(workspace_root, current_paths)
+        if stage != "plan":
+            if (current_paths != item.get("after_paths", [])
+                    or current_hashes != item.get("after_hashes", {})):
+                if owner_committed_repair_allowed(root, item) and not current_paths:
+                    # Владелец закоммитил работу (возможно, с исправлением) после
+                    # сбоя: чистый HEAD — валидная ручная база повтора в том же
+                    # дереве, снапшот после сбоя больше не применяется.
+                    item["retry_base_commit"] = git_head_commit(root)
+                    adopted_committed_base = True
+                else:
+                    raise RuntimeError(
+                        "Рабочее дерево изменилось после ошибки. Автоматический повтор остановлен; "
+                        "сначала проверь diff."
+                    )
             validate_plan_baseline(item, root)
             if "after_paths" not in item or "after_hashes" not in item:
                 raise RuntimeError(
                     "Для безопасного повтора не сохранён snapshot файлов после неудачного этапа."
                 )
-        current_paths = git_status_paths(workspace_root)
-        current_hashes = hash_dirty_paths(workspace_root, current_paths)
-        if stage != "plan" and (
+        if stage != "plan" and not adopted_committed_base and (
             current_paths != item.get("after_paths", [])
             or current_hashes != item.get("after_hashes", {})
         ):
