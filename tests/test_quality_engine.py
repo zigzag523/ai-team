@@ -541,6 +541,75 @@ class TesterSnapshotTests(QualityEngineTestCase):
         self.assertIn("ТЕСТЕР: fail", review_prompt)
 
 
+class TesterRedactionTests(QualityEngineTestCase):
+    """#251b: Tester text is model output; secrets in it must not reach the task JSON."""
+
+    def _attach(self, item, report, reason="", findings=None, checks=None):
+        team.attach_tester_results(item, {
+            "status": "pass", "report": report, "reason": reason,
+            "checks": checks or [], "findings": findings or [],
+            "files": [], "snapshot": {}, "iterations": 1, "tools_used": [],
+        })
+        self.store.save(item)
+        return self.store.load(item["id"])
+
+    def test_tester_report_secret_redacted_before_persist(self):
+        baseline = team.git_status_paths(self.root)
+        item = self.store.create("Secret tester", "Check redaction.", baseline)
+        item["status"] = "executed"
+        secret = "sk-live-" + "a" * 24
+        report = (
+            "Проверил изменения.\n"
+            "TESTER_VERDICT: PASS\n"
+            "CHECK: pytest -> PASS\n"
+            f"NOTE: в конфиге был виден ключ {secret}\n"
+        )
+        stored = self._attach(item, report)
+        self.assertEqual(stored["tester_status"], "pass")
+        self.assertNotIn(secret, stored["tester_report"])
+        self.assertIn("[redacted]", stored["tester_report"])
+        self.assertIn("TESTER_VERDICT: PASS", stored["tester_report"])
+
+    def test_tester_reason_and_findings_secrets_redacted(self):
+        baseline = team.git_status_paths(self.root)
+        item = self.store.create("Secret tester findings", "Check redaction.", baseline)
+        item["status"] = "executed"
+        secret = "ghp_" + "b" * 28
+        stored = self._attach(
+            item,
+            "TESTER_VERDICT: FAIL\nCHECK: pytest -> FAIL\n",
+            reason=f"router error with key {secret}",
+            findings=[{"file": "a.txt", "error": f"token {secret}", "expected": "ok"}],
+            checks=[{"name": f"pytest {secret}", "result": "FAIL"}],
+        )
+        blob = json.dumps(stored, ensure_ascii=False)
+        self.assertNotIn(secret, blob)
+        self.assertIn("[redacted]", stored["tester_reason"])
+        self.assertIn("[redacted]", stored["tester_findings"][0]["error"])
+        self.assertIn("[redacted]", stored["tester_checks"][0]["name"])
+
+    def test_clean_tester_report_preserved_byte_for_byte(self):
+        baseline = team.git_status_paths(self.root)
+        item = self.store.create("Clean tester", "Check clean.", baseline)
+        item["status"] = "executed"
+        report = "TESTER_VERDICT: PASS\nCHECK: pytest -> PASS\nВсё ок.\n"
+        stored = self._attach(item, report)
+        self.assertEqual(stored["tester_report"], report)
+
+    def test_tester_report_json_container_redacted(self):
+        baseline = team.git_status_paths(self.root)
+        item = self.store.create("JSON tester", "Check json redaction.", baseline)
+        item["status"] = "executed"
+        secret = "super " + "." * 3 + "alue"
+        report = (
+            "TESTER_VERDICT: PASS\n"
+            f'CONFIG: {{"api_key": "{secret}"}}\n'
+        )
+        stored = self._attach(item, report)
+        self.assertNotIn(secret, stored["tester_report"])
+        self.assertRegex(stored["tester_report"], r"(?i)\[redact(?:ed|ED)\]")
+
+
 class ProjectMemoryPromptTests(unittest.TestCase):
     """Project Memory должна доходить до промптов исполнителя и ревьюера
     (ранее переменная загружалась, но не вставлялась в промпт)."""

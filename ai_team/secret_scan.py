@@ -279,3 +279,52 @@ def redact_json_text(text: str) -> str:
         return _redact_embedded_json(text)
     except RecursionError:
         return "[REDACTED]"
+
+
+def _is_assignment_value(value: str) -> bool:
+    """Validate an assignment value for redaction (legacy >= 8 chars).
+
+    Assignment-shaped credentials are redacted at the older 8-char threshold
+    even when the generic detector would need 12, so redaction stays at least
+    as aggressive as the previous warning sanitizer.  Detection remains the
+    canonical (fail-closed) predicate.
+    """
+    candidate = value.strip()
+    if len(candidate) >= 2 and candidate[0] == candidate[-1] and candidate[0] in "\"'":
+        candidate = candidate[1:-1].strip()
+    if not candidate:
+        return False
+    if any(ch.isspace() for ch in candidate):
+        tokens = candidate.split()
+        return len(tokens) >= 2 and len(candidate) >= 8
+    return len(candidate) >= 8
+
+
+def redact_secret_like_text(text: str) -> str:
+    """Redact every secret-like token/assignment in ``text``.
+
+    Uses the same detectors as :func:`contains_secret_like_text`, so what is
+    flagged is always redacted (fail-closed per match).  Assignment values are
+    also redacted at the legacy >= 8 char threshold.  Only secret-shaped
+    values are touched, so benign text is left byte-for-byte intact.
+    """
+    if not isinstance(text, str):
+        return text
+    result = text
+    for pattern in SECRET_PATTERNS:
+        result = pattern.sub("[redacted]", result)
+    for pattern, group in (
+        (_ASSIGN_DOUBLE_RE, "dval"),
+        (_ASSIGN_SINGLE_RE, "sval"),
+        (_ASSIGN_PLAIN_RE, "pval"),
+    ):
+        def _replace(match: re.Match[str], _group: str = group) -> str:
+            value = match.group(_group)
+            if not _is_assignment_value(value):
+                return match.group(0)
+            start = match.start(_group) - match.start(0)
+            end = match.end(_group) - match.start(0)
+            return match.group(0)[:start] + "[redacted]" + match.group(0)[end:]
+
+        result = pattern.sub(_replace, result)
+    return result
