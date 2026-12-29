@@ -915,7 +915,6 @@ class ResumeChangesRequiredTests(DispatcherFixture):
         self.assertIn("Исправь обработку файла", prompts[0],
                       "контекст ревью сохраняется для исполнителя")
 
-<<<<<<< HEAD
     def test_manual_repair_head_allowed_requires_approved_paths(self):
         orchestrator = load_orchestrator()
         with tempfile.TemporaryDirectory() as td:
