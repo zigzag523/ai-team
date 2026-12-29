@@ -995,6 +995,83 @@ class ResumeChangesRequiredTests(DispatcherFixture):
             subprocess.run(["git", "-C", str(root), "commit", "-q", "-am", "out of scope"], check=True)
             with self.assertRaises(RuntimeError):
                 orchestrator.validate_plan_baseline(item, root)
+
+    def _changes_required_with_owner_commit(self, files: dict[str, str]):
+        """Build a changes_required task whose failed snapshot is `file.txt`,
+        then commit the owner's fix (optionally with out-of-scope files)."""
+        orchestrator = load_orchestrator()
+        plan = ("План\n"
+                "1) Шаг\n"
+                "3) Разрешённые к изменению файлы:\n"
+                "- `file.txt`\n"
+                "4) Проверка\n")
+        item = self.create_task(
+            "changes_required", auto_pipeline=True, repair_cycles=2, plan=plan,
+            review_report="Вердикт: CHANGES_REQUIRED",
+            review_feedback="Исправь обработку файла",
+            execution_report="прежний отчёт", allowed_paths=["file.txt"],
+            after_paths=["file.txt"], after_hashes={"file.txt": "failed-snapshot"},
+            baseline_paths=[], baseline_hashes={},
+            baseline_commit=self._git("rev-parse", "HEAD").stdout.strip(),
+        )
+        for name, content in files.items():
+            (self.root / name).write_text(content, encoding="utf-8")
+        self._git("add", "-A")
+        self._git("-c", "user.email=ai-team@test", "-c", "user.name=ai-team",
+                  "commit", "-q", "-m", "owner manual fix")
+        return orchestrator, item
+
+    def _run_retry(self, orchestrator, item):
+        prompts: list[str] = []
+
+        def fake_run_codex(prompt, root, sandbox, codex_bin, timeout=None, **kwargs):
+            prompts.append(prompt)
+            return "новый отчёт исполнителя"
+
+        def fake_generate_review(root, task, current, mode, codex_bin, timeout,
+                                 lock_root=None):
+            return ("Все замечания закрыты.\nВердикт: APPROVE", "router")
+
+        with patch.object(orchestrator, "run_codex", side_effect=fake_run_codex), \
+                patch.object(orchestrator, "generate_review_for_item",
+                             side_effect=fake_generate_review):
+            args = SimpleNamespace(root=str(self.root), id=item["id"],
+                                   codex_bin="codex", timeout=10)
+            code = orchestrator.retry_task(args)
+        return code, prompts
+
+    def test_retry_after_committed_manual_repair_uses_fresh_budget(self):
+        """Regression: `retry` on `changes_required` used to refuse as soon as
+        the tree differed from the post-failure snapshot — including the
+        legitimate owner-committed fix inside the allowed paths (the same case
+        `resume` accepts). The CLI told the owner to recreate the plan, although
+        the plan is valid, and the committed repair was silently rejected."""
+        orchestrator, item = self._changes_required_with_owner_commit(
+            {"file.txt": "owner fix\n"})
+        code, prompts = self._run_retry(orchestrator, item)
+        self.assertEqual(code, 0)
+        final = self.store.load(item["id"])
+        self.assertEqual(final["status"], "reviewed")
+        self.assertEqual(final.get("repair_cycles"), 0,
+                         "retry после закоммиченного repair должен дать свежий лимит")
+        self.assertTrue(prompts, "execute должен был выполниться")
+        self.assertIn("Исправь обработку файла", prompts[0])
+
+    def test_retry_after_out_of_scope_committed_repair_is_refused(self):
+        """Security boundary: a committed repair that touches a path outside the
+        approved plan must not make `retry` accept the tree (nor reset the
+        budget); the task stays changes_required with a clean error."""
+        orchestrator, item = self._changes_required_with_owner_commit({
+            "file.txt": "owner fix\n",
+            "other.py": "OUT_OF_SCOPE = 1\n",
+        })
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_retry(orchestrator, item)
+        self.assertIn("изменилось после ошибки", str(ctx.exception))
+        final = self.store.load(item["id"])
+        self.assertEqual(final["status"], "changes_required")
+        self.assertEqual(final.get("repair_cycles"), 2)
+
     def test_resume_manual_repair_survives_workspace_reload(self):
         """Regression: resolve_task_workspace reloads the task from the store
         (isolated worktree), so the fresh repair budget must be re-applied after
