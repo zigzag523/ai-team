@@ -27,6 +27,7 @@ team = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
 spec.loader.exec_module(team)
 
+from ai_team import leases  # noqa: E402
 from ai_team.runtime_monitor import EventStore, RuntimeMonitor  # noqa: E402
 from ai_team.task_store import TaskStore  # noqa: E402
 
@@ -82,6 +83,34 @@ class WorkerRecoveryTests(unittest.TestCase):
         again = team.reconcile_task_workers(self.root)
         self.assertEqual(again["recovered"], 0)
         self.assertEqual(_event_types(self.root).count("worker.recovered"), 1)
+
+    # ── #272: live lease owner with a free task lock must NOT be interrupted ──
+    def test_live_lease_owner_with_free_lock_is_not_interrupted(self):
+        item = self._active_task()
+        holder = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(holder.terminate)
+        self.addCleanup(holder.wait)
+        identity = leases.pid_identity(holder.pid)
+        leases.acquire_lease(self.root, item["id"], stage="execute",
+                             pid=holder.pid, identity=identity)
+        self.assertTrue(leases.lease_owner_alive(leases.read_lease(self.root, item["id"])))
+        result = team.reconcile_task_workers(self.root)
+        self.assertEqual(result["recovered"], 0)
+        self.assertEqual(result["skipped"], 1)
+        still = self.store.load(item["id"])
+        self.assertEqual(still["status"], "executing")  # never interrupted
+        self.assertNotIn("worker_recovery", still)
+
+    # ── #272 control: dead lease owner with a free lock is still recovered ──
+    def test_dead_lease_owner_with_free_lock_is_interrupted(self):
+        item = self._active_task()
+        dead = subprocess.Popen(["sleep", "5"])
+        dead.wait(timeout=10)
+        leases.acquire_lease(self.root, item["id"], stage="execute",
+                             pid=dead.pid, identity=leases.pid_identity(dead.pid))
+        result = team.reconcile_task_workers(self.root)
+        self.assertEqual(result["recovered"], 1)
+        self.assertEqual(self.store.load(item["id"])["status"], "interrupted")
 
     # ── B2/B5: long live task → hung notify, never failed ─────────────
     def test_long_running_locked_task_is_notified_but_never_failed(self):
