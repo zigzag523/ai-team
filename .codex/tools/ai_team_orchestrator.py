@@ -74,12 +74,12 @@ _NO_CONTENT_CATEGORIES = frozenset({"empty_response", "invalid_response", "missi
 
 
 def _is_local_rate_limit_refusal(exc: BaseException) -> bool:
-    """True for the router's single-route local TPM/RPM pre-send refusal.
+    """True for a router pre-send local TPM/RPM refusal.
 
-    The budget rejects before the HTTP request; with a single route the router
-    surfaces it as a generic "all routes exhausted before sending" error whose
-    detail carries the local-limit marker. Certain (nothing sent) and free-safe,
-    so the next approved free route may be tried.
+    The per-model budget rejects before the HTTP request. The router surfaces
+    it as a "Все маршруты исчерпаны до отправки" error whose detail carries
+    the local-limit marker (including the single-route case); nothing was
+    sent, so the next approved free route may be tried.
     """
     text = str(exc)
     return ("локального лимита" in text and "в минуту" in text
@@ -2127,6 +2127,15 @@ FINDING: file=<путь> | location=<место> | error=<описание ош�
                 # false-positive-resistant; otherwise the pipeline would
                 # continue to the reviewer with a tester "error"/empty report.
                 raise RouterPausedError(reason[:1000])
+            if original is None and any(
+                    marker in reason for marker in
+                    ("quota_exhausted", "RouterPausedError", "RouterBudgetError")):
+                # Some tool-loop paths return a router/quota pause only as text
+                # with no structured exception (the structured ``error`` is
+                # None). Surface it too, otherwise the pipeline continues to
+                # the reviewer with a tester "error" and an empty report and
+                # attributes the pause to the wrong stage.
+                raise RouterPausedError(reason[:1000])
             # Other tool/runtime errors: the Tester never silently pretends to pass.
             return {**base, "status": "error",
                     "reason": reason[:600],
@@ -2219,8 +2228,9 @@ DIFF:
     # An answer without a single unambiguous verdict is a route-level failure
     # (#271): try the next approved free tool-capable reviewer route before
     # the pipeline turns it into review_incomplete. limit/cancelled are
-    # stage-level outcomes and are not retried; the single-route behavior
-    # (including the text-only fallback) is unchanged.
+    # stage-level outcomes and are not retried, except a local TPM/RPM
+    # pre-send refusal (nothing was sent), which retries while a next free
+    # route exists; the single-route behavior is unchanged.
     pins = [None] + _reviewer_route_fallbacks(root)
     fallback_text = None
     for index, pin in enumerate(pins):
@@ -2246,6 +2256,12 @@ DIFF:
             return f"Ревьюер: Router ({identity}); проверены пути: {len(current_paths)}\n\n{text_only}"
         if status == "error":
             original = outcome.get("error")
+            if index < len(pins) - 1 and _is_local_rate_limit_refusal(original):
+                # A pinned route refused before sending (local TPM/RPM
+                # limit): a route-level failure, not a stage pause — try
+                # the next approved free route (any pin, not only the
+                # default; the limit is never bypassed with one route).
+                continue
             if index == 0:
                 # A runtime refusal on the reviewer tools route (HTTP 403/404/
                 # 422) or no eligible tools route must not block the review when
@@ -2280,7 +2296,10 @@ DIFF:
                         f"{len(current_paths)} (текстовый режим)\n\n{text_only}"
                     )
                 raise original
-            # A later pinned route failed: try the next one.
+            # A later pinned route failed: quota/auth pauses are not retried;
+            # other route-level failures try the next approved free route.
+            if isinstance(original, RouterPausedError):
+                raise original
             continue
         if status == "unavailable":
             # A later route lacks the tools capability: try the next one.
