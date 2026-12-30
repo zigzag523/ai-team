@@ -3120,7 +3120,23 @@ def main() -> int:
         print(f"Маршрут {args.role}: {moved['provider']}/{moved['model']} перемещён ({args.direction})")
         return 0
     if args.cmd == "set-limit":
+        old_limit = None
+        try:
+            old_limit = (load_config().get("limits") or {}).get(args.name)
+        except Exception:
+            old_limit = None
         set_limit(args.name, args.value)
+        # A cooldown was computed for the previous daily limit (often until the
+        # next UTC midnight). If the owner raised that limit the entry is stale
+        # and would block every new task for the rest of the day, so drop it.
+        # Lower/equal keeps the cooldown (same rule as configure-model).
+        if args.name in ("daily_request_limit", "daily_token_limit") and (
+                old_limit is None or args.value > old_limit):
+            try:
+                from ai_team.router_cooldowns import clear_all_cooldowns
+                clear_all_cooldowns()
+            except Exception:
+                pass
         return 0
     if args.cmd == "usage": return show_usage()
     if args.cmd == "errors": return show_errors(args)
