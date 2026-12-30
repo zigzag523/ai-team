@@ -583,6 +583,17 @@ def execute(request: RouteRequest, transport: Transport | None = None) -> RouteO
         # route that became unavailable between plan() and execute() is skipped.
         readiness = request.readiness or _default_readiness(request)
         cooldown = request.cooldown_lookup or _default_cooldown
+        paid_routes: set[tuple[str, str]] | None = set()
+        if request.allow_paid:
+            try:
+                paid_routes = {
+                    (r["provider"], r["model"])
+                    for r in approved_paid_routes(request.role, request.config)
+                }
+            except Exception:
+                # Unknown paid scope: fail closed, never auto-switch away
+                # from a paid route on an empty completion.
+                paid_routes = None
         required = _normalized_capabilities(request)
         now = request.clock()
         revalidation_skips: list[str] = []
@@ -628,6 +639,31 @@ def execute(request: RouteRequest, transport: Transport | None = None) -> RouteO
                         status="failed",
                         decision=decision,
                         failure=RouteFailure(reasons=tuple(failures), attempts=attempts, decision=decision),
+                    )
+                continue
+            text = response.text or ""
+            if not text.strip():
+                # A completion without content carries no answer: for a
+                # free route it is safe to fall through to the next
+                # approved free route (same semantics as empty_response
+                # in ModelRouter.generate). For a paid route the request
+                # was transmitted and another paid route must not be
+                # charged automatically: fail closed.
+                failures.append(
+                    f"{route['provider']}/{route['model']}: пустой ответ модели"
+                )
+                if paid_routes is None or (
+                    route["provider"],
+                    route["model"],
+                ) in paid_routes:
+                    return RouteOutcome(
+                        status="failed",
+                        decision=decision,
+                        failure=RouteFailure(
+                            reasons=tuple(failures),
+                            attempts=attempts,
+                            decision=decision,
+                        ),
                     )
                 continue
             usage = dict(getattr(response, "usage", None) or {})

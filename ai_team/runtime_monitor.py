@@ -28,6 +28,9 @@ CANDIDATE_STATUSES = frozenset({
 from ai_team.secret_scan import (
     SECRET_PATTERNS as _SECRET_PATTERNS,
     contains_secret_like_text,
+    is_plural_secret_key,
+    redact_json_text,
+    redact_secret_like_text,
 )
 
 
@@ -35,8 +38,27 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _mask_plural_value(value: Any, key: str) -> tuple[Any, bool]:
+    """Mask non-empty strings/containers under plural secret keys.
+
+    Counts/bools/None under such keys are measurement counters/flags
+    ({"tokens": 123}) and stay untouched. Applied on entry so structured
+    values do not lose the key context in the recursion (#251 residual).
+    """
+    if not is_plural_secret_key(key):
+        return value, False
+    if isinstance(value, str):
+        return ("[REDACTED]", True) if value else (value, False)
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        return ("[REDACTED]", True) if len(value) > 0 else (value, False)
+    return value, False
+
+
 def redact(value: Any, key: str = "") -> Any:
     normalized_key = key.casefold().replace("-", "_")
+    masked_plural = False
+    if key:
+        value, masked_plural = _mask_plural_value(value, normalized_key)
     safe_measurement_keys = {
         "pid_start_token", "total_tokens", "tokens", "token_count", "token_usage",
     }
@@ -56,6 +78,8 @@ def redact(value: Any, key: str = "") -> Any:
     )
     if secret_key:
         return "[секрет скрыт]"
+    if masked_plural:
+        return "[REDACTED]"
     if isinstance(value, dict):
         return {str(k): redact(v, str(k)) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
@@ -76,6 +100,8 @@ def _redact_string(value: str) -> str:
     result = value[:4000]
     for pattern in _SECRET_PATTERNS:
         result = pattern.sub("[секрет скрыт]", result)
+    result = redact_json_text(result)
+    result = redact_secret_like_text(result)
     if contains_secret_like_text(result):
         # Key-aware shapes ("api_key: super secret value", spaced passphrases)
         # are not spelled out in SECRET_PATTERNS; fail closed (#165).

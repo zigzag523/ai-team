@@ -307,6 +307,62 @@ def _mark_route_success_persistent(provider: str, model: str) -> None:
         raise
 
 
+def clear_route_cooldown(provider: str, model: str) -> None:
+    """Remove a route cooldown after the owner explicitly raised its limits.
+
+    The cooldown was computed for the previous RPM/TPM; once the owner raises
+    a limit the entry is stale and must not block the next attempt. Best-effort:
+    an unreadable state file must not turn a successful configuration into an
+    error (the route simply stays cooled and will be re-evaluated).
+    """
+    key = route_key(provider, model)
+    try:
+        _fallback_bucket().pop(key, None)
+    except Exception:
+        pass
+    try:
+        stream, path, data = _read_locked()
+    except Exception:
+        return
+    try:
+        data["routes"].pop(key, None)
+        _write_unlock(stream, path, data)
+    except Exception:
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            stream.close()
+        except Exception:
+            pass
+
+
+def clear_all_cooldowns() -> None:
+    """Drop every route cooldown after the owner raised a global daily limit.
+
+    The entries were computed for the previous daily limit and typically expire
+    at the next UTC midnight; without clearing them a new task would be paused
+    with "Cooldown до ..." even though the exhausted limit was raised. The
+    process-local fallback is always cleared. Best-effort: an unreadable state
+    file must not turn a successful configuration into an error.
+    """
+    try:
+        _fallback_bucket().clear()
+    except Exception:
+        pass
+    try:
+        stream, path, data = _read_locked()
+    except Exception:
+        return
+    try:
+        data["routes"] = {}
+        _write_unlock(stream, path, data)
+    except Exception:
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            stream.close()
+        except Exception:
+            pass
+
+
 def format_retry_time(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="seconds")
 

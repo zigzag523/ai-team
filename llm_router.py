@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -30,8 +30,8 @@ from ai_team.router_selection import classify_task_complexity, rank_free_routes
 from ai_team.router_policy import confirmed_free_route
 from ai_team.router_errors import (
     PlannerTokenLimit, RouterAuthError, RouterBillingError, RouterConfigError,
-    RouterRateLimitError, RouterTransientError, classify_router_error,
-    is_uncertain_router_error,
+    RouterQuotaError, RouterRateLimitError, RouterTransientError,
+    classify_router_error, is_uncertain_router_error,
 )
 from ai_team.router_limits import cap_output_tokens, cap_timeout_seconds
 from ai_team.router_routes import free_route_decision
@@ -349,6 +349,10 @@ class CostBudgetExceeded(RuntimeError):
     """A paid route estimate exceeds the configured daily USD budget."""
 
 
+class DailyBudgetExceeded(RuntimeError):
+    """A local daily request/token limit is exhausted (free-router budget)."""
+
+
 class ProviderRateLimitExceeded(RuntimeError):
     """A local provider/model RPM or TPM limit has been reached."""
 
@@ -387,9 +391,9 @@ class BudgetLedger:
             day.setdefault("reserved_cost_usd", 0.0)
             req_limit, token_limit = limits["daily_request_limit"], limits["daily_token_limit"]
             if req_limit and day["requests"] >= req_limit:
-                raise RuntimeError(f"Достигнут дневной лимит запросов: {req_limit}")
+                raise DailyBudgetExceeded(f"Достигнут дневной лимит запросов: {req_limit}")
             if token_limit and day["used_tokens"] + day["reserved_tokens"] + estimate_tokens > token_limit:
-                raise RuntimeError(f"Запрос превысит дневной лимит токенов: {token_limit}")
+                raise DailyBudgetExceeded(f"Запрос превысит дневной лимит токенов: {token_limit}")
             if daily_budget_usd and cost_estimate_usd is not None:
                 if day["used_cost_usd"] + day["reserved_cost_usd"] + cost_estimate_usd > daily_budget_usd:
                     raise CostBudgetExceeded(f"Запрос превысит дневной бюджет Router: ${daily_budget_usd:.4f}")
@@ -676,6 +680,29 @@ def _safe_rate_limit_map(value) -> dict:
     return cleaned
 
 
+class NoEligibleRouteError(RuntimeError):
+    """Every configured route was locally ineligible; nothing was sent."""
+
+
+class RouteRejectedError(RuntimeError):
+    """Certain, non-retryable provider rejection on a single-route call.
+
+    A RuntimeError subclass (backward compatible) carrying the safe route
+    metadata (provider/status/category/finish_reason) so an orchestrator can
+    advance to the next approved free route instead of aborting the request.
+    """
+
+    def __init__(self, message: str, *, provider: str | None = None,
+                 status: int | None = None, category: str | None = None,
+                 finish_reason: str | None = None) -> None:
+        super().__init__(message)
+        self.provider = provider if isinstance(provider, str) else None
+        self.status = status if isinstance(status, int) and not isinstance(status, bool) else None
+        self.category = category if isinstance(category, str) else None
+        self.finish_reason = finish_reason if isinstance(finish_reason, str) else None
+        self.uncertain_result = False
+
+
 @dataclass
 class ProviderError(Exception):
     provider: str
@@ -908,6 +935,11 @@ def _safe_finish_reason(value) -> str | None:
         return None
     value = re.sub(r"[^A-Za-z0-9_.:-]+", "_", value.strip())[:80]
     return value or None
+
+
+_EMPTY_NO_CONTENT_CATEGORIES = frozenset(
+    {"empty_response", "invalid_response", "missing_choices"}
+)
 
 
 class ModelRouter:
@@ -1535,7 +1567,7 @@ class ModelRouter:
                 rejection_reasons.append(f"{provider}/{model}: {str(exc)[:160]}")
         if not filtered:
             detail = "; ".join(rejection_reasons[-5:])
-            raise RuntimeError(
+            raise NoEligibleRouteError(
                 f"Для роли {role} нет совместимых доступных маршрутов. "
                 + (detail if detail else "Настрой провайдеров, модели и fallback.")
             )
@@ -1546,7 +1578,8 @@ class ModelRouter:
         else:
             routes = filtered
         if not routes:
-            raise RuntimeError(f"Для роли {role} нет разрешённых маршрутов с нужными возможностями.")
+            raise NoEligibleRouteError(
+                f"Для роли {role} нет разрешённых маршрутов с нужными возможностями.")
         selected_routes = routes[:max_fallbacks + 1]
         # Cross-provider reliability: within the configured fallback budget,
         # keep a direct Gemini route reachable whenever one was eligible.
@@ -1575,6 +1608,8 @@ class ModelRouter:
             route_retry_at = mark_route_failed = mark_route_success = None
             mark_route_network_failed = None
         local_tpm = None
+        local_rate_limit: tuple[str, str, Exception] | None = None
+        reserve_refusals: list[tuple[str, str, Exception]] = []
         denied = None
         for route_index, route in enumerate(selected_routes):
             if denied is not None:
@@ -1696,8 +1731,9 @@ class ModelRouter:
                         requests_per_minute=spec.requests_per_minute if spec is not None else None,
                         tokens_per_minute=spec.tokens_per_minute if spec is not None else None,
                     )
-                except (CostBudgetExceeded, ProviderRateLimitExceeded) as exc:
+                except (CostBudgetExceeded, ProviderRateLimitExceeded, DailyBudgetExceeded) as exc:
                     failures.append(f"{provider}/{model}: {exc}")
+                    reserve_refusals.append((provider, model, exc))
                     if isinstance(exc, TokensPerMinuteExceeded) and planner_tpm:
                         refusal = PlannerTokenLimit(provider, model, prompt_estimate + route_output,
                                                     planner_tpm)
@@ -1705,6 +1741,12 @@ class ModelRouter:
                             local_tpm = refusal
                         record_router_error(refusal, provider=provider, model=model,
                                             role=role, task_id=task_id, phase="local_budget")
+                    elif isinstance(exc, ProviderRateLimitExceeded):
+                        # Local RPM/TPM refusal: nothing was sent, and the
+                        # caller may still try the next approved free route.
+                        # Track it so a single-route call can surface a typed,
+                        # fallback-able 429 instead of a generic config error.
+                        local_rate_limit = (provider, model, exc)
                     # Another explicitly approved fallback may fit the budget.
                     break
                 attempts += 1
@@ -1810,7 +1852,7 @@ class ModelRouter:
                     # timeouts/5xx/unknown remain terminal and never fall
                     # through (see the guard below).
                     empty_no_content = (
-                        exc.category in {"empty_response", "invalid_response"}
+                        exc.category in _EMPTY_NO_CONTENT_CATEGORIES
                         and exc.status is None
                         and getattr(exc, "uncertain_result", False) is True
                         and billing == "free"
@@ -1900,7 +1942,7 @@ class ModelRouter:
             raise denied
         if last_provider_error is not None:
             if (
-                last_provider_error.category in {"empty_response", "invalid_response"}
+                last_provider_error.category in _EMPTY_NO_CONTENT_CATEGORIES
                 and last_provider_error.status is None
                 and getattr(last_provider_error, "uncertain_result", False) is True
             ):
@@ -1910,10 +1952,73 @@ class ModelRouter:
             classified = classify_router_error(last_provider_error)
             if isinstance(classified, (RouterRateLimitError, RouterTransientError)):
                 raise classified from None
+            if (
+                not is_uncertain_router_error(last_provider_error)
+                and getattr(last_provider_error, "status", None) is not None
+            ):
+                # Certain, non-retryable provider rejection (HTTP 400/404/413/
+                # 422/...): keep the safe route metadata on a RuntimeError
+                # subclass so the orchestrator can advance to the next approved
+                # free route instead of treating it as an opaque internal error.
+                raise RouteRejectedError(
+                    "Все маршруты исчерпаны: " + "; ".join(failures[-6:]),
+                    provider=getattr(last_provider_error, "provider", None),
+                    status=getattr(last_provider_error, "status", None),
+                    category=getattr(last_provider_error, "category", None),
+                    finish_reason=getattr(last_provider_error, "finish_reason", None),
+                ) from None
         detail = "; ".join(failures[-6:]) or "нет доступных настроенных провайдеров"
         if attempts == 0:
             if local_tpm is not None:
                 raise local_tpm
+            if reserve_refusals and len(reserve_refusals) == len(selected_routes):
+                # Every selected route was refused by the budget ledger before
+                # any send. Cool them (rate limit -> ~60s, daily budget -> next
+                # UTC midnight) so the caller and the dispatcher wait for the
+                # real window instead of hot-retrying, and raise a typed
+                # quota/rate-limit error instead of RouterConfigError.
+                rate_only = all(
+                    isinstance(exc, (ProviderRateLimitExceeded, TokensPerMinuteExceeded))
+                    for _, _, exc in reserve_refusals
+                )
+                now_utc = datetime.now(timezone.utc)
+                midnight = datetime.combine(
+                    now_utc.date() + timedelta(days=1),
+                    datetime.min.time(), tzinfo=timezone.utc,
+                )
+                wait_seconds = max(1.0, (midnight - now_utc).total_seconds())
+                for ref_provider, ref_model, ref_exc in reserve_refusals:
+                    if callable(mark_route_failed):
+                        try:
+                            if isinstance(ref_exc, (ProviderRateLimitExceeded, TokensPerMinuteExceeded)):
+                                mark_route_failed(ref_provider, ref_model, 429, 60)
+                            else:
+                                mark_route_failed(ref_provider, ref_model, 429, wait_seconds)
+                        except Exception:
+                            pass
+                details = "; ".join(
+                    f"{p}/{m}: {str(exc)[:200]}" for p, m, exc in reserve_refusals
+                )
+                if rate_only:
+                    first_provider, first_model, _ = reserve_refusals[0]
+                    raise RouterRateLimitError(
+                        first_provider, model=first_model, retry_after=60,
+                        detail="локальный лимит Router: " + details,
+                    ) from None
+                raise RouterQuotaError(
+                    "Все маршруты исчерпаны до отправки (лимит Router): " + details,
+                ) from None
+            if local_rate_limit is not None:
+                rprovider, rmodel, rexc = local_rate_limit
+                # Single-route callers (the orchestrator dispatches one route
+                # per call) cannot fall through inside ModelRouter: surface a
+                # typed, fallback-able 429 with the local reason so the
+                # orchestrator can try the next approved free route instead
+                # of pausing the task.
+                raise RouterRateLimitError(
+                    rprovider, model=rmodel,
+                    detail=f"локальный лимит: {str(rexc)[:200]}",
+                ) from None
             # Nothing was sent to any provider (only local skips/configuration
             # failures): surface a typed configuration error so callers do not
             # mistake this certain pre-send failure for an uncertain result.
@@ -2810,6 +2915,11 @@ def main() -> int:
         caps = None if args.capabilities is None else [
             value.strip() for value in args.capabilities.split(",") if value.strip()
         ]
+        old_model = None
+        try:
+            old_model = registry.model(args.provider, args.model)
+        except Exception:
+            old_model = None
         model = registry.update_model(
             args.provider, args.model, display_name=args.name, capabilities=caps,
             context_window=args.context_window, max_output_tokens=args.max_output_tokens,
@@ -2819,6 +2929,21 @@ def main() -> int:
             output_price_per_million=args.output_price_per_million,
             pricing_source=args.pricing_source,
         )
+        # A cooldown was computed for the previous limits. If the owner raised
+        # RPM/TPM the entry is stale and would block a valid retry, so drop it.
+        if args.tokens_per_minute is not None or args.requests_per_minute is not None:
+            old_tpm = old_model.tokens_per_minute if old_model is not None else None
+            old_rpm = old_model.requests_per_minute if old_model is not None else None
+            tpm_risen = args.tokens_per_minute is not None and (
+                old_tpm is None or args.tokens_per_minute > old_tpm)
+            rpm_risen = args.requests_per_minute is not None and (
+                old_rpm is None or args.requests_per_minute > old_rpm)
+            if tpm_risen or rpm_risen:
+                try:
+                    from ai_team.router_cooldowns import clear_route_cooldown
+                    clear_route_cooldown(args.provider, args.model)
+                except Exception:
+                    pass
         print(f"Характеристики {model['provider']}/{model['model_id']} обновлены.")
         return 0
     if args.cmd in {"enable-model", "disable-model"}:
@@ -2995,7 +3120,23 @@ def main() -> int:
         print(f"Маршрут {args.role}: {moved['provider']}/{moved['model']} перемещён ({args.direction})")
         return 0
     if args.cmd == "set-limit":
+        old_limit = None
+        try:
+            old_limit = (load_config().get("limits") or {}).get(args.name)
+        except Exception:
+            old_limit = None
         set_limit(args.name, args.value)
+        # A cooldown was computed for the previous daily limit (often until the
+        # next UTC midnight). If the owner raised that limit the entry is stale
+        # and would block every new task for the rest of the day, so drop it.
+        # Lower/equal keeps the cooldown (same rule as configure-model).
+        if args.name in ("daily_request_limit", "daily_token_limit") and (
+                old_limit is None or args.value > old_limit):
+            try:
+                from ai_team.router_cooldowns import clear_all_cooldowns
+                clear_all_cooldowns()
+            except Exception:
+                pass
         return 0
     if args.cmd == "usage": return show_usage()
     if args.cmd == "errors": return show_errors(args)
@@ -3057,11 +3198,17 @@ def main() -> int:
                 seen_pairs.add(pair)
         safe_config["roles"] = dict(safe_config.get("roles", {}))
         safe_config["roles"][args.role] = selected
-        result = ModelRouter(config=safe_config, provider_registry=registry).generate(
-            args.role, prompt, args.system, args.max_output_tokens,
-            required_capabilities=set(args.require_capability) | {"chat"},
-            allow_paid=args.allow_paid, project_id=args.project_id, task_id=args.task_id,
-        )
+        try:
+            result = ModelRouter(config=safe_config, provider_registry=registry).generate(
+                args.role, prompt, args.system, args.max_output_tokens,
+                required_capabilities=set(args.require_capability) | {"chat"},
+                allow_paid=args.allow_paid, project_id=args.project_id, task_id=args.task_id,
+            )
+        except ProviderError as exc:
+            # Terminal provider outcome (e.g. malformed_json) must not leak a
+            # traceback from the CLI: print a clean error and exit non-zero.
+            print(f"Ошибка маршрутизации: {exc}", file=sys.stderr)
+            return 1
         print(result.text)
         print(f"\n[route={result.provider}/{result.model}; attempts={result.attempts}; tokens={result.total_tokens if result.total_tokens is not None else 'n/a'}]", file=sys.stderr)
         return 0

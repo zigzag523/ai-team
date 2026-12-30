@@ -781,7 +781,7 @@ def format_autonomy_report(status: dict[str, Any]) -> str:
     else:
         lines.append("Supervisor: ⚪ не запущен"
                      + (" (желаемое состояние: остановлен)" if desired == "stopped" else ""))
-    lines.append(f"Желаемое состояние: {'работа' if desired == 'running' else 'останов'}")
+    lines.append(f"Желаемое состояние: {'работа' if desired == 'running' else 'остановлен'}")
     components = status.get("components", {})
     if not components:
         lines.append("Компоненты: данные ещё не записаны")
@@ -1209,6 +1209,69 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def cmd_check_supervisor(args: argparse.Namespace) -> int:
+    """`check-supervisor` — та же офлайн-диагностика, что и `doctor`."""
+    return cmd_doctor(args)
+
+
+def cmd_check_dispatcher(args: argparse.Namespace) -> int:
+    """`check-dispatcher` — офлайн-диагностика Dispatcher и leases."""
+    # Локальный импорт: dispatcher не зависит от supervisor, но подтягивать
+    # его на каждый запуск doctor не нужно.
+    from ai_team.dispatcher import _cmd_check as dispatcher_check  # noqa: E402
+
+    return dispatcher_check(args)
+
+
+def _is_git_work_tree(path: Path) -> bool:
+    """True if `path` is inside a Git work tree (used by `recover`).
+
+    The orchestrator resolves the project with `git -C <root>`, so a non-Git
+    target must be rejected here with a message naming the root, not the
+    caller's working directory.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            check=False, capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def cmd_recover(args: argparse.Namespace) -> int:
+    """`recover` — отметить осиротевшие/прерванные задачи.
+
+    Делегирует проверенной реализации оркестратора (`reconcile_task_workers`):
+    логика восстановления не дублируется, файлы проекта не изменяются.
+    Требует Git-рабочее дерево целевого проекта (иначе — понятная ошибка).
+    """
+    root = Path(args.root).expanduser().resolve()
+    if not _require_project_root(root, "scripts/ai-team-service recover"):
+        return 2
+    if not _is_git_work_tree(root):
+        print(
+            f"recover требует Git-рабочее дерево: {root} не является Git-репозиторием "
+            "(или git недоступен). Инициализируйте репозиторий или укажи существующий "
+            "Git-каталог через --project-root.",
+            file=sys.stderr,
+        )
+        return 2
+    orchestrator = _TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py"
+    if not orchestrator.is_file():
+        print(f"Оркестратор не найден: {orchestrator}", file=sys.stderr)
+        return 2
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(_TEAM_ROOT) + (os.pathsep + existing if existing else "")
+    result = subprocess.run(
+        [sys.executable, str(orchestrator), "--root", str(root), "recover"],
+        check=False, env=env,
+    )
+    return int(result.returncode)
+
+
 def _accept_root_after_subcommand(parser: argparse.ArgumentParser) -> None:
     """Allow `supervisor status --root X` (and the service-manager's
     `--project-root X`, used by Termux:Boot scripts and the Telegram
@@ -1246,6 +1309,21 @@ def build_parser() -> argparse.ArgumentParser:
     doctor = sub.add_parser("doctor", help="диагностика Supervisor/Dispatcher/восстановления")
     _accept_root_after_subcommand(doctor)
     doctor.set_defaults(func=cmd_doctor)
+
+    check_supervisor = sub.add_parser(
+        "check-supervisor", help="диагностика Supervisor (то же, что doctor)")
+    _accept_root_after_subcommand(check_supervisor)
+    check_supervisor.set_defaults(func=cmd_check_supervisor)
+
+    check_dispatcher = sub.add_parser(
+        "check-dispatcher", help="диагностика Dispatcher и leases (без запуска задач)")
+    _accept_root_after_subcommand(check_dispatcher)
+    check_dispatcher.set_defaults(func=cmd_check_dispatcher)
+
+    recover = sub.add_parser(
+        "recover", help="отметить осиротевшие/прерванные задачи (файлы проекта не меняются)")
+    _accept_root_after_subcommand(recover)
+    recover.set_defaults(func=cmd_recover)
 
     logs = sub.add_parser("logs", help="показать логи")
     _accept_root_after_subcommand(logs)
