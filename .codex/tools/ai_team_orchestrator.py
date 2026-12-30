@@ -39,7 +39,7 @@ from ai_team.codex_usage import (
 from ai_team.router_patch import (
     RouterPatchError, apply_router_patch, target_hashes, validate_and_stage_patch,
 )
-from ai_team.task_store import TaskStore
+from ai_team.task_store import TaskStore, TaskStoreError
 from ai_team.secret_scan import redact_json_text, redact_secret_like_text
 from ai_team.router_limits import FREE_OUTPUT_CAPS, cap_output_tokens
 from contextlib import contextmanager
@@ -605,16 +605,22 @@ def validate_plan_baseline(item: dict, root: Path) -> None:
         )
 
 
-def validate_execution_scope(item: dict, root: Path) -> list[str]:
+def validate_execution_scope(item: dict, root: Path, allow_paths: set[str] | None = None) -> list[str]:
     paths = allowed_plan_paths(item.get("plan", ""))
     baseline = set(item.get("baseline_paths") or [])
+    # `allow_paths` is only populated by a bounded replan of a never-started
+    # non-isolate task, and only with paths that are outputs of terminal
+    # sibling tasks. Every other caller gets the strict baseline rejection.
+    allowed_overlap = set(item.get("overlap_paths") or []) & baseline
+    if allow_paths is not None:
+        allowed_overlap |= set(allow_paths) & baseline
     for rel in paths:
         path = Path(rel)
         if path.is_absolute() or ".." in path.parts or not path.parts:
             raise RuntimeError(f"В плане указан недопустимый путь: {rel}")
         if is_protected_path(rel):
             raise RuntimeError(f"План затрагивает защищённый путь: {rel}")
-        if rel in baseline:
+        if rel in baseline and rel not in allowed_overlap:
             raise RuntimeError(f"План затрагивает уже изменённый до задачи файл: {rel}; сначала согласуй его отдельно.")
         target = root / path
         cursor = root
@@ -2994,6 +3000,33 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
             isolate=bool(item.get("isolate", False)),
         )
         if item.get("status") == "planned":
+            # Auto-pipeline: a queued non-isolate task may be re-planned once
+            # when its baseline is stale (a sibling changed the shared root).
+            # The manual `execute` CLI keeps the strict refusal.
+            if (item.get("isolate") is not True
+                    and item.get("after_paths") is None
+                    and int(item.get("repair_cycles") or 0) == 0
+                    and int(item.get("replan_count") or 0) < MAX_PLAN_REPLAN_ATTEMPTS):
+                try:
+                    validate_plan_baseline(item, root)
+                except RuntimeError as exc:
+                    if _is_stale_plan_baseline_error(exc):
+                        # Restore every business field, but keep the revision loaded after the
+                        # failed replan so the save does not conflict.
+                        snapshot = {key: value for key, value in item.items()
+                                    if key != "revision"}
+                        try:
+                            item = _replan_stale_plan(item, root, args)
+                        except (CodexQuotaBlocked, RouterPausedError, subprocess.TimeoutExpired):
+                            # The planner/router itself was unavailable. Restore
+                            # the full pre-replan state (including stage fields)
+                            # and keep the deterministic baseline refusal instead
+                            # of masking it as router_paused/interrupted: the
+                            # watcher parks the task for an owner check.
+                            latest = TaskStore(root).load(item["id"])
+                            latest.update(snapshot)
+                            TaskStore(root).save(latest)
+                            raise exc
             if not validate_execution_scope(item, root):
                 item["auto_pipeline_complete"] = True
                 item["error"] = "План read-only; задача завершена после исследования без запуска реализации и ревью."
@@ -3329,6 +3362,140 @@ def _execution_preflight_research(root: Path, item: dict, workspace_root: Path) 
         print("Предупреждение: предварительное исследование не завершено "
               f"({reason}); продолжаем по утверждённому плану.", file=sys.stderr)
     return {"status": status, "reason": reason[:400]}
+
+
+MAX_PLAN_REPLAN_ATTEMPTS = 1
+_STALE_PLAN_BASELINE_MARKERS = (
+    "Git HEAD изменился после создания задачи",
+    "Рабочее дерево изменилось после формирования плана",
+    "Содержимое пользовательских изменений поменялось после планирования",
+)
+# Only a task that reached a terminal review is an authoritative output.
+# Failed/needs-change tasks may hold partial edits, so their paths must not
+# extend another task's allowlist.
+_TERMINAL_STATUSES_FOR_OVERLAP = frozenset({"reviewed"})
+
+
+def _is_stale_plan_baseline_error(exc: RuntimeError) -> bool:
+    text = str(exc)
+    return any(marker in text for marker in _STALE_PLAN_BASELINE_MARKERS)
+
+
+def _terminal_output_paths(root: Path, exclude_id: str) -> set[str]:
+    """Paths changed by a completed non-isolate task in this root.
+
+    Used only to decide whether a re-planned task may touch a file that was
+    dirty when its new baseline was snapshotted: changes produced by a terminal
+    sibling are the continuation of the same shared root, while edits that are
+    not attributed to any completed task are still treated as off-limits.
+    """
+    store = TaskStore(root)
+    paths: set[str] = set()
+    for other in store.list():
+        if other.get("id") == exclude_id:
+            continue
+        if other.get("status") not in _TERMINAL_STATUSES_FOR_OVERLAP:
+            continue
+        if other.get("isolate") is True:
+            continue
+        paths.update(str(p) for p in (other.get("new_or_changed_paths") or []))
+    return paths
+
+
+def _replan_stale_plan(item: dict, root: Path, args) -> dict:
+    """Re-plan a never-started non-isolate task whose baseline is stale.
+
+    The old plan is bound to a tree that a sibling task has already changed.
+    Re-planning against the current root is the minimal way to keep the queued
+    task moving without silently executing a stale plan. The planner receives
+    the current baseline so a legitimate sibling output is not rejected as a
+    pre-existing edit; the old baseline is then used only for the post-replan
+    allowlist. If the new plan still touches files that are not outputs of a
+    completed task, the task is moved to plan_failed with an explicit error
+    instead of being executed.
+    """
+    old_baseline_commit = item.get("baseline_commit")
+    old_baseline_paths = item.get("baseline_paths") or []
+    old_baseline_hashes = item.get("baseline_hashes") or {}
+    old_overlap = item.get("overlap_paths") or []
+
+    baseline_commit = git_head_commit(root)
+    baseline_paths = git_status_paths(root)
+    baseline_hashes = hash_dirty_paths(root, baseline_paths)
+    sibling_outputs = _terminal_output_paths(root, item["id"])
+    # The planner sees the current tree, but must still allow the sibling
+    # outputs that the post-replan allowlist will authorize; otherwise a
+    # legitimate overlap looks like a pre-existing edit and is rejected.
+    planner_allow = sorted(set(baseline_paths) & sibling_outputs)
+    planner_item = dict(item)
+    planner_item["baseline_commit"] = baseline_commit
+    planner_item["baseline_paths"] = baseline_paths
+    planner_item["baseline_hashes"] = baseline_hashes
+    planner_item["overlap_paths"] = planner_allow
+    try:
+        plan, source = generate_plan_for_item(
+            root, planner_item, item.get("planner_mode", "auto"), args.codex_bin,
+            args.timeout, research=item.get("planner_research") or "auto",
+        )
+    except (CodexQuotaBlocked, RouterPausedError, subprocess.TimeoutExpired) as exc:
+        item["error"] = f"{type(exc).__name__}: {str(exc)[:500]}"[:1000]
+        if isinstance(exc, CodexQuotaBlocked):
+            item["status"] = "quota_paused"
+            item["pause_stage"] = "plan"
+        elif isinstance(exc, RouterPausedError):
+            item["status"] = "router_paused"
+            item["pause_stage"] = "plan"
+        else:
+            item["status"] = "interrupted"
+            item["interrupted_stage"] = "plan"
+        item["active_stage"] = ""
+        TaskStore(root).save(item)
+        raise
+    except RuntimeError as exc:
+        item["status"] = "plan_failed"
+        item["error"] = f"Не удалось перепланировать задачу: {exc}"[:1000]
+        TaskStore(root).save(item)
+        raise
+    allowed = set(allowed_plan_paths(plan))
+    overlap = sorted(p for p in allowed if p in set(baseline_paths) and p in sibling_outputs)
+    item["plan"] = plan
+    item["plan_source"] = source
+    item["baseline_commit"] = baseline_commit
+    item["baseline_paths"] = baseline_paths
+    item["baseline_hashes"] = baseline_hashes
+    item["overlap_paths"] = overlap
+    item["replan_count"] = int(item.get("replan_count") or 0) + 1
+    item["error"] = ""
+    try:
+        TaskStore(root).save(item)
+    except TaskStoreError as exc:
+        # baseline_commit is immutable for an existing task: a sibling that
+        # committed cannot be absorbed by re-baselining. Fail closed with an
+        # explicit owner/new-task reason instead of an unhandled exception or a
+        # silent planned stall.
+        item["baseline_commit"] = old_baseline_commit
+        item["baseline_paths"] = old_baseline_paths
+        item["baseline_hashes"] = old_baseline_hashes
+        item["overlap_paths"] = old_overlap
+        item["status"] = "plan_failed"
+        item["error"] = (
+            "Перепланирование не может заменить неизменяемый baseline_commit "
+            f"(сиблинг закоммитил изменения): создай новую задачу или реши, "
+            f"как продолжить после владельца. {exc}"[:1000]
+        )
+        TaskStore(root).save(item)
+        raise RuntimeError(item["error"]) from exc
+    try:
+        validate_execution_scope(item, root, allow_paths=set(overlap))
+    except RuntimeError as exc:
+        item["status"] = "plan_failed"
+        item["error"] = (
+            "После переплана план затрагивает файлы, изменённые вне завершённых "
+            f"задач: {exc}"[:1000]
+        )
+        TaskStore(root).save(item)
+        raise RuntimeError(item["error"]) from exc
+    return item
 
 
 def _execute_task_unlocked(args: argparse.Namespace) -> int:
