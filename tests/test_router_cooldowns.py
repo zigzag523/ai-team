@@ -5,7 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ai_team.router_cooldowns import (
-    cooldown_status, mark_route_failed, mark_route_success, route_retry_at,
+    clear_route_cooldown, cooldown_status, mark_route_failed, mark_route_success,
+    route_retry_at,
 )
 
 
@@ -42,6 +43,13 @@ class RouterCooldownTests(unittest.TestCase):
             mark_route_failed("openrouter", "model-a", 429)
             mark_route_success("openrouter", "model-a")
             self.assertIsNone(route_retry_at("openrouter", "model-a", now=1000))
+
+    def test_clear_route_cooldown_removes_entry(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}), \
+             patch("ai_team.router_cooldowns.time.time", return_value=1000):
+            mark_route_failed("gemini", "flash", 429)
+            clear_route_cooldown("gemini", "flash")
+            self.assertIsNone(route_retry_at("gemini", "flash", now=1000))
 
     def test_state_files_use_private_permissions(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}), \
