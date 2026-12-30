@@ -2915,6 +2915,11 @@ def main() -> int:
         caps = None if args.capabilities is None else [
             value.strip() for value in args.capabilities.split(",") if value.strip()
         ]
+        old_model = None
+        try:
+            old_model = registry.model(args.provider, args.model)
+        except Exception:
+            old_model = None
         model = registry.update_model(
             args.provider, args.model, display_name=args.name, capabilities=caps,
             context_window=args.context_window, max_output_tokens=args.max_output_tokens,
@@ -2924,6 +2929,21 @@ def main() -> int:
             output_price_per_million=args.output_price_per_million,
             pricing_source=args.pricing_source,
         )
+        # A cooldown was computed for the previous limits. If the owner raised
+        # RPM/TPM the entry is stale and would block a valid retry, so drop it.
+        if args.tokens_per_minute is not None or args.requests_per_minute is not None:
+            old_tpm = old_model.tokens_per_minute if old_model is not None else None
+            old_rpm = old_model.requests_per_minute if old_model is not None else None
+            tpm_risen = args.tokens_per_minute is not None and (
+                old_tpm is None or args.tokens_per_minute > old_tpm)
+            rpm_risen = args.requests_per_minute is not None and (
+                old_rpm is None or args.requests_per_minute > old_rpm)
+            if tpm_risen or rpm_risen:
+                try:
+                    from ai_team.router_cooldowns import clear_route_cooldown
+                    clear_route_cooldown(args.provider, args.model)
+                except Exception:
+                    pass
         print(f"Характеристики {model['provider']}/{model['model_id']} обновлены.")
         return 0
     if args.cmd in {"enable-model", "disable-model"}:
