@@ -113,6 +113,34 @@ class ValidatePlanBaselineCommittedBaseTests(unittest.TestCase):
             item = self._item(root, base, retry_base_commit=head)
             orchestrator.validate_plan_baseline(item, root)  # чистый закоммиченный фикс — ок
 
+    def test_rename_from_out_of_scope_not_allowed(self):
+        orchestrator = load_orchestrator()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = _init_repo(root)
+            _git(root, "mv", "other.py", "new_allowed.py")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-qm", "rename out-of-scope into allowed")
+            item = {"status": "changes_required", "baseline_commit": base,
+                    "allowed_paths": ["new_allowed.py"], "isolate": False}
+            self.assertFalse(
+                orchestrator.owner_committed_repair_allowed(root, item),
+                "rename of an out-of-scope file must not satisfy allowed_paths "
+                "(regression: diff --name-only hides the old path)",
+            )
+
+    def test_rename_within_allowed_allowed(self):
+        orchestrator = load_orchestrator()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = _init_repo(root)
+            _git(root, "mv", "app.py", "app2.py")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-qm", "rename in-scope")
+            item = {"status": "changes_required", "baseline_commit": base,
+                    "allowed_paths": ["app.py", "app2.py"], "isolate": False}
+            self.assertTrue(orchestrator.owner_committed_repair_allowed(root, item))
+
     def test_uncommitted_edit_still_refused(self):
         orchestrator = load_orchestrator()
         with tempfile.TemporaryDirectory() as td:
