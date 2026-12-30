@@ -3784,6 +3784,14 @@ class Controller:
     def run(self) -> None:
         self._start_heartbeat()
         try:
+            self._run_loop()
+        finally:
+            # Stop the heartbeat before returning: a leaked writer keeps
+            # recreating the state directory being removed (#124/#249).
+            self._stop_heartbeat()
+
+    def _run_loop(self) -> None:
+        try:
             self.api.call("setMyCommands", {"commands": [
                 {"command": command, "description": description}
                 for command, description in BOT_COMMANDS

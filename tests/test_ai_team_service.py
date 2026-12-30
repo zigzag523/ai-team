@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -219,6 +220,15 @@ class ServiceProjectRootTests(ServiceTestBase):
 
 
 class TelegramStopFlagTests(ServiceTestBase):
+    def _assert_no_heartbeat_leftover(self):
+        """Regression (#124/#249): run() must stop the heartbeat writer."""
+        alive = [t.name for t in threading.enumerate()
+                 if t.name == "ai-team-telegram-heartbeat" and t.is_alive()]
+        self.assertEqual(
+            alive, [],
+            "TelegramController.run() must stop its heartbeat thread before returning",
+        )
+
     def test_run_consumes_service_stop_flag_and_exits(self):
         from ai_team.telegram_controller import Controller
 
@@ -246,6 +256,7 @@ class TelegramStopFlagTests(ServiceTestBase):
         controller.run()
         self.assertIn("setMyCommands", api.calls)
         self.assertFalse(service.telegram_stop_flag().exists())
+        self._assert_no_heartbeat_leftover()
 
     def test_stale_stop_flag_is_cleared_on_startup(self):
         from ai_team.telegram_controller import Controller
@@ -273,6 +284,7 @@ class TelegramStopFlagTests(ServiceTestBase):
         # The stale flag was consumed at start, so polling actually happened.
         self.assertGreaterEqual(api.updates, 3)
         self.assertFalse(flag.exists())
+        self._assert_no_heartbeat_leftover()
 
 
 if __name__ == "__main__":
