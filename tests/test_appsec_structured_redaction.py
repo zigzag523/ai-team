@@ -291,3 +291,64 @@ def test_telegram_redactor_does_not_leak_text_plural_secret():
 
     out = _redact_secrets("Ошибка провайдера: passphrases: " + SECRET)
     assert SECRET not in out
+
+
+# --- #303: short values under password-shaped plural keys (strict) -----------
+#
+# ``_PLURAL_VALUE`` required >= 8 chars, so a PIN/short passphrase under
+# "passwords"/"passphrases" was neither detected nor redacted, while the
+# same text under counter keys ("tokens = 123") must stay untouched.
+
+SHORT_PASSWORD_TEXTS = [
+    "passphrases: hunter2",
+    "passwords = 1234",
+    "passphrases = 'hunter2'",
+    'passphrases: "hunter2"',
+    "my_passwords = hunter2",
+    "api_passwords = hunter2",
+]
+
+
+@pytest.mark.parametrize("text", SHORT_PASSWORD_TEXTS)
+def test_contains_secret_like_text_detects_short_password_plural_values(text):
+    from ai_team.secret_scan import contains_secret_like_text
+
+    assert contains_secret_like_text(text) is True
+
+
+@pytest.mark.parametrize("text", SHORT_PASSWORD_TEXTS)
+def test_redact_secret_like_text_masks_short_password_plural_values(text):
+    from ai_team.secret_scan import redact_secret_like_text
+
+    out = redact_secret_like_text(text)
+    assert "hunter2" not in out
+    assert "1234" not in out
+    assert "[redacted]" in out or "[REDACTED]" in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "tokens = 123",
+        "keys = 0",
+        "credentials = false",
+        "passphrases: []",
+        "passphrases = ''",
+        'passphrases = ""',
+    ],
+)
+def test_contains_secret_like_text_keeps_counters_and_empty_containers(text):
+    from ai_team.secret_scan import contains_secret_like_text
+
+    assert contains_secret_like_text(text) is False
+
+
+def test_task_store_rejects_short_password_plural_text(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    from ai_team.task_store import TaskStore, TaskStoreError
+
+    store = TaskStore(tmp_path)
+    with pytest.raises(TaskStoreError):
+        store.create("probe", "passphrases: hunter2", baseline_paths=[])
+    with pytest.raises(TaskStoreError):
+        store.create("probe-ok", "passwords = 1234", baseline_paths=[])
