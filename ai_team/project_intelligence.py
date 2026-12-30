@@ -695,7 +695,7 @@ _POST_NEGATION = re.compile(
     r"нет\b"
     r"|не\s+(?:имеет|имеется|было|будет|существует|означает|является|"
     r"получится|возникает|происходит|допускается)\b"
-    r"|(?:is|are|was|were|be|been|being|does|do|did|can|could|will|would)\s+not\b(?!\s+(?:the\s+)?(?:only|sole)\b)"
+    r"|(?:is|are|was|were|be|been|being|does|do|did|can|could|will|would)[ \t]+not(?![A-Za-z0-9_])(?![ \t]*(?:the[ \t]+)?(?:only|sole)(?![A-Za-z0-9_]))(?![ \t]*(?:yet[ \t]+)?(?:fixed|fixed[ ]+up|resolved|addressed|patched|mitigated|remediated|repaired|closed|done)(?![A-Za-z0-9_]))"
     r")",
     re.I,
 )
