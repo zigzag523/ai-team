@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -30,8 +30,8 @@ from ai_team.router_selection import classify_task_complexity, rank_free_routes
 from ai_team.router_policy import confirmed_free_route
 from ai_team.router_errors import (
     PlannerTokenLimit, RouterAuthError, RouterBillingError, RouterConfigError,
-    RouterRateLimitError, RouterTransientError, classify_router_error,
-    is_uncertain_router_error,
+    RouterQuotaError, RouterRateLimitError, RouterTransientError,
+    classify_router_error, is_uncertain_router_error,
 )
 from ai_team.router_limits import cap_output_tokens, cap_timeout_seconds
 from ai_team.router_routes import free_route_decision
@@ -1609,6 +1609,7 @@ class ModelRouter:
             mark_route_network_failed = None
         local_tpm = None
         local_rate_limit: tuple[str, str, Exception] | None = None
+        reserve_refusals: list[tuple[str, str, Exception]] = []
         denied = None
         for route_index, route in enumerate(selected_routes):
             if denied is not None:
@@ -1730,8 +1731,9 @@ class ModelRouter:
                         requests_per_minute=spec.requests_per_minute if spec is not None else None,
                         tokens_per_minute=spec.tokens_per_minute if spec is not None else None,
                     )
-                except (CostBudgetExceeded, ProviderRateLimitExceeded) as exc:
+                except (CostBudgetExceeded, ProviderRateLimitExceeded, DailyBudgetExceeded) as exc:
                     failures.append(f"{provider}/{model}: {exc}")
+                    reserve_refusals.append((provider, model, exc))
                     if isinstance(exc, TokensPerMinuteExceeded) and planner_tpm:
                         refusal = PlannerTokenLimit(provider, model, prompt_estimate + route_output,
                                                     planner_tpm)
@@ -1969,6 +1971,43 @@ class ModelRouter:
         if attempts == 0:
             if local_tpm is not None:
                 raise local_tpm
+            if reserve_refusals and len(reserve_refusals) == len(selected_routes):
+                # Every selected route was refused by the budget ledger before
+                # any send. Cool them (rate limit -> ~60s, daily budget -> next
+                # UTC midnight) so the caller and the dispatcher wait for the
+                # real window instead of hot-retrying, and raise a typed
+                # quota/rate-limit error instead of RouterConfigError.
+                rate_only = all(
+                    isinstance(exc, (ProviderRateLimitExceeded, TokensPerMinuteExceeded))
+                    for _, _, exc in reserve_refusals
+                )
+                now_utc = datetime.now(timezone.utc)
+                midnight = datetime.combine(
+                    now_utc.date() + timedelta(days=1),
+                    datetime.min.time(), tzinfo=timezone.utc,
+                )
+                wait_seconds = max(1.0, (midnight - now_utc).total_seconds())
+                for ref_provider, ref_model, ref_exc in reserve_refusals:
+                    if callable(mark_route_failed):
+                        try:
+                            if isinstance(ref_exc, (ProviderRateLimitExceeded, TokensPerMinuteExceeded)):
+                                mark_route_failed(ref_provider, ref_model, 429, 60)
+                            else:
+                                mark_route_failed(ref_provider, ref_model, 429, wait_seconds)
+                        except Exception:
+                            pass
+                details = "; ".join(
+                    f"{p}/{m}: {str(exc)[:200]}" for p, m, exc in reserve_refusals
+                )
+                if rate_only:
+                    first_provider, first_model, _ = reserve_refusals[0]
+                    raise RouterRateLimitError(
+                        first_provider, model=first_model, retry_after=60,
+                        detail="локальный лимит Router: " + details,
+                    ) from None
+                raise RouterQuotaError(
+                    "Все маршруты исчерпаны до отправки (лимит Router): " + details,
+                ) from None
             if local_rate_limit is not None:
                 rprovider, rmodel, rexc = local_rate_limit
                 # Single-route callers (the orchestrator dispatches one route
