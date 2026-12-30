@@ -70,6 +70,15 @@ def _sibling_output(store, task_id: str, paths: list[str]) -> None:
     store.save(item)
 
 
+def _sibling_status(store, task_id: str, status: str, paths: list[str]) -> None:
+    item = store.load(task_id)
+    item["status"] = status
+    item["isolate"] = False
+    item["after_paths"] = paths
+    item["new_or_changed_paths"] = paths
+    store.save(item)
+
+
 def _queued_task(store, root: Path, title: str, plan: str):
     item = store.create(title, "Add multiply function and test", [],
                         auto_pipeline=True, isolate=False)
@@ -187,3 +196,94 @@ def test_validate_execution_scope_still_rejects_baseline_without_allowlist(
     }
     with pytest.raises(RuntimeError, match="уже изменённый до задачи файл"):
         team.validate_execution_scope(item, root)
+
+
+def test_replan_committed_sibling_marks_plan_failed_with_reason(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    _init_repo(root)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    store = team.TaskStore(root)
+    a_id = store.create("A", "Add multiply", [], auto_pipeline=True, isolate=False)["id"]
+    _sibling_output(store, a_id, ["app.py", "tests/test_app.py"])
+
+    # B is planned before A commits: its baseline_commit is the old HEAD.
+    b_id = store.create("B overlapping", "Add multiply function and test", [],
+                        auto_pipeline=True, isolate=False)["id"]
+    b_item = store.load(b_id)
+    b_item["plan"] = _plan("app.py", "tests/test_app.py")
+    b_item["status"] = "planned"
+    store.save(b_item)
+    old_head = team.git_head_commit(root)
+
+    # A commits: HEAD moves, and baseline_commit is immutable for the existing
+    # task, so the replan must fail closed instead of an unhandled TaskStoreError.
+    (root / "app.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+        "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+        encoding="utf-8")
+    (root / "tests" / "test_app.py").write_text(
+        "from app import add\n\ndef test_add():\n    assert add(1, 2) == 3\n\n"
+        "def test_multiply():\n    from app import multiply\n    assert multiply(2, 3) == 6\n",
+        encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(root), "-c", "user.email=t@example.com",
+                    "-c", "user.name=t", "commit", "-qm", "A"], check=True)
+    assert team.git_head_commit(root) != old_head
+
+    monkeypatch.setattr(
+        team, "generate_plan_for_item",
+        lambda *args, **kwargs: (_plan("app.py", "tests/test_app.py"), "test"))
+    monkeypatch.setattr(team, "_execution_preflight_research", lambda *args, **kwargs: {})
+    monkeypatch.setattr(team, "run_codex", lambda *args, **kwargs: "done")
+
+    with pytest.raises(RuntimeError, match="неизменяемый baseline_commit"):
+        team.continue_auto_pipeline(root, b_id, "codex", 10)
+
+    fresh = store.load(b_id)
+    assert fresh["status"] == "plan_failed"
+    assert "неизменяемый baseline_commit" in fresh["error"]
+    assert fresh["baseline_commit"] == old_head  # old baseline restored, not clobbered
+
+
+def test_replan_does_not_allow_overlap_from_failed_sibling(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    _init_repo(root)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    store = team.TaskStore(root)
+    a_id = store.create("A failed", "Add multiply", [], auto_pipeline=True, isolate=False)["id"]
+    _sibling_status(store, a_id, "plan_failed", ["app.py"])
+    # A's partial edit is dirty when B is planned; B's baseline includes it.
+    (root / "app.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+        "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+        encoding="utf-8")
+    b_id = store.create("B overlapping", "Add multiply function and test", [],
+                        auto_pipeline=True, isolate=False)["id"]
+    b_item = store.load(b_id)
+    b_item["plan"] = _plan("app.py")
+    b_item["status"] = "planned"
+    store.save(b_item)
+    # Change app.py again so B's baseline hashes are stale; the file is still
+    # an old-baseline path that only a non-reviewed (failed) sibling touched.
+    (root / "app.py").write_text(
+        (root / "app.py").read_text(encoding="utf-8") + "\n# second edit\n",
+        encoding="utf-8")
+
+    monkeypatch.setattr(
+        team, "generate_plan_for_item",
+        lambda *args, **kwargs: (_plan("app.py"), "test"))
+    monkeypatch.setattr(team, "_execution_preflight_research", lambda *args, **kwargs: {})
+    monkeypatch.setattr(team, "run_codex", lambda *args, **kwargs: "done")
+
+    with pytest.raises(RuntimeError, match="вне завершённых задач"):
+        team.continue_auto_pipeline(root, b_id, "codex", 10)
+
+    fresh = store.load(b_id)
+    assert fresh["status"] == "plan_failed"
+    assert "вне завершённых задач" in fresh["error"]
