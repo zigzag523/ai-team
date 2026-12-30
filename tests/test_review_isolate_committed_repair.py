@@ -125,12 +125,15 @@ class AdoptIsolatedReviewRepairTests(unittest.TestCase):
 
 
 class ReviewSnapshotGuardTests(unittest.TestCase):
-    """The review gate must refuse a dirty tree even when it equals the snapshot.
+    """The review gate must refuse an owner commit hidden behind a dirty snapshot.
 
     bug-hunter 2026-12-30: after review_failed the old code ignored the adoption
     result and only compared after_paths/after_hashes with the working tree. A
     dirty tree that happened to equal the snapshot (uncommitted edit to a file
     already in the snapshot, plus an in-scope commit) was reviewed anyway.
+
+    Legitimate case kept working: the executor's own uncommitted work is the
+    post-execute snapshot and HEAD is still the plan baseline (no commits).
     """
 
     def _state(self, root: Path):
@@ -139,7 +142,13 @@ class ReviewSnapshotGuardTests(unittest.TestCase):
         hashes = o.hash_dirty_paths(root, paths)
         return o, paths, hashes
 
-    def test_dirty_tree_equal_to_snapshot_is_refused(self):
+    def _check(self, o, root: Path, item: dict, adopted: bool) -> bool:
+        return o.review_snapshot_matches(
+            item, o.git_status_paths(root), o.hash_dirty_paths(root, o.git_status_paths(root)),
+            adopted, o.git_head_commit(root), item.get("baseline_commit"),
+        )
+
+    def test_dirty_tree_equal_to_snapshot_with_owner_commit_is_refused(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             base = _init_repo(root)
@@ -153,7 +162,18 @@ class ReviewSnapshotGuardTests(unittest.TestCase):
             adopted = o.adopt_committed_review_repair(
                 item, root, paths, hashes, allow_isolate=True)
             self.assertFalse(adopted)  # a dirty tree is never adopted
-            self.assertFalse(o.review_snapshot_matches(item, paths, hashes, adopted))
+            self.assertFalse(self._check(o, root, item, adopted))
+
+    def test_dirty_equal_snapshot_without_commits_allowed(self):
+        # Executor's uncommitted work is exactly the post-execute snapshot and
+        # HEAD is still the baseline: normal review must proceed.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = _init_repo(root)
+            (root / "app.py").write_text("# uncommitted executor work\n", encoding="utf-8")
+            o, paths, hashes = self._state(root)
+            item = _item(base, after_paths=paths, after_hashes=hashes)
+            self.assertTrue(self._check(o, root, item, False))
 
     def test_clean_equal_snapshot_allowed_without_commit(self):
         with tempfile.TemporaryDirectory() as td:
@@ -161,7 +181,7 @@ class ReviewSnapshotGuardTests(unittest.TestCase):
             base = _init_repo(root)
             o, paths, hashes = self._state(root)
             item = _item(base, after_paths=paths, after_hashes=hashes)
-            self.assertTrue(o.review_snapshot_matches(item, paths, hashes, False))
+            self.assertTrue(self._check(o, root, item, False))
 
     def test_clean_differs_without_commit_refused(self):
         with tempfile.TemporaryDirectory() as td:
@@ -172,7 +192,7 @@ class ReviewSnapshotGuardTests(unittest.TestCase):
             _git(root, "commit", "-qm", "out-of-scope commit")
             o, paths, hashes = self._state(root)
             item = _item(base, after_paths=["app.py"], after_hashes={"app.py": "stale"})
-            self.assertFalse(o.review_snapshot_matches(item, paths, hashes, False))
+            self.assertFalse(self._check(o, root, item, False))
 
     def test_clean_differs_adopted_allowed(self):
         with tempfile.TemporaryDirectory() as td:
@@ -180,7 +200,7 @@ class ReviewSnapshotGuardTests(unittest.TestCase):
             base = _init_repo(root)
             o, paths, hashes = self._state(root)
             item = _item(base, after_paths=["app.py"], after_hashes={"app.py": "stale"})
-            self.assertTrue(o.review_snapshot_matches(item, paths, hashes, True))
+            self.assertTrue(self._check(o, root, item, True))
 
     def test_dirty_never_allowed_even_if_adopted_flag_true(self):
         with tempfile.TemporaryDirectory() as td:
@@ -189,7 +209,7 @@ class ReviewSnapshotGuardTests(unittest.TestCase):
             (root / "app.py").write_text("# dirty\n", encoding="utf-8")
             o, paths, hashes = self._state(root)
             item = _item(base, after_paths=paths, after_hashes=hashes)
-            self.assertFalse(o.review_snapshot_matches(item, paths, hashes, True))
+            self.assertFalse(self._check(o, root, item, True))
 
 
 if __name__ == "__main__":

@@ -3833,17 +3833,24 @@ def adopt_committed_review_repair(item: dict, workspace_root: Path,
 
 def review_snapshot_matches(item: dict, current_paths: list[str],
                             current_hashes: dict[str, str],
-                            adopted: bool) -> bool:
+                            adopted: bool, head: str,
+                            baseline: str | None) -> bool:
     """Whether the review may continue on the current tree.
 
-    A dirty tree is never acceptable (uncommitted edits are refused), and a
-    clean tree that differs from the recorded post-execute snapshot must have
-    been adopted as an in-scope owner commit. Without this guard a dirty tree
-    that happened to equal the snapshot passed the old equality check and was
-    reviewed anyway (negative bypass reported 2026-12-30).
+    A clean tree that differs from the recorded post-execute snapshot must have
+    been adopted as an in-scope owner commit. A dirty tree is only acceptable
+    when it is exactly the recorded post-execute snapshot and HEAD is still the
+    plan baseline (no commits since): that is the executor's own uncommitted
+    work being reviewed, not an owner edit. An owner commit (HEAD != baseline)
+    plus a dirty tree equal to the old snapshot is the negative bypass and is
+    refused (bug-hunter 2026-12-30).
     """
     if current_paths:
-        return False
+        if adopted:
+            return False
+        return (head == baseline
+                and item.get("after_paths", []) == current_paths
+                and item.get("after_hashes", {}) == current_hashes)
     if adopted:
         return True
     return (item.get("after_paths", []) == current_paths
@@ -3995,7 +4002,8 @@ def _resume_task_unlocked(args: argparse.Namespace,
                 allow_isolate=allow_committed_review_repair,
             )
             if not review_snapshot_matches(
-                item, current_paths, current_hashes, adopted
+                item, current_paths, current_hashes, adopted,
+                git_head_commit(workspace_root), item.get("baseline_commit"),
             ):
                 raise RuntimeError("Рабочее состояние отличается от состояния после execute; ревью остановлено.")
             reviewer_mode = item.get("reviewer_mode", "auto")
