@@ -81,13 +81,22 @@ _PLURAL_STRICT_KEY_RE = re.compile(
 # short PINs/passphrases, while the counter guard below still requires >= 8
 # chars or a multi-word value. Unquoted values are non-truncating (no 20-char
 # cap), so the tail of a long secret cannot be left exposed.
+_LITERAL_VALUE = (
+    r"|(?:-?\d+(?:\.\d+)?|true|false|null)"
+    # Stop at a token that starts another assignment and at a conjunction that
+    # begins one ("0 and secrets = 5"); a strict passphrase ("1234 and walk"
+    # without a following assignment) stays whole.
+    r"(?:[ \t]+(?!(?:[^\s#]+[ \t]*[:=]|(?:and|or)[ \t]+[^\s#]+[ \t]*[:=]))[^\s#]{1,}){0,4}"
+)
 _PLURAL_VALUE = (
     r'"(?:[^"\n]{1,})"'
     r"|'(?:[^'\n]{1,})'"
+    # Literal counter values stop at conjunctions/assignments (#305).
+    + _LITERAL_VALUE
     # Continuation tokens must not look like another key/value pair, otherwise
     # "tokens=123 total_tokens=456" would swallow the second assignment into
-    # the first value and be read as a secret.
-    r"|[^\s#'\x22]{1,}(?:[ \t]+(?![^\s#'\x22]*[:=])[^\s#'\x22]{1,}){0,4}"
+    # the first value and be read as a secret. Spaces before ':'/'=' count too.
+    + r"|[^\s#'\x22]{1,}(?:[ \t]+(?![^\s#'\x22]*\s*[:=])[^\s#'\x22]{1,}){0,4}"
 )
 _PLURAL_ASSIGN_RE = re.compile(
     rf"(?i)(?<![A-Za-z0-9])(?P<pkey>(?:[A-Za-z0-9]+[_-])?"
