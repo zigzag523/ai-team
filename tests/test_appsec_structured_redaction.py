@@ -107,3 +107,78 @@ def test_acceptance_redact_masks_nested_plural_forms(text):
 
     out = _redact(text)
     assert SECRET not in out
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"passwords": [SECRET]},
+        {"passphrases": {"a": SECRET}},
+        {"api_keys": [SECRET]},
+        {"credentials": [SECRET]},
+        {"passwords": 12345},
+    ],
+)
+def test_redact_json_text_masks_password_plural_keys(payload):
+    from ai_team.secret_scan import redact_json_text
+
+    out = redact_json_text(json.dumps(payload))
+    assert SECRET not in out
+    assert "12345" not in out  # numeric PIN under passwords is strict
+
+
+def test_redact_json_text_keeps_counters_under_tokens():
+    from ai_team.secret_scan import redact_json_text
+
+    benign = json.dumps({"tokens": 123, "total_tokens": 456, "keys": 0})
+    assert redact_json_text(benign) == benign
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "tokens=%s" % SECRET,
+        "passwords = %s" % SECRET,
+        'passwords="%s"' % SECRET,
+        "api_keys=%s" % SECRET,
+        "credentials: %s" % SECRET,
+    ],
+)
+def test_redact_secret_like_text_masks_text_plural_assignments(text):
+    from ai_team.secret_scan import redact_secret_like_text
+
+    out = redact_secret_like_text(text)
+    assert SECRET not in out
+
+
+def test_redact_secret_like_text_keeps_counters_in_text():
+    from ai_team.secret_scan import redact_secret_like_text
+
+    assert redact_secret_like_text("tokens=123 total_tokens=456") == (
+        "tokens=123 total_tokens=456"
+    )
+
+
+def test_acceptance_redact_masks_text_plural_assignments():
+    from ai_team.acceptance import _redact
+
+    out = _redact("tokens=%s" % SECRET)
+    assert SECRET not in out
+    assert "[redacted]" in out or "[REDACTED]" in out
+
+
+def test_runtime_redact_masks_text_plural_assignment():
+    from ai_team.runtime_monitor import redact
+
+    out = redact("tokens=%s" % SECRET)
+    assert SECRET not in str(out)
+
+
+def test_runtime_event_journal_does_not_persist_password_plural(tmp_path):
+    from ai_team.runtime_monitor import EventStore
+
+    store = EventStore(tmp_path / "runtime")
+    store.emit("probe", task_id="t1", payload={"passwords": [SECRET], "command": "echo hi"})
+    raw = (tmp_path / "runtime" / "events.jsonl").read_text(encoding="utf-8")
+    assert SECRET not in raw, "password plural persisted in the runtime journal"
+    assert "[REDACTED]" in raw or "[секрет скрыт]" in raw
