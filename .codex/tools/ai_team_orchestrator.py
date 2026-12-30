@@ -3958,7 +3958,7 @@ def validate_manual_repair_tree(item: dict, workspace_root: Path) -> bool:
             and git_head_commit(workspace_root) != baseline_commit
             and not manual_repair_head_allowed(workspace_root, item)):
         raise RuntimeError(
-            "Git HEAD изменился после ошибки вне разрешённого плана. "
+            "Рабочее дерево изменилось после ошибки: HEAD выходит за разрешённый план. "
             "Повтор остановлен; проверь изменения и создай новую задачу."
         )
     if item.get("isolate") is not True and baseline_hashes:
