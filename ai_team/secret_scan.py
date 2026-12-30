@@ -171,6 +171,30 @@ def _contains_secret_assignment(text: str) -> bool:
     return False
 
 
+def _contains_plural_secret_assignment(text: str) -> bool:
+    """Text assignments of plural keys ("passwords = <secret>") (#298).
+
+    Mirrors the plural pass in :func:`redact_secret_like_text`: password-shaped
+    keys are strict (any non-empty value, including a numeric PIN), while
+    counter keys (``tokens``/``keys``/``credentials``/``secrets``) keep bare
+    numeric/bool/null literals untouched.
+    """
+    for match in _PLURAL_ASSIGN_RE.finditer(text):
+        key = match.group("pkey")
+        value = match.group("pval").strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1].strip()
+        if not value:
+            continue
+        if _is_strict_plural_secret_key(key):
+            return True
+        if _BARE_LITERAL_RE.fullmatch(value):
+            continue
+        if len(value) >= 8 or any(ch.isspace() for ch in value):
+            return True
+    return False
+
+
 def contains_secret_like_text(value: str) -> bool:
     """Fail-closed check for obviously credential-shaped text."""
     if not isinstance(value, str):
@@ -181,6 +205,11 @@ def contains_secret_like_text(value: str) -> bool:
         return True
     # "passwords: [...]" / "passphrases: {...}" in non-JSON text.
     if _STRICT_PLAURAL_BRACKET_RE.search(value):
+        return True
+    # Text assignment of a plural key ("passwords = <secret>") — the singular
+    # assignment patterns and the bracket pass miss it; redaction does mask it
+    # (#298), so detection must too.
+    if _contains_plural_secret_assignment(value):
         return True
     if any(pattern.search(value) for pattern in SECRET_PATTERNS):
         return True

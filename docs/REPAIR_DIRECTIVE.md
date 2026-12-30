@@ -56,13 +56,18 @@
 
 ## 4. Анти-раздувание (важно)
 
-Орг-файлы разрослись: `RECOVERY_MASTER_PLAN.md` 881KB, `MERGE_QUEUE.md` 458KB,
-`FLAKE_LEDGER.md` 379KB, `BACKLOG.md` 327KB, `SELF_IMPROVEMENT.md` 180KB — это ломает
-контекст routines. Правила:
+Орг-файлы в `/opt/data/ai-team-org` велики и меняются: часть — сотни КБ
+(`MERGE_QUEUE.md`, `FLAKE_LEDGER.md`, `BACKLOG.md`, `SELF_IMPROVEMENT.md`),
+`RECOVERY_MASTER_PLAN.md` — 2.7KB указатель (архив 881KB —
+`/opt/data/ai-team-org/docs/audit/RECOVERY_MASTER_PLAN_20261227_pass43.md`).
+Это ломает контекст routines; актуальные размеры сверяй `wc -c`, а не по памяти.
+Правила:
 - один отчёт ≤ 80 строк; в большие файлы **дописывать сверху/в конец** короткую запись,
   не переписывать файл целиком;
 - предпочитать GitHub Issues (label `repair`) как источник истины вместо мега-доков;
-- `MERGE_QUEUE.md` — только актуальная очередь (последние 10 записей), историю не копить.
+- `MERGE_QUEUE.md` — только актуальная очередь (последние 10 записей), историю не копить;
+  если файл растёт — архивируй историю в `/opt/data/ai-team-org/docs/audit/`,
+  оставляя в корне индекс/актуальное.
 
 ## 5. Распределение по 10 cron-routines
 

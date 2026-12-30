@@ -243,3 +243,51 @@ def test_task_store_rejects_json_plural_secret(tmp_path):
     # Control: a counter-shaped JSON document must stay accepted.
     task = store.create("probe-ok", json.dumps({"tokens": 123}), baseline_paths=[])
     assert task["id"]
+
+# --- #298: text assignments of plural keys must be detected, not only masked --
+@pytest.mark.parametrize(
+    "text",
+    [
+        "passwords = SECRET",
+        "passwords:SECRET",
+        'passwords="SECRET"',
+        "passwords = 'SECRET'",
+        "passphrases: SECRET",
+        "passphrases = SECRET",
+        "api_keys = SECRET",
+        "credentials: SECRET",
+        "secrets = SECRET",
+        "my_passwords = SECRET",
+    ],
+)
+def test_contains_secret_like_text_detects_text_plural_assignments(text):
+    from ai_team.secret_scan import contains_secret_like_text
+
+    assert contains_secret_like_text(text.replace("SECRET", SECRET)) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["tokens = 123", "tokens=456", "keys = 0", "credentials = false", "tokens = 1234567890"],
+)
+def test_contains_secret_like_text_keeps_text_counters(text):
+    from ai_team.secret_scan import contains_secret_like_text
+
+    assert contains_secret_like_text(text) is False
+
+
+@pytest.mark.parametrize("payload", ["passphrases: " + SECRET, "credentials = " + SECRET])
+def test_task_store_rejects_text_plural_secret(tmp_path, monkeypatch, payload):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    from ai_team.task_store import TaskStore, TaskStoreError
+
+    store = TaskStore(tmp_path)
+    with pytest.raises(TaskStoreError):
+        store.create("probe", payload, baseline_paths=[])
+
+
+def test_telegram_redactor_does_not_leak_text_plural_secret():
+    from ai_team.telegram_controller import _redact_secrets
+
+    out = _redact_secrets("Ошибка провайдера: passphrases: " + SECRET)
+    assert SECRET not in out
