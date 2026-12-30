@@ -73,6 +73,16 @@ def _plural_secret_key(key: str) -> bool:
     return bool(_PLURAL_SECRET_KEY_RE.search(str(key)))
 
 
+def is_plural_secret_key(key: str) -> bool:
+    """True for plural container keys (tokens/secrets/keys/credentials).
+
+    Public for redaction paths that need key context (runtime monitor
+    records); the value is masked only for strings/non-empty containers,
+    while numbers/bools/None remain counts/flags.
+    """
+    return _plural_secret_key(key)
+
+
 def _plural_value_is_secret(value: object) -> bool:
     """Fail-closed for plural keys, but not for counts/flags.
 
