@@ -1311,7 +1311,7 @@ class ResumeChangesRequiredTests(DispatcherFixture):
 
 
 class IsolateCommittedRepairTests(DispatcherFixture):
-    """#279: retry/resume after an owner-committed fix must work in an isolated
+    """#278: retry/resume after an owner-committed fix must work in an isolated
     worktree (HEAD drift) while still refusing out-of-scope commits."""
 
     def _git_in(self, cwd, *args):
