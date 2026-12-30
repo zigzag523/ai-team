@@ -321,8 +321,8 @@ def test_redact_secret_like_text_masks_short_password_plural_values(text):
     from ai_team.secret_scan import redact_secret_like_text
 
     out = redact_secret_like_text(text)
-    assert "hunter2" not in out
-    assert "1234" not in out
+    secret = "1234" if "1234" in text else "hunter2"
+    assert secret not in out
     assert "[redacted]" in out or "[REDACTED]" in out
 
 
@@ -352,3 +352,82 @@ def test_task_store_rejects_short_password_plural_text(tmp_path, monkeypatch):
         store.create("probe", "passphrases: hunter2", baseline_paths=[])
     with pytest.raises(TaskStoreError):
         store.create("probe-ok", "passwords = 1234", baseline_paths=[])
+
+
+# --- Review follow-up: counter/empty guards must not be bypassed by prose ----
+#
+# The 1+ value pass must not swallow a trailing "key = value" or prose after a
+# short counter / empty container, and a strict value containing '#' must be
+# fully masked (not truncated). Non-secret placeholders stay untouched.
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "tokens = 123 and 456 items total",
+        "keys = 0 and 1 more",
+        "credentials = false and not secret",
+        "tokens = 12345678 and then prose",
+        "total_tokens = 5 and 6 more",
+    ],
+)
+def test_counters_with_trailing_prose_stay_intact(text):
+    from ai_team.secret_scan import contains_secret_like_text, redact_secret_like_text
+
+    assert contains_secret_like_text(text) is False
+    assert redact_secret_like_text(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "passphrases: [] is not allowed here",
+        "passphrases: {} not secret",
+        "passphrases: [] , total_tokens = 5",
+    ],
+)
+def test_empty_strict_container_with_prose_is_not_secret(text):
+    from ai_team.secret_scan import contains_secret_like_text, redact_secret_like_text
+
+    assert contains_secret_like_text(text) is False
+    assert redact_secret_like_text(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "passwords = ab#cd",
+        "passphrases: hunter2 # comment",
+    ],
+)
+def test_strict_value_with_hash_is_fully_masked(text):
+    from ai_team.secret_scan import redact_secret_like_text
+
+    out = redact_secret_like_text(text)
+    assert "hunter2" not in out and "ab#cd" not in out
+    assert "[redacted]" in out
+    if "# comment" in text:
+        assert "# comment" in out  # comment outside the value stays
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "passphrases: null",
+        "passphrases: false",
+        "passphrases: none",
+        "passphrases: n/a",
+        "passphrases: todo",
+    ],
+)
+def test_strict_non_secret_placeholders_not_detected(text):
+    from ai_team.secret_scan import contains_secret_like_text, redact_secret_like_text
+
+    assert contains_secret_like_text(text) is False
+    assert redact_secret_like_text(text) == text
+
+
+def test_strict_multiword_value_fully_redacted():
+    from ai_team.secret_scan import redact_secret_like_text
+
+    out = redact_secret_like_text("passphrases: hunter2 does it")
+    assert out == "passphrases: [redacted]"

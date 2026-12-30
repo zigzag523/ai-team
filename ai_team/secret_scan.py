@@ -75,24 +75,43 @@ _PLURAL_STRICT_KEY_RE = re.compile(
 )
 # Plural keys in text form ("tokens=<value>", "passwords = <value>") are not
 # covered by the singular assignment patterns ("tokens" does not match TOKEN
-# plus a delimiter), so they get their own pass with a numeric/bool guard
-# that keeps counters such as "tokens=123" byte-for-byte intact. (#251 follow-up)
-# Values are matched at 1+ chars: strict keys (passwords/passphrases) accept
-# short PINs/passphrases, while the counter guard below still requires >= 8
-# chars or a multi-word value. Unquoted values are non-truncating (no 20-char
-# cap), so the tail of a long secret cannot be left exposed.
-_PLURAL_VALUE = (
+# plus a delimiter), so they get their own pass. Strict keys (passwords/
+# passphrases) take a value of up to 5 whitespace-separated tokens (a
+# passphrase may contain spaces), stop before a token starting with '#' (comment),
+# and do not match a JSON container ('{'/'[') — those stay with the JSON path.
+# Counter keys (tokens/secrets/keys/credentials) keep the old threshold: a
+# quoted string, a multi-word run of 8+ char tokens, or a single 8+ char
+# token. Short counters (123, 0, false) and trailing prose stay byte-for-byte
+# intact. (#251 follow-up, #303 short strict values)
+_PLURAL_KEY_PREFIX = r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])?"
+_STRICT_PLAURAL_KEY = r"(?:PASSWORDS|PASSPHRASES)"
+_COUNTER_PLAURAL_KEY = r"(?:TOKENS|SECRETS|KEYS|CREDENTIALS)"
+
+_STRICT_PLAURAL_ASSIGN_RE = re.compile(
+    _PLURAL_KEY_PREFIX
+    + rf"(?:{_STRICT_PLAURAL_KEY})(?![A-Za-z0-9_-])\s*[:=]\s*"
+    r"(?P<sval>"
+    r'"(?:[^"\n]*)"'
+    r"|'(?:[^'\n]*)'"
+    # Unquoted: no JSON structural chars/commas, no leading '#' (comment).
+    r"|(?![#])[^\s\",{}\[\]]+(?:[ \t]+(?![#])[^\s\",{}\[\]]+){0,4}"
+    r")"
+)
+_COUNTER_PLAURAL_ASSIGN_RE = re.compile(
+    _PLURAL_KEY_PREFIX
+    + rf"(?:{_COUNTER_PLAURAL_KEY})(?![A-Za-z0-9_-])\s*[:=]\s*"
+    r"(?P<cval>"
     r'"(?:[^"\n]{1,})"'
     r"|'(?:[^'\n]{1,})'"
-    # Continuation tokens must not look like another key/value pair, otherwise
-    # "tokens=123 total_tokens=456" would swallow the second assignment into
-    # the first value and be read as a secret.
-    r"|[^\s#'\x22]{1,}(?:[ \t]+(?![^\s#'\x22]*[:=])[^\s#'\x22]{1,}){0,4}"
+    # Multi-word counter values only when every token is 8+ chars (old guard);
+    # the single-token alternative then captures just the first token so a
+    # short counter or trailing prose cannot be swallowed into the value.
+    r"|[^\s]{8,}(?:[ \t]+(?![^\s]*[:=])[^\s]{8,}){0,4}"
+    r"|[^\s]{1,}"
+    r")"
 )
-_PLURAL_ASSIGN_RE = re.compile(
-    rf"(?i)(?<![A-Za-z0-9])(?P<pkey>(?:[A-Za-z0-9]+[_-])?"
-    rf"(?:PASSWORDS|PASSPHRASES|TOKENS|SECRETS|KEYS|CREDENTIALS)"
-    rf"(?![A-Za-z0-9_-]))\s*[:=]\s*(?P<pval>{_PLURAL_VALUE})"
+_NON_SECRET_LITERAL_RE = re.compile(
+    r"-|\.|~|n/a|na|todo|null|nil|none|true|false", re.I
 )
 _BARE_LITERAL_RE = re.compile(r"-?\d+(?:\.\d+)?|true|false|null", re.I)
 
@@ -183,10 +202,37 @@ def _strip_quoted(value: str) -> str:
     return value
 
 
-def _is_empty_plural_value(value: str) -> bool:
-    """True for empty scalars/containers that carry no secret."""
-    value = _strip_quoted(value)
-    return value in ("", "[]", "{}")
+def _strict_plural_value_is_secret(raw: str) -> bool:
+    """True for a strict-key value that carries a secret (fail-closed).
+
+    Empty containers (``[]``/``{}``), even with trailing prose, and
+    non-secret placeholders (``null``/``false``/``none``/``n/a``/...) are not
+    secrets.  Quoted and unquoted values of any length are secrets, including
+    short PINs/passphrases and values containing '#' (no comment splitting
+    inside an unquoted token).
+    """
+    value = raw.strip()
+    if not value:
+        return False
+    first = value.split(None, 1)[0]
+    if first in ("[]", "{}"):
+        return False
+    if _NON_SECRET_LITERAL_RE.fullmatch(value):
+        return False
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        inner = value[1:-1].strip()
+        return inner not in ("", "[]", "{}")
+    return True
+
+
+def _counter_plural_value_is_secret(raw: str) -> bool:
+    """True for a counter-key value; short numbers/bools/flags stay counts."""
+    value = _strip_quoted(raw.strip())
+    if not value:
+        return False
+    if _BARE_LITERAL_RE.fullmatch(value):
+        return False
+    return len(value) >= 8
 
 
 def _contains_plural_secret_assignment(text: str) -> bool:
@@ -196,20 +242,13 @@ def _contains_plural_secret_assignment(text: str) -> bool:
     keys are strict (any non-empty value, including a numeric PIN or a short
     passphrase), while counter keys (``tokens``/``keys``/``credentials``/
     ``secrets``) keep bare numeric/bool/null literals untouched and still
-    require a non-trivial value.
+    require a value of 8+ chars.
     """
-    for match in _PLURAL_ASSIGN_RE.finditer(text):
-        key = match.group("pkey")
-        if _is_empty_plural_value(match.group("pval")):
-            continue
-        value = _strip_quoted(match.group("pval"))
-        if not value:
-            continue
-        if _is_strict_plural_secret_key(key):
+    for match in _STRICT_PLAURAL_ASSIGN_RE.finditer(text):
+        if _strict_plural_value_is_secret(match.group("sval")):
             return True
-        if _BARE_LITERAL_RE.fullmatch(value):
-            continue
-        if len(value) >= 8 or any(ch.isspace() for ch in value):
+    for match in _COUNTER_PLAURAL_ASSIGN_RE.finditer(text):
+        if _counter_plural_value_is_secret(match.group("cval")):
             return True
     return False
 
@@ -294,7 +333,7 @@ def _contains_secret_json_document(text: str) -> bool:
 _STRICT_PLAURAL_BRACKET_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
     r"(?:\"|')?(?:[A-Za-z0-9]+[_-])?(?:PASSWORDS|PASSPHRASES)(?:\"|')?"
-    r"\s*[:=]\s*(?:\[[^\]\n]{1,200}\]|\{[^{}\n]{1,200}\})"
+    r"\s*[:=]\s*(?P<bracket>\[[^\]\n]{1,200}\]|\{[^{}\n]{1,200}\})"
 )
 
 
@@ -539,24 +578,35 @@ def redact_secret_like_text(text: str) -> str:
 
         result = pattern.sub(_replace, result)
 
-    def _replace_plural(match: re.Match[str]) -> str:
-        raw = match.group("pval")
-        if _is_empty_plural_value(raw):
-            # Empty containers/quotes carry no secret.
+    def _mask_plural_value(match: re.Match[str], group: str) -> str:
+        """Replace the trimmed value span of a plural assignment."""
+        raw = match.group(group)
+        stripped = raw.strip()
+        if stripped == raw:
+            rel_start, rel_end = 0, len(raw)
+        else:
+            lead = len(raw) - len(raw.lstrip())
+            rel_start = lead
+            rel_end = lead + len(stripped)
+        base = match.start(group) - match.start(0)
+        return match.group(0)[: base + rel_start] + "[redacted]" + match.group(0)[base + rel_end:]
+
+    def _replace_strict_plural(match: re.Match[str]) -> str:
+        if not _strict_plural_value_is_secret(match.group("sval")):
             return match.group(0)
-        if _is_strict_plural_secret_key(match.group("pkey")):
-            # Strict keys are redacted even when short (PIN/short passphrase);
-            # the value span (quotes included) is replaced.
-            start = match.start("pval") - match.start(0)
-            end = match.end("pval") - match.start(0)
-            return match.group(0)[:start] + "[redacted]" + match.group(0)[end:]
-        value = _strip_quoted(raw)
-        if not _is_assignment_value(raw) or _is_bare_literal(value):
-            # Counters/flags ("tokens=123") stay byte-for-byte intact.
+        return _mask_plural_value(match, "sval")
+
+    def _replace_counter_plural(match: re.Match[str]) -> str:
+        if not _counter_plural_value_is_secret(match.group("cval")):
             return match.group(0)
-        start = match.start("pval") - match.start(0)
-        end = match.end("pval") - match.start(0)
+        return _mask_plural_value(match, "cval")
+
+    def _replace_strict_bracket(match: re.Match[str]) -> str:
+        start = match.start("bracket") - match.start(0)
+        end = match.end("bracket") - match.start(0)
         return match.group(0)[:start] + "[redacted]" + match.group(0)[end:]
 
-    result = _PLURAL_ASSIGN_RE.sub(_replace_plural, result)
+    result = _STRICT_PLAURAL_ASSIGN_RE.sub(_replace_strict_plural, result)
+    result = _COUNTER_PLAURAL_ASSIGN_RE.sub(_replace_counter_plural, result)
+    result = _STRICT_PLAURAL_BRACKET_RE.sub(_replace_strict_bracket, result)
     return result
