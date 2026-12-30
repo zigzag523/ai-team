@@ -1800,7 +1800,19 @@ def collect_router_review_evidence(root: Path, item: dict) -> str:
     round_info = item.get("manual_repair_round")
     round_base = round_info.get("base") if isinstance(round_info, dict) else None
     manual_round_base = round_base if isinstance(round_base, str) and round_base else None
-    if owner_committed_repair_allowed(root, item) and isinstance(base, str) and base:
+    # bug-hunter 2026-12-30: after a `review_failed` retry with an owner-committed
+    # isolated repair the commit is not in new_or_changed_paths and the strict
+    # default skips isolated tasks; a file the owner added would be invisible to
+    # the reviewer (false-approve risk). Opt into isolated commits only for that
+    # exact state: clean tree at the retry base with in-scope commits since the
+    # plan baseline.
+    allow_isolate = (
+        isinstance(item.get("retry_base_commit"), str)
+        and item["retry_base_commit"] == git_head_commit(root)
+        and not git_status_paths(root)
+    )
+    if (owner_committed_repair_allowed(root, item, allow_isolate=allow_isolate)
+            and isinstance(base, str) and base):
         # Владелец мог закоммитить ручной фикс: git diff HEAD такой коммит не показывает.
         code, committed = _git_lines(root, ["diff", "--name-only", base, "HEAD"])
         if code == 0:
