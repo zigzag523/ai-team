@@ -30,6 +30,11 @@ SECRET_PATTERNS = (
     # Telegram bot token: "<bot_id>:<35-char secret>" — bare, without a key
     # name, so the key-aware assignment patterns miss it (#276).
     re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b"),
+    # Bare provider credentials without a key name — same gap/fix rationale
+    # as Telegram (#276): GitLab PAT, Stripe live/restricted secret key, JWT.
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
 )
 
 # Secret-bearing key names. The keyword must be delimited on the left by a
