@@ -642,6 +642,17 @@ class Dispatcher:
                     resolve = getattr(orchestrator, "resolve_task_workspace")
                     try:
                         workspace_root, fresh = resolve(self.root, self.store, fresh)
+                        # resolve_task_workspace reloads the task from the store
+                        # and returns that copy: re-apply the orphan transition
+                        # or the task would stay `executing` and never resume
+                        # (#281). Do not clobber a terminal/foreign state.
+                        if fresh.get("status") in RUNNING_STATUSES:
+                            fresh["status"] = "interrupted"
+                            fresh["interrupted_stage"] = stage
+                        elif (fresh.get("status") != "interrupted"
+                              or fresh.get("interrupted_stage") != stage):
+                            self.store.save(fresh)
+                            return "changed", fresh
                     except Exception as exc:  # noqa: BLE001 — never record a root snapshot for a broken binding
                         fresh["recovery_paths"] = []
                         fresh["recovery_hashes"] = {}
