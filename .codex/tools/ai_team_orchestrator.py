@@ -3831,6 +3831,25 @@ def adopt_committed_review_repair(item: dict, workspace_root: Path,
     return True
 
 
+def review_snapshot_matches(item: dict, current_paths: list[str],
+                            current_hashes: dict[str, str],
+                            adopted: bool) -> bool:
+    """Whether the review may continue on the current tree.
+
+    A dirty tree is never acceptable (uncommitted edits are refused), and a
+    clean tree that differs from the recorded post-execute snapshot must have
+    been adopted as an in-scope owner commit. Without this guard a dirty tree
+    that happened to equal the snapshot passed the old equality check and was
+    reviewed anyway (negative bypass reported 2026-12-30).
+    """
+    if current_paths:
+        return False
+    if adopted:
+        return True
+    return (item.get("after_paths", []) == current_paths
+            and item.get("after_hashes", {}) == current_hashes)
+
+
 def _resume_task_unlocked(args: argparse.Namespace,
                           allow_committed_review_repair: bool = False) -> int:
     root = project_root(Path(args.root) if args.root else None)
@@ -3971,11 +3990,13 @@ def _resume_task_unlocked(args: argparse.Namespace,
             item["disappeared_from_status_paths"] = sorted(baseline - after)
             item["pause_stage"] = ""
         else:
-            adopt_committed_review_repair(
+            adopted = adopt_committed_review_repair(
                 item, workspace_root, current_paths, current_hashes,
                 allow_isolate=allow_committed_review_repair,
             )
-            if item.get("after_paths", []) != current_paths or item.get("after_hashes", {}) != current_hashes:
+            if not review_snapshot_matches(
+                item, current_paths, current_hashes, adopted
+            ):
                 raise RuntimeError("Рабочее состояние отличается от состояния после execute; ревью остановлено.")
             reviewer_mode = item.get("reviewer_mode", "auto")
             report, source, stage_checkpoint = perform_review_with_tester(
