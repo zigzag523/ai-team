@@ -237,6 +237,26 @@ def manual_repair_head_allowed(root: Path, item: dict) -> bool:
     return item.get("status") == "changes_required" and commits_allowed_for_manual_repair(root, item)
 
 
+def manual_repair_round_allowed(item: dict, workspace_root: Path) -> bool:
+    """Continue a manual repair round in an isolated worktree after the owner's
+    first commit moved HEAD away from the task baseline.
+
+    The round remembers the original baseline; every later stage re-checks that
+    all commits since that base are still inside the approved paths, so an
+    out-of-scope commit keeps refusing the round.
+    """
+    round_info = item.get("manual_repair_round")
+    if not isinstance(round_info, dict):
+        return False
+    base = round_info.get("base")
+    if not isinstance(base, str) or not base:
+        return False
+    check = dict(item)
+    check["status"] = "changes_required"
+    check["baseline_commit"] = base
+    return manual_repair_head_allowed(workspace_root, check)
+
+
 def committed_repair_allowed(root: Path, item: dict) -> bool:
     """True when the worktree is clean and every commit since the baseline is inside allowed_paths.
 
@@ -812,8 +832,18 @@ def prepare_task_worktree(root: Path, store: TaskStore, item: dict) -> dict:
     return store.load(item["id"])
 
 
-def resolve_task_workspace(root: Path, store: TaskStore, item: dict) -> tuple[Path, dict]:
-    """Resolve only a verified task worktree; never fall back for isolated execution."""
+def resolve_task_workspace(
+    root: Path, store: TaskStore, item: dict, allow_head_drift: bool = False,
+) -> tuple[Path, dict]:
+    """Resolve only a verified task worktree; never fall back for isolated execution.
+
+    ``allow_head_drift`` is used only by the manual-repair retry path: after
+    ``changes_required`` the owner may commit the fix inside the isolated
+    worktree, which moves HEAD away from the baseline and makes the lifecycle
+    reconcile report ``head_mismatch``. Such a commit is acceptable only when
+    every commit since the baseline is inside the task's approved paths, which
+    ``manual_repair_head_allowed`` re-checks here.
+    """
     stage = (
         item.get("active_stage")
         or item.get("pause_stage")
@@ -841,6 +871,20 @@ def resolve_task_workspace(root: Path, store: TaskStore, item: dict) -> tuple[Pa
     latest = store.load(item["id"])
     if binding.get("state") != "ready":
         issue = binding.get("issue") or "state_not_ready"
+        if allow_head_drift and issue == "head_mismatch":
+            # Manual repair after `changes_required`: the owner committed the
+            # fix inside the worktree. Accept it only when every commit since
+            # the baseline is inside the task's approved paths; anything else
+            # still refuses the retry.
+            candidate = Path(binding["path"])
+            if manual_repair_head_allowed(candidate, latest):
+                return candidate, latest
+        if issue == "head_mismatch" and manual_repair_round_allowed(
+            latest, Path(binding["path"])
+        ):
+            # Later stages of the same manual round: HEAD is at the owner's
+            # last allowed commit; re-check the whole round scope.
+            return Path(binding["path"]), latest
         raise RuntimeError(
             f"Worktree задачи не прошёл проверку ({issue}); запуск запрещён, требуется прохождение ручной проверки."
         )
@@ -1730,12 +1774,22 @@ def collect_router_review_evidence(root: Path, item: dict) -> str:
     candidates = sorted(set(item.get("new_or_changed_paths") or []) | set(item.get("unexpected_paths") or []))
     diff_base = "HEAD"
     base = item.get("baseline_commit")
+    round_info = item.get("manual_repair_round")
+    round_base = round_info.get("base") if isinstance(round_info, dict) else None
+    manual_round_base = round_base if isinstance(round_base, str) and round_base else None
     if owner_committed_repair_allowed(root, item) and isinstance(base, str) and base:
         # Владелец мог закоммитить ручной фикс: git diff HEAD такой коммит не показывает.
         code, committed = _git_lines(root, ["diff", "--name-only", base, "HEAD"])
         if code == 0:
             candidates = sorted(set(candidates) | set(committed))
             diff_base = base
+    elif manual_round_base and manual_repair_round_allowed(item, root):
+        # Изолированный ручной repair-раунд: фикс закоммичен в worktree,
+        # поэтому дифф берём от базы раунда (исходный baseline), а не от HEAD.
+        code, committed = _git_lines(root, ["diff", "--name-only", manual_round_base, "HEAD"])
+        if code == 0:
+            candidates = sorted(set(candidates) | set(committed))
+            diff_base = manual_round_base
     candidates = [p for p in candidates if p not in baseline and not is_protected_path(p)]
     if not candidates:
         return "Во время задачи нет новых безопасных путей для анализа."
@@ -3755,12 +3809,21 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
     if stage not in {"plan", "execute", "review"}:
         raise RuntimeError("Не удалось определить этап для продолжения.")
 
-    workspace_root, item = resolve_task_workspace(root, store, item)
+    workspace_root, item = resolve_task_workspace(
+        root, store, item, allow_head_drift=manual_repair)
     if manual_repair:
         # resolve_task_workspace reloads the task from the store (isolated
         # worktree); re-apply the fresh budget so the manual round is not
         # immediately capped by the previous cycle count.
         item["repair_cycles"] = 0
+        # Remember the round base so later stages (execute/review) can keep
+        # using the owner-committed worktree without loosening the scope:
+        # every commit since the original baseline must stay in allowed_paths.
+        item["manual_repair_round"] = {
+            "base": item.get("baseline_commit"),
+            "head": git_head_commit(workspace_root),
+        }
+        store.save(item)
     if item.get("worktree") is not None:
         if stage == "plan":
             raise RuntimeError("Нельзя продолжить этап plan внутри уже созданного worktree.")
@@ -4010,7 +4073,14 @@ def retry_task(args: argparse.Namespace) -> int:
         workspace_root = root
         manual_repair = str(item.get("status", "")) == "changes_required"
         if stage != "plan":
-            workspace_root, item = resolve_task_workspace(root, store, item)
+            if manual_repair:
+                # The owner may have committed the fix inside an isolated
+                # worktree; allow the scoped head drift that reconcile()
+                # reports as head_mismatch (re-checked against allowed_paths).
+                workspace_root, item = resolve_task_workspace(
+                    root, store, item, allow_head_drift=True)
+            else:
+                workspace_root, item = resolve_task_workspace(root, store, item)
             current_paths = git_status_paths(workspace_root)
             current_hashes = hash_dirty_paths(workspace_root, current_paths)
             if (current_paths != item.get("after_paths", [])

@@ -1093,7 +1093,7 @@ class ResumeChangesRequiredTests(DispatcherFixture):
 
         original_resolve = orchestrator.resolve_task_workspace
 
-        def reloading_resolve(root, store, current):
+        def reloading_resolve(root, store, current, allow_head_drift=False):
             _, resolved = original_resolve(root, store, current)
             # Simulate the store reload that happens for an isolated worktree.
             return root, store.load(item["id"])
@@ -1145,7 +1145,7 @@ class ResumeChangesRequiredTests(DispatcherFixture):
 
         original_resolve = orchestrator.resolve_task_workspace
 
-        def reloading_resolve(root, store, current):
+        def reloading_resolve(root, store, current, allow_head_drift=False):
             _, resolved = original_resolve(root, store, current)
             # Simulate the store reload that happens for an isolated worktree.
             return root, store.load(item["id"])
@@ -1308,6 +1308,81 @@ class ResumeChangesRequiredTests(DispatcherFixture):
                 orchestrator2.retry_task(args2)
             resume2.assert_not_called()
         self.assertEqual(store2.load(args2.id)["status"], "changes_required")
+
+
+class IsolateCommittedRepairTests(DispatcherFixture):
+    """#279: retry/resume after an owner-committed fix must work in an isolated
+    worktree (HEAD drift) while still refusing out-of-scope commits."""
+
+    def _git_in(self, cwd, *args):
+        return subprocess.run(["git", "-C", str(cwd), *args],
+                              capture_output=True, text=True, timeout=20, check=True)
+
+    def _make_isolated_worktree(self, item, commit_files):
+        baseline = self._git("rev-parse", "HEAD").stdout.strip()
+        item["baseline_commit"] = baseline
+        self.store.save(item)
+        wt = self.root.parent / (self.root.name + "-wt-" + item["id"][:8])
+        self._git("worktree", "add", "-b", f"ai-team/task-{item['id']}", str(wt), baseline)
+        for rel, content in commit_files.items():
+            target = wt / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        self._git_in(wt, "add", "-A")
+        self._git_in(wt, "-c", "user.email=ai-team@test", "-c", "user.name=ai-team",
+                     "commit", "-m", "owner repair")
+        item["worktree"] = {
+            "schema_version": 1, "state": "needs_review", "issue": "head_mismatch",
+            "task_id": item["id"], "project_root": str(self.root),
+            "path": str(wt), "branch": f"ai-team/task-{item['id']}",
+            "base_commit": baseline, "updated_at": "2026-12-30T00:00:00+00:00",
+        }
+        self.store.save(item)
+        return wt
+
+    def test_resolve_allows_scoped_head_drift_for_manual_retry(self):
+        orchestrator = load_orchestrator()
+        item = self.create_task("changes_required", isolate=True, allowed_paths=["file.txt"],
+                                baseline_paths=[], baseline_hashes={},
+                                after_paths=[], after_hashes={})
+        wt = self._make_isolated_worktree(item, {"file.txt": "owner fix\n"})
+        resolved, latest = orchestrator.resolve_task_workspace(
+            self.root, self.store, item, allow_head_drift=True)
+        self.assertEqual(resolved, wt, "разрешённый коммит в worktree не должен блокировать retry")
+        self.assertEqual(latest["status"], "changes_required")
+        with self.assertRaises(RuntimeError):
+            # Strict resolution (non-manual stages) must still refuse the drift.
+            orchestrator.resolve_task_workspace(self.root, self.store, item)
+
+    def test_resolve_refuses_out_of_scope_head_drift(self):
+        orchestrator = load_orchestrator()
+        item = self.create_task("changes_required", isolate=True, allowed_paths=["file.txt"],
+                                baseline_paths=[], baseline_hashes={},
+                                after_paths=[], after_hashes={})
+        self._make_isolated_worktree(item, {"other.txt": "oops\n"})
+        with self.assertRaises(RuntimeError):
+            orchestrator.resolve_task_workspace(
+                self.root, self.store, item, allow_head_drift=True)
+
+    def test_manual_repair_round_refuses_out_of_scope_later_commit(self):
+        orchestrator = load_orchestrator()
+        item = self.create_task("changes_required", isolate=True, allowed_paths=["file.txt"],
+                                baseline_paths=[], baseline_hashes={},
+                                after_paths=[], after_hashes={})
+        wt = self._make_isolated_worktree(item, {"file.txt": "fix\n"})
+        item["manual_repair_round"] = {
+            "base": item["baseline_commit"],
+            "head": orchestrator.git_head_commit(wt),
+        }
+        self.store.save(item)
+        self.assertTrue(orchestrator.manual_repair_round_allowed(item, wt))
+        # A second, out-of-scope commit breaks the whole round.
+        (wt / "other.txt").write_text("oops\n", encoding="utf-8")
+        self._git_in(wt, "add", "-A")
+        self._git_in(wt, "-c", "user.email=ai-team@test", "-c", "user.name=ai-team",
+                     "commit", "-m", "out of scope")
+        self.store.save(item)
+        self.assertFalse(orchestrator.manual_repair_round_allowed(item, wt))
 
 
 class TaskPauseNotificationTests(DispatcherFixture):
