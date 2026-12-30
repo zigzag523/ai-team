@@ -69,6 +69,16 @@ class RuntimeMonitorTests(unittest.TestCase):
         self.assertNotIn("sk-12345678901234567890", raw)
         self.assertIn("[секрет скрыт]", raw)
 
+    def test_event_payload_redacts_bare_telegram_bot_token(self) -> None:
+        # P0: the canonical detector must also cover a bare Telegram bot token
+        # in persisted runtime events (not only key-shaped text).
+        journal = EventStore(self.directory)
+        token = "123456789:AA" + "b" * 34  # synthetic, not a real token
+        journal.emit("task.failed", payload={"detail": f"job state {token}"})
+        raw = (self.directory / "events.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn(token, raw)
+        self.assertIn("[секрет скрыт]", raw)
+
     def test_control_channel_is_atomic_validated_and_persistent(self) -> None:
         monitor = RuntimeMonitor(self.directory)
         saved = monitor.update_control(enabled=False, paused=True, workers=3, notifications=False)

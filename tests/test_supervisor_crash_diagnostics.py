@@ -63,6 +63,7 @@ class CrashingLauncher(sup_mod.Launcher):
 
 
 class TestCrashDiagnostics(unittest.TestCase):
+    # Canary token: the test must fail if redaction ever stops masking it.
     MESSAGE = "RuntimeError: Не найден файл настроек telegram-controller.json token=ghp_supersecret1234567890"
 
     def test_crash_records_redacted_child_error_line(self):
@@ -96,8 +97,10 @@ class TestCrashDiagnostics(unittest.TestCase):
                 self.assertEqual(record["restart_count"], 1)
                 self.assertIn("кодом 2", record["last_exit_reason"])
                 self.assertIn("RuntimeError: Не найден файл настроек", record["last_error"])
-                self.assertNotIn("ghp_supersecret", record["last_error"],
-                                 "crash diagnostics must not leak secrets from component logs")
+                self.assertNotIn("ghp_su", record["last_error"],
+                                 "crash diagnostics must not leak the secret token")
+                self.assertIn("[скрыто]", record["last_error"],
+                              "redaction marker must be present")
 
                 status = sup.collect_autonomy_status(root)
                 report = sup_mod.format_autonomy_report(status)
@@ -105,7 +108,8 @@ class TestCrashDiagnostics(unittest.TestCase):
                 self.assertIn("причина:", report)
                 self.assertIn("RuntimeError: Не найден файл настроек", report)
                 self.assertIn("scripts/ai-team-service logs telegram", report)
-                self.assertNotIn("ghp_supersecret", report)
+                self.assertNotIn("ghp_su", report)
+                self.assertIn("[скрыто]", report)
 
     def test_report_explains_dead_running_component_and_intervention_reason(self):
         status = {

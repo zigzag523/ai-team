@@ -481,6 +481,20 @@ class TestTelegramTaskBrowser(unittest.TestCase):
         self.assertIn("created → planning", text)
         self.assertIn("Циклы исправления: 1", text)
 
+    def test_task_detail_redacts_secret_like_error_and_reports(self):
+        store = MODULE.TaskStore(self.root)
+        item = store.create("Demo", "Test safe request", [])
+        item["status"] = "execution_failed"
+        item["error"] = "Provider failed: OPENROUTER_API_KEY=***" + "K" * 32
+        item["execution_report"] = "Used sk-" + "A" * 24
+        store.save(item)
+        controller = MODULE.Controller(self.root, FakeAPI(), owner_id=12345)
+        controller._show_task(12345, None, item["id"])
+        text = controller.api.messages[-1][1]
+        self.assertNotIn("K" * 32, text)
+        self.assertNotIn("A" * 24, text)
+        self.assertIn("Последняя ошибка", text)
+
     def test_cancel_marks_safe_task_cancelled(self):
         store = MODULE.TaskStore(self.root)
         item = store.create("Demo", "Test cancellation", [])
@@ -1502,6 +1516,86 @@ class TestRepositoryUI(unittest.TestCase):
         for prefix in ("repos:select:", "repos:state:", "repos:prs:",
                        "repos:disable:", "repos:restart:"):
             self.assertLessEqual(len(prefix + record["id"]), 64)
+
+
+class TestCreatePlanSecretRedaction(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        self.old_config = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_STATE_HOME"] = str(Path(self.temp.name) / "state")
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.temp.name) / "config")
+        self.root = Path(self.temp.name) / "project"
+        self.root.mkdir()
+        self.api = FakeAPI()
+        self.ctrl = MODULE.Controller(self.root, self.api, 123)
+
+    def tearDown(self):
+        if self.old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state
+        if self.old_config is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self.old_config
+        self.temp.cleanup()
+
+    def test_redact_cli_output_masks_secret_and_keeps_benign(self):
+        self.assertEqual(MODULE._redact_cli_output("ok step 1", 100), "ok step 1")
+        secret = "sk-live-abcdefghijklmnopqrstuvwxyz123456"
+        masked = MODULE._redact_cli_output("token=" + secret, 200)
+        self.assertNotIn(secret, masked)
+        self.assertNotEqual(masked, "token=" + secret)
+
+    def test_create_plan_failure_redacts_secret_in_cli_output(self):
+        secret = "sk-live-abcdefghijklmnopqrstuvwxyz123456"
+
+        def fake_run_cli(*args, **kwargs):
+            return 1, f"⚠️ Router error: OPENROUTER_API_KEY={secret} (request failed)"
+
+        with unittest.mock.patch.object(MODULE, "_run_cli", side_effect=fake_run_cli):
+            self.ctrl._create_plan_sync(123, "тест задача")
+        sent = _sent_text(self.api.messages)
+        self.assertNotIn(secret, sent)
+        self.assertIn("Планирование остановлено", sent)
+
+    def test_create_plan_success_redacts_secret_in_plan_output(self):
+        secret = "sk-live-abcdefghijklmnopqrstuvwxyz123456"
+        existing = {"id": "old"}
+        new_task = {"id": "new1", "title": "T", "status": "planned"}
+        calls = {"n": 0}
+
+        def fake_list_tasks(root):
+            calls["n"] += 1
+            return [existing] if calls["n"] == 1 else [existing, new_task]
+
+        def fake_run_cli(*args, **kwargs):
+            return 0, f"План: шаг 1\nOPENROUTER_API_KEY={secret}"
+
+        with unittest.mock.patch.object(MODULE, "_run_cli", side_effect=fake_run_cli), \
+                unittest.mock.patch.object(MODULE, "list_tasks", side_effect=fake_list_tasks):
+            self.ctrl._create_plan_sync(123, "тест задача")
+        sent = _sent_text(self.api.messages)
+        self.assertNotIn(secret, sent)
+        self.assertIn("Планирование завершено", sent)
+        self.assertIn("ID: new1", sent)
+
+    def test_perform_sync_redacts_secret_in_cli_output(self):
+        secret = "ghp_" + "c" * 36
+
+        def fake_run_cli(*args, **kwargs):
+            return 2, f"error: token {secret} rejected"
+
+        with unittest.mock.patch.object(MODULE, "_run_cli", side_effect=fake_run_cli):
+            self.ctrl._perform_sync(123, None, "Тест")
+        sent = _sent_text(self.api.messages)
+        self.assertNotIn(secret, sent)
+        self.assertIn("кодом 2", sent)
+
+
+def _sent_text(messages):
+    return "\n".join(item[1] if isinstance(item, tuple) else item for item in messages)
 
 
 def ai_team_telegram_module_subprocess():
