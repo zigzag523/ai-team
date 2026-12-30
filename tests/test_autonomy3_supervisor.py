@@ -6,6 +6,8 @@ crash/hang/duplicate paths.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import signal
@@ -547,6 +549,69 @@ class SupervisorReportingTests(SupervisorFixture):
         self.assertEqual(sup_mod.cmd_status(args), 1)
 
 
+class SupervisorCheckCommandTests(unittest.TestCase):
+    """Documented `check-supervisor` / `check-dispatcher` / `recover` must work."""
+
+    @staticmethod
+    def _args(root: Path, command: str):
+        return sup_mod.build_parser().parse_args(["--root", str(root), command])
+
+    def test_parser_exposes_documented_commands(self):
+        parser = sup_mod.build_parser()
+        for command in ("check-supervisor", "check-dispatcher", "recover"):
+            args = parser.parse_args(["--root", "/tmp/project", command])
+            self.assertTrue(callable(args.func), command)
+
+    def test_check_supervisor_delegates_to_doctor(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "project"
+            root.mkdir()
+            args = self._args(root, "check-supervisor")
+            with patch.object(sup_mod, "cmd_doctor", return_value=0) as doctor:
+                self.assertEqual(sup_mod.cmd_check_supervisor(args), 0)
+            doctor.assert_called_once_with(args)
+
+    def test_check_dispatcher_delegates_to_dispatcher_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "project"
+            root.mkdir()
+            args = self._args(root, "check-dispatcher")
+            with patch("ai_team.dispatcher._cmd_check", return_value=0) as check:
+                self.assertEqual(sup_mod.cmd_check_dispatcher(args), 0)
+            check.assert_called_once_with(args)
+
+    def test_recover_marks_lock_free_task_interrupted(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "project"
+            root.mkdir()
+            subprocess.run(["git", "-C", str(root), "init"], check=True,
+                           capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(root), "-c", "user.email=ai-team@test",
+                 "-c", "user.name=ai-team", "commit", "--allow-empty", "-m", "base"],
+                check=True, capture_output=True,
+            )
+            from ai_team.task_store import TaskStore
+
+            env = {
+                "XDG_STATE_HOME": str(Path(td) / "state"),
+                "XDG_CONFIG_HOME": str(Path(td) / "config"),
+            }
+            args = self._args(root, "recover")
+            with patch.dict(os.environ, env, clear=False):
+                store = TaskStore(root)
+                item = store.create("Recover me", "Do the thing", [])
+                item_id = item["id"]
+                self.assertEqual(store.load(item_id)["status"], "created")
+                code = sup_mod.cmd_recover(args)
+                self.assertEqual(code, 0)
+                recovered = store.load(item_id)
+            self.assertEqual(recovered["status"], "interrupted")
+            self.assertEqual(recovered["interrupted_stage"], "plan")
+            self.assertEqual(recovered["worker_recovery"]["reason"],
+                             "task_lock_free_owner_dead")
+
+
 class FailingStartLauncher(sup_mod.Launcher):
     """start() всегда падает — компонент запустить невозможно."""
 
@@ -627,6 +692,66 @@ class SupervisorStartFailureTests(SupervisorFixture):
         self.assertGreaterEqual(record["restart_count"], 3)
         events = [e for e, _ in self.sender.records]
         self.assertIn("retry_budget_exhausted", events)
+
+
+class StoppedDesiredLabelTests(unittest.TestCase):
+    def test_status_report_uses_full_word_for_stopped_desired(self):
+        status = {
+            "desired": "stopped",
+            "supervisor": {"alive": False, "pid": None},
+            "components": {},
+            "tasks": {"queue": 0, "running": 0, "paused": 0, "attention": 0},
+            "active_processes": 0,
+            "intervention_required": False,
+        }
+        with patch("ai_team.router_diagnostics.provider_status_snapshot", return_value=[]):
+            report = sup_mod.format_autonomy_report(status)
+        self.assertIn("Желаемое состояние: остановлен", report)
+        self.assertNotIn("Желаемое состояние: останов\n", report)
+
+
+class TestRecoverGitWorkTreeGuard(unittest.TestCase):
+    """`recover` must reject a non-Git project with a message naming the root.
+
+    Historical defect (2026-12-29): `scripts/ai-team-service recover --root <non-git>`
+    delegated to the orchestrator, whose error was
+    "Текущий каталог не находится внутри Git-репозитория" although the
+    offending path was the project root, not the caller's cwd.
+    """
+
+    def _run_recover(self, root: Path) -> tuple[int, str, str]:
+        args = sup_mod.build_parser().parse_args(["--root", str(root), "recover"])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = sup_mod.cmd_recover(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_is_git_work_tree_true_inside_repo_and_subdir(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "proj"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True,
+                           capture_output=True)
+            self.assertTrue(sup_mod._is_git_work_tree(root))
+            nested = root / "a" / "b"
+            nested.mkdir(parents=True)
+            self.assertTrue(sup_mod._is_git_work_tree(nested))
+
+    def test_is_git_work_tree_false_outside_repo(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertFalse(sup_mod._is_git_work_tree(Path(td)))
+
+    def test_recover_on_non_git_root_exits_2_with_clear_message(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "proj"
+            root.mkdir()
+            with patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+                code, out, err = self._run_recover(root)
+        self.assertEqual(code, 2)
+        self.assertIn(str(root), err)
+        self.assertIn("Git", err)
+        self.assertNotIn("Текущий каталог", err)
+        self.assertEqual(out, "")
 
 
 if __name__ == "__main__":

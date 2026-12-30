@@ -132,7 +132,7 @@ class QualityEngineTestCase(unittest.TestCase):
             return text, "gemini/gemini-3.5-flash-lite"
         return fake
 
-    def _planned_task(self, *, auto_pipeline=True):
+    def _planned_task(self, *, auto_pipeline=True, isolate=True):
         # Trusted baseline commit: isolated worktrees branch from it.
         # Ignore check artifacts (pytest cache) so Tester runs never look
         # like unexpected worktree changes (mirrors the real repo .gitignore).
@@ -149,7 +149,7 @@ class QualityEngineTestCase(unittest.TestCase):
         item = self.store.create(
             "Quality task", "Create a local module with VALUE = 2.",
             baseline, team.hash_dirty_paths(self.root, baseline),
-            auto_pipeline=auto_pipeline, isolate=True,
+            auto_pipeline=auto_pipeline, isolate=isolate,
             baseline_commit=team.git_head_commit(self.root),
         )
         item["status"] = "planned"
@@ -231,6 +231,49 @@ class TesterReviewerPipelineTests(QualityEngineTestCase):
                           if "независимое read-only ревью" in t]
         self.assertTrue(reviewer_tasks)
         self.assertTrue(any("ТЕСТЕР: " in t for t in reviewer_tasks))
+
+    # ── E2: same bounded repair cycle in a NON-isolated worktree ──────────
+    # Regression: after the first execution the worktree legitimately differs
+    # from the creation baseline; the repair cycle must not treat that as
+    # external drift and get stuck in "planned" (validate_plan_baseline).
+    def test_repair_cycle_non_isolated_worktree_not_blocked(self):
+        item = self._planned_task(isolate=False)
+        tester_script = [
+            ("", [{"id": "c1", "name": "run_check",
+                   "arguments": {"check": "pytest"}}]),
+            (TESTER_FAIL_REPORT, []),
+            (TESTER_PASS_REPORT, []),
+        ]
+        fake_ex, _ = self._fake_ex(
+            tester_script=tester_script,
+            reviewer_script=[(REVIEW_APPROVE, [])],
+        )
+        codex = self._codex_fake(["VALUE = 2\n", "VALUE = 2\n# fixed\n"])
+        self._execute_first(item["id"], codex=codex)
+        with patch.object(team, "_router_generate_ex", side_effect=fake_ex), \
+             patch.object(team, "run_codex", side_effect=codex), \
+             patch.object(team, "read_codex_usage",
+                          return_value=self._safe_usage()):
+            rc = team.continue_auto_pipeline(self.root, item["id"], "codex", 10)
+        self.assertEqual(rc, 0)
+        final = self.store.load(item["id"])
+        self.assertTrue(final.get("auto_pipeline_complete"))
+        self.assertEqual(final["status"], "reviewed")
+        self.assertEqual(final["tester_status"], "pass")
+        self.assertEqual(final["repair_cycles"], 1)
+
+    def test_non_isolated_external_edit_still_blocks_repair(self):
+        # The repair baseline must still detect a genuine post-execution user
+        # edit; otherwise switching the drift baseline to after_paths would
+        # weaken the guard instead of just moving it forward.
+        item = self._planned_task(isolate=False)
+        codex = self._codex_fake(["VALUE = 2\n"])
+        self._execute_first(item["id"], codex=codex)
+        # External edit after the last execution (not the agent's own change).
+        (self.root / "new_feature.py").write_text("VALUE = 999\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError) as ctx:
+            team.validate_plan_baseline(self.store.load(item["id"]), self.root)
+        self.assertIn("new_feature.py", str(ctx.exception))
 
     # ── E: Reviewer actually uses diff/read tools (real code, not report) ──
     def test_reviewer_tool_loop_reads_actual_diff(self):
@@ -496,6 +539,75 @@ class TesterSnapshotTests(QualityEngineTestCase):
         review_prompt = team.build_review_prompt(item, ["a.py"])
         self.assertIn("РЕЗУЛЬТАТЫ НЕЗАВИСИМОГО ТЕСТЕРА", review_prompt)
         self.assertIn("ТЕСТЕР: fail", review_prompt)
+
+
+class TesterRedactionTests(QualityEngineTestCase):
+    """#251b: Tester text is model output; secrets in it must not reach the task JSON."""
+
+    def _attach(self, item, report, reason="", findings=None, checks=None):
+        team.attach_tester_results(item, {
+            "status": "pass", "report": report, "reason": reason,
+            "checks": checks or [], "findings": findings or [],
+            "files": [], "snapshot": {}, "iterations": 1, "tools_used": [],
+        })
+        self.store.save(item)
+        return self.store.load(item["id"])
+
+    def test_tester_report_secret_redacted_before_persist(self):
+        baseline = team.git_status_paths(self.root)
+        item = self.store.create("Secret tester", "Check redaction.", baseline)
+        item["status"] = "executed"
+        secret = "sk-live-" + "a" * 24
+        report = (
+            "Проверил изменения.\n"
+            "TESTER_VERDICT: PASS\n"
+            "CHECK: pytest -> PASS\n"
+            f"NOTE: в конфиге был виден ключ {secret}\n"
+        )
+        stored = self._attach(item, report)
+        self.assertEqual(stored["tester_status"], "pass")
+        self.assertNotIn(secret, stored["tester_report"])
+        self.assertIn("[redacted]", stored["tester_report"])
+        self.assertIn("TESTER_VERDICT: PASS", stored["tester_report"])
+
+    def test_tester_reason_and_findings_secrets_redacted(self):
+        baseline = team.git_status_paths(self.root)
+        item = self.store.create("Secret tester findings", "Check redaction.", baseline)
+        item["status"] = "executed"
+        secret = "ghp_" + "b" * 28
+        stored = self._attach(
+            item,
+            "TESTER_VERDICT: FAIL\nCHECK: pytest -> FAIL\n",
+            reason=f"router error with key {secret}",
+            findings=[{"file": "a.txt", "error": f"token {secret}", "expected": "ok"}],
+            checks=[{"name": f"pytest {secret}", "result": "FAIL"}],
+        )
+        blob = json.dumps(stored, ensure_ascii=False)
+        self.assertNotIn(secret, blob)
+        self.assertIn("[redacted]", stored["tester_reason"])
+        self.assertIn("[redacted]", stored["tester_findings"][0]["error"])
+        self.assertIn("[redacted]", stored["tester_checks"][0]["name"])
+
+    def test_clean_tester_report_preserved_byte_for_byte(self):
+        baseline = team.git_status_paths(self.root)
+        item = self.store.create("Clean tester", "Check clean.", baseline)
+        item["status"] = "executed"
+        report = "TESTER_VERDICT: PASS\nCHECK: pytest -> PASS\nВсё ок.\n"
+        stored = self._attach(item, report)
+        self.assertEqual(stored["tester_report"], report)
+
+    def test_tester_report_json_container_redacted(self):
+        baseline = team.git_status_paths(self.root)
+        item = self.store.create("JSON tester", "Check json redaction.", baseline)
+        item["status"] = "executed"
+        secret = "super " + "." * 3 + "alue"
+        report = (
+            "TESTER_VERDICT: PASS\n"
+            f'CONFIG: {{"api_key": "{secret}"}}\n'
+        )
+        stored = self._attach(item, report)
+        self.assertNotIn(secret, stored["tester_report"])
+        self.assertRegex(stored["tester_report"], r"(?i)\[redact(?:ed|ED)\]")
 
 
 class ProjectMemoryPromptTests(unittest.TestCase):

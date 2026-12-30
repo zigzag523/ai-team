@@ -563,6 +563,59 @@ class OrchestratorTests(unittest.TestCase):
                 self.assertEqual(team.resume_task(args), 0)
             self.assertEqual(store.load(item["id"])["status"], "executed")
 
+    def test_executor_signal_crash_mid_execute_keeps_partial_work_and_retry_completes(self):
+        # Regression: the executor is SIGKILLed after it already wrote part of the
+        # work (not a quota/router pause, not a timeout). The task must be
+        # execution_failed with the partial files preserved and a snapshot that
+        # still matches the tree, so an explicit retry can complete it once and
+        # never duplicate the work.
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "tests@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "AI Team Tests"], check=True)
+            (root / "README.md").write_text("planning baseline\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "planning baseline"], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Crash mid execute", "Add multiply", [], {})
+            item["status"] = "planned"
+            item["allowed_paths"] = ["app.py"]
+            item["plan"] = "3. Разрешённые к изменению файлы\n- `app.py`\n4. Этапы\n- Implement"
+            store.save(item)
+            partial = root / "app.py"
+
+            def killed(*args, **kwargs):
+                # The executor writes part of the work and then dies from a signal
+                # (code -9), which run_codex reports as RuntimeError — exactly the
+                # production path for an external SIGKILL/OOM during execution.
+                partial.write_text("def multiply(a: int, b: int) -> int:\n    return a * b\n", encoding="utf-8")
+                raise RuntimeError("Codex завершился с кодом -9; подробности оставлены в локальном терминале.")
+
+            args = SimpleNamespace(root=str(root), id=item["id"], codex_bin="unused", timeout=10)
+            with patch.object(team, "run_codex", side_effect=killed):
+                with self.assertRaises(RuntimeError):
+                    team.execute_task(args)
+            failed = store.load(item["id"])
+            self.assertEqual(failed["status"], "execution_failed")
+            self.assertEqual(failed.get("pause_stage"), "")
+            self.assertEqual(partial.read_text(encoding="utf-8"),
+                             "def multiply(a: int, b: int) -> int:\n    return a * b\n")
+            # The crash snapshot must match the tree on disk, otherwise a retry
+            # would refuse to run (or would run against a stale base).
+            self.assertEqual(failed["after_paths"], team.git_status_paths(root))
+            self.assertEqual(failed["after_hashes"], team.hash_dirty_paths(root, failed["after_paths"]))
+
+            def complete(*args, **kwargs):
+                return "implementation complete"
+
+            with patch.object(team, "run_codex", side_effect=complete):
+                self.assertEqual(team.retry_task(args), 0)
+            final = store.load(item["id"])
+            self.assertEqual(final["status"], "executed")
+            self.assertEqual(partial.read_text(encoding="utf-8").count("def multiply"), 1)
+
     def test_resume_rejects_git_head_advance_after_quota_pause(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
             root = Path(td) / "repo"
@@ -1652,6 +1705,34 @@ class FreePlannerFallbackTests(unittest.TestCase):
             selected = [c.kwargs["config"]["roles"]["planner"][0] for c in factory.call_args_list]
             self.assertEqual(selected, routes[1:])
 
+    def test_orchestrator_falls_back_on_local_rate_limit(self):
+        # A local TPM/RPM refusal is a typed 429 (what llm_router raises for a
+        # single non-planner route after the fix); the orchestrator must try
+        # the next approved free route instead of pausing the task.
+        import llm_router as router
+        from ai_team.router_errors import RouterRateLimitError
+        routes = [
+            {"provider": "tools", "model": "first"},
+            {"provider": "tools", "model": "second"},
+        ]
+        cfg = router.default_config()
+        cfg["roles"]["reviewer"] = routes
+        cfg["limits"]["max_fallbacks"] = 2
+        failure = RouterRateLimitError("tools", status=429, model="first")
+        result = SimpleNamespace(text="ok", provider="tools", model="second",
+                                attempts=1, total_tokens=5)
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}), \
+                patch.object(router, "load_config", return_value=cfg), \
+                patch("ai_team.router_policy.approved_routes_for_role", return_value=routes), \
+                patch("ai_team.router_policy._is_confirmed_free", return_value=True), \
+                patch.object(router, "ModelRouter") as factory:
+            factory.return_value.generate.side_effect = [failure, result]
+            text, *_ = team._router_generate_ex(Path(td), "reviewer", "request", "", 4000)
+            self.assertEqual(text, "ok")
+            self.assertEqual(factory.call_count, 2)
+            selected = [c.kwargs["config"]["roles"]["reviewer"][0] for c in factory.call_args_list]
+            self.assertEqual(selected, routes)
+
     def test_corrupt_history_visible_in_diagnose(self):
         import llm_router as router
         from ai_team.router_diagnostics import diagnostics_path
@@ -1662,6 +1743,591 @@ class FreePlannerFallbackTests(unittest.TestCase):
             output = router.render_diagnostics(router.default_config(), keys={}, policy={})
             self.assertIn("повреждён", output)
             self.assertNotIn("private malformed data", output)
+
+
+class LocalRateLimitFallbackTests(unittest.TestCase):
+    """#50l: a local per-model TPM/RPM pre-send refusal on one free route must
+    fall back to the next approved free route. The router itself does this; the
+    orchestrator's single-route loop used to treat the wrapped error as
+    terminal and pause instead. Single-route behaviour must still pause."""
+
+    _REFUSAL = (
+        "Все маршруты исчерпаны до отправки: mockone/model-b: "
+        "mockone/model-b достиг локального лимита 20 токенов в минуту."
+    )
+
+    def _run(self, routes, side_effect):
+        import llm_router as router
+        cfg = router.default_config()
+        cfg["roles"]["reviewer"] = routes
+        cfg["limits"]["max_fallbacks"] = 2
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": td}), \
+                patch.object(router, "load_config", return_value=cfg), \
+                patch("ai_team.router_policy.approved_routes_for_role", return_value=routes), \
+                patch("ai_team.router_policy._is_confirmed_free", return_value=True), \
+                patch.object(router, "ModelRouter") as factory:
+            factory.return_value.generate.side_effect = side_effect
+            text, *_ = team._router_generate_ex(Path(td), "reviewer", "request", "", 900)
+            selected = [c.kwargs["config"]["roles"]["reviewer"][0]["model"]
+                        for c in factory.call_args_list]
+            return text, selected
+
+    def test_falls_back_to_next_free_route_on_local_tpm_refusal(self):
+        routes = [
+            {"provider": "mockone", "model": "model-b"},
+            {"provider": "mockone", "model": "model-a"},
+        ]
+        refusal = RuntimeError(self._REFUSAL)
+        result = SimpleNamespace(text="ok", provider="mockone", model="model-a",
+                                 attempts=1, total_tokens=5)
+        text, selected = self._run(routes, [refusal, result])
+        self.assertEqual(text, "ok")
+        self.assertEqual(selected, ["model-b", "model-a"])
+
+    def test_single_local_tpm_route_still_pauses(self):
+        routes = [{"provider": "mockone", "model": "model-b"}]
+        refusal = RuntimeError(self._REFUSAL)
+        # No second route: the refusal must surface as a pause/raise, never a
+        # silent success on the TPM-limited route.
+        with self.assertRaises(Exception) as ctx:
+            self._run(routes, [refusal])
+        self.assertIn("model-b", str(ctx.exception))
+
+
+class TesterRouteFallbackTests(unittest.TestCase):
+    """#269: an unusable Tester report is a route-level failure, not a task one.
+
+    The stage must move to the next approved free tool-capable route before the
+    review turns it into repair cycles. Single-route and unavailable/unroutable
+    cases keep the exact previous behavior (no retry, no downgrade).
+    """
+
+    def _item(self):
+        return {
+            "id": "tester-fallback-1",
+            "request": "Add multiply",
+            "execution_report": "done",
+            "new_or_changed_paths": ["app.py"],
+        }
+
+    def _make_outcome(self, text):
+        return {"status": "final", "text": text, "iterations": 1,
+                "tools_used": [], "tokens": 10, "reason": "", "error": None}
+
+    def _repo(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "repo"
+        root.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=str(root), check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"],
+                       cwd=str(root), check=True)
+        (root / "app.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(root), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(root), check=True)
+        return root
+
+    def _patch_routes(self, routes, ready=True):
+        readiness = {"verdict": "READY",
+                     "models": [{"provider": r["provider"], "model": r["model"],
+                                 "ready": ready} for r in routes]}
+        return [
+            patch("ai_team.router_policy.approved_routes", return_value=routes),
+            patch("ai_team.route_readiness.capability_readiness",
+                  return_value=readiness),
+        ]
+
+    def test_retries_next_free_route_when_report_incomplete(self):
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "first"},
+                  {"provider": "mocktwo", "model": "second"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            if len(calls) == 1:
+                return self._make_outcome("Checks look fine, no verdict.")
+            return self._make_outcome("TESTER_VERDICT: PASS\nCHECK: pytest -> PASS\n")
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.run_tester_stage(root, self._item(), root)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0])
+        self.assertEqual(calls[1], routes[1])
+        self.assertEqual(result["status"], "pass")
+        self.assertEqual(result["checks"][0]["name"], "pytest")
+
+    def test_single_route_keeps_incomplete_result(self):
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "only"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            return self._make_outcome("No verdict here.")
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.run_tester_stage(root, self._item(), root)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["status"], "incomplete")
+
+    def test_unavailable_is_not_retried(self):
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "first"},
+                  {"provider": "mocktwo", "model": "second"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            return {"status": "unavailable", "reason": "no route", "text": "",
+                    "iterations": 0, "tools_used": [], "tokens": 0,
+                    "error": None}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.run_tester_stage(root, self._item(), root)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["status"], "unavailable")
+
+    def test_quota_pause_propagates_instead_of_tester_error(self):
+        # A quota/router pause in the tester tool loop must stop the task at the
+        # tester stage with a clean pause, not become a tester "error" that the
+        # pipeline carries into the reviewer (wrong pause stage, empty report).
+        root = self._repo()
+        routes = [{"provider": "mockone", "model": "only"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            # Reproduces the real tool-loop outcome: the reason carries the
+            # RouterPausedError text but the structured ``error`` field is None.
+            return {"status": "error", "text": "", "iterations": 1,
+                    "tools_used": [], "tokens": 0,
+                    "reason": "RouterPausedError: ROUTER_STOP:quota_exhausted:daily budget: limit reached",
+                    "error": None}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            with self.assertRaises(team.RouterPausedError):
+                team.run_tester_stage(root, self._item(), root)
+
+    def test_quota_pause_propagates_with_structured_error_and_router_stop(self):
+        # Companion shape: the structured error is a plain RuntimeError but the
+        # text carries the ROUTER_STOP: protocol — must still surface as a
+        # router pause, not a tester "error" carried into the reviewer.
+        root = self._repo()
+        routes = [{"provider": "mockone", "model": "only"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            return {"status": "error", "text": "", "iterations": 1,
+                    "tools_used": [], "tokens": 0,
+                    "reason": "RouterPausedError: ROUTER_STOP:quota_exhausted:daily budget: limit reached",
+                    "error": RuntimeError("RouterPausedError: ROUTER_STOP:quota_exhausted: limit reached")}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            with self.assertRaises(team.RouterPausedError):
+                team.run_tester_stage(root, self._item(), root)
+
+    def test_unrelated_tool_error_with_quota_word_stays_tester_error(self):
+        # False-positive guard: an ordinary tool/runtime error that merely
+        # mentions a quota word (no ROUTER_STOP: protocol, structured error
+        # present) must NOT become a router pause; it keeps the previous
+        # tester 'error' result.
+        root = self._repo()
+        routes = [{"provider": "mockone", "model": "only"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            return {"status": "error", "text": "", "iterations": 1,
+                    "tools_used": [], "tokens": 0,
+                    "reason": "ToolRuntimeError: quota_exhausted while running pip install",
+                    "error": RuntimeError("quota_exhausted while running pip install")}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.run_tester_stage(root, self._item(), root)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["report"], "")
+        self.assertIn("quota_exhausted", result["reason"])
+
+    def test_non_router_tool_error_stays_tester_error(self):
+        # Negative control: a non-router tool/runtime error keeps the previous
+        # tester "error" result (no fake pass, no re-raise of unrelated errors).
+        root = self._repo()
+        routes = [{"provider": "mockone", "model": "only"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            return {"status": "error", "text": "", "iterations": 1,
+                    "tools_used": [], "tokens": 0,
+                    "reason": "ToolRuntimeError: boom",
+                    "error": RuntimeError("boom")}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.run_tester_stage(root, self._item(), root)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["report"], "")
+
+    def test_non_router_tool_error_with_quota_token_stays_tester_error(self):
+        # v6 broadened the text-only pause markers to a bare "quota_exhausted";
+        # a non-router tool error that merely mentions that token must stay a
+        # Tester "error", not a spurious router_paused (which would re-pause on
+        # every resume).
+        root = self._repo()
+        routes = [{"provider": "mockone", "model": "only"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            return {"status": "error", "text": "", "iterations": 1,
+                    "tools_used": [], "tokens": 0,
+                    "reason": "ToolRuntimeError: upstream tool failed: quota_exhausted for account",
+                    "error": RuntimeError("quota_exhausted")}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.run_tester_stage(root, self._item(), root)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["report"], "")
+
+    def test_text_only_router_stop_still_propagates(self):
+        # Positive control: a real text-only router pause (no structured error)
+        # must still surface as RouterPausedError.
+        root = self._repo()
+        routes = [{"provider": "mockone", "model": "only"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            return {"status": "error", "text": "", "iterations": 1,
+                    "tools_used": [], "tokens": 0,
+                    "reason": "Router остановлен (RouterBudgetError): daily budget: limit reached; "
+                              "Codex fallback запрещён.",
+                    "error": None}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            with self.assertRaises(team.RouterPausedError):
+                team.run_tester_stage(root, self._item(), root)
+
+    def test_candidates_exclude_routes_without_tools_capability(self):
+        root = self._repo()
+        routes = [{"provider": "mockone", "model": "tools-ok"},
+                  {"provider": "mocktwo", "model": "text-only"}]
+        readiness = {"verdict": "READY",
+                     "models": [{"provider": "mockone", "model": "tools-ok",
+                                 "ready": True},
+                                {"provider": "mocktwo", "model": "text-only",
+                                 "ready": False}]}
+        with patch("ai_team.router_policy.approved_routes", return_value=routes), \
+                patch("ai_team.route_readiness.capability_readiness",
+                      return_value=readiness):
+            candidates = team._tester_route_candidates(root)
+        self.assertEqual([r["model"] for r in candidates], ["tools-ok"])
+
+
+class ReviewerRouteFallbackTests(unittest.TestCase):
+    """#271: an unusable Reviewer answer is a route-level failure, not a task one.
+
+    Without a single explicit verdict the review used to stop at
+    ``review_incomplete`` even when another approved free reviewer route was
+    available. The stage must move to the next approved free tool-capable
+    route before the pipeline declares the review incomplete. Single-route,
+    unavailable and provider-error cases keep the exact previous behavior.
+    """
+
+    def _item(self):
+        return {
+            "id": "reviewer-fallback-1",
+            "request": "Add multiply",
+            "execution_report": "done",
+            "new_or_changed_paths": ["app.py"],
+            "allowed_paths": ["app.py"],
+        }
+
+    def _repo(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "repo"
+        root.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=str(root), check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"],
+                       cwd=str(root), check=True)
+        (root / "app.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(root), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(root), check=True)
+        return root
+
+    def _patch_routes(self, routes, ready=True):
+        readiness = {"verdict": "READY",
+                     "models": [{"provider": r["provider"], "model": r["model"],
+                                 "ready": ready} for r in routes]}
+        return [
+            patch("ai_team.router_policy.approved_routes", return_value=routes),
+            patch("ai_team.route_readiness.capability_readiness",
+                  return_value=readiness),
+        ]
+
+    def _make_outcome(self, text, status="final"):
+        return {"status": status, "text": text, "identity": "mock",
+                "iterations": 1, "tools_used": [], "tokens": 10,
+                "reason": "", "error": None}
+
+    def test_retries_next_free_route_when_report_has_no_verdict(self):
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "first"},
+                  {"provider": "mocktwo", "model": "second"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            if len(calls) == 1:
+                return self._make_outcome("Reviewed the diff; it looks fine.")
+            return self._make_outcome("Вердикт: APPROVE\n\nПроверил diff: регрессий нет.\n")
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.router_review(root, self._item(), ["app.py"])
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0])
+        self.assertEqual(calls[1], routes[1])
+        self.assertIn("APPROVE", result)
+        self.assertNotIn("looks fine", result)
+
+    def test_single_route_keeps_incomplete_result(self):
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "only"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            return self._make_outcome("No verdict here.")
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.router_review(root, self._item(), ["app.py"])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("No verdict here.", result)
+
+    def test_unavailable_is_not_retried(self):
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "first"},
+                  {"provider": "mocktwo", "model": "second"}]
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            return {"status": "unavailable", "text": "", "identity": "",
+                    "iterations": 0, "tools_used": [], "tokens": 0,
+                    "reason": "no route", "error": None}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop), \
+                patch.object(team, "_router_generate",
+                             return_value=("Text-only verdict: APPROVE", "text-only")):
+            result = team.router_review(root, self._item(), ["app.py"])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("APPROVE", result)
+
+    def test_quota_pause_is_not_retried(self):
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "first"},
+                  {"provider": "mocktwo", "model": "second"}]
+        refusal = team.RouterPausedError(
+            "ROUTER_STOP:quota_exhausted:daily budget: Достигнут дневной "
+            "лимит запросов: 1; повыси дневной лимит или дождись сброса.")
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            return {"status": "error", "text": "", "identity": "",
+                    "iterations": 0, "tools_used": [], "tokens": 0,
+                    "reason": "quota", "error": refusal}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            with self.assertRaises(team.RouterPausedError):
+                team.router_review(root, self._item(), ["app.py"])
+        self.assertEqual(len(calls), 1)
+
+    def test_falls_back_when_default_route_refuses_before_send(self):
+        # A local TPM/RPM pre-send refusal on the default pinned route is a
+        # route-level failure (nothing was sent), not a stage pause: with
+        # another approved free route left, the review must move to it.
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "first"},
+                  {"provider": "mocktwo", "model": "second"}]
+        refusal = team.RouterPausedError(
+            "ROUTER_STOP:router_configuration:Все маршруты исчерпаны до отправки: "
+            "mockone/first: mockone/first достиг локального лимита 20 токенов в минуту.")
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            if len(calls) == 1:
+                return {"status": "error", "text": "", "identity": "",
+                        "iterations": 0, "tools_used": [], "tokens": 0,
+                        "reason": "pre-send refusal", "error": refusal}
+            return self._make_outcome("Вердикт: APPROVE\n\nПроверил diff: регрессий нет.\n")
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.router_review(root, self._item(), ["app.py"])
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0])
+        self.assertEqual(calls[1], routes[1])
+        self.assertIn("APPROVE", result)
+
+    def test_falls_back_past_a_second_refusing_route(self):
+        # A local pre-send refusal on a fallback route must not abort the
+        # review: the next approved free route is still used (3 routes).
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "first"},
+                  {"provider": "mocktwo", "model": "second"},
+                  {"provider": "mockthree", "model": "third"}]
+        refusal = team.RouterPausedError(
+            "ROUTER_STOP:router_configuration:Все маршруты исчерпаны до отправки: "
+            "mockone/first: mockone/first достиг локального лимита 20 токенов в минуту.")
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            if len(calls) <= 2:
+                return {"status": "error", "text": "", "identity": "",
+                        "iterations": 0, "tools_used": [], "tokens": 0,
+                        "reason": "pre-send refusal", "error": refusal}
+            return self._make_outcome("Вердикт: APPROVE\n\nПроверил diff: регрессий нет.\n")
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            result = team.router_review(root, self._item(), ["app.py"])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls, [None, routes[1], routes[2]])
+        self.assertIn("APPROVE", result)
+
+    def test_single_route_still_pauses_on_pre_send_refusal(self):
+        # Boundary guard: with one route the limit must not be bypassed — the
+        # task pauses. (Also covers removing the multi-pin condition.)
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "only"}]
+        refusal = team.RouterPausedError(
+            "ROUTER_STOP:router_configuration:Все маршруты исчерпаны до отправки: "
+            "mockone/only: mockone/only достиг локального лимита 20 токенов в минуту.")
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            return {"status": "error", "text": "", "identity": "",
+                    "iterations": 0, "tools_used": [], "tokens": 0,
+                    "reason": "pre-send refusal", "error": refusal}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            with self.assertRaises(team.RouterPausedError):
+                team.router_review(root, self._item(), ["app.py"])
+        self.assertEqual(len(calls), 1)
+
+    def test_last_refusing_route_with_more_pins_still_pauses(self):
+        # A refusal on the last pin of a multi-pin list still pauses: there
+        # is no next approved free route, so the limit is not bypassed.
+        root = self._repo()
+        calls = []
+        routes = [{"provider": "mockone", "model": "first"},
+                  {"provider": "mocktwo", "model": "second"}]
+        refusal = team.RouterPausedError(
+            "ROUTER_STOP:router_configuration:Все маршруты исчерпаны до отправки: "
+            "mockone/first: mockone/first достиг локального лимита 20 токенов в минуту.")
+
+        def fake_loop(_root, _item, **kwargs):
+            calls.append(kwargs.get("route_pin"))
+            return {"status": "error", "text": "", "identity": "",
+                    "iterations": 0, "tools_used": [], "tokens": 0,
+                    "reason": "pre-send refusal", "error": refusal}
+
+        patchers = self._patch_routes(routes)
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patchers])
+        with patch.object(team, "run_stage_tool_loop", side_effect=fake_loop):
+            with self.assertRaises(team.RouterPausedError):
+                team.router_review(root, self._item(), ["app.py"])
+        self.assertEqual(len(calls), 2)
+
+    def test_candidates_exclude_routes_without_tools_capability(self):
+        root = self._repo()
+        routes = [{"provider": "mockone", "model": "tools-ok"},
+                  {"provider": "mocktwo", "model": "text-only"}]
+        readiness = {"verdict": "READY",
+                     "models": [{"provider": "mockone", "model": "tools-ok",
+                                 "ready": True},
+                                {"provider": "mocktwo", "model": "text-only",
+                                 "ready": False}]}
+        with patch("ai_team.router_policy.approved_routes", return_value=routes), \
+                patch("ai_team.route_readiness.capability_readiness",
+                      return_value=readiness):
+            candidates = team._reviewer_route_candidates(root)
+        self.assertEqual([r["model"] for r in candidates], ["tools-ok"])
+
+    def test_fallbacks_include_tools_route_when_default_is_text_only(self):
+        root = self._repo()
+        routes = [{"provider": "mockone", "model": "text-only"},
+                  {"provider": "mocktwo", "model": "tools-ok"}]
+        readiness = {"verdict": "READY",
+                     "models": [{"provider": "mockone", "model": "text-only",
+                                 "ready": False},
+                                {"provider": "mocktwo", "model": "tools-ok",
+                                 "ready": True}]}
+        with patch("ai_team.router_policy.approved_routes", return_value=routes), \
+                patch("ai_team.route_readiness.capability_readiness",
+                      return_value=readiness):
+            fallbacks = team._reviewer_route_fallbacks(root)
+        self.assertEqual([r["model"] for r in fallbacks], ["tools-ok"])
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ ai_team.secret_scan.SECRET_PATTERNS.
 """
 from __future__ import annotations
 
+import json
 import unittest
 
 from ai_team.router_patch import _secret_like
@@ -15,6 +16,7 @@ from ai_team.secret_scan import (
     SECRET_PATTERNS,
     contains_secret_like_text,
     contains_secret_in_payload,
+    redact_json_text,
 )
 import ai_team.router_patch as router_patch_module
 
@@ -43,6 +45,44 @@ class UnifiedSecretPatternsTests(unittest.TestCase):
         self.assertTrue(contains_secret_like_text("AKIA1234567890ABCDEF"))  # не было в runtime_monitor
         self.assertTrue(contains_secret_like_text("xoxb-1234567890-abcdef1234567890-abcdef"))  # не было в router_patch
         self.assertTrue(contains_secret_like_text("PLAYEROK_TOKEN=abcdefghijklmnop"))  # сохранено из router_patch
+
+    def test_canonical_covers_bare_telegram_bot_token(self):
+        # P0: a bare Telegram bot token (no key name) must be caught by the
+        # canonical detector — runtime logs, supervisor scans and persistence
+        # rely on it; the report had a local duplicate pattern only (#276).
+        token = "123456789:AA" + "b" * 34  # synthetic, not a real token
+        self.assertTrue(contains_secret_like_text(token))
+        self.assertTrue(contains_secret_in_payload(token))
+        self.assertTrue(
+            contains_secret_in_payload({"note": "job state", "value": token})
+        )
+        self.assertTrue(contains_secret_in_payload([token]))
+        self.assertTrue(
+            contains_secret_in_payload({"meta": {"trace": token}})
+        )
+
+    def test_canonical_telegram_pattern_keeps_plain_numbers(self):
+        # No false positives on timestamps/version strings with a colon.
+        self.assertFalse(contains_secret_like_text("commit 1:20240101T000000Z"))
+        self.assertFalse(contains_secret_like_text("version 2024:0101"))
+
+    def test_canonical_covers_bare_gitlab_stripe_and_jwt(self):
+        # Same rationale as the bare Telegram token (#276): provider credentials
+        # with no key name must be caught by the canonical detector used by
+        # runtime logs, supervisor scans and persistence (#251 follow-up).
+        tokens = (
+            "glpat-" + "a" * 20,  # GitLab personal access token
+            "sk_live_" + "a" * 24,  # Stripe live secret key
+            "eyJhbGciOiJIUzI1NiJ9." + "a" * 40 + "." + "b" * 40,  # JWT
+        )
+        for token in tokens:
+            self.assertTrue(contains_secret_like_text(token), token)
+            self.assertTrue(contains_secret_in_payload(token))
+            hidden = redact({"note": "job state", "value": token})
+            self.assertNotIn(token, json.dumps(hidden, ensure_ascii=False))
+            self.assertNotIn(
+                token, redact_json_text(json.dumps({"note": token}))
+            )
 
     def test_redact_hides_value_secrets_in_event_payloads(self):
         hidden = redact({"error": "key=AKIA1234567890ABCDEF and Bearer abcdefghijklmnopqrstuv"})

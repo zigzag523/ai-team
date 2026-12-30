@@ -410,10 +410,11 @@ class SmartModelManager:
         self.event_bus = event_bus
         self.enable_quota = enable_quota
         # Optional owner-policy gate applied to every free-class candidate,
-        # independent of the injected runner. A guard raises to block; the
-        # adapter injects its Router Policy allow-list check here so that even
-        # a manager driven directly with a custom runner cannot execute an
-        # un-allow-listed free route.
+        # independent of the injected runner. A guard raises to block.
+        # The hook is optional and NOT wired by default: callers that need the
+        # allow-list check must pass it explicitly. The router adapter enforces
+        # its own policy separately (see _assert_route_approvable); it does not
+        # inject a guard into this manager.
         self.route_guard = route_guard
 
     # ------------------------------------------------------------------ public

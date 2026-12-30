@@ -661,6 +661,72 @@ def _dedupe_warnings(warnings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [by_key[key] for key in order]
 
 
+# Words allowed between a negation and the keyword it negates: copulas/modals,
+# determiners and emphasising adverbs ("not a blocker", "не является
+# блокером", "совсем не критичный"). A content word in between means the
+# negation does not apply to this keyword ("not only a blocker").
+_NEGATION_GAP_WORDS = (
+    r"becomes?|became|being|been|be|will|would|shall|should|could|can|"
+    r"may|might|seems?|appears?|"
+    r"является|будут|будет|быть|был|была|было|были|считается|выступает|"
+    r"становится|окажется|"
+    r"really|actually|literally|definitely|certainly|seemingly|apparently|"
+    r"possibly|perhaps|maybe|весьма|довольно|совсем|совершенно|"
+    r"действительно|вероятно|скорее"
+)
+_NEGATION_GAP_DETERMINERS = (
+    r"a|an|the|этот|эта|это|этого|этому|эти|этих|этим|"
+    r"тот|такая|такое|такие|того|тому|тем|такой|такого|такому|таким"
+)
+_NEGATION_GAP = (
+    rf"(?:(?:{_NEGATION_GAP_WORDS})\s+)*(?:(?:{_NEGATION_GAP_DETERMINERS})\s+)*"
+)
+
+# Negation AFTER the keyword: "потери данных нет", "data loss does not
+# occur". The gap may contain only function words/genitives ("и данных",
+# "ь") before the negation, so an affirmed defect with a later negation
+# ("потери возможны, но не критичны") stays critical.
+_POST_NEG_NOUN_GAP = (
+    r"(?:(?:и|а|в|тех|этих|этого|эти|это|данных|данные|data|the|a|an|ь|ей)\s+){0,4}"
+)
+_POST_NEGATION = re.compile(
+    rf"^\s*{_POST_NEG_NOUN_GAP}"
+    r"(?:"
+    r"нет\b"
+    r"|не\s+(?:имеет|имеется|было|будет|существует|означает|является|"
+    r"получится|возникает|происходит|допускается)\b"
+    r"|(?:is|are|was|were|be|been|being|does|do|did|can|could|will|would)\s+not\b(?!\s+(?:the\s+)?(?:only|sole)\b)"
+    r")",
+    re.I,
+)
+
+
+def _has_unnegated(text: str, patterns: tuple[str, ...]) -> bool:
+    """True if a pattern matches without a negation before or after it.
+
+    Doc lines say things like "review не блокирует мерж", "режим не сломан",
+    "this is not a blocker", "не является блокером" or "потери данных нет";
+    a negated keyword describes an absence, not a blocker or a defect, so it
+    must not raise the severity. The negation may be separated from the
+    keyword by a copula/modal, a determiner or an adverb, but not by a
+    content word.
+    """
+    for pattern in patterns:
+        for match in re.finditer(pattern, text):
+            window = text[max(0, match.start() - 60):match.start()]
+            if re.search(
+                rf"(?:^|\s)(?:не|нет|без|not|no|never)\s+{_NEGATION_GAP}$",
+                window,
+                re.I,
+            ):
+                continue
+            after = text[match.end():match.end() + 40]
+            if _POST_NEGATION.match(after):
+                continue
+            return True
+    return False
+
+
 def _classify_warning_text(
     text: str,
     category: str = "file",
@@ -675,6 +741,9 @@ def _classify_warning_text(
         r"\bне\s+льзя\b", r"\bзапрещ", r"\bне\s+допуск", r"\bне\s+использ",
         r"\bне\s+примен", r"\bтолько\s+разреш", r"\bтребует\s+использ",
         r"\brequired\b", r"\bconstraint", r"\bогранич",
+        r"\bникогда\s+не\b",
+        r"\bне\s+(?:меня|измен|удал|добав|пуш|мерж|подключ|копир|"
+        r"перенос|отключ|включ|перезапуск|переписыв)\w*\b",
     )
     security = has(
         r"\bsecret", r"\btoken", r"\bpassword", r"\bpasswd", r"\bcredential",
@@ -689,10 +758,14 @@ def _classify_warning_text(
         r"\bincompat", r"\bbreaking\s+change", r"\bdeprecated", r"\bустарев",
         r"\bнесовместим", r"\bremoved\b", r"\bудал",
     )
-    critical_defect = has(
-        r"\bcritical\b", r"\bкритич", r"\bblocker", r"\bблокир",
-        r"\bdata\s+loss", r"\bпотер", r"\bvulnerab", r"\bуязвим",
-        r"\bbroken\b", r"\bсломан",
+    # "блокер" (blocker) is a defect; "блокировка/блокирует" (lock/blocking) is not.
+    critical_defect = _has_unnegated(
+        lower,
+        (
+            r"\bcritical\b", r"\bкритич", r"\bblocker", r"\bблокер",
+            r"\bdata\s+loss", r"\bпотер", r"\bvulnerab", r"\bуязвим",
+            r"\bbroken\b", r"\bсломан",
+        ),
     )
     task_constraint = has(
         r"\bcurrent\s+task\b", r"\bthis\s+task\b", r"\bfor\s+this\s+task\b",

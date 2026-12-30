@@ -560,6 +560,9 @@ def run_tool_loop(
             "content": assistant_content,
             "tool_calls": [
                 {"id": str(call.get("id") or f"call_{index}"),
+                 # OpenAI-compatible gateways validate the assistant tool_calls
+                 # history and reject a missing `type` with HTTP 400.
+                 "type": "function",
                  "function": {
                      "name": str(call.get("name")),
                      "arguments": call.get("raw_arguments")

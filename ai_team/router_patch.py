@@ -186,6 +186,11 @@ def _parse_patch(patch_text: str, allowed_paths: list[str], baseline_paths: list
 
 
 def _run_git_apply(stage_root: Path, patch_text: str, check_only: bool) -> None:
+    # `_router_generate` returns stripped text; a unified diff whose final
+    # hunk line lacks a terminating LF is rejected by `git apply` as a
+    # "corrupt patch". Add only the missing transport newline.
+    if patch_text and not patch_text.endswith("\n"):
+        patch_text += "\n"
     args = ["git", "apply", "--whitespace=nowarn"]
     if check_only:
         args.append("--check")
