@@ -357,6 +357,25 @@ class CleanSnapshotOwnerCommitRetryTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self._retry_and_capture(team, root, item, worktree)
 
+    def test_dirty_snapshot_equal_to_after_does_not_set_retry_base(self):
+        """A dirty tree equal to the snapshot is not a clean committed-repair base."""
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            team, root, store, item, worktree, head = self._setup(
+                Path(td), {"feature.py": "def feature():\n    return 1\n"})
+            # Executor leaves app.py dirty; the snapshot includes that dirty state.
+            (worktree / "app.py").write_text(
+                "def multiply(a, b):\n    return a * b + 1\n", encoding="utf-8")
+            item["after_paths"] = team.git_status_paths(worktree)
+            item["after_hashes"] = team.hash_dirty_paths(worktree, item["after_paths"])
+            store.save(item)
+            # Owner commits a new file but leaves app.py dirty: current == after,
+            # HEAD != baseline. The retry must not adopt this as a clean base.
+            with self.assertRaises(RuntimeError):
+                self._retry_and_capture(team, root, item, worktree)
+            saved = team.TaskStore(root).load(item["id"])
+            self.assertIsNone(saved.get("retry_base_commit"))
+
 
 if __name__ == "__main__":
     unittest.main()
