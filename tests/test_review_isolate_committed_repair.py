@@ -1,0 +1,128 @@
+"""Isolated review-failed retry must adopt a clean, in-scope owner commit.
+
+Regression: after `review_failed` in an isolated task the owner commits a fix
+inside the isolated worktree and runs `retry`. The strict default refuses
+isolated worktrees, but #278 already accepts the same scope-checked commit for
+`changes_required`; leaving review_failed on the strict side stranded the task
+("Worktree задачи не прошёл проверку (head_mismatch)").
+
+The review-failed retry opts in with `allow_isolate=True` only for a clean
+tree whose commits since the baseline are all inside allowed_paths. The default
+stays strict, and out-of-scope commits / uncommitted edits are still refused.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+TEAM_ROOT = Path(__file__).resolve().parents[1]
+ORCHESTRATOR = TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py"
+
+
+def load_orchestrator():
+    spec = importlib.util.spec_from_file_location(
+        "ai_team_orchestrator_isolate_review_repair", ORCHESTRATOR)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    return module
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(root), *args], check=True,
+                         capture_output=True, text=True).stdout.strip()
+
+
+def _init_repo(root: Path) -> str:
+    (root / "app.py").write_text("def multiply(a, b):\n    return a * b\n", encoding="utf-8")
+    (root / "other.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "t@example.com")
+    _git(root, "config", "user.name", "T")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "base")
+    return _git(root, "rev-parse", "HEAD")
+
+
+def _item(base: str, **overrides) -> dict:
+    item = {
+        "status": "review_failed",
+        "baseline_commit": base,
+        "allowed_paths": ["app.py"],
+        "isolate": True,
+        "after_paths": ["app.py"],
+        "after_hashes": {"app.py": "stale-digest"},
+        "retry_base_commit": None,
+    }
+    item.update(overrides)
+    return item
+
+
+def _state(root: Path):
+    return _git(root, "status", "--porcelain").splitlines()
+
+
+class AdoptIsolatedReviewRepairTests(unittest.TestCase):
+    def _adopt(self, root: Path, item: dict, allow_isolate: bool) -> bool:
+        o = load_orchestrator()
+        current_paths = o.git_status_paths(root)
+        current_hashes = o.hash_dirty_paths(root, current_paths)
+        return o.adopt_committed_review_repair(
+            item, root, current_paths, current_hashes, allow_isolate=allow_isolate
+        )
+
+    def test_clean_in_scope_commit_adopted_when_opted_in(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = _init_repo(root)
+            (root / "app.py").write_text(
+                "def multiply(a, b):\n    return a * b\n\n\ndef safe_div(a, b):\n    return a / b if b else 0\n",
+                encoding="utf-8",
+            )
+            _git(root, "add", "-A")
+            _git(root, "commit", "-qm", "owner allowed fix in isolated worktree")
+            item = _item(base, retry_base_commit=_git(root, "rev-parse", "HEAD"))
+            self.assertTrue(self._adopt(root, item, allow_isolate=True))
+            self.assertEqual(item["after_paths"], [])
+            self.assertEqual(item["after_hashes"], {})
+
+    def test_out_of_scope_commit_refused_when_opted_in(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = _init_repo(root)
+            (root / "app.py").write_text("# owner fix\n", encoding="utf-8")
+            (root / "other.py").write_text("VALUE = 2\n", encoding="utf-8")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-qm", "fix plus out-of-scope file")
+            item = _item(base, retry_base_commit=_git(root, "rev-parse", "HEAD"))
+            self.assertFalse(self._adopt(root, item, allow_isolate=True))
+            self.assertEqual(item["after_paths"], ["app.py"])
+            self.assertEqual(item["after_hashes"], {"app.py": "stale-digest"})
+
+    def test_uncommitted_allowed_edit_refused_when_opted_in(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = _init_repo(root)
+            (root / "app.py").write_text("# owner uncommitted fix\n", encoding="utf-8")
+            item = _item(base, retry_base_commit=_git(root, "rev-parse", "HEAD"))
+            self.assertFalse(self._adopt(root, item, allow_isolate=True))
+            self.assertEqual(item["after_paths"], ["app.py"])
+
+    def test_default_still_refuses_isolated(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = _init_repo(root)
+            (root / "app.py").write_text("# owner fix\n", encoding="utf-8")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-qm", "owner fix")
+            item = _item(base, retry_base_commit=_git(root, "rev-parse", "HEAD"))
+            self.assertFalse(self._adopt(root, item, allow_isolate=False))
+            self.assertEqual(item["after_paths"], ["app.py"])
+
+
+if __name__ == "__main__":
+    unittest.main()
