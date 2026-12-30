@@ -59,11 +59,13 @@ def _utc_now() -> str:
 
 
 def _redact(text: str) -> str:
-    """Best-effort scrub of anything key-shaped from report details."""
-    value = str(text)
-    for pattern in _SECRET_PATTERNS:
-        value = pattern.sub("[REDACTED]", value)
-    return value[:1200]
+    """Best-effort scrub of anything key-shaped from report details.
+
+    Delegates to the hardened report scrubber (canonical JSON-aware pass plus
+    the report-local patterns, applied twice); the old local-only regexes
+    missed JSON containers under plural keys (#251 residual).
+    """
+    return _redact_report_text(str(text))[:1200]
 
 
 def _contains_any_secret(text: str) -> bool:
