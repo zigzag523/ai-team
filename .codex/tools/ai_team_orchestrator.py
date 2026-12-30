@@ -486,15 +486,18 @@ def _git_lines(root: Path, args: list[str]) -> tuple[int, list[str]]:
     return proc.returncode, [line for line in proc.stdout.splitlines() if line.strip()]
 
 
-def owner_committed_repair_allowed(root: Path, item: dict) -> bool:
-    """Non-isolated task with owner commits since the plan baseline, all in allowed paths.
+def owner_committed_repair_allowed(root: Path, item: dict, allow_isolate: bool = False) -> bool:
+    """Owner commits since the plan baseline, all inside allowed paths.
 
     Status-agnostic: the same committed manual repair is a valid continuation
     base for `retry`/`resume` after execution_failed, review_failed or
-    changes_required. Isolated tasks stay strict — their worktree is not the
-    project root where the owner commits.
+    changes_required. Isolated tasks stay strict by default — their worktree
+    is not the project root where the owner commits. The review-failed retry
+    opts in with `allow_isolate` for the same scope-checked pattern as
+    changes_required (#278): the owner committed inside the isolated worktree
+    and the tree is clean; out-of-scope/uncommitted changes still refuse.
     """
-    if item.get("isolate") is True:
+    if item.get("isolate") is True and not allow_isolate:
         return False
     base = item.get("baseline_commit")
     if not isinstance(base, str) or not base:
@@ -517,6 +520,14 @@ def owner_committed_repair_allowed(root: Path, item: dict) -> bool:
         elif len(parts) >= 2 and parts[1] not in allowed:
             return False
     return True
+
+
+def _owner_committed_repair_allowed(root: Path, item: dict,
+                                     allow_isolate: bool) -> bool:
+    """`owner_committed_repair_allowed` with the strict default preserved."""
+    if allow_isolate:
+        return owner_committed_repair_allowed(root, item, allow_isolate=True)
+    return owner_committed_repair_allowed(root, item)
 
 
 def validate_plan_baseline(item: dict, root: Path) -> None:
@@ -834,15 +845,20 @@ def prepare_task_worktree(root: Path, store: TaskStore, item: dict) -> dict:
 
 def resolve_task_workspace(
     root: Path, store: TaskStore, item: dict, allow_head_drift: bool = False,
+    allow_committed_repair: bool = False,
 ) -> tuple[Path, dict]:
     """Resolve only a verified task worktree; never fall back for isolated execution.
 
-    ``allow_head_drift`` is used only by the manual-repair retry path: after
-    ``changes_required`` the owner may commit the fix inside the isolated
-    worktree, which moves HEAD away from the baseline and makes the lifecycle
-    reconcile report ``head_mismatch``. Such a commit is acceptable only when
-    every commit since the baseline is inside the task's approved paths, which
-    ``manual_repair_head_allowed`` re-checks here.
+    ``allow_head_drift`` is used by the manual-repair retry path and by the
+    review-failed retry: after ``changes_required`` the owner may commit the
+    fix inside the isolated worktree, which moves HEAD away from the baseline
+    and makes the lifecycle reconcile report ``head_mismatch``. Such a commit
+    is acceptable only when every commit since the baseline is inside the
+    task's approved paths, which ``manual_repair_head_allowed`` re-checks
+    here. ``allow_committed_repair`` extends the same scope check to the
+    review-failed retry, where the owner may have committed inside the
+    isolated worktree (the task is isolated, so the strict default refuses
+    it).
     """
     stage = (
         item.get("active_stage")
@@ -875,9 +891,16 @@ def resolve_task_workspace(
             # Manual repair after `changes_required`: the owner committed the
             # fix inside the worktree. Accept it only when every commit since
             # the baseline is inside the task's approved paths; anything else
-            # still refuses the retry.
+            # still refuses the retry. `allow_committed_repair` extends the
+            # same scope check to the review-failed retry (isolate opt-in).
             candidate = Path(binding["path"])
-            if manual_repair_head_allowed(candidate, latest):
+            if manual_repair_head_allowed(candidate, latest) or (
+                allow_committed_repair
+                and owner_committed_repair_allowed(
+                    candidate, latest,
+                    allow_isolate=latest.get("isolate") is True,
+                )
+            ):
                 return candidate, latest
         if issue == "head_mismatch" and manual_repair_round_allowed(
             latest, Path(binding["path"])
@@ -3784,7 +3807,8 @@ def recover_tasks(args: argparse.Namespace) -> int:
 
 def adopt_committed_review_repair(item: dict, workspace_root: Path,
                                  current_paths: list[str],
-                                 current_hashes: dict[str, str]) -> bool:
+                                 current_hashes: dict[str, str],
+                                 allow_isolate: bool = False) -> bool:
     """Adopt a clean, in-scope owner commit as the new post-execute snapshot.
 
     After `review_failed` the review stage requires the tree to equal the
@@ -3792,19 +3816,23 @@ def adopt_committed_review_repair(item: dict, workspace_root: Path,
     though the same commit is accepted as a retry base after
     `execution_failed`. Returns True and rewrites after_paths/after_hashes
     when the tree is clean, HEAD equals the recorded retry base and every
-    commit baseline..HEAD stays inside allowed_paths (isolated tasks and
-    out-of-scope commits are never adopted).
+    commit baseline..HEAD stays inside allowed_paths. Isolated worktrees are
+    not adopted by default; the review-failed retry opts in with
+    `allow_isolate` (same scope-checked pattern as changes_required, #278).
+    Out-of-scope commits and uncommitted edits are never adopted.
     """
     if not (item.get("retry_base_commit") == git_head_commit(workspace_root)
             and not current_paths
-            and owner_committed_repair_allowed(workspace_root, item)):
+            and owner_committed_repair_allowed(
+                workspace_root, item, allow_isolate=allow_isolate)):
         return False
     item["after_paths"] = current_paths
     item["after_hashes"] = current_hashes
     return True
 
 
-def _resume_task_unlocked(args: argparse.Namespace) -> int:
+def _resume_task_unlocked(args: argparse.Namespace,
+                          allow_committed_review_repair: bool = False) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
     item = store.load(args.id)
@@ -3831,8 +3859,11 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
     if stage not in {"plan", "execute", "review"}:
         raise RuntimeError("Не удалось определить этап для продолжения.")
 
-    workspace_root, item = resolve_task_workspace(
-        root, store, item, allow_head_drift=manual_repair)
+    resolve_kwargs = {"allow_head_drift": manual_repair}
+    if allow_committed_review_repair:
+        resolve_kwargs["allow_head_drift"] = True
+        resolve_kwargs["allow_committed_repair"] = True
+    workspace_root, item = resolve_task_workspace(root, store, item, **resolve_kwargs)
     if manual_repair:
         # resolve_task_workspace reloads the task from the store (isolated
         # worktree); re-apply the fresh budget so the manual round is not
@@ -3940,7 +3971,10 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             item["disappeared_from_status_paths"] = sorted(baseline - after)
             item["pause_stage"] = ""
         else:
-            adopt_committed_review_repair(item, workspace_root, current_paths, current_hashes)
+            adopt_committed_review_repair(
+                item, workspace_root, current_paths, current_hashes,
+                allow_isolate=allow_committed_review_repair,
+            )
             if item.get("after_paths", []) != current_paths or item.get("after_hashes", {}) != current_hashes:
                 raise RuntimeError("Рабочее состояние отличается от состояния после execute; ревью остановлено.")
             reviewer_mode = item.get("reviewer_mode", "auto")
@@ -3987,7 +4021,8 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
 
 
 
-def resume_task(args: argparse.Namespace) -> int:
+def resume_task(args: argparse.Namespace,
+                allow_committed_review_repair: bool = False) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
     with task_lock(root, args.id), worker_slot(root, args.id, "resume"):
@@ -4010,9 +4045,13 @@ def resume_task(args: argparse.Namespace) -> int:
             )
             result = 0
             if item.get("status") in {"interrupted", "quota_paused", "router_paused"}:
-                result = _resume_task_unlocked(args)
+                result = _resume_task_unlocked(
+                    args, allow_committed_review_repair=allow_committed_review_repair
+                )
         else:
-            result = _resume_task_unlocked(args)
+            result = _resume_task_unlocked(
+                args, allow_committed_review_repair=allow_committed_review_repair
+            )
     item = store.load(args.id)
     if item.get("auto_pipeline") and item.get("status") in {"planned", "executed", "reviewed"}:
         return continue_auto_pipeline(root, args.id, args.codex_bin, args.timeout)
@@ -4095,6 +4134,12 @@ def retry_task(args: argparse.Namespace) -> int:
             )
         workspace_root = root
         manual_repair = str(item.get("status", "")) == "changes_required"
+        # review_failed + retry: the owner may have committed the fix inside
+        # the isolated worktree; accept the scoped head drift exactly like
+        # #278 does for changes_required (clean + in-scope commits only).
+        allow_committed_review_repair = (
+            str(item.get("status", "")) == "review_failed" and stage == "review"
+        )
         if stage != "plan":
             if manual_repair:
                 # The owner may have committed the fix inside an isolated
@@ -4102,6 +4147,12 @@ def retry_task(args: argparse.Namespace) -> int:
                 # reports as head_mismatch (re-checked against allowed_paths).
                 workspace_root, item = resolve_task_workspace(
                     root, store, item, allow_head_drift=True)
+            elif allow_committed_review_repair:
+                workspace_root, item = resolve_task_workspace(
+                    root, store, item,
+                    allow_head_drift=True,
+                    allow_committed_repair=True,
+                )
             else:
                 workspace_root, item = resolve_task_workspace(root, store, item)
             current_paths = git_status_paths(workspace_root)
@@ -4113,7 +4164,16 @@ def retry_task(args: argparse.Namespace) -> int:
                     # разрешённых путях: это ручной repair-раунд, а не дрейф.
                     # Продолжаем через ручной путь resume (свежий бюджет).
                     validate_manual_repair_tree(item, workspace_root)
-                elif owner_committed_repair_allowed(root, item) and not current_paths:
+                elif _owner_committed_repair_allowed(
+                        workspace_root
+                        if (allow_committed_review_repair and item.get("isolate") is True)
+                        else root,
+                        item,
+                        allow_isolate=(
+                            allow_committed_review_repair
+                            and item.get("isolate") is True
+                        )
+                ) and not current_paths:
                     # Владелец закоммитил работу (возможно, с исправлением) после
                     # сбоя: чистый HEAD — валидная ручная база повтора в том же
                     # дереве, снапшот после сбоя больше не применяется.
@@ -4142,6 +4202,8 @@ def retry_task(args: argparse.Namespace) -> int:
             item["recovery_hashes"] = current_hashes
             item["error"] = f"Владелец запросил повтор этапа {stage}; snapshot файлов проверен."
             store.save(item)
+    if allow_committed_review_repair:
+        return resume_task(args, allow_committed_review_repair=True)
     return resume_task(args)
 
 def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, timeout: int) -> tuple[float | None, str]:
