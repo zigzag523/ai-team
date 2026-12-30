@@ -67,10 +67,42 @@ _PLURAL_SECRET_KEY_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])?"
     r"(?:TOKENS|SECRETS|KEYS|CREDENTIALS)(?![A-Za-z0-9_-])"
 )
+# Password-shaped plural keys are strict: a numeric PIN under "passwords" is
+# also a secret, unlike a counter under "tokens". (#251 follow-up)
+_PLURAL_STRICT_KEY_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])?"
+    r"(?:PASSWORDS|PASSPHRASES)(?![A-Za-z0-9_-])"
+)
+# Plural keys in text form ("tokens=<value>", "passwords = <value>") are not
+# covered by the singular assignment patterns ("tokens" does not match TOKEN
+# plus a delimiter), so they get their own pass with a numeric/bool guard
+# that keeps counters such as "tokens=123" byte-for-byte intact. (#251 follow-up)
+# Unquoted values in assignments are capped at 20 chars per token in the
+# shared pattern, which would leave the tail of a long secret exposed; the
+# plural pass uses a non-truncating equivalent and a numeric guard.
+_PLURAL_VALUE = (
+    r'"(?:[^"\n]{8,})"'
+    r"|'(?:[^'\n]{8,})'"
+    r"|[^\s#'\x22]{8,}(?:[ \t]+[^\s#'\x22]{8,}){0,4}"
+)
+_PLURAL_ASSIGN_RE = re.compile(
+    rf"(?i)(?<![A-Za-z0-9])(?P<pkey>(?:[A-Za-z0-9]+[_-])?"
+    rf"(?:PASSWORDS|PASSPHRASES|TOKENS|SECRETS|KEYS|CREDENTIALS)"
+    rf"(?![A-Za-z0-9_-]))\s*[:=]\s*(?P<pval>{_PLURAL_VALUE})"
+)
+_BARE_LITERAL_RE = re.compile(r"-?\d+(?:\.\d+)?|true|false|null", re.I)
 
 
 def _plural_secret_key(key: str) -> bool:
-    return bool(_PLURAL_SECRET_KEY_RE.search(str(key)))
+    return bool(
+        _PLURAL_SECRET_KEY_RE.search(str(key))
+        or _PLURAL_STRICT_KEY_RE.search(str(key))
+    )
+
+
+def _is_strict_plural_secret_key(key: str) -> bool:
+    """True for password-shaped plural keys (fail-closed for scalars too)."""
+    return bool(_PLURAL_STRICT_KEY_RE.search(str(key)))
 
 
 def is_plural_secret_key(key: str) -> bool:
@@ -83,18 +115,22 @@ def is_plural_secret_key(key: str) -> bool:
     return _plural_secret_key(key)
 
 
-def _plural_value_is_secret(value: object) -> bool:
+def _plural_value_is_secret(value: object, strict: bool = False) -> bool:
     """Fail-closed for plural keys, but not for counts/flags.
 
-    A string or non-empty container under "tokens"/"secrets"/"keys" is
-    treated as a secret; numbers/bools are usage counters and booleans, not
-    secrets, so benign JSON ({"tokens": 123}) stays byte-for-byte unchanged.
+    A string or non-empty container under "tokens"/"secrets"/"keys"/
+    "credentials" is treated as a secret; numbers/bools are usage counters
+    and booleans, not secrets, so benign JSON ({"tokens": 123}) stays
+    byte-for-byte unchanged. Password-shaped keys (passwords/passphrases)
+    are strict: any non-None scalar is a secret (a numeric PIN included).
     """
+    if value is None:
+        return False
     if isinstance(value, str):
         return bool(value)
     if isinstance(value, (dict, list, tuple, set, frozenset)):
         return len(value) > 0
-    return False
+    return strict
 _ASSIGN_DOUBLE_RE = re.compile(
     rf'(?i)(?<![A-Za-z0-9])"(?P<dkey>{_KEY})"\s*[:=]\s*(?P<dval>{_VALUE})'
 )
@@ -209,7 +245,8 @@ def _json_has_secret_key(payload: object) -> bool:
         for key, value in payload.items():
             if _SECRET_KEY_RE.search(str(key)) and _nonempty(value):
                 return True
-            if _plural_secret_key(key) and _plural_value_is_secret(value):
+            if _plural_secret_key(key) and _plural_value_is_secret(
+                    value, _is_strict_plural_secret_key(key)):
                 return True
             if _json_has_secret_key(value):
                 return True
@@ -234,8 +271,11 @@ def _mask_secrets_in_json(value: object) -> object:
                 # Fail-closed: the key itself is enough; do not trust the
                 # value length/detector for a placeholder under a secret key.
                 masked[key] = "[REDACTED]"
-            elif _plural_secret_key(key_text) and _plural_value_is_secret(item):
-                # Plural container key: mask strings/containers, leave counts.
+            elif _plural_secret_key(key_text) and _plural_value_is_secret(
+                item, _is_strict_plural_secret_key(key_text)
+            ):
+                # Plural key: mask strings/containers (and all scalars for
+                # password-shaped keys), leave counters/flags untouched.
                 masked[key] = "[REDACTED]"
             else:
                 masked[key] = _mask_secrets_in_json(item)
@@ -351,6 +391,14 @@ def _is_assignment_value(value: str) -> bool:
     return len(candidate) >= 8
 
 
+def _is_bare_literal(value: str) -> bool:
+    """True for numeric/bool/null literals kept under plural counters."""
+    candidate = value.strip()
+    if len(candidate) >= 2 and candidate[0] == candidate[-1] and candidate[0] in "\"'":
+        candidate = candidate[1:-1]
+    return bool(_BARE_LITERAL_RE.fullmatch(candidate))
+
+
 def redact_secret_like_text(text: str) -> str:
     """Redact every secret-like token/assignment in ``text``.
 
@@ -378,4 +426,15 @@ def redact_secret_like_text(text: str) -> str:
             return match.group(0)[:start] + "[redacted]" + match.group(0)[end:]
 
         result = pattern.sub(_replace, result)
+
+    def _replace_plural(match: re.Match[str]) -> str:
+        value = match.group("pval")
+        if not _is_assignment_value(value) or _is_bare_literal(value):
+            # Counters/flags ("tokens=123") stay byte-for-byte intact.
+            return match.group(0)
+        start = match.start("pval") - match.start(0)
+        end = match.end("pval") - match.start(0)
+        return match.group(0)[:start] + "[redacted]" + match.group(0)[end:]
+
+    result = _PLURAL_ASSIGN_RE.sub(_replace_plural, result)
     return result

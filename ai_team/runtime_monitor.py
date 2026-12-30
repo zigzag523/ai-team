@@ -30,6 +30,7 @@ from ai_team.secret_scan import (
     contains_secret_like_text,
     is_plural_secret_key,
     redact_json_text,
+    redact_secret_like_text,
 )
 
 
@@ -100,6 +101,7 @@ def _redact_string(value: str) -> str:
     for pattern in _SECRET_PATTERNS:
         result = pattern.sub("[секрет скрыт]", result)
     result = redact_json_text(result)
+    result = redact_secret_like_text(result)
     if contains_secret_like_text(result):
         # Key-aware shapes ("api_key: super secret value", spaced passphrases)
         # are not spelled out in SECRET_PATTERNS; fail closed (#165).
