@@ -49,6 +49,34 @@ _VALUE = (
 )
 
 _SECRET_KEY_RE = re.compile(rf"(?i)(?<![A-Za-z0-9]){_KEY}(?![A-Za-z0-9])")
+# Plural container keys: the singular keyword does not match the plural form,
+# so a bare value under "tokens"/"secrets"/"keys" escaped JSON-aware redaction
+# (#251 follow-up). They are secret-bearing only for string/non-empty
+# container values; a number/bool is a count/flag and stays untouched
+# ({"tokens": 123}, {"total_tokens": 123}). The trailing boundary rejects
+# suffixed words like "secrets_manager" so config paths are not masked.
+_PLURAL_SECRET_KEY_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])?"
+    r"(?:TOKENS|SECRETS|KEYS|CREDENTIALS)(?![A-Za-z0-9_-])"
+)
+
+
+def _plural_secret_key(key: str) -> bool:
+    return bool(_PLURAL_SECRET_KEY_RE.search(str(key)))
+
+
+def _plural_value_is_secret(value: object) -> bool:
+    """Fail-closed for plural keys, but not for counts/flags.
+
+    A string or non-empty container under "tokens"/"secrets"/"keys" is
+    treated as a secret; numbers/bools are usage counters and booleans, not
+    secrets, so benign JSON ({"tokens": 123}) stays byte-for-byte unchanged.
+    """
+    if isinstance(value, str):
+        return bool(value)
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        return len(value) > 0
+    return False
 _ASSIGN_DOUBLE_RE = re.compile(
     rf'(?i)(?<![A-Za-z0-9])"(?P<dkey>{_KEY})"\s*[:=]\s*(?P<dval>{_VALUE})'
 )
@@ -163,6 +191,8 @@ def _json_has_secret_key(payload: object) -> bool:
         for key, value in payload.items():
             if _SECRET_KEY_RE.search(str(key)) and _nonempty(value):
                 return True
+            if _plural_secret_key(key) and _plural_value_is_secret(value):
+                return True
             if _json_has_secret_key(value):
                 return True
         return False
@@ -185,6 +215,9 @@ def _mask_secrets_in_json(value: object) -> object:
             if _SECRET_KEY_RE.search(key_text) and _nonempty(item):
                 # Fail-closed: the key itself is enough; do not trust the
                 # value length/detector for a placeholder under a secret key.
+                masked[key] = "[REDACTED]"
+            elif _plural_secret_key(key_text) and _plural_value_is_secret(item):
+                # Plural container key: mask strings/containers, leave counts.
                 masked[key] = "[REDACTED]"
             else:
                 masked[key] = _mask_secrets_in_json(item)
