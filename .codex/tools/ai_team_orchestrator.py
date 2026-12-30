@@ -3782,6 +3782,28 @@ def recover_tasks(args: argparse.Namespace) -> int:
     return 0
 
 
+def adopt_committed_review_repair(item: dict, workspace_root: Path,
+                                 current_paths: list[str],
+                                 current_hashes: dict[str, str]) -> bool:
+    """Adopt a clean, in-scope owner commit as the new post-execute snapshot.
+
+    After `review_failed` the review stage requires the tree to equal the
+    post-execute snapshot; a committed repair is otherwise rejected even
+    though the same commit is accepted as a retry base after
+    `execution_failed`. Returns True and rewrites after_paths/after_hashes
+    when the tree is clean, HEAD equals the recorded retry base and every
+    commit baseline..HEAD stays inside allowed_paths (isolated tasks and
+    out-of-scope commits are never adopted).
+    """
+    if not (item.get("retry_base_commit") == git_head_commit(workspace_root)
+            and not current_paths
+            and owner_committed_repair_allowed(workspace_root, item)):
+        return False
+    item["after_paths"] = current_paths
+    item["after_hashes"] = current_hashes
+    return True
+
+
 def _resume_task_unlocked(args: argparse.Namespace) -> int:
     root = project_root(Path(args.root) if args.root else None)
     store = TaskStore(root)
@@ -3918,6 +3940,7 @@ def _resume_task_unlocked(args: argparse.Namespace) -> int:
             item["disappeared_from_status_paths"] = sorted(baseline - after)
             item["pause_stage"] = ""
         else:
+            adopt_committed_review_repair(item, workspace_root, current_paths, current_hashes)
             if item.get("after_paths", []) != current_paths or item.get("after_hashes", {}) != current_hashes:
                 raise RuntimeError("Рабочее состояние отличается от состояния после execute; ревью остановлено.")
             reviewer_mode = item.get("reviewer_mode", "auto")
