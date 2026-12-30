@@ -627,7 +627,8 @@ def _run_cli(root: Path, *args: str, timeout: int = 1800) -> tuple[int, str]:
 def _redact_secrets(value: str) -> str:
     """Fail closed: hide an entire diagnostic if shared secret scanning flags it."""
     try:
-        from ai_team.secret_scan import contains_secret_like_text
+        from ai_team.secret_scan import contains_secret_like_text, redact_json_text
+        value = redact_json_text(value)
         if contains_secret_like_text(value):
             return "[диагностика скрыта: обнаружен секретоподобный фрагмент]"
     except Exception:  # noqa: BLE001 — keep the local fallback patterns below

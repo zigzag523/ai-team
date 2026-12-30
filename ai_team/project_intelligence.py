@@ -736,6 +736,8 @@ def _classify_warning_text(
 
 
 def _redact_secrets(text: str) -> str:
+    from ai_team.secret_scan import contains_secret_like_text, redact_json_text
+    text = redact_json_text(text)
     redacted = re.sub(
         r"(?i)\b(?:api[_-]?key|token|secret|password|passwd)\b\s*[=:]\s*"
         r"['\"]?[^'\"\s]{8,}",
@@ -748,6 +750,11 @@ def _redact_secrets(text: str) -> str:
         "***REDACTED***",
         redacted,
     )
+    if contains_secret_like_text(redacted):
+        # Fail closed for shapes the local regexes do not cover (spaced
+        # unquoted values); the shared detector is the same conservative one
+        # used by runtime/telegram (#164/#165).
+        return "[секрет скрыт]"
     return redacted
 
 
