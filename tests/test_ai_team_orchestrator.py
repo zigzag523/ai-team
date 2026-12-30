@@ -341,6 +341,70 @@ class OrchestratorTests(unittest.TestCase):
                 self.assertEqual(team.watch_task(args), 0)
             self.assertEqual(store.load(item["id"])["status"], "reviewed")
 
+    def test_watch_parks_baseline_refusal_for_owner_check(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Baseline drift", "Continue safe work", [])
+            item["auto_pipeline"] = True
+            item["status"] = "planned"
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], poll_seconds=15,
+                                   max_wait_hours=1, codex_bin="unused", timeout=10)
+            refusal = RuntimeError("Рабочее дерево изменилось после формирования плана. "
+                                  "Пересоздай план после проверки новых пользовательских изменений.")
+            with patch.object(team, "continue_auto_pipeline", side_effect=refusal):
+                self.assertEqual(team.watch_task(args), 2)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "changes_required")
+            self.assertIn("ручная проверка", saved["error"])
+            self.assertIn("Рабочее дерево изменилось", saved["error"])
+
+    def test_watch_keeps_task_planned_on_transient_failure(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Transient failure", "Continue safe work", [])
+            item["auto_pipeline"] = True
+            item["status"] = "planned"
+            store.save(item)
+            args = SimpleNamespace(root=str(root), id=item["id"], poll_seconds=15,
+                                   max_wait_hours=1, codex_bin="unused", timeout=10)
+            with patch.object(team, "continue_auto_pipeline",
+                              side_effect=RuntimeError("temporary network outage")):
+                self.assertEqual(team.watch_task(args), 2)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "planned")
+            self.assertNotIn("changes_required", str(saved.get("status")))
+
+    def test_watch_parks_real_baseline_drift_for_owner_check(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "app.py").write_text("print('hello')\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(root), "-c", "user.email=t@example.com",
+                            "-c", "user.name=t", "commit", "-qm", "baseline"], check=True)
+            store = team.TaskStore(root)
+            item = store.create("Baseline drift", "Continue safe work", [])
+            item["auto_pipeline"] = True
+            item["status"] = "planned"
+            item["plan"] = ("1. Steps\n2. Разрешённые к изменению файлы\n- app.py\n3. Done\n")
+            store.save(item)
+            # Another task changed the shared root after this plan was created.
+            (root / "app.py").write_text("print('changed by another task')\n", encoding="utf-8")
+            args = SimpleNamespace(root=str(root), id=item["id"], poll_seconds=15,
+                                   max_wait_hours=1, codex_bin="unused", timeout=10)
+            self.assertEqual(team.watch_task(args), 2)
+            saved = store.load(item["id"])
+            self.assertEqual(saved["status"], "changes_required")
+            self.assertIn("ручная проверка", saved["error"])
+
     def test_watch_does_not_retry_router_without_owner_allowlist(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"XDG_CONFIG_HOME": td}):
             delay, reason = team._watch_delay(
