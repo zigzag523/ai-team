@@ -482,10 +482,21 @@ def owner_committed_repair_allowed(root: Path, item: dict) -> bool:
     allowed = {p for p in (item.get("allowed_paths") or []) if isinstance(p, str)}
     if not allowed:
         return False
-    code, paths = _git_lines(root, ["diff", "--name-only", base, "HEAD"])
-    if code != 0 or not paths:
+    code, entries = _git_lines(root, ["diff", "--name-status", "-M", base, "HEAD"])
+    if code != 0 or not entries:
         return False
-    return all(p in allowed for p in paths)
+    for entry in entries:
+        parts = entry.split("\t")
+        status = parts[0]
+        if status[:1] in ("R", "C") and len(parts) >= 3:
+            # Переименование/копирование: старый путь тоже должен быть в
+            # allowed_paths, иначе содержимое out-of-scope попадает в задачу
+            # (git diff по умолчанию показывает только новый путь).
+            if parts[1] not in allowed or parts[2] not in allowed:
+                return False
+        elif len(parts) >= 2 and parts[1] not in allowed:
+            return False
+    return True
 
 
 def validate_plan_baseline(item: dict, root: Path) -> None:
