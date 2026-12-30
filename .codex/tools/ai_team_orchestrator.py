@@ -3011,7 +3011,28 @@ def continue_auto_pipeline(root: Path, item_id: str, codex_bin: str, timeout: in
                     validate_plan_baseline(item, root)
                 except RuntimeError as exc:
                     if _is_stale_plan_baseline_error(exc):
-                        item = _replan_stale_plan(item, root, args)
+                        snapshot = {
+                            key: item.get(key)
+                            for key in ("status", "error", "plan", "baseline_commit",
+                                        "baseline_paths", "baseline_hashes",
+                                        "replan_count", "plan_source", "overlap_paths")
+                        }
+                        try:
+                            item = _replan_stale_plan(item, root, args)
+                        except (CodexQuotaBlocked, RouterPausedError, subprocess.TimeoutExpired):
+                            # The planner/router itself was unavailable. Keep the
+                            # deterministic baseline refusal instead of masking it
+                            # as router_paused/interrupted: the watcher parks the
+                            # task for an owner check.
+                            latest = TaskStore(root).load(item["id"])
+                            latest.update(snapshot)
+                            TaskStore(root).save(latest)
+                            raise exc
+                        except RuntimeError:
+                            # The replan produced a plan that still violates the
+                            # guard (e.g. dirty files outside completed tasks):
+                            # keep that plan_failed state and its explicit reason.
+                            raise
             if not validate_execution_scope(item, root):
                 item["auto_pipeline_complete"] = True
                 item["error"] = "План read-only; задача завершена после исследования без запуска реализации и ревью."
