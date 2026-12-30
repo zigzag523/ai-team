@@ -124,5 +124,73 @@ class AdoptIsolatedReviewRepairTests(unittest.TestCase):
             self.assertEqual(item["after_paths"], ["app.py"])
 
 
+class ReviewSnapshotGuardTests(unittest.TestCase):
+    """The review gate must refuse a dirty tree even when it equals the snapshot.
+
+    bug-hunter 2026-12-30: after review_failed the old code ignored the adoption
+    result and only compared after_paths/after_hashes with the working tree. A
+    dirty tree that happened to equal the snapshot (uncommitted edit to a file
+    already in the snapshot, plus an in-scope commit) was reviewed anyway.
+    """
+
+    def _state(self, root: Path):
+        o = load_orchestrator()
+        paths = o.git_status_paths(root)
+        hashes = o.hash_dirty_paths(root, paths)
+        return o, paths, hashes
+
+    def test_dirty_tree_equal_to_snapshot_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = _init_repo(root)
+            (root / "app.py").write_text("# owner fix\n", encoding="utf-8")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-qm", "owner allowed fix")
+            (root / "other.py").write_text("VALUE = 99\n", encoding="utf-8")
+            o, paths, hashes = self._state(root)
+            item = _item(base, retry_base_commit=_git(root, "rev-parse", "HEAD"),
+                         after_paths=paths, after_hashes=hashes)
+            adopted = o.adopt_committed_review_repair(
+                item, root, paths, hashes, allow_isolate=True)
+            self.assertFalse(adopted)  # a dirty tree is never adopted
+            self.assertFalse(o.review_snapshot_matches(item, paths, hashes, adopted))
+
+    def test_clean_equal_snapshot_allowed_without_commit(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = _init_repo(root)
+            o, paths, hashes = self._state(root)
+            item = _item(base, after_paths=paths, after_hashes=hashes)
+            self.assertTrue(o.review_snapshot_matches(item, paths, hashes, False))
+
+    def test_clean_differs_without_commit_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = _init_repo(root)
+            (root / "other.py").write_text("VALUE = 2\n", encoding="utf-8")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-qm", "out-of-scope commit")
+            o, paths, hashes = self._state(root)
+            item = _item(base, after_paths=["app.py"], after_hashes={"app.py": "stale"})
+            self.assertFalse(o.review_snapshot_matches(item, paths, hashes, False))
+
+    def test_clean_differs_adopted_allowed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = _init_repo(root)
+            o, paths, hashes = self._state(root)
+            item = _item(base, after_paths=["app.py"], after_hashes={"app.py": "stale"})
+            self.assertTrue(o.review_snapshot_matches(item, paths, hashes, True))
+
+    def test_dirty_never_allowed_even_if_adopted_flag_true(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = _init_repo(root)
+            (root / "app.py").write_text("# dirty\n", encoding="utf-8")
+            o, paths, hashes = self._state(root)
+            item = _item(base, after_paths=paths, after_hashes=hashes)
+            self.assertFalse(o.review_snapshot_matches(item, paths, hashes, True))
+
+
 if __name__ == "__main__":
     unittest.main()
