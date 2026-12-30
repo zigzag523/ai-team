@@ -483,9 +483,23 @@ class Dispatcher:
                 elif key == "paused_notified" and status not in PAUSED_STATUSES:
                     state[key].pop(task_id, None)
                     changed = True
+        items_by_id = {str(item.get("id")): item for item in items}
         for task_id in list(state.get("task_failures", {})):
-            status = statuses.get(task_id)
-            if status is None or status not in (PAUSED_STATUSES | RUNNING_STATUSES):
+            item = items_by_id.get(task_id)
+            status = str(item.get("status")) if item else None
+            if status is None:
+                state["task_failures"].pop(task_id, None)
+                changed = True
+                continue
+            # Keep the backoff for every actionable status: paused/running and
+            # the continue statuses (planned/executed/reviewed). Clearing it
+            # for a non-paused actionable task made the dispatcher respawn a
+            # persistently failing task in a tight loop (C50r9 follow-up).
+            if status not in (PAUSED_STATUSES | RUNNING_STATUSES | CONTINUE_STATUSES):
+                state["task_failures"].pop(task_id, None)
+                changed = True
+            elif status in CONTINUE_STATUSES and item.get("auto_pipeline_complete") is True:
+                # Finished pipeline: no retry is useful.
                 state["task_failures"].pop(task_id, None)
                 changed = True
         if changed:

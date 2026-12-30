@@ -828,6 +828,28 @@ class FailureBackoffTests(DispatcherFixture):
         self.assertNotIn(item["id"], state["task_failures"],
                          "успешный прогресс сбрасывает backoff")
 
+    def test_planned_task_failure_backoff_survives_cleanup(self):
+        # C50r9 follow-up: a non-paused actionable task that keeps failing
+        # must retain its backoff; otherwise the dispatcher respawns it in a
+        # tight loop instead of backing off / requesting intervention.
+        item = self.create_task("planned", auto_pipeline=True)
+        self.runner.codes = [2]
+        first = self.dispatcher.step()
+        self.assertEqual(first["action"], "ran")
+        self.assertEqual(len(self.runner.calls), 1)
+        # Immediate next scan is suppressed by the backoff (no tight loop).
+        second = self.dispatcher.step()
+        self.assertEqual(second["action"], "idle")
+        self.assertEqual(len(self.runner.calls), 1)
+        # After the backoff the attempt repeats, and repeated failures escalate.
+        self.now_value += 61
+        self.dispatcher.step()
+        self.assertEqual(len(self.runner.calls), 2)
+        for _ in range(10):
+            self.now_value += 61
+            self.dispatcher.step()
+        self.assertIn("intervention_required", self.sender.events())
+
 
 # ---------------------------------------------------------------------------
 # Квота Codex: пауза и возобновление (Stage D)
