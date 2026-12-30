@@ -3501,6 +3501,38 @@ def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, time
         return 0.0,"Есть разрешённый бесплатный маршрут."
     if status=="interrupted": return 0.0,"Задача прервана; проверяю восстановление."
     return None,"Статус задачи не требует ожидания."
+# Deterministic refusals caused by a changed workspace or plan baseline: they
+# need an owner/re-plan, not another automatic attempt. Matched on the stable
+# message fragments emitted by validate_plan_baseline, validate_execution_scope
+# and the resume guards.
+_PIPELINE_REFUSAL_MARKERS = (
+    "изменился после создания задачи",
+    "изменилось после формирования плана",
+    "содержимое пользовательских изменений поменялось после планирования",
+    "повреждён hash snapshot",
+    "не удалось подтвердить исходное содержимое",
+    "недопустимый путь",
+    "защищённый путь",
+    "уже изменённый до задачи файл",
+    "указан каталог, а не файл",
+    "проходит через symlink",
+    "выходит за пределы репозитория",
+    "после recover рабочее состояние изменилось",
+    "для продолжения после паузы",
+    "изменилось после паузы",
+    "изменились пользовательские файлы, существовавшие до задачи",
+    "появились изменения вне разрешённого плана",
+    "изменились после execute",
+    "отличается от состояния после execute",
+)
+
+
+def _is_pipeline_refusal(exc: BaseException) -> bool:
+    """True for deterministic baseline/scope refusals that need owner action."""
+    text = f"{type(exc).__name__}: {exc}".casefold()
+    return any(marker in text for marker in _PIPELINE_REFUSAL_MARKERS)
+
+
 def watch_task(args: argparse.Namespace) -> int:
     """Wait for quota/cooldown recovery and resume one saved task without Codex fallback."""
     root = project_root(Path(args.root) if args.root else None)
@@ -3583,6 +3615,21 @@ def watch_task(args: argparse.Namespace) -> int:
             except Exception as exc:
                 latest = store.load(args.id)
                 print(f"Попытка продолжения не удалась ({exc.__class__.__name__}); состояние: {latest.get('status')}.")
+                if (latest.get("status") in {"planned", "executed", "reviewed"}
+                        and _is_pipeline_refusal(exc)):
+                    # Deterministic baseline/scope refusal: retrying would fail
+                    # the same way. Park the task as needing an owner check so
+                    # the dispatcher flags intervention and the record keeps
+                    # the reason; transient failures keep the backoff path.
+                    latest["status"] = "changes_required"
+                    latest["error"] = (
+                        "Автоматическое продолжение остановлено: требуется ручная "
+                        f"проверка ({exc.__class__.__name__}: {str(exc)[:1000]}). "
+                        "Пересоздайте план или задачу после проверки рабочего дерева."
+                    )
+                    store.save(latest)
+                    print(f"Задача {args.id} поставлена на ручную проверку (changes_required).")
+                    return 2
                 if latest.get("status") not in {"quota_paused", "router_paused"}:
                     print("Автоматические повторы остановлены: требуется ручная проверка причины.")
                     return 2
