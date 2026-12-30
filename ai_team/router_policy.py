@@ -38,10 +38,16 @@ def _is_confirmed_free(provider: str, model: str) -> bool:
         if provider not in registry.provider_ids:
             return False
         definition = registry.provider(provider)
-        return (
-            definition.get("enabled") is True
-            and definition.get("billing_type") == "free"
-            and any(item.model_id == model for item in registry.models(provider))
+        if definition.get("billing_type") != "free":
+            return False
+        # Enabled state is an availability switch, not a billing change: a
+        # temporarily disabled provider/model stays owner-confirmed free so
+        # the policy keeps loading and other approved routes keep working.
+        # Dispatch-time checks (provider()/model()/complete()) still refuse to
+        # call a disabled provider or model.
+        return any(
+            item.model_id == model
+            for item in registry.models(provider, include_disabled=True)
         )
     except Exception:
         return False

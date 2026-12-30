@@ -706,7 +706,16 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         messages: list[dict[str, Any]] = []
         has_images = False
         if request.messages:
-            # Unified contract: caller supplies the full role sequence.
+            # Unified contract: caller supplies the full role sequence. When a
+            # caller also passes `system` separately (the stage tool loop does)
+            # and the sequence has no leading system message, prepend it —
+            # otherwise the role instructions were silently dropped.
+            first = request.messages[0] if request.messages else None
+            if (
+                request.system
+                and not (isinstance(first, Mapping) and first.get("role") == "system")
+            ):
+                messages.append({"role": "system", "content": request.system})
             for item in request.messages:
                 if not isinstance(item, dict) or not isinstance(item.get("role"), str):
                     raise AdapterError("Invalid message in unified message contract.",
@@ -770,35 +779,41 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 category="content_safety_block", uncertain_result=True,
                 finish_reason=finish_safe,
             )
+        tool_calls = self._normalize_tool_calls(message)
         if "content" not in message:
-            raise AdapterError(
-                "Provider completion message had an invalid structure.",
-                category="unsupported_format", uncertain_result=True,
-                finish_reason=finish_safe,
-            )
-        content = message.get("content")
-        if isinstance(content, list):
-            if any(
-                not isinstance(part, dict)
-                or ("text" in part and not isinstance(part.get("text"), str))
-                for part in content
-            ):
+            # The OpenAI chat schema makes `content` optional on assistant
+            # messages that carry tool_calls; several compatible providers
+            # omit the key entirely on such turns.
+            if not tool_calls:
+                raise AdapterError(
+                    "Provider completion message had an invalid structure.",
+                    category="unsupported_format", uncertain_result=True,
+                    finish_reason=finish_safe,
+                )
+            content = ""
+        else:
+            content = message.get("content")
+            if isinstance(content, list):
+                if any(
+                    not isinstance(part, dict)
+                    or ("text" in part and not isinstance(part.get("text"), str))
+                    for part in content
+                ):
+                    raise AdapterError(
+                        "Provider completion content had an invalid structure.",
+                        category="invalid_response", uncertain_result=True,
+                    )
+                content = "".join(part.get("text", "") for part in content)
+            if content is None:
+                # Tool-call turns legitimately carry content=None; the explicit
+                # empty-completion check below still applies when no tool calls
+                # are present.
+                content = ""
+            if not isinstance(content, str):
                 raise AdapterError(
                     "Provider completion content had an invalid structure.",
                     category="invalid_response", uncertain_result=True,
                 )
-            content = "".join(part.get("text", "") for part in content)
-        if content is None:
-            # Tool-call turns legitimately carry content=None; the explicit
-            # empty-completion check below still applies when no tool calls
-            # are present.
-            content = ""
-        if not isinstance(content, str):
-            raise AdapterError(
-                "Provider completion content had an invalid structure.",
-                category="invalid_response", uncertain_result=True,
-            )
-        tool_calls = self._normalize_tool_calls(message)
         if not tool_calls and not content.strip():
             raise AdapterError(
                 "Provider returned an empty completion.", category="empty_response",

@@ -5,11 +5,13 @@ safe diagnostic ZIP build, Android-reboot honesty, full-mode summary parsing.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -125,7 +127,84 @@ class RedactionAndZipTests(AcceptanceTestCase):
             cleaned = acceptance._redact(sample)
             self.assertIsNone(acceptance._find_secret(cleaned), cleaned)
 
-    # ── E: ZIP refuses to be written when a secret would leak ────────
+    # ── E: the full report is scrubbed before write/print/zip ─────────
+    def test_full_report_is_redacted_before_write_and_zip(self):
+        secret = "api_key: my pass phrase"
+        checks = [{"id": "9", "name": "Project Intelligence", "status": "PASS",
+                   "detail": f"ok {secret}"}]
+        pytest_data = {
+            "exit_code": 0, "duration_seconds": 1.0,
+            "summary": "1 passed", "failures": [],
+            "counts": {"passed": 1, "failed": 0, "skipped": 0, "errors": 0},
+            "output_tail": [f"captured {secret}"],
+        }
+        with patch.object(acceptance, "_build_checks", return_value=checks), \
+             patch.object(acceptance, "run_full_checks", return_value=pytest_data):
+            rc = acceptance.run_acceptance(self._args(full=True, zip=True))
+        self.assertEqual(rc, 0)
+        data = json.loads((self.out / "acceptance-report.json").read_text(encoding="utf-8"))
+        self.assertTrue(data.get("redacted"))
+        self.assertNotIn("my pass phrase", json.dumps(data, ensure_ascii=False))
+        txt = (self.out / "acceptance-report.txt").read_text(encoding="utf-8")
+        self.assertNotIn("my pass phrase", txt)
+        import zipfile
+        with zipfile.ZipFile(self.out / "acceptance-diagnostics.zip") as archive:
+            blob = b"".join(archive.read(name) for name in archive.namelist())
+        self.assertNotIn(b"my pass phrase", blob)
+
+    def test_full_report_redacts_bare_telegram_token(self):
+        # A bare Telegram bot token is caught by the report-local scanner but
+        # missed by the canonical detector. The shared sanitizer must use the
+        # union, otherwise JSON/TXT would leak it while the ZIP scanner refuses
+        # the archive and its error echoes a prefix of the token.
+        token = "123456789:" + "AAHfqMnf1sqaJob4VdiEQXnXyZ12ab"
+        checks = [{"id": "14", "name": "Telegram", "status": "PASS",
+                   "detail": f"config ok, debug echo: {token}"}]
+        pytest_data = {
+            "exit_code": 0, "duration_seconds": 1.0, "summary": "1 passed",
+            "failures": [],
+            "counts": {"passed": 1, "failed": 0, "skipped": 0, "errors": 0},
+            "output_tail": [f"captured {token}"],
+        }
+        with patch.object(acceptance, "_build_checks", return_value=checks), \
+             patch.object(acceptance, "run_full_checks", return_value=pytest_data):
+            rc = acceptance.run_acceptance(self._args(full=True, zip=True))
+        self.assertEqual(rc, 0)
+        data = json.loads((self.out / "acceptance-report.json").read_text(encoding="utf-8"))
+        self.assertTrue(data.get("redacted"))
+        self.assertNotIn(token, json.dumps(data, ensure_ascii=False))
+        txt = (self.out / "acceptance-report.txt").read_text(encoding="utf-8")
+        self.assertNotIn(token, txt)
+        import zipfile
+        with zipfile.ZipFile(self.out / "acceptance-diagnostics.zip") as archive:
+            blob = b"".join(archive.read(name) for name in archive.namelist())
+        self.assertNotIn(token.encode(), blob)
+
+    # ── E: ZIP entry is added after sanitization and must be scrubbed too ──
+    def test_zip_entry_is_redacted_after_build(self):
+        token = "sk-" + "QaProbe" + "0123456789abcdef"
+        out = self.base / token
+        out.mkdir()
+        checks = [{"id": "1", "name": "Python", "status": "PASS",
+                   "detail": "ok"}]
+        buf = io.StringIO()
+        with patch.object(acceptance, "_build_checks", return_value=checks), \
+             redirect_stdout(buf):
+            rc = acceptance.run_acceptance(self._args(zip=True, out=str(out)))
+        self.assertEqual(rc, 0)
+        self.assertNotIn(token, buf.getvalue())
+        data = json.loads((out / "acceptance-report.json").read_text(encoding="utf-8"))
+        self.assertTrue(data["zip"]["ok"])
+        self.assertTrue(data.get("redacted"))
+        self.assertNotIn(token, json.dumps(data, ensure_ascii=False))
+        txt = (out / "acceptance-report.txt").read_text(encoding="utf-8")
+        self.assertNotIn(token, txt)
+        import zipfile
+        with zipfile.ZipFile(out / "acceptance-diagnostics.zip") as archive:
+            blob = b"".join(archive.read(name) for name in archive.namelist())
+        self.assertNotIn(token.encode(), blob)
+
+    # ── E: ZIP refuses to be written when a secret would leak ──────────
     def test_zip_refuses_secret_content(self):
         report = {
             "schema_version": 1, "root": str(self.root),

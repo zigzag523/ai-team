@@ -26,7 +26,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from ai_team.secret_scan import contains_secret_like_text
+from ai_team.secret_scan import (
+    contains_secret_like_text,
+    redact_json_text,
+    redact_secret_like_text,
+)
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -60,6 +64,74 @@ def _redact(text: str) -> str:
     for pattern in _SECRET_PATTERNS:
         value = pattern.sub("[REDACTED]", value)
     return value[:1200]
+
+
+def _contains_any_secret(text: str) -> bool:
+    """Canonical detector OR the report-local scanner.
+
+    The two intentionally differ: ``_SECRET_PATTERNS`` also matches a bare
+    Telegram bot token, which the canonical assignment/key patterns miss.
+    Sanitizing with only the canonical detector would leave such a token in
+    the shareable JSON/TXT while the ZIP scanner refuses the archive and its
+    error even echoes a prefix of it.
+    """
+    if contains_secret_like_text(text):
+        return True
+    return any(pattern.search(text) for pattern in _SECRET_PATTERNS)
+
+
+def _redact_report_text(text: str) -> str:
+    """Canonical redaction plus the report-local patterns, applied twice.
+
+    The local patterns can expose a JSON container that the canonical pass
+    wrapped differently, so the two passes alternate until both agree.
+    """
+    cleaned = redact_secret_like_text(redact_json_text(text))
+    for pattern in _SECRET_PATTERNS:
+        cleaned = pattern.sub("[REDACTED]", cleaned)
+    cleaned = redact_secret_like_text(redact_json_text(cleaned))
+    for pattern in _SECRET_PATTERNS:
+        cleaned = pattern.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
+def _report_held(report: dict[str, Any]) -> dict[str, Any]:
+    """Fail-closed replacement for a report that cannot be cleaned."""
+    return {
+        "schema_version": 1,
+        "root": str(report.get("root", "")),
+        "generated_at": report.get("generated_at", ""),
+        "mode": report.get("mode", {"full": False, "live": False}),
+        "checks": [],
+        "overall": "FAIL",
+        "redacted": True,
+        "error": "Отчёт скрыт: в нём обнаружен секретоподобный фрагмент, "
+                 "а безопасная очистка не удалась.",
+    }
+
+
+def _sanitize_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Canonical redaction before the report is written, printed or zipped.
+
+    Per-check details go through the narrow local ``_redact`` (key-shaped
+    patterns only); a spaced passphrase or a JSON container can survive it.
+    The report is a shareable diagnostics artifact (and the ZIP is built from
+    it), so it must be scrubbed with the canonical detector/redactor before
+    it is persisted or shown. Fails closed if cleaning is impossible.
+    """
+    raw = json.dumps(report, ensure_ascii=False, indent=2)
+    if not _contains_any_secret(raw):
+        return report
+    try:
+        cleaned = json.loads(_redact_report_text(raw))
+        if not isinstance(cleaned, dict):
+            raise ValueError("report is not a JSON object")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return _report_held(report)
+    if _contains_any_secret(json.dumps(cleaned, ensure_ascii=False)):
+        return _report_held(report)
+    cleaned["redacted"] = True
+    return cleaned
 
 
 def _run(cmd: list[str], *, cwd: Path | None = None, timeout: int = 60,
@@ -671,12 +743,21 @@ def run_acceptance(args: argparse.Namespace) -> int:
     else:
         report["overall"] = "PASS_WITH_WARNINGS"
 
+    # The report is a shareable diagnostics artifact: scrub it with the
+    # canonical detector/redactor before the ZIP and the JSON/TXT files.
+    report = _sanitize_report(report)
+
     if want_zip:
         zip_result = build_diagnostics_zip(report, out_dir / "acceptance-diagnostics.zip")
         report["zip"] = zip_result
+        # The ZIP entry is added after the sanitization pass: scrub it too,
+        # so a token in the output path (or in the error string) cannot reach
+        # the shareable JSON/TXT/stdout.
+        report = _sanitize_report(report)
         if not zip_result.get("ok"):
             report["overall"] = "FAIL"
-            print(f"Диагностика ZIP НЕ создана: {zip_result.get('error')}",
+            print(f"Диагностика ZIP НЕ создана: "
+                  f"{redact_secret_like_text(str(zip_result.get('error')))}",
                   file=sys.stderr)
 
     json_path = out_dir / "acceptance-report.json"
@@ -686,12 +767,16 @@ def run_acceptance(args: argparse.Namespace) -> int:
     txt_path.write_text(_format_txt(report), encoding="utf-8")
 
     print(_format_txt(report))
-    print(f"Отчёт: {json_path}")
-    print(f"Текст: {txt_path}")
+    # Paths printed to stdout are scrubbed too: the report may live in a
+    # directory whose name is itself secret-like.
+    print(f"Отчёт: {redact_secret_like_text(str(json_path))}")
+    print(f"Текст: {redact_secret_like_text(str(txt_path))}")
     if report.get("zip", {}).get("ok"):
-        print(f"ZIP:   {report['zip']['path']}")
+        print(f"ZIP:   {redact_secret_like_text(str(report['zip']['path']))}")
     elif report.get("zip"):
-        print(f"ZIP:   не создана — {report['zip'].get('error', 'ошибка')}", file=sys.stderr)
+        print(f"ZIP:   не создана — "
+              f"{redact_secret_like_text(str(report['zip'].get('error', 'ошибка')))}",
+              file=sys.stderr)
     return 1 if report["overall"] == "FAIL" else 0
 
 
