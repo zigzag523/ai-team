@@ -4366,8 +4366,9 @@ def retry_task(args: argparse.Namespace) -> int:
             current_paths = git_status_paths(workspace_root)
             current_hashes = hash_dirty_paths(workspace_root, current_paths)
             clean_snapshot_matches = (
-                current_paths == item.get("after_paths", [])
-                and current_hashes == item.get("after_hashes", {})
+                not current_paths
+                and item.get("after_paths") == []
+                and item.get("after_hashes") == {}
             )
             if (allow_committed_review_repair
                     and item.get("isolate") is True
