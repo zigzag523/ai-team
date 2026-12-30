@@ -352,3 +352,55 @@ def test_task_store_rejects_short_password_plural_text(tmp_path, monkeypatch):
         store.create("probe", "passphrases: hunter2", baseline_paths=[])
     with pytest.raises(TaskStoreError):
         store.create("probe-ok", "passwords = 1234", baseline_paths=[])
+
+
+# --- #305: a counter must not swallow the next assignment under plural keys --
+#
+# "keys = 0 and secrets = 5" / "tokens = 123 total_tokens = 456" were read as
+# one multi-word value and masked the counter ("keys = [redacted] = 5").
+# A literal counter value must stop before "and/or" and before a following
+# assignment (even with spaces around '='), and the next assignment must stay
+# visible to the plural pass. Strict keys keep the whole value, so
+# "passwords = hunter2 and walk" is still one redacted secret.
+
+COUNTER_FOLLOWUP_TEXTS = [
+    "keys = 0 and secrets = 5",
+    "keys = 0 secrets = 5",
+    "tokens = 123 total_tokens = 456",
+    "tokens = 123 and total_tokens = 456",
+    "secrets = 5 and keys = 0",
+    "keys = 0 and other_counter = 7",
+]
+
+
+@pytest.mark.parametrize("text", COUNTER_FOLLOWUP_TEXTS)
+def test_contains_secret_like_text_keeps_counters_before_following_assignment(text):
+    from ai_team.secret_scan import contains_secret_like_text
+
+    assert contains_secret_like_text(text) is False
+
+
+@pytest.mark.parametrize("text", COUNTER_FOLLOWUP_TEXTS)
+def test_redact_secret_like_text_keeps_counters_before_following_assignment(text):
+    from ai_team.secret_scan import redact_secret_like_text
+
+    assert redact_secret_like_text(text) == text
+
+
+def test_redact_secret_like_text_keeps_strict_plural_with_conjunction():
+    from ai_team.secret_scan import redact_secret_like_text
+
+    out = redact_secret_like_text("passwords = hunter2 and walk")
+    assert "hunter2" not in out
+    assert "[redacted]" in out
+
+
+@pytest.mark.parametrize("text", ["passwords = 1234 and walk", "passwords = true and walk"])
+def test_redact_secret_like_text_keeps_strict_numeric_plural_with_conjunction(text):
+    # The literal counter shortcut must not truncate a strict value at a
+    # conjunction that does not start another assignment (no leak of "walk").
+    from ai_team.secret_scan import redact_secret_like_text
+
+    out = redact_secret_like_text(text)
+    assert "walk" not in out
+    assert "[redacted]" in out
