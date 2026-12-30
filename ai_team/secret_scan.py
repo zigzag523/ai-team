@@ -77,13 +77,17 @@ _PLURAL_STRICT_KEY_RE = re.compile(
 # covered by the singular assignment patterns ("tokens" does not match TOKEN
 # plus a delimiter), so they get their own pass with a numeric/bool guard
 # that keeps counters such as "tokens=123" byte-for-byte intact. (#251 follow-up)
-# Unquoted values in assignments are capped at 20 chars per token in the
-# shared pattern, which would leave the tail of a long secret exposed; the
-# plural pass uses a non-truncating equivalent and a numeric guard.
+# Values are matched at 1+ chars: strict keys (passwords/passphrases) accept
+# short PINs/passphrases, while the counter guard below still requires >= 8
+# chars or a multi-word value. Unquoted values are non-truncating (no 20-char
+# cap), so the tail of a long secret cannot be left exposed.
 _PLURAL_VALUE = (
-    r'"(?:[^"\n]{8,})"'
-    r"|'(?:[^'\n]{8,})'"
-    r"|[^\s#'\x22]{8,}(?:[ \t]+[^\s#'\x22]{8,}){0,4}"
+    r'"(?:[^"\n]{1,})"'
+    r"|'(?:[^'\n]{1,})'"
+    # Continuation tokens must not look like another key/value pair, otherwise
+    # "tokens=123 total_tokens=456" would swallow the second assignment into
+    # the first value and be read as a secret.
+    r"|[^\s#'\x22]{1,}(?:[ \t]+(?![^\s#'\x22]*[:=])[^\s#'\x22]{1,}){0,4}"
 )
 _PLURAL_ASSIGN_RE = re.compile(
     rf"(?i)(?<![A-Za-z0-9])(?P<pkey>(?:[A-Za-z0-9]+[_-])?"
@@ -171,19 +175,34 @@ def _contains_secret_assignment(text: str) -> bool:
     return False
 
 
+def _strip_quoted(value: str) -> str:
+    """Remove one layer of matching quotes and surrounding whitespace."""
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1].strip()
+    return value
+
+
+def _is_empty_plural_value(value: str) -> bool:
+    """True for empty scalars/containers that carry no secret."""
+    value = _strip_quoted(value)
+    return value in ("", "[]", "{}")
+
+
 def _contains_plural_secret_assignment(text: str) -> bool:
     """Text assignments of plural keys ("passwords = <secret>") (#298).
 
     Mirrors the plural pass in :func:`redact_secret_like_text`: password-shaped
-    keys are strict (any non-empty value, including a numeric PIN), while
-    counter keys (``tokens``/``keys``/``credentials``/``secrets``) keep bare
-    numeric/bool/null literals untouched.
+    keys are strict (any non-empty value, including a numeric PIN or a short
+    passphrase), while counter keys (``tokens``/``keys``/``credentials``/
+    ``secrets``) keep bare numeric/bool/null literals untouched and still
+    require a non-trivial value.
     """
     for match in _PLURAL_ASSIGN_RE.finditer(text):
         key = match.group("pkey")
-        value = match.group("pval").strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1].strip()
+        if _is_empty_plural_value(match.group("pval")):
+            continue
+        value = _strip_quoted(match.group("pval"))
         if not value:
             continue
         if _is_strict_plural_secret_key(key):
@@ -494,9 +513,11 @@ def redact_secret_like_text(text: str) -> str:
     """Redact every secret-like token/assignment in ``text``.
 
     Uses the same detectors as :func:`contains_secret_like_text`, so what is
-    flagged is always redacted (fail-closed per match).  Assignment values are
-    also redacted at the legacy >= 8 char threshold.  Only secret-shaped
-    values are touched, so benign text is left byte-for-byte intact.
+    flagged is always redacted (fail-closed per match).  Counter assignment
+    values are redacted at the legacy >= 8 char threshold; strict
+    password-shaped keys are redacted at any non-empty value (a numeric PIN
+    or short passphrase included).  Only secret-shaped values are touched,
+    so benign text is left byte-for-byte intact.
     """
     if not isinstance(text, str):
         return text
@@ -519,8 +540,18 @@ def redact_secret_like_text(text: str) -> str:
         result = pattern.sub(_replace, result)
 
     def _replace_plural(match: re.Match[str]) -> str:
-        value = match.group("pval")
-        if not _is_assignment_value(value) or _is_bare_literal(value):
+        raw = match.group("pval")
+        if _is_empty_plural_value(raw):
+            # Empty containers/quotes carry no secret.
+            return match.group(0)
+        if _is_strict_plural_secret_key(match.group("pkey")):
+            # Strict keys are redacted even when short (PIN/short passphrase);
+            # the value span (quotes included) is replaced.
+            start = match.start("pval") - match.start(0)
+            end = match.end("pval") - match.start(0)
+            return match.group(0)[:start] + "[redacted]" + match.group(0)[end:]
+        value = _strip_quoted(raw)
+        if not _is_assignment_value(raw) or _is_bare_literal(value):
             # Counters/flags ("tokens=123") stay byte-for-byte intact.
             return match.group(0)
         start = match.start("pval") - match.start(0)
