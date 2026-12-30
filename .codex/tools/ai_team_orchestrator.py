@@ -1725,6 +1725,7 @@ def collect_router_review_evidence(root: Path, item: dict) -> str:
         if code == 0:
             candidates = sorted(set(candidates) | set(committed))
             diff_base = base
+    candidates = [p for p in candidates if p not in baseline and not is_protected_path(p)]
     if not candidates:
         return "Во время задачи нет новых безопасных путей для анализа."
     chunks: list[str] = []
@@ -4024,16 +4025,19 @@ def retry_task(args: argparse.Namespace) -> int:
                 raise RuntimeError(
                     "Для безопасного повтора не сохранён snapshot файлов после неудачного этапа."
                 )
-            if not manual_repair:
-                item["status"] = "interrupted"
-                item["interrupted_stage"] = stage
-                item["active_stage"] = ""
-                item["pause_stage"] = ""
-                item["pause_requested"] = False
-                item["recovery_paths"] = current_paths
-                item["recovery_hashes"] = current_hashes
-                item["error"] = f"Владелец запросил повтор этапа {stage}; snapshot файлов проверен."
-                store.save(item)
+        else:
+            current_paths = git_status_paths(workspace_root)
+            current_hashes = hash_dirty_paths(workspace_root, current_paths)
+        if not manual_repair:
+            item["status"] = "interrupted"
+            item["interrupted_stage"] = stage
+            item["active_stage"] = ""
+            item["pause_stage"] = ""
+            item["pause_requested"] = False
+            item["recovery_paths"] = current_paths
+            item["recovery_hashes"] = current_hashes
+            item["error"] = f"Владелец запросил повтор этапа {stage}; snapshot файлов проверен."
+            store.save(item)
     return resume_task(args)
 
 def _watch_delay(root: Path, item: dict, poll_seconds: int, codex_bin: str, timeout: int) -> tuple[float | None, str]:
