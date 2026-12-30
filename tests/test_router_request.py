@@ -330,6 +330,90 @@ class TestExecution:
         assert budget.settled == [(budget.settled[0][0], 15, 2)]
         assert budget.released == []
 
+    def test_empty_text_falls_back_to_next_free_route(self):
+        budget = fake_budget()
+        transport = FakeTransport([
+            TransportResponse("   \n\t ", {"total_tokens": 5}),
+            TransportResponse("second", {"total_tokens": 7}),
+        ])
+        outcome = execute(request(max_attempts=2, budget=budget), transport=transport)
+        assert outcome.status == "ok"
+        assert outcome.result.text == "second"
+        assert outcome.result.route == {"provider": "openrouter", "model": "openrouter/free"}
+        assert outcome.result.attempts == 2
+        assert len(transport.calls) == 2
+        assert len(budget.settled) == 1
+        assert budget.settled[0][1:] == (7, 2)
+
+    def test_all_routes_empty_fails_and_keeps_reservation(self):
+        budget = fake_budget()
+        transport = FakeTransport([
+            TransportResponse("", {"total_tokens": 5}),
+            TransportResponse("  \n\t ", {"total_tokens": 6}),
+        ])
+        outcome = execute(request(max_attempts=2, budget=budget), transport=transport)
+        assert outcome.status == "failed"
+        assert outcome.failure.attempts == 2
+        assert any("пустой ответ" in reason for reason in outcome.failure.reasons)
+        assert budget.settled == []
+        assert budget.released == []
+
+    def test_empty_paid_route_fails_closed_without_fallback(self, monkeypatch):
+        import ai_team.router_request as rr
+
+        monkeypatch.setattr(
+            rr,
+            "approved_paid_routes",
+            lambda role, config=None: [{"provider": "openai", "model": "gpt-4o"}],
+        )
+        monkeypatch.setattr(
+            rr,
+            "rank_free_routes",
+            lambda *args, **kwargs: [
+                {"provider": "openai", "model": "gpt-4o"},
+                {"provider": "gemini", "model": "gemini-2.0-flash"},
+            ],
+        )
+        budget = fake_budget()
+        transport = FakeTransport([
+            TransportResponse("", {"total_tokens": 5}),
+            TransportResponse("must not be reached", {"total_tokens": 6}),
+        ])
+        config = {
+            **CONFIG,
+            "roles": {
+                **CONFIG["roles"],
+                "general": [
+                    {"provider": "openai", "model": "gpt-4o"},
+                    {"provider": "gemini", "model": "gemini-2.0-flash"},
+                ],
+            },
+        }
+        policy = {
+            "router_free_routes": {
+                "general": [{"provider": "gemini", "model": "gemini-2.0-flash"}],
+                "coder": POLICY["router_free_routes"]["coder"],
+            }
+        }
+        outcome = execute(
+            request(
+                role="general",
+                prompt="hi",
+                config=config,
+                policy=policy,
+                max_attempts=2,
+                allow_paid=True,
+                budget=budget,
+            ),
+            transport=transport,
+        )
+        assert outcome.status == "failed"
+        assert outcome.failure.attempts == 1
+        assert len(transport.calls) == 1
+        assert any("пустой ответ" in reason for reason in outcome.failure.reasons)
+        assert budget.settled == []
+        assert budget.released == []
+
     def test_all_routes_fail_keeps_conservative_reservation(self):
         budget = fake_budget()
         transport = FakeTransport([RuntimeError("down"), RuntimeError("still down")])
