@@ -485,7 +485,14 @@ class Dispatcher:
                     changed = True
         for task_id in list(state.get("task_failures", {})):
             status = statuses.get(task_id)
-            if status is None or status not in (PAUSED_STATUSES | RUNNING_STATUSES):
+            # Keep counters for every status the dispatcher can still run:
+            # paused/running plus the CONTINUE statuses (planned/executed/
+            # reviewed) are retried through `watch`/`resume`, so dropping
+            # their counters here removed the backoff and allowed an endless
+            # retry loop (C50r9: planned task stuck, repeated failures, no
+            # intervention). Terminal/cancelled tasks still drop stale counters.
+            if status is None or status not in (
+                    PAUSED_STATUSES | RUNNING_STATUSES | CONTINUE_STATUSES):
                 state["task_failures"].pop(task_id, None)
                 changed = True
         if changed:

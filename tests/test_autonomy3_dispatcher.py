@@ -807,6 +807,26 @@ class FailureBackoffTests(DispatcherFixture):
         self.assertEqual(len(self.runner.calls), 3)
         self.assertEqual(len(self.sender.events("intervention_required")), 1)
 
+    def test_planned_task_failure_counter_is_preserved_and_backs_off(self):
+        # A planned auto-pipeline task is retried through `watch`. Its repeated
+        # failures used to be dropped by _cleanup_flags (only PAUSED/RUNNING
+        # statuses kept counters), so the dispatcher retried forever without
+        # backoff/intervention (C50r9: second non-isolate task stuck `planned`).
+        item = self.create_task("planned", auto_pipeline=True)
+        self.runner.codes = [2] * 10
+        actions = []
+        for _ in range(8):
+            actions.append(self.dispatcher.step()["action"])
+            self.now_value += 61
+        state = disp._load_dispatcher_state(self.root)
+        entry = state["task_failures"].get(item["id"])
+        self.assertIsNotNone(entry, "counter for a planned task was dropped")
+        self.assertGreaterEqual(entry["count"], 3)
+        self.assertIn("intervention_required", self.sender.events())
+        # Backoff/intervention instead of a tight retry loop every scan.
+        self.assertIn("idle", actions)
+        self.assertLessEqual(len(self.runner.calls), 4)
+
     def test_progress_resets_failure_backoff(self):
         item = self.create_task("interrupted", interrupted_stage="plan",
                                 recovery_paths=[], recovery_hashes={})
