@@ -182,3 +182,64 @@ def test_runtime_event_journal_does_not_persist_password_plural(tmp_path):
     raw = (tmp_path / "runtime" / "events.jsonl").read_text(encoding="utf-8")
     assert SECRET not in raw, "password plural persisted in the runtime journal"
     assert "[REDACTED]" in raw or "[секрет скрыт]" in raw
+
+
+# --- Follow-up to #287: detection must mirror redaction for plural keys ----
+#
+# ``redact_json_text`` already masked {"passwords": ...} but the text/JSON
+# detectors returned False, so the TaskStore/Project Memory/router_patch
+# guards accepted and persisted the secret. These tests pin the detector
+# and the real TaskStore boundary.
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"passwords": SECRET},
+        {"passphrases": SECRET},
+        {"passwords": [SECRET]},
+        {"passphrases": {"a": SECRET}},
+        {"my_passwords": SECRET},
+        {"api_passwords": SECRET},
+        {"passwords": 123456},
+    ],
+)
+def test_contains_secret_in_payload_detects_password_plural_keys(payload):
+    from ai_team.secret_scan import contains_secret_in_payload
+
+    assert contains_secret_in_payload(payload) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        json.dumps({"passwords": SECRET}),
+        json.dumps({"passphrases": [SECRET]}),
+        'passwords: ["%s"]' % SECRET,
+        'passphrases = {"a": "%s"}' % SECRET,
+        json.dumps({"passwords": 123456}),
+    ],
+)
+def test_contains_secret_like_text_detects_json_plural_secrets(text):
+    from ai_team.secret_scan import contains_secret_like_text
+
+    assert contains_secret_like_text(text) is True
+
+
+def test_contains_secret_like_text_keeps_counters_and_benign_json():
+    from ai_team.secret_scan import contains_secret_like_text
+
+    assert contains_secret_like_text('{"tokens": 123, "total_tokens": 456, "keys": 0}') is False
+    assert contains_secret_like_text("tokens=123 total_tokens=456") is False
+    assert contains_secret_like_text('{"count": 42, "items": ["a", "b"]}') is False
+    assert contains_secret_like_text('{"passwords": []}') is False
+
+
+def test_task_store_rejects_json_plural_secret(tmp_path):
+    from ai_team.task_store import TaskStore, TaskStoreError
+
+    store = TaskStore(tmp_path)
+    with pytest.raises(TaskStoreError):
+        store.create("probe", json.dumps({"passwords": SECRET}), baseline_paths=[])
+    # Control: a counter-shaped JSON document must stay accepted.
+    task = store.create("probe-ok", json.dumps({"tokens": 123}), baseline_paths=[])
+    assert task["id"]

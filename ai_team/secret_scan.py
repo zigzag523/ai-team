@@ -175,6 +175,13 @@ def contains_secret_like_text(value: str) -> bool:
     """Fail-closed check for obviously credential-shaped text."""
     if not isinstance(value, str):
         return False
+    # A whole JSON document may put a secret under a plural key
+    # ("{\"passwords\": \"...\"}") which the text assignment patterns miss.
+    if _contains_secret_json_document(value):
+        return True
+    # "passwords: [...]" / "passphrases: {...}" in non-JSON text.
+    if _STRICT_PLAURAL_BRACKET_RE.search(value):
+        return True
     if any(pattern.search(value) for pattern in SECRET_PATTERNS):
         return True
     return _contains_secret_assignment(value)
@@ -193,6 +200,56 @@ def _container_has_secret_value(value: object) -> bool:
     return False
 
 
+def _secret_value_under_plural_key(key_text: str, value: object) -> bool:
+    """Plural-aware value check for one key/value pair (#287 follow-up).
+
+    Mirrors the redaction policy: password-shaped plural keys are strict
+    (any non-None scalar, including a numeric PIN), while container plural
+    keys treat strings/non-empty containers as secrets and numbers/bools as
+    counters. Non-plural keys are handled by the legacy path below.
+    """
+    if _is_strict_plural_secret_key(key_text):
+        return _plural_value_is_secret(value, strict=True)
+    if _plural_secret_key(key_text):
+        return _plural_value_is_secret(value)
+    return False
+
+
+def _contains_secret_json_document(text: str) -> bool:
+    """True when any JSON object/array embedded in text contains a secret.
+
+    ``contains_secret_like_text`` works on text, but a task request may be
+    JSON (``{"passwords": "..."}``) or embedded after a title/newline, and
+    the assignment patterns miss plural keys. Scan complete JSON values with
+    ``raw_decode`` and use the structured detector; benign JSON stays False.
+    """
+    if len(text) > 200_000:
+        return False
+    decoder = json.JSONDecoder()
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] not in "{[":
+            i += 1
+            continue
+        try:
+            parsed, end = decoder.raw_decode(text, i)
+        except ValueError:
+            i += 1
+            continue
+        if isinstance(parsed, (dict, list)) and contains_secret_in_payload(parsed):
+            return True
+        i = end
+    return False
+
+
+_STRICT_PLAURAL_BRACKET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(?:\"|')?(?:[A-Za-z0-9]+[_-])?(?:PASSWORDS|PASSPHRASES)(?:\"|')?"
+    r"\s*[:=]\s*(?:\[[^\]\n]{1,200}\]|\{[^{}\n]{1,200}\})"
+)
+
+
 def contains_secret_in_payload(payload: object) -> bool:
     """Check the exact serializable payload, including nested structures."""
     if isinstance(payload, str):
@@ -200,6 +257,11 @@ def contains_secret_in_payload(payload: object) -> bool:
     if isinstance(payload, dict):
         for key, value in payload.items():
             key_text = str(key)
+            # Plural keys need their own policy: "passwords"/"passphrases"
+            # are strict (a numeric PIN is a secret), while "tokens"/"keys"
+            # stay counters. The legacy key regex does not match plural forms.
+            if _secret_value_under_plural_key(key_text, value):
+                return True
             if _SECRET_KEY_RE.search(key_text):
                 if isinstance(value, str):
                     # A secret key paired with a string value is the secret;
