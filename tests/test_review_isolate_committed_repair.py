@@ -14,10 +14,13 @@ stays strict, and out-of-scope commits / uncommitted edits are still refused.
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 TEAM_ROOT = Path(__file__).resolve().parents[1]
 ORCHESTRATOR = TEAM_ROOT / ".codex" / "tools" / "ai_team_orchestrator.py"
@@ -250,6 +253,109 @@ class ReviewEvidenceCommittedNewFileTests(unittest.TestCase):
             o = load_orchestrator()
             evidence = o.collect_router_review_evidence(root, item)
             self.assertNotIn("feature.py", evidence)
+
+
+class CleanSnapshotOwnerCommitRetryTests(unittest.TestCase):
+    """End-to-end retry with a CLEAN post-execute snapshot (the #293 gap).
+
+    When the executor left the worktree clean at `review_failed` (it committed
+    its work, or had no changes), the owner's commit does not change the dirty
+    snapshot. The old retry wiring therefore never set `retry_base_commit`, and
+    the Reviewer saw no evidence for the owner's new file (false approve).
+    """
+
+    def _setup(self, td: Path, owner_files: dict[str, str],
+               executor_commit: bool = False):
+        root = Path(td) / "repo"
+        root.mkdir()
+        _init_repo(root)
+        team = load_orchestrator()
+        store = team.TaskStore(root)
+        item = store.create(
+            "Clean snapshot retry probe",
+            "Add a new allowed file after review failure",
+            [],
+            auto_pipeline=False,
+            isolate=True,
+        )
+        item["status"] = "planned"
+        item["plan"] = (
+            "1. Understanding\n2. Design\n"
+            "3. Разрешённые к изменению файлы\n- app.py\n- feature.py\n"
+            "4. Этапы реализации\n"
+        )
+        item["allowed_paths"] = ["app.py", "feature.py"]
+        store.save(item)
+        item = team.prepare_task_worktree(root, store, item)
+        worktree = Path(item["worktree"]["path"])
+        if executor_commit:
+            # Executor committed its work in the isolated worktree before review:
+            # the snapshot is clean, but HEAD != baseline with in-scope commits.
+            (worktree / "app.py").write_text("def multiply(a, b):\n    return a * b + 1\n", encoding="utf-8")
+            _git(worktree, "add", "-A")
+            _git(worktree, "commit", "-qm", "executor committed app.py")
+        # Clean post-execute snapshot; review_failed.
+        item["after_paths"] = []
+        item["after_hashes"] = {}
+        item["status"] = "review_failed"
+        item["repair_cycles"] = 1
+        store.save(item)
+        # Owner commits the fix in the worktree.
+        for rel, content in owner_files.items():
+            target = worktree / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        _git(worktree, "add", "-A")
+        _git(worktree, "commit", "-qm", "owner commit")
+        head = _git(worktree, "rev-parse", "HEAD")
+        return team, root, store, item, worktree, head
+
+    def _retry_and_capture(self, team, root, item, worktree):
+        captured = {}
+
+        def fake_review(root_, store_, item_, workspace_root_, current_,
+                        reviewer_mode_, codex_bin_, timeout_, stage_checkpoint_):
+            captured["item"] = dict(item_)
+            captured["evidence"] = team.collect_router_review_evidence(workspace_root_, item_)
+            captured["retry_base_commit"] = item_.get("retry_base_commit")
+            return "PASS: stub", "stub", stage_checkpoint_
+
+        args = SimpleNamespace(root=str(root), id=item["id"],
+                               codex_bin="unused", timeout=10)
+        with mock.patch.object(team, "perform_review_with_tester",
+                              side_effect=fake_review):
+            team.retry_task(args)
+        return captured
+
+    def test_clean_snapshot_retry_includes_owner_new_file_in_evidence(self):
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            team, root, store, item, worktree, head = self._setup(
+                Path(td), {"feature.py": "def feature():\n    return 1\n"})
+            captured = self._retry_and_capture(team, root, item, worktree)
+            self.assertEqual(captured.get("retry_base_commit"), head)
+            self.assertIn("feature.py", captured.get("evidence", ""))
+            self.assertIn("def feature()", captured.get("evidence", ""))
+
+    def test_clean_snapshot_with_executor_commit_includes_owner_new_file(self):
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            team, root, store, item, worktree, head = self._setup(
+                Path(td), {"feature.py": "def feature():\n    return 1\n"},
+                executor_commit=True)
+            captured = self._retry_and_capture(team, root, item, worktree)
+            self.assertEqual(captured.get("retry_base_commit"), head)
+            self.assertIn("feature.py", captured.get("evidence", ""))
+            self.assertIn("def feature()", captured.get("evidence", ""))
+            self.assertIn("app.py", captured.get("evidence", ""))
+
+    def test_clean_snapshot_out_of_scope_commit_is_refused(self):
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(td) / "state")}):
+            team, root, store, item, worktree, head = self._setup(
+                Path(td), {"out.py": "SECRET = 'x'\n"})
+            with self.assertRaises(RuntimeError):
+                self._retry_and_capture(team, root, item, worktree)
 
 
 if __name__ == "__main__":

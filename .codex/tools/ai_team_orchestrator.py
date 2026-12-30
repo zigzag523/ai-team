@@ -4365,6 +4365,28 @@ def retry_task(args: argparse.Namespace) -> int:
                 workspace_root, item = resolve_task_workspace(root, store, item)
             current_paths = git_status_paths(workspace_root)
             current_hashes = hash_dirty_paths(workspace_root, current_paths)
+            clean_snapshot_matches = (
+                current_paths == item.get("after_paths", [])
+                and current_hashes == item.get("after_hashes", {})
+            )
+            if (allow_committed_review_repair
+                    and item.get("isolate") is True
+                    and clean_snapshot_matches
+                    and item.get("baseline_commit")
+                    and item["baseline_commit"] != git_head_commit(workspace_root)):
+                # Чистое дерево, совпавшее со snapshot, но HEAD смещён коммитом
+                # (исполнителя или владельца): это тот же committed-repair base,
+                # что и в грязном случае. Без него evidence не увидит новых
+                # файлов владельца (false-approve). Коммиты вне allowed_paths
+                # отклоняются, а не проходят молча.
+                if _owner_committed_repair_allowed(
+                        workspace_root, item, allow_isolate=True):
+                    item["retry_base_commit"] = git_head_commit(workspace_root)
+                else:
+                    raise RuntimeError(
+                        "В рабочем дереве есть коммиты вне разрешённого плана. "
+                        "Автоматический повтор остановлен; проверь diff."
+                    )
             if (current_paths != item.get("after_paths", [])
                     or current_hashes != item.get("after_hashes", {})):
                 if manual_repair:
