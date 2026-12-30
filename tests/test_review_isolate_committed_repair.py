@@ -212,5 +212,45 @@ class ReviewSnapshotGuardTests(unittest.TestCase):
             self.assertFalse(self._check(o, root, item, True))
 
 
+class ReviewEvidenceCommittedNewFileTests(unittest.TestCase):
+    """bug-hunter 2026-12-30: after `review_failed` + retry with an owner-committed
+    isolated repair, a NEW file must reach the review evidence. The strict
+    default skips isolated commits, so a file added by the owner was invisible
+    to the reviewer (false-approve risk).
+
+    The fresh-review default stays strict: without a retry base the same commit
+    is not treated as a repair base.
+    """
+
+    def _repo(self, td: Path):
+        root = Path(td) / "repo"
+        root.mkdir()
+        base = _init_repo(root)
+        (root / "feature.py").write_text("def feature():\n    return 1\n", encoding="utf-8")
+        (root / "app.py").write_text("def multiply(a, b):\n    return a * b + 1\n", encoding="utf-8")
+        _git(root, "add", "-A")
+        _git(root, "commit", "-qm", "owner adds feature.py and fixes app.py")
+        head = _git(root, "rev-parse", "HEAD")
+        item = _item(base, allowed_paths=["app.py", "feature.py"],
+                     new_or_changed_paths=["app.py"], retry_base_commit=head)
+        return root, item
+
+    def test_retry_evidence_includes_committed_new_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, item = self._repo(Path(td))
+            o = load_orchestrator()
+            evidence = o.collect_router_review_evidence(root, item)
+            self.assertIn("feature.py", evidence)
+            self.assertIn("def feature()", evidence)
+
+    def test_fresh_review_keeps_isolated_commits_out_of_evidence(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, item = self._repo(Path(td))
+            item["retry_base_commit"] = None
+            o = load_orchestrator()
+            evidence = o.collect_router_review_evidence(root, item)
+            self.assertNotIn("feature.py", evidence)
+
+
 if __name__ == "__main__":
     unittest.main()
