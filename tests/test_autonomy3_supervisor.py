@@ -548,6 +548,41 @@ class SupervisorReportingTests(SupervisorFixture):
         # desired=running but nothing is actually running → unhealthy exit 1.
         self.assertEqual(sup_mod.cmd_status(args), 1)
 
+    def _mark_supervisor_alive(self) -> None:
+        """The fixture supervisor runs in-process; cmd_status must see it alive."""
+        with self.store.update() as state:
+            state["supervisor"]["pid"] = os.getpid()
+            state["supervisor"]["identity"] = sup.pid_identity(os.getpid())
+            state["desired"] = "running"
+
+    def test_status_cli_exit_codes_heartbeat_fresh_and_stale(self):
+        self._mark_supervisor_alive()
+        self.supervisor.tick()
+        parser = sup_mod.build_parser()
+        args = parser.parse_args(["--root", str(self.root), "status"])
+        self.assertEqual(sup_mod.cmd_status(args), 0,
+                         "свежий heartbeat у живого диспетчера = здоров")
+        self.set_heartbeat_age("dispatcher", 120)
+        self.assertEqual(sup_mod.cmd_status(args), 1,
+                         "живой, но молчащий диспетчер = НЕЗДОРОВЬЕ (exit 1)")
+
+    def test_doctor_flags_stale_heartbeat(self):
+        self._mark_supervisor_alive()
+        self.supervisor.tick()
+        parser = sup_mod.build_parser()
+        args = parser.parse_args(["--root", str(self.root), "doctor"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            sup_mod.cmd_doctor(args)
+        self.assertIn("[OK] Компонент dispatcher", buf.getvalue())
+        self.set_heartbeat_age("dispatcher", 120)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            sup_mod.cmd_doctor(args)
+        out = buf.getvalue()
+        self.assertIn("[ISSUE] Компонент dispatcher", out)
+        self.assertIn("heartbeat устарел", out)
+
 
 class SupervisorCheckCommandTests(unittest.TestCase):
     """Documented `check-supervisor` / `check-dispatcher` / `recover` must work."""

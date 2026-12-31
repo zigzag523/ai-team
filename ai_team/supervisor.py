@@ -40,6 +40,7 @@ if str(_TEAM_ROOT) not in sys.path:
 from ai_team.supervision import (  # noqa: E402
     DEFAULT_HANG_THRESHOLD_SECONDS,
     DEFAULT_INTERVAL_SECONDS,
+    DEFAULT_STALE_HEARTBEAT_SECONDS,
     BackoffPolicy,
     DuplicateInstanceError,
     RestartBudget,
@@ -54,6 +55,7 @@ from ai_team.supervision import (  # noqa: E402
     pid_identity,
     process_matches,
     release_lock,
+    stale_heartbeat_age,
     supervision_dir,
     time_now,
     try_lock,
@@ -1029,10 +1031,19 @@ def cmd_status(args: argparse.Namespace) -> int:
         if not supervisor_alive:
             print("Supervisor не запущен — запусти: scripts/ai-team-service start")
         components = status.get("components", {})
+        stale = {
+            name: age
+            for name, record in components.items()
+            if (age := stale_heartbeat_age(record)) is not None
+        }
         unhealthy = (not supervisor_alive) or any(
             not record.get("alive") and record.get("status") != "not_configured"
             for record in components.values()
-        ) or status.get("intervention_required", False)
+        ) or bool(stale) or status.get("intervention_required", False)
+        for name, age in stale.items():
+            print(f"{name}: процесс жив, но heartbeat устарел на {age:.0f} с "
+                  f"(порог {DEFAULT_STALE_HEARTBEAT_SECONDS:.0f} с) — "
+                  f"компонент может зависнуть")
     if unhealthy and status.get("desired") == "running":
         print("Статус: НЕЗДОРОВЬЕ — часть системы не работает.")
         return 1
@@ -1127,6 +1138,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         status = record.get("status", "never_started")
         alive = process_matches(record.get("pid"), record.get("identity"))
         age = heartbeat_age(root, name)
+        stale_age = stale_heartbeat_age(
+            {"alive": alive, "heartbeat_age_seconds": age}
+        )
         detail = (f"status={status}, alive={alive}, "
                   f"heartbeat={'нет' if age is None else f'{age:.0f} с назад'}, "
                   f"перезапусков={record.get('restart_count', 0)}")
@@ -1141,6 +1155,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             # Optional component: unconfigured is a documented state, not a fault.
             ok = True
             detail += f" ({record.get('last_error') or 'scripts/configure_telegram.py'})"
+        if stale_age is not None:
+            ok = False
+            detail += f", heartbeat устарел на {stale_age:.0f} с"
         checks.append((f"Компонент {name}", ok, detail))
 
     module_names = ("supervision.py", "supervisor.py", "dispatcher.py", "notify.py")
