@@ -63,6 +63,28 @@ def test_runtime_redact_keeps_measurement_scalars_and_flags():
     assert redact(payload) == payload
 
 
+def test_redact_json_text_keeps_measurement_counters():
+    from ai_team.secret_scan import redact_json_text
+
+    benign = json.dumps({
+        "tokens": 123,
+        "total_tokens": 456,
+        "keys": 0,
+        "token_count": 7,
+        "token_usage": 5,
+        "pid_start_token": 1234,
+        "ok": True,
+    })
+    assert redact_json_text(benign) == benign
+
+
+def test_redact_json_text_masks_nonempty_string_under_measurement_key():
+    from ai_team.secret_scan import redact_json_text
+
+    masked = json.dumps({"token_count": "super-secret-value-123"})
+    assert "super-secret-value-123" not in redact_json_text(masked)
+
+
 def test_runtime_event_journal_does_not_persist_plural_secret(tmp_path):
     from ai_team.runtime_monitor import EventStore
 

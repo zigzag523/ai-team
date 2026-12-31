@@ -57,6 +57,19 @@ _VALUE = (
 )
 
 _SECRET_KEY_RE = re.compile(rf"(?i)(?<![A-Za-z0-9]){_KEY}(?![A-Za-z0-9])")
+# Measurement counters/flags must survive redaction. A non-empty string or
+# container under these keys is still masked (fail-closed for a real secret);
+# the JSON path previously lacked this whitelist and swallowed numeric counters
+# such as token_count/token_usage/pid_start_token.
+SAFE_MEASUREMENT_KEYS = frozenset({
+    "pid_start_token", "total_tokens", "tokens", "token_count", "token_usage",
+})
+
+
+def _is_safe_measurement_key(key_text: str) -> bool:
+    return str(key_text).casefold().replace("-", "_") in SAFE_MEASUREMENT_KEYS
+
+
 # Plural container keys: the singular keyword does not match the plural form,
 # so a bare value under "tokens"/"secrets"/"keys" escaped JSON-aware redaction
 # (#251 follow-up). They are secret-bearing only for string/non-empty
@@ -386,7 +399,16 @@ def _mask_secrets_in_json(value: object) -> object:
                 # (e.g. {"sk-live-...": "x"}) (#251 S-2 follow-up).
                 masked["[REDACTED]"] = "[REDACTED]"
                 continue
-            if _SECRET_KEY_RE.search(key_text) and _nonempty(item):
+            if _is_safe_measurement_key(key_text) and (
+                item is None
+                or isinstance(item, bool)
+                or (isinstance(item, (int, float)) and not isinstance(item, bool))
+                or (isinstance(item, str) and item == "")
+            ):
+                # Counter/flag (or empty placeholder) — keep byte-identical;
+                # non-empty strings/containers still fall through and mask.
+                masked[key] = item
+            elif _SECRET_KEY_RE.search(key_text) and _nonempty(item):
                 # Fail-closed: the key itself is enough; do not trust the
                 # value length/detector for a placeholder under a secret key.
                 masked[key] = "[REDACTED]"
