@@ -40,6 +40,10 @@ DISPATCHER_STATE_FILE = "dispatcher-state.json"
 DEFAULT_INTERVAL_SECONDS = 10.0
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
 DEFAULT_HANG_THRESHOLD_SECONDS = 180.0
+# Status/doctor flag a live-but-silent component at half the supervisor's hang
+# threshold, so an operator gets an early warning before the automatic restart
+# at 180 s (heartbeat is written every 15 s, i.e. 6× margin).
+DEFAULT_STALE_HEARTBEAT_SECONDS = DEFAULT_HANG_THRESHOLD_SECONDS / 2.0
 DEFAULT_BACKOFF_BASE_SECONDS = 5.0
 DEFAULT_BACKOFF_FACTOR = 2.0
 DEFAULT_BACKOFF_MAX_SECONDS = 300.0
@@ -461,6 +465,26 @@ def heartbeat_age(root: Path, component: str, now: float | None = None) -> float
         return None
     current = time_now() if now is None else now
     return max(0.0, current - stamp)
+
+
+def stale_heartbeat_age(
+    record: dict[str, Any],
+    threshold: float = DEFAULT_STALE_HEARTBEAT_SECONDS,
+) -> float | None:
+    """Heartbeat age of a live component when it exceeds ``threshold``.
+
+    ``record`` is a component mapping from :func:`collect_autonomy_status`
+    (``alive`` and ``heartbeat_age_seconds``). Returns ``None`` when the
+    component is not alive, has not written a heartbeat yet, or its heartbeat
+    is fresh — so a starting component is not flagged before its first beat.
+    """
+    if not record.get("alive"):
+        return None
+    age = record.get("heartbeat_age_seconds")
+    if age is None:
+        return None
+    age = float(age)
+    return age if age > threshold else None
 
 
 # ---------------------------------------------------------------------------
