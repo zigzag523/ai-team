@@ -659,6 +659,21 @@ def _safe_diag_value(value, limit: int = 80) -> str | None:
     return text[:limit]
 
 
+def _safe_provider_error_text(exc: BaseException, limit: int = 300) -> str:
+    """Render an exception message for user-facing errors.
+
+    A secret-shaped message is replaced wholesale; otherwise it is bounded.
+    Raw provider/platform text never reaches the final exhausted-routes error.
+    """
+    try:
+        text = str(exc)
+    except Exception:
+        return "Provider operation failed."
+    if contains_secret_like_text(text):
+        return "Provider operation failed with a redacted diagnostic."
+    return text[:limit]
+
+
 def _safe_rate_limit_map(value) -> dict:
     if not isinstance(value, dict):
         return {}
@@ -1336,7 +1351,7 @@ class ModelRouter:
             raise
         except ProviderPlatformError as exc:
             raise ProviderError(
-                provider, str(exc), False, category="provider_configuration", not_sent=True,
+                provider, _safe_provider_error_text(exc), False, category="provider_configuration", not_sent=True,
             ) from None
         try:
             result = self.provider_registry.complete(
@@ -1373,7 +1388,7 @@ class ModelRouter:
                 else "provider_configuration"
             )
             raise ProviderError(
-                provider, str(exc), False, category=category,
+                provider, _safe_provider_error_text(exc), False, category=category,
                 not_sent=getattr(exc, "not_sent", False) is True,
             ) from None
         except TypeError:
@@ -1564,7 +1579,7 @@ class ModelRouter:
                 eligible_provider_ids.add(provider)
                 filtered.append({"provider": provider, "model": model})
             except ProviderPlatformError as exc:
-                rejection_reasons.append(f"{provider}/{model}: {str(exc)[:160]}")
+                rejection_reasons.append(f"{provider}/{model}: {_safe_provider_error_text(exc)}")
         if not filtered:
             detail = "; ".join(rejection_reasons[-5:])
             raise NoEligibleRouteError(
@@ -1666,7 +1681,7 @@ class ModelRouter:
                         error, provider=provider, model=model, role=role,
                         task_id=task_id, phase="credential_resolution",
                     )
-                    failures.append(f"{provider}: {str(exc)[:160]}")
+                    failures.append(f"{provider}: {_safe_provider_error_text(exc)}")
                     continue
                 billing = definition.get("billing_type", "unknown")
                 if billing == "paid":
@@ -1816,7 +1831,7 @@ class ModelRouter:
                             reservation, actual, "failed", finish_reason=exc.finish_reason,
                             error_category=exc.category, error_status=exc.status,
                         )
-                    failures.append(f"{provider}: {exc}")
+                    failures.append(f"{provider}: {_safe_provider_error_text(exc)}")
                     last_provider_error = exc
                     classified = classify_router_error(exc)
                     if (isinstance(classified, (RouterAuthError, RouterBillingError))
