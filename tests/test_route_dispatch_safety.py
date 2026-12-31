@@ -197,6 +197,45 @@ class RouterConnectionAndNotSentTests(_EnvCase):
         self.assertGreater(summary["reserved_tokens"], 0)
         self.assertEqual(summary["requests"], 1)
 
+    def test_platform_error_secret_message_not_in_final_error(self):
+        registry = self.Registry(
+            opener=lambda *_a, **_k: None,
+            error=ProviderPlatformError("api_key: super secret value"),
+        )
+        router = self._dynamic_router(registry, lambda *_a, **_k: None)
+        with self.assertRaises(RuntimeError) as ctx:
+            router.generate("general", "hello")
+        message = str(ctx.exception)
+        self.assertNotIn("super secret value", message)
+        self.assertNotIn("api_key", message)
+        self.assertIn("Все маршруты исчерпаны", message)
+
+    def test_platform_error_non_secret_message_is_preserved(self):
+        registry = self.Registry(
+            opener=lambda *_a, **_k: None,
+            error=ProviderPlatformError("custom adapter failed after opener"),
+        )
+        router = self._dynamic_router(registry, lambda *_a, **_k: None)
+        with self.assertRaises(RuntimeError) as ctx:
+            router.generate("general", "hello")
+        self.assertIn("custom adapter failed", str(ctx.exception))
+
+    def test_platform_error_secret_message_not_in_no_eligible_route_error(self):
+        class SecretValidationRegistry(self.Registry):
+            def provider(self, _provider):
+                raise ProviderPlatformError("api_key: super secret value")
+
+        router = self._dynamic_router(
+            SecretValidationRegistry(lambda *_a, **_k: None),
+            lambda *_a, **_k: None,
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            router.generate("general", "hello")
+        message = str(ctx.exception)
+        self.assertNotIn("super secret value", message)
+        self.assertNotIn("api_key", message)
+        self.assertIn("нет совместимых доступных маршрутов", message)
+
     def test_builtin_transport_marks_only_proven_preconnect_failure_not_sent(self):
         def dns_opener(*_args, **_kwargs):
             raise urllib.error.URLError(socket.gaierror("Name or service not known"))
