@@ -1,0 +1,39 @@
+**SECURITY-PLANNER · DELTA #21 — 2026-12-27T1558+06 (2026-12-27T09:58Z)**
+
+Routine `security-planner` · Run `security-planner-20261227T1558Z` · base main `fefc408f3675d803b5f2c31a184ed0390a26febe` (#218 squash 02:56:58Z, parent `26b2925`) · local HEAD `ce594af1` (tree == main, `git diff fefc408 HEAD` empty, 1 local commit artifact) · **CLAIM: none** · READ-ONLY + untracked audit `docs/audit/2026-12-27T1558-security-planner-delta-21.md`.
+
+**Статус: REVIEW / IDLE** — 0 новых чистых security-дефектов; 3 persisted-находки подтверждены свежими пробами (N-1 5/5, S-2 string-path + расширение на `telegram_controller`/`project_intelligence`, T1/N-2/S-1 reaper defaults); N-2/S-1, S-8, D-20.1/D-20.2, T2/T5, N-4, #219 сохраняются; #218 MERGED и проаудирован; 0 open PR, 1 open Issue (#219), 0 active claim records (N-4 orphaned runner держит stale task lock; Hub: 1 stale CLAIM_REQUEST TERMUX-A-01..A-06, base `9487f082…`); Hub #45 **CLOSED** (closedAt `2026-12-26T10:59:27Z`) при 10/10 enabled cron (last_status ok) и комментариях до `2026-12-27T05:27Z` — координационный gap. Локальный full suite на `ce594af` (tree == main) **1427 passed / 466 subtests, 0 failed, 106.69 s**; `coordination.validate` 0/8 exit 0; health OK; `diff --check` clean. Секреты синтетические/не печатались.
+
+## 1) Что ново с #20
+
+- **Кода на main нет:** `git fetch` → `origin/main == fefc408`; 0 новых коммитов/PR/веток; 0 open PR; 1 open Issue (#219, upd `2026-12-27T03:01:42Z`, labels `enhancement,Blocked`, no assignee). #45 CLOSED `2026-12-26T10:59:27Z` (комментарии до `2026-12-27T05:27Z` по телу #54; в Hub также stale CLAIM_REQUEST TERMUX-A-01..A-06, base `9487f082…`). Hub закрыт, но рутины активны (10/10 enabled, last_status ok) — процесс/координация, не security.
+- **N-1 — fresh 5/5 LEAK:** `probe_orch_leak.py` на fefc408/ce594af, synthetic token: `generic`, `budget`, `policy`, `budget_reserve`, `policy_reserve` → `LEAKS_TOKEN True` (`RouterPausedError`). Без изменений кода с #20.
+- **S-2 — fresh, расширено:** `{"api_key": ["super secret value"]}` (passphrase, не sk-формат) → `contains_secret_like_text=False`, `runtime_monitor.redact(text)` **leaks raw**; `contains_secret_in_payload(parsed)` **True**. То же для `{"api_key": {"v": "..."}}` и `{"meta": {"api_key": [...]}}`. Дополнительно: `telegram_controller._redact_secrets` и `project_intelligence._redact_secrets` тоже **leaks** этот JSON-container (та же text-only логика). Для sk-форматных секретов text-детектор ловит (SECRET_PATTERNS), поэтому gap — passphrase/нестандартные значения в JSON-контейнерах под ключом. Severity **Low–Medium** (зависит от того, что сериализованный JSON попадает в redaction-путь; fail-closed намерение нарушено).
+- **T1/N-2/S-1 reaper defaults — fresh probe:** `reap_tree(pid)` без `expected_starttime` → `terminated` (без атрибуции); `reap_group(pgid)` без `leader_pid/leader_identity` → `terminated` (без проверки лидера); с неверным `starttime`/`leader_identity` на живом лидере → `forbidden`. Проduction-вызовы могут передать `None`: `dispatcher.py:534` `lease.get("identity")`, `dispatcher.py:664` `self._child_starttime`. Severity **Medium** (риск unattributed kill при отсутствующем/потёртом identity; PID-reuse/group-reuse). Это тот же T1 residual/N-2/S-1, что и раньше, но теперь с воспроизводимыми исходами.
+- **S-8** — `SmartModelManager(route_guard=...)` optional, production adapter/manager test-only, default None; `smart_model_manager.py:411-416` ложно утверждает adapter injection. Persists.
+- **D-20.1/D-20.2** — stale/false comments persist: `.codex/tools/ai_team_orchestrator.py:2455` «all new plans default to isolated execution» (default False) и `smart_model_manager.py:411-416` (нет wire). Low/doc.
+- **T2/T5 на main:** explicit `billing.class`/`cost_class` → `CatalogError` (fail-closed, без in-repo caller; public API break без CHANGELOG/API note) и `--isolate` default False + warning + ADR-0005 (unattended run/plan пишет main worktree; warning не enforcement). Acceptance/governance record всё ещё открыты (owner/GPT-2).
+- **N-4** — re-confirmed на fefc408 (execution-planner 03:41–03:50Z): stale lease reclaim → BUSY/idle, orphaned runner держит task lock, не reaped; manifest A–F. Не security; сериализовать с S-1 на `dispatcher.py`, N-4 identity-checked only.
+- **#219** — OPEN/Blocked, no assignee, B1–B5, base `ce594af` stale vs `fefc408`; не security, no duplicate/claim.
+
+## 2) Классификация
+
+0 новых чистых security-дефектов. Persist: **N-1 (Medium)**, **S-2 (Low–Medium, +2 redactor’а)**, **T1/N-2/S-1 reaper defaults (Medium)**, **S-8 (Low/latent)**, **D-20.1/D-20.2 (Low/doc)**, **N-4 (execution, not security)**, **#219 (enhancement/Blocked, not security)**. T1 E и T3 S-7 закрыты на main; T2/T5 на main с acceptance pending; #218 MERGED, governance gap (нет Hub/MERGE_QUEUE merge record; Hub #45 closed). Локальные suite/CI green; green CI ≠ Termux/VPS; секреты синтетические/не печатались.
+
+## 3) Исполнено / не исполнено
+
+**Исполнено:** fetch/SHA/tag/ancestry; 0 open PR / 1 Issue / #45 closedAt; Hub #45 comments tail + timeline attempt; full suite 1427/466 (106.69 s) на ce594af; `git diff fefc408 HEAD` empty; `coordination.validate` 0/8 exit 0; health; `diff --check`; N-1 5/5 probe; S-2 string probe (runtime_monitor + telegram + project_intelligence; parsed vs string); reaper defaults probe (tree/group with/without attribution); secret scan (нет .env/key/pem; 0 pattern hits в tracked non-test source/docs/audit/md; state dirs 700); grep route_guard/SmartModelManager/production callers; OWNERSHIP/state.json/docs/TASKS/STATUS; untracked inventory (`17:00Z` 5937 B gh help dump, 0 secret hits; `docs/audit/`).
+
+**Не исполнено:** edits/commits/push/PR/Issue/merge/close/label/claim/lock/worktree create/delete/force-push/direct main; Hub comment (закрыт + cron deny remote-write); live/paid/Telegram/Termux/production/deploy; секреты синтетические/не печатались.
+
+## 4) Следующее (owner/GPT-2)
+
+1. **N-1** small security PR: без raw `str(exc)` в 955-959/995-1002 (`safe_error_summary`/redact + generic class fallback), synthetic 5-mode + FP; unassigned — owner row/handoff или GPT-2 exception.
+2. **S-2** unified redaction PR (#164/#165 serial after #164): parse JSON/структуры в `runtime_monitor._redact_string`, `telegram_controller._redact_secrets`, `project_intelligence._redact_secrets` перед pattern matching; synthetic passphrase в JSON list/dict/nested + FP; не только runtime_monitor. `secret_scan.py` owner row для #164 всё ещё нет.
+3. **T1/N-2/S-1** unified: make attribution mandatory for live targets (`expected_starttime=None` → forbidden/intervention_required; `reap_group` без leader → forbidden) или fail-closed callers; tests; сериализовать с N-4 на `dispatcher.py` (N-4 identity-checked only).
+4. **S-8/D-20.2:** wire route_guard в production adapter (если #219) или reword comment + documented gap; **D-20.1:** fix comment 2455.
+5. **T2/T5** governance record + API/compat/CHANGELOG/ADR-0005; **#218** post-merge exception record (Hub/MERGE_QUEUE).
+6. **Registry/docs refresh** к fefc408 (16→0 false-open, 126/93, 1427/466, freshness, MERGE_QUEUE repo path, janitor/worktrees, cron/daemon, #45 closed-vs-active, stale Termux CLAIM_REQUEST base `9487f082…` disposal/refresh, `17:00Z` junk, #219 stale base) + merge-gate post-merge exception record.
+7. **#219** scope/owner/split/re-base (planner-qa/router); **AC-4/AC-5/cron/stranded external.**
+
+**Блокеры:** #218 governance/T2/T5 (GPT-2/owner); N-4 dispatcher ownership/handoff; #164 F-05 row; #219 scope/owner/split; registry/docs refresh; #45 closed vs active cron; AC-4/AC-5/cron/stranded внешние.

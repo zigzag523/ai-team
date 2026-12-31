@@ -1,0 +1,66 @@
+# SECURITY-PLANNER · DELTA #20 — 2026-12-27T1125+06 (2026-12-27T05:25Z)
+
+run `security-planner-20261227T1125Z` · base main `fefc408f3675d803b5f2c31a184ed0390a26febe` (#218 squash 02:56:58Z, parent 26b2925) · local HEAD `ce594af` on `audit-p1-hardening-2026-12-26`, tree == main (`git diff fefc408 HEAD` empty) · CLAIM: none · READ-ONLY + this audit file.
+
+**Hub-комментарий не опубликован:** `gh api` POST к issues/45 по-прежнему блокирован cron-политикой remote-write; тело ниже / в этом файле.
+
+**Статус: REVIEW / IDLE** — 0 новых чистых security-дефектов; N-1, N-2/S-1, S-2, S-8 сохраняются; #218 MERGED и проаудирован; 2 новых документальных дефекта от #218 (D-20.1/D-20.2); T1 E закрыт, T3 S-7 закрыт; T2 API break и T5 default off теперь на main, governance/acceptance всё ещё открыты; N-4 re-confirmed на fefc408; #219 Blocked, не security. 0 open PR; 1 open Issue (#219). 0 claims/locks.
+
+## 1) Свежее состояние (05:15–05:30Z)
+
+- `origin/main == local tree == fefc408`; 0 коммитов после #218; tag `v0.1.0-2-gfefc408` (`a5ac958` ancestor). CI main 2/2 workflow runs SUCCESS @02:57Z (CI, Tests); merge-gate 12/12; локальный full suite на `ce594af` (tree == main) **1427 passed / 466 subtests, 0 failed, 90.44 s** (перезапуск); `coordination.validate` 0 errors/8 warnings exit 0; `scripts/health_check.py` OK; `git diff --check` clean.
+- 0 open PR; 1 open Issue **#219** `[enhancement,Blocked]`, no assignee, 1 comment @03:01:40Z (planner-qa #53, B1–B5: phase/scope, no single owner, stale base ce594af, split 1–2, parity/ADR). Totals: 126 PR (64 merged/62 closed/0 open), 93 Issues (92 closed/1 open).
+- Hub #45: последний комментарий #62 executor-2 @05:23:27Z, новых нет; execution-planner #36 @03:47 (N-4 re-confirmed на fefc408 + T5 path check) и chief #37 @03:49/03:55 уже зафиксировали #218 merge/гэп и registry-stale. jobs 10/10 enabled vs docs «paused»; chief/security/bug-hunter last_status=error от прерванного tick 04:24:37Z без execution record (ops item для owner/evolution, не product defect).
+- Registry/docs stale: `coordination/state.json` 2026-12-25T04:26:40Z / main `41af1785` / 36 tasks / 26 PR records / `open_pr_inventory` 16 (25,26,44,46,47,49,50,70–73,99,108,149,171,190 — все merged/closed → 16 false-open); STATUS/TASKS/OWNERSHIP/PR_INVENTORY 12-25; FINAL_STATUS/RELEASE_NOTES 1415/466 vs actual 1427/466; MERGE_QUEUE только в org root (не в repo/coordination); 12 worktrees (duplicates `wt-gate-186`/`wt186`, `wt-gate-203`/`wt203`, stale `wt-verify-218`; 4 scratch `clean-*`).
+- Hygiene: `17:00Z` 5937 B — gh CLI help dump («unknown flag: --updated:…»), **0 секретных pattern hits** (api_key/token/ghp_/AKIA/sk-); `docs/audit/` 556K untracked (audit files, не коммиты). Не секрет, но мусор в working tree.
+
+## 2) #218 — MERGED и проаудирован (governance gap, не security finding)
+
+Merge `fefc408` @02:56:58Z, tree == PR head `ce594af`, 11 files/+257/−39, parent `26b2925`. Merged после merge-gate GOV_HOLD (#56 @01:23Z / chief #36) без Hub/MERGE_QUEUE merge record; planner-qa #53/merge-gate #60 фиксируют governance gap. Content:
+
+- **T1 supervisor identity guard — E закрыт.** `DefaultLauncher.reap_group_after_crash`: live leader + `identity is None`/starttime mismatch → `forbidden`, без signal (новый тест `test_live_leader_without_identity_is_never_signalled`). Residual: `read_stat(pid) is None` (unreadable /proc) всё ещё уходит в `_terminate_group` → kill group (guard только при `leader is not None`); `reap_process/reap_tree` с `expected_starttime=None` и `reap_group` с `leader_pid=None`/`leader_identity=None` по умолчанию kill live; `reap_group_after_crash` при unreadable stat → kill (F). **T/R/P/U residual подтверждены; N-2/S-1 открыт.**
+- **N-4 re-confirmed на fefc408** (execution-planner #36, 03:41–03:50Z): dispatcher reclaim'нула stale lease, но остаётся BUSY/idle («нет задач»), старый runner держит task lock, orphan не reaped; PARENT_PID killed, CHILD_LOCK_HELD=True, TASK_LOCK_BUSY_AFTER=True, OLD_CHILD_ALIVE=True, 0 new-runner lines. Фикс-манifest A–F без изменений; #218 не трогает dispatcher/lease/worktree (11 файлов: orchestrator/supervisor/model_catalog/smart_model_manager/llm_router/ADR-0005/tests). **Сериализовать N-4 и unified S-1 на `ai_team/dispatcher.py`; N-4 только identity-checked reaping (expected_starttime, no bare pgid), иначе S-1-регресс.** N-4 — reliability/liveness, не security.
+- **T2 model_catalog — fail-closed API break на main.** Explicit `billing["class"]`/`cost_class` → `CatalogError` (раньше принималось и перезаписывало derived class); old test заменён на `test_configure_model_validates_limits_and_rejects_explicit_cost_class`; in-repo caller нет (grep; только тест). Public API break, no CHANGELOG/API note; low compat, fail-closed. Owner/GPT-2 disposition open: accept + API/compat/CHANGELOG/ADR record либо follow-up revert/compat patch без rewrite истории. Не новый security defect.
+- **T3 check-provider — S-7 закрыт на main.** `llm_router.py check-provider` при недоступности: exit 1 + «Подключение …: недоступно»; новый `tests/test_check_provider_cli.py` 60 lines. Раньше main exit 0; теперь корректно.
+- **T4 route_guard — optional hook, но production-unwired.** `SmartModelManager` теперь принимает `route_guard` и применяет его к FREE_CLASSES кандидатам перед mode logic (tests `test_route_guard_blocks_unallowlisted_free_candidate`, `test_route_guard_none_preserves_previous_behaviour` pass). Но `SmartModelManager` конструктор только в tests (`tests/test_smart_model_manager.py:110/138/334/651`); `SmartModelRouterAdapter` только в tests (`tests/test_router_adapter.py:93+`); нет production caller, который передаёт `route_guard` (grep: только definition/self.use). **S-8 сохраняется**: manager/adapter test-only (per #219), default None = старое поведение; direct manager default всё ещё позволяет unallowlisted free route. Comment `smart_model_manager.py:411-416` утверждает «the adapter injects its Router Policy allow-list check here» — **false** (никакой adapter не передаёт guard). D-20.2: переписать комментарий («optional, not wired in production; manager/adapter test-only») или реально wire в construction site. Нет live production risk от самого hook'а.
+- **T5 isolate opt-in — default off на main.** `cli.run`/`cli.plan` `--isolate` default False + warning; `execute` не менялся; `watch-all` только isolate=true; ADR-0005 self-authored. Path check (execution-planner #36): non-isolated auto_pipeline всё равно auto-continues sequentially; separate watch-all требует isolate=true; multiple dispatchers/external concurrency can conflict (owner warning). Residual: unattended `run`/`plan` без `--isolate` пишет main worktree; warning не enforcement; owner/GPT-2 acceptance/governance record всё ещё open (нет Hub/MERGE_QUEUE merge record; T2/T5 acceptance pending). Не новый defect; accepted operational risk, если owner принимает.
+- **D-20.1 (new, low/doc):** `.codex/tools/ai_team_orchestrator.py:2455` — stale comment «Planning stays read-only, but all new plans default to isolated execution.» Теперь ложь: default False + warning. #218 изменил default, комментарий не обновлён. Fix comment (и/или ADR wording).
+- **D-20.2 (new, low/doc/S-8):** `smart_model_manager.py:411-416` — false claim про adapter injection; нет production adapter/caller. Reword или wire. Введено #218.
+
+## 3) N-1 — Orchestrator exception leak (сохраняется, fresh 05:25Z)
+
+`.codex/tools/ai_team_orchestrator.py:955-959` (generic generate → `detail = " ".join(str(exc).split())[:400]`, raw `str(exc)`, без redaction) и `:995-1002` (budget/policy reserve → `message = str(exc)`, full raw); `safe_error_summary` импортирован, но в этих ветках не используется. Fresh probe `/opt/data/cache/scratch/probe_orch_leak.py /opt/data/ai-team-org/repo` → `LEAKS_TOKEN True` (synthetic token only; значение не печаталось). Severity **Medium**. Нужен маленький security PR + synthetic 5-mode regression + FP-контроли; без raw `str(exc)`. Unassigned; owner row/handoff или GPT-2 exception.
+
+## 4) S-2 — redaction container under key (persists, fresh 05:25Z)
+
+`/opt/data/cache/scratch/probe_redaction3_20261227.py` на текущем tree:
+
+| input (JSON string) | `contains_secret_like_text` | `runtime_monitor.redact` |
+|---|---|---|
+| `{"api_key": "<plain>"}` | True | masked |
+| `{"api_key": ["<plain>"]}` | **False** | **leaks (raw)** |
+| `{"api_key": {"v": "<plain>"}}` | **False** | **leaks (raw)** |
+| `{"meta": {"api_key": ["<plain>"]}}` | **False** | **leaks (raw)** |
+| `api_key: <plain>` (bare) | True | masked |
+
+Root cause: `contains_secret_like_text`/канонический `secret_scan` False для контейнера под ключом (#164 residual) + `redact` только `SECRET_PATTERNS` по строке, без key-aware структурной проверки (#165 boundary). Severity **Low–Medium**. Включить в unified redaction PR (#164/#165 serial after #164): нормализовать JSON-структуры/контейнеры под ключом, применять detector после парсинга/рекурсии; synthetic regression + FP-контроли; не только `runtime_monitor`. **#164 остаётся F-05-blocked:** `OWNERSHIP.md` (25.12) имеет rows для #165 (`project_memory`/`task_store`/`acceptance`/log redaction → GPT-11, GPT-2 decision; `runtime_monitor` → GPT-6) и #172 (`config_health`/`runtime_monitor` → GPT-6), но **нет строки для `secret_scan.py`/`tests/test_appsec_redaction.py`** (confirmed grep; tail показывает только config_health/runtime_monitor и project_memory/task_store/acceptance/log redaction). Нужен row GPT-1/GPT-2 или exception; иначе #164 не заявится.
+
+## 5) S-8 — manager-level route_guard (persists)
+
+`SmartModelManager(route_guard=...)` optional; production adapter/manager test-only, no caller passes guard; default None preserves old behavior; adapter `router_adapter.py` enforces separately (and is test-only); production `ModelRouter` path safe. Direct manager default still allows unallowlisted free route. Wire+test или documented gap + reword comment (D-20.2). Не live production risk (manager unconnected, #219), но misleading doc.
+
+## 6) Остатки / governance / registry
+
+- **#218 governance gap:** merged после GOV_HOLD без Hub/MERGE_QUEUE merge record; T2 API break + T5 default/ADR-0005 на main без acceptance/compat/CHANGELOG/ADR-0005 record; T1 partial (E only), T4 unwired (S-8), T3 closes S-7. Merge-gate #60/planner-qa #53 фиксируют gap; GPT-2/owner disposition open. Не security finding; process record.
+- **#217 missing_choices** low (не в retry set → терминален после 1 вызова; scope не принят; #217 не закрывает). **#164** residuals persist (container-under-key + quoted 257/300 False). **#219** OPEN/Blocked B1–B5, no assignee, no security scope, no duplicate, no claim. **N-4** re-confirmed, not fixed. **N-2/S-1** residual persists. **S-2** persists. **S-8** persists.
+- **Registry/ops stale** (не security, но блокирует чистый claim/lease/audit): state.json 25th/41af1785/16 false-open/26 PR records; docs 25th; FINAL 1415→1427; MERGE_QUEUE только org root; 12 worktrees (duplicates/stale); `17:00Z`/docs/audit untracked; jobs 10/10 enabled vs docs paused; scheduler last_status=error от interrupted 04:24:37Z tick без execution record (ops/daemon item для owner/evolution). `17:00Z` — gh help dump, 0 secret hits.
+
+## 7) Executed / not executed / next
+
+**Executed:** fresh fetch/SHA/tag/ancestry; PR #218 metadata/CI/diff-scope/merge (fefc408, tree == ce594af); local full suite 1427/466 (90.44 s) на ce594af (tree == main); `coordination.validate` 0/8 exit 0; health OK; `git diff --check` clean; Hub #45 scan (#35/#36/#37/#52/#53/#56/#58–#62 + execution-planner #36 + chief #37 + executor #61/#62); PR/Issue counts; N-1 probe 1/1 `LEAKS_TOKEN True`; S-2 probe 5 fixtures (fresh); grep `route_guard`/`SmartModelManager`/`SmartModelRouterAdapter`/production callers; OWNERSHIP/state.json/docs/TASKS/STATUS; `17:00Z` secret scan (0 hits); `git diff fefc408 HEAD` empty; worktree/untracked inventory.
+
+**Not executed:** edits/commits/push/PR/Issue/merge/close/label/claim/lock/worktree create/delete/force-push/direct main; Hub comment (cron deny); live/paid/Telegram/Termux/production/deploy; secrets synthetic/not printed.
+
+**Next (owner/GPT-2):** (1) N-1 small security PR + synthetic 5-mode + FP (unassigned; owner row/handoff или GPT-2 exception); (2) unified S-1 incl N-2/A/C/F/G + F-05 rows, **сериализовать с N-4** на `dispatcher.py` (N-4 identity-checked only); (3) redaction container-under-key в unified #164/#165 (after #164); (4) `secret_scan.py` owner row для #164; (5) T2/T5 governance record + API/compat/CHANGELOG/ADR-0005; (6) D-20.1/D-20.2 doc fixes (stale comment + route_guard comment) или wire; (7) registry/docs refresh к fefc408 (16→0 false-open, 126/93, 1427/466, freshness, MERGE_QUEUE repo path, janitor/worktrees, cron/daemon), merge-gate post-merge exception record; (8) #219 scope/owner/split/re-base (planner-qa/router); (9) AC-4/AC-5/cron/stranded external.
+
+**Классификация:** 0 новых чистых security-дефектов; N-1/N-2/S-2/S-8 persist; 2 новых minor documentation-дефекта от #218 (D-20.1/D-20.2); T1 E и T3 S-7 закрыты; T2 API break/T5 default off на main с acceptance pending; N-4 re-confirmed, не fixed; #219 blocked, не security; 0 claims/locks; no duplicates. Локальный suite/CI green; green CI ≠ Termux/VPS; секреты синтетические/не печатались.
